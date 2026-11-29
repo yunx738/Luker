@@ -2,6 +2,81 @@
 
 This changelog covers every Luker release, from v1.0.0 to the current development version.
 
+## Unreleased
+
+### Documentation
+
+- Updated the [Server Plugin Development](/development/server-plugin) guide with the typed host context API reference, TypeScript declarations, and worked examples.
+
+### Connections & Models
+
+- Fixed unsupported request parameters, reasoning effort mappings, and context limits across chat completion providers and OpenAI-compatible proxies, and added the Extra high reasoning effort option for Google AI Studio and Vertex AI.
+
+### Image Generation
+
+- Changed ComfyUI sampler, model, scheduler, VAE, and LoRA listing requests to query only the required node definitions and abort upstream requests when the client disconnects.
+- Removed the Default prompt style option from AI Illustration presets and moved Tag style and Natural language style selection to a dialog when resetting prompts or creating a preset from an empty list.
+
+### Workbench
+
+- Fixed Workbench Q&A requests failing on Gemini models due to an empty string option in an optional tool parameter enum.
+
+### Request Inspector
+
+- Reduced Request Inspector list payload to metadata summaries with server-side full-text search, instant popup loading, and live updates while the list is open.
+- Fixed low-contrast Request Inspector status and role badges on light themes by adapting badge colors to the active theme.
+
+### Storage & Sync
+
+- Added keep-latest pruning for native chat and settings backups in Clean-Up and the chat backups list, alongside an immediate cleanup action in Backup Settings to apply retention limits to existing backup files.
+- Fixed database storage backends creating leftover chat sync files and empty chat directories on disk, and rejected optimistic-concurrency chat saves when stored integrity metadata is missing.
+
+### Memory Graph
+
+- Added multi-turn tool continuation for memory extraction with a configurable Max follow-up rounds per extraction setting, returning partial reasoning and tool results to the model until extraction completes while retrying immediately when no tools are called.
+- Fixed nested code fences in the default Extraction Template and duplicate outer retries after extraction tool retries are exhausted.
+- Fixed duplicate node fields and Memory Graph's own world book entries being included in recall and extraction requests.
+
+### Character Cards
+
+- Fixed renaming a character card overwriting a sibling card whose name differs only by leading or trailing whitespace, fixed card renames and deletions leaving stale disk cache entries or old thumbnails, and fixed disk cache verification pruning valid cached entries.
+- Fixed Gradio JSON character imports dropping the character chat name, fixed BYAF imports writing orphan chat or background files for empty filenames, and rejected dot-only character names when creating or importing JSON cards.
+
+### World Info
+
+- Optimized World Info editor opening and scrolling performance for large page sizes on desktop and mobile.
+
+### Regex
+
+- Added inline AI diagnosis and sandbox verification inside the slow-regex warning dialog and regex editor, supporting background output comparison, disabled backup copies on apply, and copy-only suggestions for read-only plugin scripts.
+
+### Themes
+
+- Added dark-mode adaptive Luker logos across web pages, browser tabs, Windows system tray, and desktop, iOS, Android, and HarmonyOS app icons.
+- Refined long-draft input bar expansion with smooth transitions, floating rounded styling in the Lens theme on desktop, and improved spacing across built-in themes.
+- Set the built-in Lens theme as the default theme for new setups and set its default palette mode to Auto to follow the system color scheme.
+- Fixed detached notifications and minimized capsules shifting out of viewport when opening a modal dialog in the Lens theme.
+
+### Notifications
+
+- Enabled countdown progress bars by default on auto-dismissing notifications with theme-adaptive colors and semantic accent bars in the built-in Lens theme.
+
+### Server Plugins
+
+- Added a typed host context API for server plugins exposing host metadata, configuration, event hooks, user lookup, chat and character services, sync-gated storage, per-user plugin state, secrets, skills, and cleanup hooks.
+- Fixed server plugin routes bypassing the shared storage error handler and fixed a failing plugin exit hook aborting cleanup for remaining plugins.
+
+### Third-Party Extensions
+
+- Fixed extension stylesheet loading hanging on duplicate or colliding extension names and fixed manifest loading-order sorting when loading order is omitted.
+
+### Platform
+
+- Fixed slow or failing extensions blocking World Info entry display, character world book navigation, and other core interface bindings during startup.
+- Added persistent startup state snapshots to web, desktop, Android, iOS, and HarmonyOS diagnostics exports and fixed Android console object logs collapsing into plain object placeholders.
+- Fixed server logs, Request Inspector, client error messages, image generation debug logs, and diagnostics exports exposing plaintext API keys and proxy credentials.
+- Fixed the segmented switcher and System Overview row failing to render in the mobile Account window under User management.
+
 ## v2.9.0 (2026-11-28)
 
 ### Documentation

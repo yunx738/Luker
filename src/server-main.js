@@ -17,6 +17,7 @@ import responseTime from 'response-time';
 import helmet from 'helmet';
 import bodyParser from 'body-parser';
 import { ByteBudgetLedger } from './util/byte-budget.js';
+import { redactDebugExportValue } from './util/redact.js';
 
 // Timestamp all console output and capture to circular log buffer.
 // JSON.stringify throws on circular references / BigInt — if the wrapper ever
@@ -167,7 +168,7 @@ import { flushSettingsBackups, init as settingsInit } from './endpoints/settings
 import { ServerStartup, setupPrivateEndpoints } from './server-startup.js';
 import { verifyWsTicket } from './ws-ticket-router.js';
 import { createDeliveryServer } from './ws-delivery.js';
-import { diskCache } from './endpoints/characters.js';
+import { diskCache } from './characters/cache.js';
 import { migrateFlatSecrets } from './endpoints/secrets.js';
 import { migrateGroupChatsMetadataFormat } from './endpoints/groups.js';
 import { migrateLegacyThemesForAllUsers } from './themes/theme-migration.js';
@@ -528,39 +529,6 @@ app.post('/api/ping', (request, response) => {
     response.sendStatus(204);
 });
 
-// Debug export endpoint.
-// One-shot bundle export for troubleshooting: assembles every payload on the
-// server so the browser never has to stringify the full ring buffer. The client
-// posts its frontend-only fields (console logs, perf marks, UA/viewport, etc.)
-// and gets back a single attachment combining everything below, with secrets
-// redacted in one place.
-const DEBUG_EXPORT_REDACT_PATTERNS = [
-    { pattern: /sk-[a-zA-Z0-9]{20,}/g, replacement: 'sk-***REDACTED***' },
-    { pattern: /Bearer\s+[a-zA-Z0-9\-_.]{20,}/g, replacement: 'Bearer ***REDACTED***' },
-    { pattern: /(api[_-]?key|apikey|token|secret|password|passwd)\s*[=:]\s*["']?[^\s"',&]+/gi, replacement: '$1=***REDACTED***' },
-    { pattern: /eyJ[a-zA-Z0-9\-_]{20,}\.[a-zA-Z0-9\-_]{20,}\.[a-zA-Z0-9\-_]{20,}/g, replacement: '***JWT-REDACTED***' },
-    { pattern: /\b[a-f0-9]{40,}\b/gi, replacement: '***HEX-TOKEN-REDACTED***' },
-];
-
-function redactDebugExportString(input) {
-    let out = String(input);
-    for (const { pattern, replacement } of DEBUG_EXPORT_REDACT_PATTERNS) {
-        out = out.replace(pattern, replacement);
-    }
-    return out;
-}
-
-function redactDebugExportValue(value) {
-    if (typeof value === 'string') return redactDebugExportString(value);
-    if (Array.isArray(value)) return value.map(redactDebugExportValue);
-    if (value && typeof value === 'object') {
-        const cleaned = {};
-        for (const [k, v] of Object.entries(value)) cleaned[k] = redactDebugExportValue(v);
-        return cleaned;
-    }
-    return value;
-}
-
 // On-demand capture of the renderer behind the embedded webview. Mounted
 // after requireLoginMiddleware so the admin predicate can read request.user.
 app.use('/api/debug/capture', createRendererCaptureRouter({ isAdmin: isRequestAdmin }));
@@ -584,6 +552,7 @@ app.post('/api/debug/export', (request, response) => {
             memoryGB: client.memoryGB ?? null,
         },
         frontendLogs: Array.isArray(client.frontendLogs) ? client.frontendLogs : [],
+        startupDiagnostics: client.startupDiagnostics && typeof client.startupDiagnostics === 'object' ? client.startupDiagnostics : null,
         performanceMarks: Array.isArray(client.performanceMarks) ? client.performanceMarks : [],
         performanceMeasures: Array.isArray(client.performanceMeasures) ? client.performanceMeasures : [],
         requestInspector: handle ? getInspectorBufferForHandle(handle) : [],
@@ -654,15 +623,6 @@ app.post('/api/system/update-check', async function (request, response) {
 
 setupPrivateEndpoints(app);
 
-// Storage-layer typed errors (StorageReadOnlyError / ConflictError /
-// NotFoundError) thrown or forwarded by any of the routers above are mapped
-// to clean HTTP responses here. Must come AFTER all route mounts and BEFORE
-// `apply404Middleware` (which is registered by `.then(apply404Middleware)`
-// after `preSetupTasks`) so unhandled errors don't fall through to a generic
-// 500. Anything not recognized is passed through to Express's default error
-// handler.
-app.use(storageErrorHandler);
-
 /**
  * Tasks that need to be run before the server starts listening.
  * @returns {Promise<void>}
@@ -729,6 +689,17 @@ async function preSetupTasks() {
     }
 
     const cleanupPlugins = await loadPlugins(app, SERVER_PLUGINS_DIRECTORY);
+
+    // Storage-layer typed errors (StorageReadOnlyError / ConflictError /
+    // NotFoundError) thrown or forwarded by any of the routers above (both
+    // built-in endpoints and server plugins) are mapped to clean HTTP
+    // responses here. Must come AFTER both `setupPrivateEndpoints(app)` and
+    // `loadPlugins(...)` and BEFORE `apply404Middleware` (which is registered
+    // by `.then(apply404Middleware)` after `preSetupTasks`) so unhandled
+    // errors don't fall through to a generic 500. Anything not recognized is
+    // passed through to Express's default error handler.
+    app.use(storageErrorHandler);
+
     const consoleTitle = process.title;
 
     let isExiting = false;
@@ -745,7 +716,11 @@ async function preSetupTasks() {
         }
         await statsOnExit();
         if (typeof cleanupPlugins === 'function') {
-            await cleanupPlugins();
+            try {
+                await cleanupPlugins();
+            } catch (error) {
+                console.error('Failed to clean up server plugins before shutdown:', error);
+            }
         }
         diskCache.dispose();
         setWindowTitle(consoleTitle);
