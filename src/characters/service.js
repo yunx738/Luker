@@ -8,8 +8,8 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { isCharacterFolderNameShared, readCharacterFolderName } from '../character-assets.js';
-import { read, write } from '../character-card-parser.js';
-import { buildCharacterProjection, buildCharacterSourceView } from '../character-resource-view.js';
+import { read, writeWithMetadata } from '../character-card-parser.js';
+import { buildCharacterSourceView } from '../character-resource-view.js';
 import { assertWorldNotBound, validateBindingPrecondition } from '../character-world-ownership.js';
 import { deleteRecentChatIndexEntriesUnderDirectory, invalidateRecentChatIndex } from '../chats/recent-index.js';
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
@@ -71,13 +71,12 @@ import {
 } from './state.js';
 import {
     applyCharacterMergeUpdate,
-    calculateDataSize,
+    assembleRuntimeCharacter,
     charaFormatData,
     convertWorldInfoToCharacterBook,
-    getCharaCardV2,
     getStoredCharaCardV2,
     isValidCharacterStem,
-    normalizeCharacterCardForStorage,
+    normalizeCharacterCardForStorageWithParsed,
     removeBundledSkillsFromExport,
     resolveCharacterEditFieldPath,
     toShallow,
@@ -191,22 +190,23 @@ async function processCharacter(item, owner, { shallow }) {
             throw new Error('Failed to read character file');
         }
 
-        const jsonObject = getCharaCardV2(JSON.parse(imgData), false);
-        jsonObject.avatar = item;
-        const character = jsonObject;
-        character.json_data = imgData;
         const charStat = fs.statSync(imgFile);
-        character.date_added = charStat.ctimeMs;
-        character.create_date = jsonObject.create_date || new Date(Math.round(charStat.ctimeMs)).toISOString();
         const charStem = item.replace(/\.png$/i, '');
-
         const handle = typeof owner?.handle === 'string' ? owner.handle.trim() : '';
         const { chatSize, dateLastChat } = handle
             ? await calculateChatSize(handle, charStem)
             : { chatSize: 0, dateLastChat: 0 };
-        character.chat_size = chatSize;
-        character.date_last_chat = dateLastChat;
-        character.data_size = calculateDataSize(jsonObject?.data);
+
+        const character = assembleRuntimeCharacter({
+            parsed: JSON.parse(imgData),
+            raw: imgData,
+            avatar: item,
+            meta: {
+                date_added: charStat.ctimeMs,
+                date_last_chat: dateLastChat,
+                chat_size: chatSize,
+            },
+        });
         return shallow ? toShallow(character) : character;
     } catch (err) {
         console.error(`Could not process character: ${item}`);
@@ -456,9 +456,17 @@ export async function writeCharacterCard(owner, options = {}) {
             withCharacterFileLocks([outputImagePath], () =>
                 withWorldReferenceWrite(getStorageEngine(), handle, async (assertReferences) => {
                     const inputImage = await loadAvatarImageBuffer(inputFile, crop, { allowMissingInputFallback });
-                    const payload = normalize ? normalizeCharacterCardForStorage(data) : data;
-                    const outputImage = write(inputImage, payload);
-                    const parsedPayload = JSON.parse(payload);
+                    let payload;
+                    let parsedPayload;
+                    if (normalize) {
+                        const normalized = normalizeCharacterCardForStorageWithParsed(data);
+                        payload = normalized.payload;
+                        parsedPayload = normalized.parsed !== undefined ? normalized.parsed : JSON.parse(payload);
+                    } else {
+                        payload = data;
+                        parsedPayload = JSON.parse(payload);
+                    }
+                    const { buffer: outputImage, preferredData } = writeWithMetadata(inputImage, payload, { parsedData: parsedPayload });
 
                     await assertReferences([parsedPayload?.data?.extensions?.world]);
                     if (ifMatch) {
@@ -494,7 +502,6 @@ export async function writeCharacterCard(owner, options = {}) {
                     const version = getFileVersion(outputImagePath);
 
                     // Reads prefer the canonical V3 chunk when present; prime caches with that exact payload.
-                    const preferredData = read(outputImage);
                     const cacheAvatars = [resolvedOutputFileName];
                     if (requestedOutputFileName !== resolvedOutputFileName) {
                         cacheAvatars.push(requestedOutputFileName);
@@ -558,7 +565,8 @@ export async function getCharacter(owner, avatarUrl) {
 }
 
 /**
- * Builds or retrieves a cached fine-grained resource view and runtime projection for a character.
+ * Builds or retrieves a cached fine-grained source view for a character card,
+ * keyed strictly by the card's raw JSON bytes (decoupled from chat stats).
  * @param {object} owner Character owner `{ handle, directories }`
  * @param {string} avatar Character PNG filename
  * @returns {Promise<object>}
@@ -580,9 +588,8 @@ export async function getCharacterResourceView(owner, avatar) {
         throw new CharacterNotFoundError('Character card is missing.');
     }
 
-    const { dateLastChat } = await calculateChatSize(handle, avatar.replace(/\.png$/i, ''));
     const cached = getCachedCharacterResourceView(handle, avatar);
-    if (cached?.raw === raw && cached.dateLastChat === dateLastChat) {
+    if (cached?.raw === raw) {
         return cached;
     }
 
@@ -597,25 +604,43 @@ export async function getCharacterResourceView(owner, avatar) {
             throw error;
         }
 
-        const character = await processCharacter(avatar, owner, { shallow: false });
-        if (!character?.json_data) {
-            throw new CharacterInvalidResourceError('Character card could not be normalized.');
-        }
-
-        const projection = buildCharacterProjection({ raw, character });
         const entry = {
             raw,
             view,
-            projection,
-            projectionText: JSON.stringify(projection),
-            dateLastChat,
             fieldRepresentations: new Map(),
-            projectionRepresentation: null,
             fieldsDirectoryRepresentation: null,
         };
         rememberCharacterResourceView(handle, avatar, entry);
         return entry;
     });
+}
+
+/**
+ * Reads volatile server-computed runtime metadata for a character card.
+ * @param {object} owner Character owner `{ handle, directories }`
+ * @param {string} avatar Character PNG filename
+ * @returns {Promise<{ date_added: number, date_last_chat: number, chat_size: number }>}
+ */
+export async function getCharacterRuntimeMeta(owner, avatar) {
+    const handle = resolveHandle(owner);
+    const imagePath = resolveCharacterPath(owner, avatar);
+
+    let charStat;
+    try {
+        charStat = fs.statSync(imagePath);
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            throw new CharacterNotFoundError('Character not found.');
+        }
+        throw error;
+    }
+
+    const { chatSize, dateLastChat } = await calculateChatSize(handle, avatar.replace(/\.png$/i, ''));
+    return {
+        date_added: charStat.ctimeMs,
+        date_last_chat: dateLastChat,
+        chat_size: chatSize,
+    };
 }
 
 /**
@@ -759,7 +784,7 @@ export async function exportCharacter(owner, avatarUrl, { format, includeSkills 
         const rawBuffer = await fsPromises.readFile(filePath);
         const rawData = read(rawBuffer);
         const { card, warnings } = await prepareExportCharacterCard(owner, avatarUrl, rawData, Boolean(includeSkills));
-        const buffer = write(rawBuffer, JSON.stringify(card));
+        const { buffer } = writeWithMetadata(rawBuffer, JSON.stringify(card), { parsedData: card });
         const contentType = mime.lookup(filePath) || 'image/png';
         return {
             format: 'png',
@@ -993,7 +1018,7 @@ export async function patchCharacter(owner, { avatarUrl, operations, syncGate = 
                 const stored = parsed.spec === undefined
                     ? getStoredCharaCardV2(parsed, false)
                     : parsed;
-                const next = applyJsonPatch(stored, operations);
+                const next = applyJsonPatch(stored, operations, { mutate: true });
                 const nextName = next?.data?.name;
                 if (typeof nextName !== 'string' || nextName.trim() === '' || nextName.trim() === '.') {
                     throw new CharacterValidationError('Character name must not be empty.');
@@ -1071,6 +1096,7 @@ export async function editCharacter(owner, { body, avatarFilePath, crop, syncGat
                         outputFile: targetFile,
                         allowMissingInputFallback: false,
                         requireExistingOutput: true,
+                        normalize: false,
                         outputFileName: avatarUrl,
                         syncGate: false,
                     });
@@ -1082,6 +1108,7 @@ export async function editCharacter(owner, { body, avatarFilePath, crop, syncGat
                     data: serialized,
                     outputFile: targetFile,
                     crop,
+                    normalize: false,
                     outputFileName: avatarUrl,
                     syncGate: false,
                 });
@@ -1191,6 +1218,7 @@ export async function editCharacterAttribute(owner, { avatarUrl, chName, field, 
                     outputFile: targetFile,
                     allowMissingInputFallback: false,
                     requireExistingOutput: true,
+                    normalize: false,
                     outputFileName: avatarUrl,
                     syncGate: false,
                 });

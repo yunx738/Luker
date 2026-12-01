@@ -33,6 +33,7 @@ import {
 } from './scripts/kai-settings.js';
 
 import {
+    ensureTextGenPresetHydrated,
     hydrateTextGenPresetData,
     textgenerationwebui_settings as textgen_settings,
     textgenerationwebui_presets,
@@ -114,6 +115,7 @@ import {
     notifyMessageFailure,
     notifyMessageProgressStart,
     clearMessageProgressNotification,
+    ensureAllContextPresetsHydrated,
 } from './scripts/power-user.js';
 
 import {
@@ -124,6 +126,7 @@ import {
     sendOpenAIRequest,
     isLastOpenAIReplyPersistedByServer,
     getLastOpenAIGenerationId,
+    ensureOpenAIPresetHydrated,
     hydrateOpenAIPresetData,
     loadOpenAISettings,
     oai_settings,
@@ -162,6 +165,7 @@ import {
     resolveStreamingFrameDisplay,
     shouldSkipIntermediaryFinalizeForToolPreview,
 } from './scripts/lib/streaming-tool-reply.js';
+import { compactNativePartsWithSavedImages } from './scripts/lib/native-parts-media.js';
 
 import {
     ensureNovelPresetHydrated,
@@ -295,6 +299,7 @@ import {
     formatInstructModeExamples,
     formatInstructModeStoryString,
     getInstructStoppingSequences,
+    ensureAllInstructPresetsHydrated,
 } from './scripts/instruct-mode.js';
 import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
 import { setToastTranslator } from './scripts/luker-toast.js';
@@ -352,7 +357,7 @@ import { initDynamicStyles } from './scripts/dynamic-styles.js';
 import { initInputMarkdown } from './scripts/input-md-formatting.js';
 
 import { AbortReason } from './scripts/util/AbortReason.js';
-import { initSystemPrompts } from './scripts/sysprompt.js';
+import { ensureAllSystemPromptsHydrated, initSystemPrompts } from './scripts/sysprompt.js';
 import { registerExtensionSlashCommands as initExtensionSlashCommands } from './scripts/extensions-slashcommands.js';
 import { ToolManager } from './scripts/tool-calling.js';
 import { classifyInvocationSummary, getOpenToolTaskTailStart } from './scripts/tool-invocation-hide.js';
@@ -369,7 +374,7 @@ import { getContext } from './scripts/st-context.js';
 // that consume ctx off the global.  Must import AFTER st-context.js so
 // getContext() returns a fully-populated object (character.presets et al).
 import './scripts/lukerContext.js';
-import { extractNativeTurnFromData, extractReasoningBlocksFromData, extractReasoningDetailsFromData, extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, PromptReasoning, ReasoningHandler, ReasoningType, registerReasoningSlashCommands, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
+import { clearNativeReplayBlocks, ensureAllReasoningTemplatesHydrated, extractNativeTurnFromData, extractReasoningBlocksFromData, extractReasoningDetailsFromData, extractReasoningFromData, extractReasoningSignatureFromData, initReasoning, parseReasoningInSwipes, PromptReasoning, ReasoningHandler, ReasoningType, registerReasoningSlashCommands, removeReasoningFromString, updateReasoningUI } from './scripts/reasoning.js';
 import { extractCitationsFromData, mergeCitations, renderMessageCitations } from './scripts/lib/citations.js';
 import { accountStorage } from './scripts/util/AccountStorage.js';
 import { fetchRecentChatsSnapshot, initWelcomeScreen, openPermanentAssistantChat, openPermanentAssistantCard, getPermanentAssistantAvatar, openWelcomeScreen, primeRecentChatsSnapshotPromise } from './scripts/welcome-screen.js';
@@ -378,7 +383,8 @@ import { clearItemizedPrompts, deleteItemizedPromptForMessage, deleteItemizedPro
 import { getSystemMessageByType, initSystemMessages, SAFETY_CHAT, sendSystemMessage, system_message_types, system_messages } from './scripts/system-messages.js';
 import { initAnnouncements, whenCriticalAnnouncementsDone } from './scripts/announcements.js';
 import { initWhatsNew } from './scripts/whats-new.js';
-import { formatCompactVersion, formatLukerDisplayVersion } from './scripts/util/version-display.js';
+import { createUpdateCenterController } from './scripts/update-center.js';
+import { formatLukerDisplayVersion } from './scripts/util/version-display.js';
 import { event_types, eventSource } from './scripts/events.js';
 import {
     settleChatChanged,
@@ -410,6 +416,7 @@ import { createSettingsSaveCoordinator, persistFirstRunCompletion } from './scri
 import { activePresetApiId, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
 import { PRESET_API_IDS, listPresetDocuments, loadPresetResources, readPresetDocument } from './scripts/named-resource-read.js';
 import { initWorkbench } from './scripts/workbench/index.js';
+import { peekPresetSlot } from './scripts/util/lazy-preset-slots.js';
 import { listHydratedIndexedPresetNames, listHydratedOrderedPresetNames } from './scripts/util/preset-hydration.js';
 
 installFrontendLogCapture();
@@ -1012,6 +1019,11 @@ let chatSaveTimeout;
 let importFlashTimeout;
 export let isChatSaving = false;
 let firstRun = false;
+let firstRunOnboardingPromise = Promise.resolve();
+
+export function whenFirstRunOnboardingDone() {
+    return firstRunOnboardingPromise;
+}
 export let settingsReady = false;
 let currentVersion = '0.0.0';
 export let displayVersion = 'Luker';
@@ -1485,445 +1497,69 @@ export { extension_prompt_types, extension_prompt_roles };
 
 export const MAX_INJECTION_DEPTH = 10000;
 
+let latestClientVersionData = null;
+let userControlsReady = false;
+
+function syncUpdateCenterControls() {
+    const controlsEl = document.getElementById('luker_update_controls');
+    const ringSelect = document.getElementById('luker_update_ring');
+    const show = userControlsReady
+        && Boolean(latestClientVersionData)
+        && latestClientVersionData.updateCheckDisabled !== true
+        && isAdmin();
+    if (controlsEl instanceof HTMLElement) {
+        controlsEl.hidden = !show;
+        $(controlsEl).toggle(show);
+    }
+    if (ringSelect instanceof HTMLSelectElement) {
+        const ringValue = typeof latestClientVersionData?.updateRing === 'string'
+            ? latestClientVersionData.updateRing
+            : '';
+        const placeholderOption = ringSelect.querySelector('option[value=""]');
+        if (placeholderOption instanceof HTMLOptionElement) {
+            placeholderOption.hidden = Boolean(ringValue);
+        }
+        ringSelect.value = ringValue;
+    }
+}
+
+const updateCenter = createUpdateCenterController({
+    getRequestHeaders,
+    isAdmin,
+    getVersionData: async () => latestClientVersionData ?? await getClientVersion(),
+    onRingPersisted: (ring) => {
+        if (latestClientVersionData) {
+            latestClientVersionData.updateRing = ring;
+        }
+        syncUpdateCenterControls();
+    },
+    translate,
+});
+
 async function getClientVersion() {
     try {
         const response = await fetch('/version');
         const data = await response.json();
+        latestClientVersionData = data;
         CLIENT_VERSION = data.agent;
         EXTENSIONS_CLIENT_VERSION = data.compatAgent || data.agent || EXTENSIONS_CLIENT_VERSION;
         const lukerVersion = data.lukerVersion || data.pkgVersion;
         displayVersion = formatLukerDisplayVersion(lukerVersion, {
             gitBranch: data.gitBranch,
             gitRevision: data.gitRevision,
+            gitTag: data.gitTag,
         });
         currentVersion = lukerVersion;
 
         const stCompatVersion = data.stCompatVersion || '1.19.1';
         $('#version_display').text(`${displayVersion} · SillyTavern ${stCompatVersion}`);
         $('#version_display_welcome').text(displayVersion);
+        syncUpdateCenterControls();
 
         return data;
     } catch (err) {
         console.error('Couldn\'t get client version', err);
         return null;
-    }
-}
-
-async function doLukerUpdateCheck(versionData) {
-    if (!versionData) {
-        return;
-    }
-
-    if (versionData.updateCheckDisabled === true) {
-        return;
-    }
-
-    try {
-        const response = await fetch('/api/system/update-check', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                includePrerelease: power_user.luker_check_beta_updates !== false,
-            }),
-        });
-        if (!response.ok) return;
-        const updateData = await response.json();
-
-        if (updateData.isLatest !== false) {
-            return;
-        }
-
-        const combinedData = { ...versionData, ...updateData };
-
-        if (combinedData.isDocker === true) {
-            if (lukerUpdatePromptShown) {
-                return;
-            }
-            lukerUpdatePromptShown = true;
-            toastr.info(
-                t`A Luker update is available for this Docker deployment. Pull the ${combinedData.tagName} image and recreate the container to update.`,
-                t`Update Available`,
-                {
-                    timeOut: 0,
-                    extendedTimeOut: 0,
-                    closeButton: true,
-                    preventDuplicates: true,
-                },
-            );
-            return;
-        }
-
-        void showLukerUpdatePrompt(combinedData);
-    } catch (err) {
-        console.error('Failed to check for Luker updates in background', err);
-    }
-}
-
-let lukerUpdatePromptShown = false;
-
-function hasAndroidUpdateBridge() {
-    return typeof window !== 'undefined'
-        && typeof window.LukerAndroid === 'object'
-        && typeof window.LukerAndroid.installApkFromUrl === 'function';
-}
-
-function hasDesktopUpdateBridge() {
-    return typeof window !== 'undefined'
-        && typeof window.LukerDesktop?.installUpdateFromUrl === 'function';
-}
-
-function hasHarmonyUpdateBridge() {
-    return typeof window !== 'undefined'
-        && typeof window.LukerHarmony?.openExternalUrl === 'function';
-}
-
-async function callLukerUpdateApi(path, payload = {}) {
-    const response = await fetch(`/api/users/update/${path}`, {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify(payload),
-    });
-
-    if (!response.ok) {
-        let message = `Request failed (${response.status})`;
-        try {
-            const errorData = await response.json();
-            message = String(errorData?.error || errorData?.message || message);
-        } catch {
-            // Keep fallback message.
-        }
-        throw new Error(message);
-    }
-
-    if (response.status === 204) {
-        return null;
-    }
-
-    return await response.json();
-}
-
-function formatUpdateLogLine(entry) {
-    const timestamp = Number(entry?.timestamp);
-    const time = Number.isFinite(timestamp) ? new Date(timestamp).toLocaleTimeString() : '--:--:--';
-    return `[${time}] ${String(entry?.message || '').trim()}`;
-}
-
-async function showUpdateProgressPopup(title, runner) {
-    const template = $(`
-        <div class="justifyLeft">
-            <div class="menu_button_note lukerUpdateStatus"></div>
-            <textarea class="text_pole lukerUpdateLogs" rows="16" readonly></textarea>
-        </div>
-    `);
-
-    const statusElement = template.find('.lukerUpdateStatus');
-    const logsElement = template.find('.lukerUpdateLogs');
-    const pushLog = (line) => {
-        const text = String(line ?? '').trim();
-        if (!text) {
-            return;
-        }
-        const previous = String(logsElement.val() || '');
-        const next = previous ? `${previous}\n${text}` : text;
-        logsElement.val(next);
-        logsElement.scrollTop(logsElement[0]?.scrollHeight || 0);
-    };
-    const setStatus = (text) => {
-        statusElement.text(String(text || ''));
-    };
-
-    let canClose = false;
-    let flowError = null;
-    const popup = new Popup(template, POPUP_TYPE.TEXT, '', {
-        okButton: t`Close`,
-        cancelButton: false,
-        wide: true,
-        large: true,
-        leftAlign: true,
-        allowVerticalScrolling: true,
-        onOpen: (instance) => {
-            instance.okButton.classList.add('disabled');
-            instance.okButton.style.pointerEvents = 'none';
-        },
-        onClosing: () => canClose,
-    });
-
-    const popupPromise = popup.show();
-    void (async () => {
-        try {
-            await runner({ pushLog, setStatus });
-        } catch (error) {
-            flowError = error;
-            setStatus(t`Update failed.`);
-            pushLog(String(error?.message || error));
-        } finally {
-            canClose = true;
-            popup.okButton.classList.remove('disabled');
-            popup.okButton.style.pointerEvents = '';
-        }
-    })();
-
-    await popupPromise;
-    if (flowError) {
-        throw flowError;
-    }
-}
-
-function getGitUpdateStatusLabel(status, { isNpmPackage = false } = {}) {
-    switch (status) {
-        case 'running':
-            return isNpmPackage ? t`Updating npm package...` : t`Updating repository...`;
-        case 'succeeded':
-            return t`Update completed.`;
-        case 'failed':
-            return t`Update failed.`;
-        default:
-            return t`Preparing update...`;
-    }
-}
-
-async function runServerGitUpdateFlow(versionData = null) {
-    let finalState = null;
-    const isNpmPackage = versionData?.isNpmPackage === true;
-    await showUpdateProgressPopup(t`Luker Update`, async ({ pushLog, setStatus }) => {
-        setStatus(t`Submitting update request...`);
-        try {
-            const payload = {
-                includePrerelease: power_user.luker_check_beta_updates !== false,
-            };
-            if (typeof versionData?.tagName === 'string' && versionData.tagName.trim()) {
-                payload.targetVersion = versionData.tagName.trim();
-            }
-            const startResult = await callLukerUpdateApi('start', payload);
-            if (startResult?.started) {
-                pushLog(t`Update task started.`);
-            }
-        } catch (error) {
-            const conflict = String(error?.message || '').toLowerCase().includes('already_running');
-            if (!conflict) {
-                throw error;
-            }
-            pushLog(t`An update task is already running. Attaching to the current task...`);
-        }
-
-        let sinceId = 0;
-        while (true) {
-            const payload = await callLukerUpdateApi('status', { sinceId, limit: 600 });
-            const gitState = payload?.git;
-            if (!gitState) {
-                throw new Error(t`Update status payload is invalid.`);
-            }
-
-            finalState = gitState;
-            setStatus(getGitUpdateStatusLabel(String(gitState.status || 'idle'), { isNpmPackage }));
-
-            const logs = Array.isArray(gitState.logs) ? gitState.logs : [];
-            for (const entry of logs) {
-                const id = Number(entry?.id);
-                if (Number.isFinite(id)) {
-                    sinceId = Math.max(sinceId, id);
-                }
-                pushLog(formatUpdateLogLine(entry));
-            }
-
-            if (!gitState.running && ['succeeded', 'failed', 'idle'].includes(String(gitState.status || ''))) {
-                break;
-            }
-
-            await delay(1000);
-        }
-
-        if (!finalState || finalState.status === 'failed') {
-            throw new Error(String(finalState?.lastError || t`Update failed.`));
-        }
-    });
-
-    if (!finalState) {
-        throw new Error(t`Update finished without status.`);
-    }
-
-    if (finalState.status === 'succeeded' && finalState.restartRecommended) {
-        await Popup.show.text(
-            t`Manual Restart Required`,
-            t`The update has been applied. Please restart your backend process manually to use the new version.`,
-        );
-        return;
-    }
-
-    if (finalState.status === 'succeeded') {
-        const updated = finalState.updated === true;
-        toastr.success(
-            updated ? t`Luker update completed.` : t`Luker is already up to date.`,
-            t`Luker Update`,
-        );
-    }
-}
-
-function getAndroidSupportedAbis() {
-    if (!isRunningInLukerAndroidApp() || typeof window.LukerAndroid.getSupportedAbis !== 'function') {
-        return [];
-    }
-    const raw = window.LukerAndroid.getSupportedAbis();
-    let parsed;
-    try {
-        parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
-    } catch (err) {
-        console.error('[LukerUpdate] Failed to parse supported ABIs from Android bridge:', err);
-        throw new Error(`Invalid ABI list from Android bridge: ${err?.message || err}`);
-    }
-    if (!Array.isArray(parsed)) {
-        throw new Error('Invalid ABI list from Android bridge: expected an array.');
-    }
-    return parsed.map(abi => String(abi || '').trim()).filter(Boolean);
-}
-
-async function runAndroidApkUpdateFlow() {
-    if (!hasAndroidUpdateBridge()) {
-        throw new Error(t`Android update bridge is unavailable.`);
-    }
-
-    await showUpdateProgressPopup(t`Luker App Update`, async ({ pushLog, setStatus }) => {
-        setStatus(t`Fetching latest APK release...`);
-        const release = await callLukerUpdateApi('apk-latest', {
-            includePrerelease: power_user.luker_check_beta_updates !== false,
-            abis: getAndroidSupportedAbis(),
-        });
-        const apkName = String(release?.apk?.name || '');
-        const apkUrl = String(release?.apk?.url || '');
-        const tagName = String(release?.tagName || '');
-
-        if (!apkName || !apkUrl) {
-            throw new Error(t`Latest release does not include a valid APK asset.`);
-        }
-
-        pushLog(tagName ? `${t`Release`}: ${tagName}` : t`Release metadata loaded.`);
-        pushLog(`${t`APK`}: ${apkName}`);
-        setStatus(t`Starting APK download...`);
-        window.LukerAndroid.installApkFromUrl(apkUrl, apkName);
-        pushLog(t`APK download started. Android will open the installer when the download finishes.`);
-        setStatus(t`Installer handoff started.`);
-    });
-}
-
-async function runDesktopUpdateFlow() {
-    if (!hasDesktopUpdateBridge()) {
-        throw new Error(t`Desktop update bridge is unavailable.`);
-    }
-
-    const platform = String(window.LukerDesktop?.platform || '');
-    const arch = String(window.LukerDesktop?.arch || '');
-    const flavour = String(window.LukerDesktop?.installFlavour || '');
-
-    await showUpdateProgressPopup(t`Luker App Update`, async ({ pushLog, setStatus }) => {
-        setStatus(t`Fetching the latest desktop release...`);
-        const release = await callLukerUpdateApi('desktop-latest', {
-            platform,
-            arch,
-            flavour,
-            includePrerelease: power_user.luker_check_beta_updates !== false,
-        });
-        const assetName = String(release?.asset?.name || '');
-        const assetUrl = String(release?.asset?.url || '');
-        const tagName = String(release?.tagName || '');
-
-        if (!assetName || !assetUrl) {
-            window.open(String(release?.htmlUrl || ''));
-            setStatus(t`Opening the release page...`);
-            return;
-        }
-
-        pushLog(tagName ? `${t`Release`}: ${tagName}` : t`Release metadata loaded.`);
-        pushLog(`${t`Installer`}: ${assetName}`);
-
-        window.LukerDesktop.onUpdateProgress((progress) => {
-            const received = Number(progress?.received) || 0;
-            const total = Number(progress?.total) || 0;
-            pushLog(`${t`Downloading`}: ${received}/${total}`);
-        });
-
-        setStatus(t`Starting update download...`);
-        const result = await window.LukerDesktop.installUpdateFromUrl(assetUrl, assetName);
-        const savedPath = String(result?.path || '');
-        if (savedPath) {
-            pushLog(`${t`Saved`}: ${savedPath}`);
-        }
-        setStatus(flavour === 'appimage'
-            ? t`Replaced in place. Restart Luker to run the new version.`
-            : t`Installer handoff started.`);
-    });
-}
-
-async function runHarmonyReleasePageFlow(versionData) {
-    if (!hasHarmonyUpdateBridge()) {
-        throw new Error(t`HarmonyOS update bridge is unavailable.`);
-    }
-
-    const htmlUrl = String(versionData?.htmlUrl || '');
-    if (!htmlUrl) {
-        throw new Error(t`Latest release does not include a release page URL.`);
-    }
-
-    window.LukerHarmony.openExternalUrl(htmlUrl);
-}
-
-async function showLukerUpdatePrompt(versionData) {
-    if (lukerUpdatePromptShown) {
-        return;
-    }
-    lukerUpdatePromptShown = true;
-
-    try {
-        const branch = String(versionData.gitBranch || '').trim();
-        const revision = String(versionData.gitRevision || '').trim();
-        const isNpmPackage = versionData.isNpmPackage === true;
-        const environmentText = hasDesktopUpdateBridge()
-            ? t`This instance is running inside the desktop app.`
-            : hasAndroidUpdateBridge()
-                ? t`This instance is running inside the Android app.`
-                : hasHarmonyUpdateBridge()
-                    ? t`This instance is running inside the HarmonyOS app.`
-                    : isNpmPackage
-                        ? t`This instance is running from an npm package.`
-                        : t`This instance is running in Node.js server mode.`;
-        const usesNativeUpdateBridge = hasDesktopUpdateBridge()
-            || hasAndroidUpdateBridge()
-            || hasHarmonyUpdateBridge();
-        const npmSourceText = `${versionData.packageName || '@funnycups/luker'}@${formatCompactVersion(versionData.lukerVersion || '')}${versionData.tagName ? ` → ${versionData.tagName}` : ''}`;
-        const branchText = isNpmPackage
-            ? npmSourceText
-            : (branch ? `${branch}${revision ? ` @ ${revision}` : ''}` : t`unknown branch`);
-        const promptBody = `
-            <div class="justifyLeft">
-                <div>${t`A Luker update is available.`}</div>
-                <div class="menu_button_note">${environmentText}</div>
-                <div class="menu_button_note">${t`Current source`}: ${branchText}</div>
-            </div>
-        `;
-
-        const result = await callGenericPopup(promptBody, POPUP_TYPE.CONFIRM, '', {
-            okButton: usesNativeUpdateBridge ? t`Download Update` : t`Update Now`,
-            cancelButton: t`Later`,
-            wide: true,
-            large: false,
-            leftAlign: true,
-        });
-
-        if (result !== POPUP_RESULT.AFFIRMATIVE) {
-            return;
-        }
-
-        if (hasDesktopUpdateBridge()) {
-            await runDesktopUpdateFlow();
-        } else if (hasAndroidUpdateBridge()) {
-            await runAndroidApkUpdateFlow();
-        } else if (hasHarmonyUpdateBridge()) {
-            await runHarmonyReleasePageFlow(versionData);
-        } else {
-            await runServerGitUpdateFlow(versionData);
-        }
-    } catch (error) {
-        console.error('Luker update flow failed:', error);
-        toastr.error(String(error?.message || error), t`Luker Update`);
     }
 }
 
@@ -2303,7 +1939,7 @@ async function firstLoadInit() {
     addDOMPurifyHooks();
     reloadMarkdownProcessor();
     applyBrowserFixes();
-    const clientVersionData = await clientVersionPromise;
+    await clientVersionPromise;
     await initSecrets();
     console.debug('[init] fetching bootstrap snapshot...');
     const bootstrapSnapshot = await bootstrapPromise;
@@ -2339,9 +1975,10 @@ async function firstLoadInit() {
         throw error;
     }
     await getSettings({ bootstrap: true, payload: settingsPayload });
+    userControlsReady = true;
+    syncUpdateCenterControls();
     console.debug('[init] getSettings done');
     performance.mark('[init] getSettings done');
-    setTimeout(() => doLukerUpdateCheck(clientVersionData), 1);
     await checkOpenRouterAuth();
     primeRecentChatsSnapshotPromise(fetchRecentChatsSnapshot());
     initWelcomeScreen();
@@ -2458,11 +2095,18 @@ async function firstLoadInit() {
         {
             name: 'initWhatsNew',
             run: () => {
-                void initWhatsNew({
+                const whatsNewPromise = initWhatsNew({
                     getRequestHeaders,
                     getLocale: getCurrentLocale,
                     translate,
                     waitForAnnouncements: whenCriticalAnnouncementsDone,
+                });
+                void updateCenter.runStartupCheck({
+                    waitForPrerequisites: async () => {
+                        await whenFirstRunOnboardingDone();
+                        await whenCriticalAnnouncementsDone();
+                        await whatsNewPromise;
+                    },
                 });
             },
         },
@@ -2523,7 +2167,10 @@ async function firstLoadInit() {
             );
         } catch { /* toastr may be unavailable in non-UI environments */ }
     }
-    void warmPreloadFullSettings({ apiIds: Array.from(new Set([activePresetApiId({ main_api }), 'openai'])) });
+    void warmPreloadFullSettings({
+        apiIds: [],
+        templateApis: ['reasoning'],
+    });
     console.debug('[init] firstLoadInit complete');
     performance.mark('[init] complete');
     initDebugExportButton();
@@ -3004,7 +2651,7 @@ export async function getOneCharacter(avatarUrl, { preserveChat = false } = {}) 
         return;
     }
 
-    getData.name = DOMPurify.sanitize(getData.name);
+    getData.name = DOMPurify.sanitize(getCharacterName(getData));
     getData.chat = String(getData.chat ?? '');
 
     const indexOf = characters.findIndex(x => x.avatar === avatarUrl);
@@ -3078,6 +2725,11 @@ export function getCharacterSource(chId = this_chid) {
     return '';
 }
 
+function sanitizeDefaultChatPrefix(rawName) {
+    const cleaned = DOMPurify.sanitize(String(rawName ?? ''), { ALLOWED_TAGS: [] }).trim();
+    return cleaned || neutralCharacterName;
+}
+
 export async function getCharacters() {
     const primedCharacterPayload = primedCharacters;
     primedCharacters = null;
@@ -3121,11 +2773,11 @@ export async function getCharacters() {
         characters.splice(0, characters.length);
         for (let i = 0; i < getData.length; i++) {
             characters[i] = getData[i];
-            characters[i].name = DOMPurify.sanitize(characters[i].name);
+            characters[i].name = DOMPurify.sanitize(getCharacterName(characters[i]));
 
             // For dropped-in cards
             if (!characters[i].chat) {
-                characters[i].chat = `${characters[i].name} - ${humanizedDateTime()}`;
+                characters[i].chat = `${sanitizeDefaultChatPrefix(getCharacterName(characters[i]))} - ${humanizedDateTime()}`;
             }
 
             // Carry the pre-rebuild pointer across when the client was
@@ -3164,7 +2816,7 @@ async function getReplacementCharacterChatName(character) {
     chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
     return chats.length && typeof chats[0] === 'object'
         ? chats[0].file_name.replace(/\.jsonl$/i, '')
-        : `${getCharacterName(character)} - ${humanizedDateTime()}`;
+        : `${sanitizeDefaultChatPrefix(getCharacterName(character))} - ${humanizedDateTime()}`;
 }
 
 async function getRawCharacterChatSnapshot(characterId, fileName) {
@@ -5968,6 +5620,10 @@ export function substituteParamsLegacy(content, _name1, _name2, _original, _grou
         });
     }
 
+    if (!content.includes('{{') && (!content.includes('<') || !/<(?:USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/i.test(content))) {
+        return content;
+    }
+
     // Try to roughly detect experimental macro features to show the onboarding if needed.
     // This does not have to be 100% accurate, only best effort what we can quickly check.
     // Only do this if the warning wasn't shown yet, to prevent needless regex checks.
@@ -6136,6 +5792,10 @@ export function substituteParams(content, options = {}) {
     // Keep the new macro engine behind a feature switch for now
     if (!power_user?.experimental_macro_engine) {
         return substituteParamsLegacy(content, options.name1Override, options.name2Override, options.original, options.groupOverride, options.replaceCharacterCard, options.dynamicMacros, options.postProcessFn);
+    }
+
+    if (MacroEngine.canSkipEvaluation(content)) {
+        return content;
     }
 
     if (options.skipSideEffects) {
@@ -6714,7 +6374,7 @@ export function getCharacterCardFieldsLazy({ chid = undefined, replace = baseCha
         },
         firstMessage: () => {
             if (!character) return '';
-            const firstMes = character.first_mes?.trim() || '';
+            const firstMes = getCharacterFirstMessage(character)?.trim() || '';
             return replace(firstMes);
         },
         alternateGreetings: () => {
@@ -7682,13 +7342,13 @@ export async function generateRawData({ prompt = '', api = null, instructOverrid
                         generateData = { prompt: prompt, gui_settings: true, max_length: effectiveAmountGen, max_context_length: max_context, api_server: kai_settings.api_server };
                     } else {
                         const isHorde = api === 'koboldhorde';
-                        const koboldSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]]
+                        const koboldSettings = peekPresetSlot(koboldai_settings, koboldai_setting_names[kai_settings.preset_settings])
                             || await ensureKoboldPresetHydrated(kai_settings.preset_settings, { signal: eventAbortController.signal });
                         generateData = getKoboldGenerationData(prompt.toString(), koboldSettings, effectiveAmountGen, max_context, isHorde, 'quiet');
                     }
                     break;
                 case 'novel': {
-                    const novelSettings = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]]
+                    const novelSettings = peekPresetSlot(novelai_settings, novelai_setting_names[nai_settings.preset_settings_novel])
                         || await ensureNovelPresetHydrated(nai_settings.preset_settings_novel, { signal: eventAbortController.signal });
                     generateData = getNovelGenerationData(prompt, novelSettings, effectiveAmountGen, false, false, null, 'quiet');
                     break;
@@ -9489,7 +9149,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
             if (kai_settings.preset_settings != 'gui') {
                 const isHorde = main_api == 'koboldhorde';
-                const presetSettings = koboldai_settings[koboldai_setting_names[kai_settings.preset_settings]]
+                const presetSettings = peekPresetSlot(koboldai_settings, koboldai_setting_names[kai_settings.preset_settings])
                     || await ensureKoboldPresetHydrated(kai_settings.preset_settings);
                 const maxContext = (adjustedParams && horde_settings.auto_adjust_context_length) ? adjustedParams.maxContextLength : max_context;
                 generate_data = getKoboldGenerationData(finalPrompt, presetSettings, maxLength, maxContext, isHorde, type);
@@ -9502,7 +9162,7 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         }
         case 'novel': {
             const cfgValues = useCfgPrompt ? { guidanceScale: cfgGuidanceScale } : null;
-            const presetSettings = novelai_settings[novelai_setting_names[nai_settings.preset_settings_novel]]
+            const presetSettings = peekPresetSlot(novelai_settings, novelai_setting_names[nai_settings.preset_settings_novel])
                 || await ensureNovelPresetHydrated(nai_settings.preset_settings_novel);
             generate_data = getNovelGenerationData(finalPrompt, presetSettings, maxLength, isImpersonate, isContinue, cfgValues, type);
             break;
@@ -11539,6 +11199,7 @@ async function processImageAttachment(message, { imageUrls }) {
         return;
     }
 
+    const savedImages = [];
     for (const [index, imageUrl] of imageUrls.filter(onlyUnique).entries()) {
         if (!imageUrl) {
             continue;
@@ -11549,8 +11210,23 @@ async function processImageAttachment(message, { imageUrls }) {
             const fileName = `inline_image_${Date.now().toString()}_${index}`;
             const [mime, base64] = /^data:(.*?);base64,(.*)$/.exec(imageUrl).slice(1);
             url = await saveBase64AsFile(base64, message.name, fileName, mime.split('/')[1]);
+            if (url) {
+                savedImages.push({ mimeType: mime, data: base64, url });
+            }
         }
         saveImageToMessage({ image: url, inline: true }, message);
+    }
+
+    if (savedImages.length > 0) {
+        if (Array.isArray(message?.extra?.native_parts)) {
+            message.extra.native_parts = compactNativePartsWithSavedImages(message.extra.native_parts, savedImages);
+        }
+        const activeSwipeExtra = Number.isInteger(message?.swipe_id)
+            ? message?.swipe_info?.[message.swipe_id]?.extra
+            : null;
+        if (Array.isArray(activeSwipeExtra?.native_parts)) {
+            activeSwipeExtra.native_parts = compactNativePartsWithSavedImages(activeSwipeExtra.native_parts, savedImages);
+        }
     }
 }
 
@@ -12946,14 +12622,15 @@ export function buildObjectPatchOperations(previousState, nextState, options = {
     const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
         ? options.maxOperations
         : 2000;
+    const alreadyNormalized = options?.alreadyNormalized === true;
     const next = isPlainObject(nextState) ? nextState : null;
     if (!next) {
         return [];
     }
     const previous = isPlainObject(previousState) ? previousState : {};
-    const operations = compareJsonPatch(previous, next);
+    const operations = compareJsonPatch(previous, next, { alreadyNormalized });
     if (operations.length > maxOperations) {
-        return [{ op: 'replace', path: '', value: cloneAsJsonWire(next) }];
+        return [{ op: 'replace', path: '', value: alreadyNormalized ? next : cloneAsJsonWire(next) }];
     }
     return attachDiffPatchTests(previous, operations);
 }
@@ -13034,10 +12711,11 @@ async function buildObjectPatchOperationsWithWorker(previousState, nextState, op
         ? options.timeoutMs
         : 15000;
     const attachTests = options?.attachTests !== false;
+    const alreadyNormalized = options?.alreadyNormalized === true;
 
     const worker = ensureObjectPatchWorker();
     if (!worker) {
-        return buildObjectPatchOperations(previousState, nextState, { maxOperations });
+        return buildObjectPatchOperations(previousState, nextState, { maxOperations, alreadyNormalized });
     }
 
     return await new Promise((resolve, reject) => {
@@ -13050,7 +12728,7 @@ async function buildObjectPatchOperationsWithWorker(previousState, nextState, op
         objectPatchWorkerPending.set(id, { resolve, reject, timeoutId });
 
         try {
-            worker.postMessage({ id, previousState, nextState, maxOperations, attachTests });
+            worker.postMessage({ id, previousState, nextState, maxOperations, attachTests, alreadyNormalized });
         } catch (error) {
             clearTimeout(timeoutId);
             objectPatchWorkerPending.delete(id);
@@ -13063,6 +12741,7 @@ export async function buildObjectPatchOperationsAsync(previousState, nextState, 
     const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
         ? options.maxOperations
         : 2000;
+    const alreadyNormalized = options?.alreadyNormalized === true;
     const next = isPlainObject(nextState) ? nextState : null;
     if (!next) {
         return [];
@@ -13074,7 +12753,7 @@ export async function buildObjectPatchOperationsAsync(previousState, nextState, 
         return await buildObjectPatchOperationsWithWorker(previous, next, options);
     } catch (error) {
         console.warn('Falling back to synchronous object patch diff', error);
-        return buildObjectPatchOperations(previous, next, { maxOperations });
+        return buildObjectPatchOperations(previous, next, { maxOperations, alreadyNormalized });
     }
 }
 
@@ -16227,7 +15906,7 @@ export function changeMainAPI(api = null) {
     setupChatCompletionPromptManager(oai_settings);
     forceCharacterEditorTokenize();
     if (initialStartupReady) {
-        void warmPreloadFullSettings({ apiIds: [activePresetApiId({ main_api })] });
+        void ensureActivePresetHydratedForApi(activePresetApiId({ main_api }));
     }
 }
 
@@ -16540,17 +16219,81 @@ function collectHydratedPresetNamesByApi() {
     };
 }
 
+const TEMPLATE_API_IDS = Object.freeze(['context', 'instruct', 'sysprompt', 'reasoning']);
+
+async function hydrateTemplateApi(apiId, { concurrency } = {}) {
+    try {
+        switch (apiId) {
+            case 'context':
+                await ensureAllContextPresetsHydrated({ concurrency });
+                return true;
+            case 'instruct':
+                await ensureAllInstructPresetsHydrated({ concurrency });
+                return true;
+            case 'sysprompt':
+                await ensureAllSystemPromptsHydrated({ concurrency });
+                return true;
+            case 'reasoning':
+                await ensureAllReasoningTemplatesHydrated({ concurrency });
+                return true;
+            default:
+                return true;
+        }
+    } catch (error) {
+        console.warn(`Deferred template preload failed for "${apiId}"`, error);
+        return false;
+    }
+}
+
+async function ensureActivePresetHydratedForApi(apiId) {
+    try {
+        switch (apiId) {
+            case 'openai':
+                if (oai_settings.preset_settings_openai) {
+                    await ensureOpenAIPresetHydrated(oai_settings.preset_settings_openai);
+                }
+                break;
+            case 'kobold':
+                if (kai_settings.preset_settings && kai_settings.preset_settings !== 'gui') {
+                    await ensureKoboldPresetHydrated(kai_settings.preset_settings);
+                }
+                break;
+            case 'novel':
+                if (nai_settings.preset_settings_novel) {
+                    await ensureNovelPresetHydrated(nai_settings.preset_settings_novel);
+                }
+                break;
+            case 'textgenerationwebui':
+                if (textgen_settings.preset) {
+                    await ensureTextGenPresetHydrated(textgen_settings.preset);
+                }
+                break;
+            default:
+                break;
+        }
+    } catch (error) {
+        console.error(`[script] Failed to hydrate active preset for "${apiId}":`, error);
+    }
+}
+
 async function warmPreloadFullSettings({
     apiIds = PRESET_API_IDS,
+    templateApis = [],
     concurrency = BACKGROUND_PRELOAD_CONCURRENCY,
 } = {}) {
     const requestedApis = Array.from(new Set(
         (Array.isArray(apiIds) ? apiIds : PRESET_API_IDS)
             .filter(apiId => PRESET_API_IDS.includes(apiId)),
     ));
-    if (requestedApis.length === 0) {
+    const requestedTemplates = Array.from(new Set(
+        (Array.isArray(templateApis) ? templateApis : [])
+            .filter(apiId => TEMPLATE_API_IDS.includes(apiId)),
+    ));
+    if (requestedApis.length === 0 && requestedTemplates.length === 0) {
         return true;
     }
+
+    const templatePromises = requestedTemplates.map((apiId) => hydrateTemplateApi(apiId, { concurrency }));
 
     const inFlightPromises = new Set();
     const apisToLoad = [];
@@ -16567,10 +16310,10 @@ async function warmPreloadFullSettings({
     }
 
     if (apisToLoad.length === 0) {
-        if (inFlightPromises.size === 0) {
+        if (inFlightPromises.size === 0 && templatePromises.length === 0) {
             return true;
         }
-        const settled = await Promise.all([...inFlightPromises]);
+        const settled = await Promise.all([...inFlightPromises, ...templatePromises]);
         return settled.every(Boolean);
     }
 
@@ -16601,16 +16344,14 @@ async function warmPreloadFullSettings({
         presetApiPreloadPromises.set(apiId, batchPromise);
     }
 
-    const settled = await Promise.all([...inFlightPromises, batchPromise]);
+    const settled = await Promise.all([...inFlightPromises, batchPromise, ...templatePromises]);
     return settled.every(Boolean);
 }
 
 export async function ensureFullSettingsLoaded() {
-    if (PRESET_API_IDS.every(apiId => loadedPresetApis.has(apiId))) {
-        return true;
-    }
     return warmPreloadFullSettings({
         apiIds: PRESET_API_IDS,
+        templateApis: TEMPLATE_API_IDS,
         concurrency: BULK_RESOURCE_READ_CONCURRENCY,
     });
 }
@@ -16664,6 +16405,8 @@ export async function getSettings(options = {}) {
         setFrontendConsoleDebugLoggingEnabled(Boolean(settings?.power_user?.frontend_debug_logging), { announce: false });
         accountStorage.init(settings?.accountStorage);
         await setUserControls(data.enable_accounts);
+        userControlsReady = true;
+        syncUpdateCenterControls();
         setRequestCompressionConfig(data.request_compression);
 
         // Allow subscribers to mutate settings
@@ -16791,6 +16534,9 @@ export async function getSettings(options = {}) {
                 .catch((error) => {
                     console.error('Onboarding failed', error);
                 });
+            firstRunOnboardingPromise = onboardingTask;
+        } else {
+            firstRunOnboardingPromise = Promise.resolve();
         }
     }
     await validateDisabledSamplers();
@@ -17023,10 +16769,14 @@ function updateMessage(div) {
     if (bias) {
         text = removeMacros(text);
     }
+    const previousMes = mes.mes;
     mes.mes = text;
     if (mes.swipe_id !== undefined) {
         ensureSwipes(mes);
         mes.swipes[mes.swipe_id] = text;
+    }
+    if (text !== previousMes) {
+        clearNativeReplayBlocks(mes);
     }
 
     if (mes?.is_system || mes?.is_user || mes.extra?.type === system_message_types.NARRATOR) {
@@ -17304,7 +17054,8 @@ async function messageEditDone(div) {
     }
     const editedMessageId = Number(this_edit_mes_id);
 
-    let { mesBlock, bias } = updateMessage(div);
+    let { mesBlock, bias, mes } = updateMessage(div);
+    clearNativeReplayBlocks(mes);
 
     const messageElement = chatElement.children('.mes').filter(`[mesid="${editedMessageId}"]`);
     messageElement.find('.mes_edit_buttons').css('display', 'none');
@@ -17498,7 +17249,7 @@ async function createNewCharacterChatForContext(context) {
         return '';
     }
 
-    const prefix = String(context?.characterName || getCharacterName(character) || name2 || neutralCharacterName).trim() || neutralCharacterName;
+    const prefix = sanitizeDefaultChatPrefix(context?.characterName || getCharacterName(character) || name2);
     const newChatName = `${prefix} - ${humanizedDateTime()}`;
 
     if (isCurrentChatFileActionContextActive(context)) {
@@ -17666,10 +17417,10 @@ export function select_rm_info(type, charId, previousCharId = null) {
     }
 
     if (type === 'char_delete') {
-        toastr.warning(t`Character Deleted: ${displayName}`);
+        toastr.warning(t`Character Deleted: ${displayName}`, '', { escapeHtml: true });
     }
     if (type === 'char_create') {
-        toastr.success(t`Character Created: ${displayName}`);
+        toastr.success(t`Character Created: ${displayName}`, '', { escapeHtml: true });
     }
     if (type === 'group_create') {
         toastr.success(t`Group Created`);
@@ -17679,7 +17430,7 @@ export function select_rm_info(type, charId, previousCharId = null) {
     }
 
     if (type === 'char_import') {
-        toastr.success(t`Character Imported: ${displayName}`);
+        toastr.success(t`Character Imported: ${displayName}`, '', { escapeHtml: true });
     }
 
     selectRightMenuWithAnimation('rm_characters_block');
@@ -19036,7 +18787,7 @@ async function persistCharacterDataLegacy(charId) {
     const depth = (ext.depth_prompt && typeof ext.depth_prompt === 'object') ? ext.depth_prompt : {};
     const formData = new FormData();
     formData.set('avatar_url', String(character.avatar || ''));
-    formData.set('ch_name', String(d.name || character.name || ''));
+    formData.set('ch_name', String(getCharacterName(character) || ''));
     formData.set('description', String(d.description || ''));
     formData.set('personality', String(d.personality || ''));
     formData.set('scenario', String(d.scenario || ''));
@@ -20931,6 +20682,7 @@ jQuery(async function () {
 
     initCharacterSearch();
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        chatIntegrityStore.pruneInactiveSnapshots();
         void startLukerGenerationRecovery();
     });
     eventSource.on(event_types.GENERATION_STARTED, (type, _params, isDryRun) => {
@@ -23459,6 +23211,29 @@ jQuery(async function () {
     $(document).on('click', '.open_characters_library', async function () {
         await getCharacters();
         await eventSource.emit(event_types.OPEN_CHARACTER_LIBRARY);
+    });
+
+    $('#luker_update_ring').on('change', async function () {
+        const nextRing = String($(this).val() || '').trim();
+        if (!nextRing) {
+            return;
+        }
+        try {
+            await updateCenter.changeRingFromSettings(nextRing);
+        } catch {
+            syncUpdateCenterControls();
+        }
+    });
+
+    $('#luker_check_update_button').on('click', () => {
+        void updateCenter.openManualCheck();
+    });
+
+    $(document).on('click', '.luker_welcome_update_trigger, .custom-luker_welcome_update_trigger', (event) => {
+        if (isAdmin() && latestClientVersionData?.updateCheckDisabled !== true) {
+            event.preventDefault();
+            void updateCenter.openManualCheck();
+        }
     });
 
     // Added here to prevent execution before script.js is loaded and get rid of quirky timeouts

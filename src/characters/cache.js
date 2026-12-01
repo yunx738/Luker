@@ -318,13 +318,74 @@ const characterResourceViewLoads = new Map();
 const characterResourceViewBytes = new Map();
 let characterResourceViewTotalBytes = 0;
 
+function representationByteSize(representation) {
+    if (!representation || typeof representation !== 'object') {
+        return 0;
+    }
+    return Buffer.byteLength(representation.text ?? '', 'utf8')
+        + Buffer.byteLength(representation.etag ?? '', 'utf8')
+        + Buffer.byteLength(representation.resource ?? '', 'utf8');
+}
+
+function rawLayoutByteSize(rawLayout) {
+    if (!Array.isArray(rawLayout)) {
+        return 0;
+    }
+    let total = 0;
+    for (const part of rawLayout) {
+        if (typeof part === 'string') {
+            total += Buffer.byteLength(part, 'utf8');
+        } else if (part && typeof part.path === 'string') {
+            total += Buffer.byteLength(part.path, 'utf8');
+        }
+    }
+    return total;
+}
+
 function characterResourceViewSize(entry) {
     const fieldBytes = entry.view?.values instanceof Map
         ? [...entry.view.values.values()].reduce((total, value) => total + Buffer.byteLength(value, 'utf8'), 0)
         : 0;
+    const rawLayoutBytes = rawLayoutByteSize(entry.view?.rawLayout);
+    const fieldReprBytes = entry.fieldRepresentations instanceof Map
+        ? [...entry.fieldRepresentations.values()].reduce((total, repr) => total + representationByteSize(repr), 0)
+        : 0;
+    const dirReprBytes = representationByteSize(entry.fieldsDirectoryRepresentation);
     return Buffer.byteLength(entry.raw ?? '', 'utf8')
         + fieldBytes
-        + Buffer.byteLength(entry.projectionText ?? '', 'utf8');
+        + rawLayoutBytes
+        + fieldReprBytes
+        + dirReprBytes;
+}
+
+function rebalanceCharacterResourceView(handle, avatar, entry) {
+    if (!handle || !avatar || !entry || characterResourceViewBudget <= 0) {
+        return;
+    }
+    const key = characterResourceCacheKey(handle, avatar);
+    if (characterResourceViews.get(key) !== entry) {
+        return;
+    }
+
+    const newSize = characterResourceViewSize(entry);
+    if (newSize > characterResourceViewBudget) {
+        dropCharacterResourceView(key);
+        return;
+    }
+
+    const oldSize = characterResourceViewBytes.get(key) ?? 0;
+    characterResourceViews.delete(key);
+    characterResourceViews.set(key, entry);
+    characterResourceViewBytes.set(key, newSize);
+    characterResourceViewTotalBytes += newSize - oldSize;
+
+    while (characterResourceViewTotalBytes > characterResourceViewBudget && characterResourceViews.size > 1) {
+        const oldestKey = characterResourceViews.keys().next().value;
+        if (oldestKey === undefined || oldestKey === key) {
+            break;
+        }
+        dropCharacterResourceView(oldestKey);
+    }
 }
 
 function dropCharacterResourceView(key) {
@@ -369,7 +430,7 @@ export function getCachedCharacterResourceView(handle, avatar) {
  * @returns {void}
  */
 export function rememberCharacterResourceView(handle, avatar, entry) {
-    if (!handle || !avatar || !entry || characterResourceViewBudget <= 0) {
+    if (isAndroid || !handle || !avatar || !entry || characterResourceViewBudget <= 0) {
         return;
     }
 
@@ -480,27 +541,9 @@ export function getCharacterFieldRepresentation(entry, account, avatar, fieldPat
             contentType: 'application/json; charset=utf-8',
         });
         entry.fieldRepresentations.set(fieldPath, representation);
+        rebalanceCharacterResourceView(account, avatar, entry);
     }
     return representation;
-}
-
-/**
- * Returns the cached or newly built private representation for a character runtime projection.
- * @param {object} entry Cached resource view entry
- * @param {string} account Authenticated user handle
- * @param {string} avatar Character avatar filename
- * @returns {object}
- */
-export function getCharacterProjectionRepresentation(entry, account, avatar) {
-    if (!entry.projectionRepresentation) {
-        entry.projectionRepresentation = createPrivateRepresentation({
-            account,
-            resource: `character:${avatar}:projection`,
-            text: entry.projectionText,
-            contentType: 'application/json; charset=utf-8',
-        });
-    }
-    return entry.projectionRepresentation;
 }
 
 /**
@@ -516,17 +559,16 @@ export function getCharacterFieldsDirectoryRepresentation(entry, account, avatar
             path: fieldPath,
             etag: getCharacterFieldRepresentation(entry, account, avatar, fieldPath).etag,
         }));
-        const projection = getCharacterProjectionRepresentation(entry, account, avatar);
         entry.fieldsDirectoryRepresentation = createPrivateRepresentation({
             account,
             resource: `character:${avatar}:fields`,
             text: JSON.stringify({
                 rawLayout: entry.view.rawLayout,
                 fields,
-                projection: { etag: projection.etag },
             }),
             contentType: 'application/json; charset=utf-8',
         });
+        rebalanceCharacterResourceView(account, avatar, entry);
     }
     return entry.fieldsDirectoryRepresentation;
 }

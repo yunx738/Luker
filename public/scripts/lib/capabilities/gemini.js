@@ -215,7 +215,11 @@ const GEMINI_TABLE = {
                         }
                         : { mode: 'none', canDisable: false },
                     tools: { functionCalling: 'unknown', chatCompletions: 'unknown', streamArguments: 'unsupported', webSearch: 'unknown', combineBuiltinAndFunction: 'unknown' },
-                    media: { imageOutput: 'supported', imageSize: isGemini3Plus || !/^gemini-2/i.test(lower) },
+                    media: {
+                        imageOutput: 'supported',
+                        imageSize: isGemini3Plus || !/^gemini-2/i.test(lower),
+                        systemInstructionInImageMode: !/^gemini-2\.0/i.test(lower),
+                    },
                 };
             },
         },
@@ -384,6 +388,13 @@ const GEMINI_TABLE = {
             media: { imageOutput: 'unsupported', imageSize: false },
         },
         {
+            match: /^gemini-2\.0-flash-exp$/i,
+            family: 'gemini-2.0',
+            contextWindow: 1000000,
+            tools: { functionCalling: 'supported', chatCompletions: 'supported', streamArguments: 'unsupported', webSearch: 'supported', combineBuiltinAndFunction: 'unsupported' },
+            media: { imageOutput: 'supported', imageSize: false, systemInstructionInImageMode: false },
+        },
+        {
             match: /^gemini-2\.0/i,
             family: 'gemini-2.0',
             contextWindow: 1000000,
@@ -465,4 +476,43 @@ export function validateGeminiRequest({
     }
 
     return null;
+}
+
+/**
+ * Reconcile sticky UI feature toggles (`request_images`, `enable_web_search`)
+ * on Gemini / Vertex AI request payloads when model switches, hook overrides,
+ * or injected native function tools make a sticky checkbox incompatible with
+ * the active model. Never strips `tools` or explicit non-toggle fields.
+ *
+ * @param {Record<string, any>} requestBody Mutated in place
+ * @param {object} [options]
+ * @param {boolean} [options.plainTextTools=false]
+ * @param {boolean} [options.reconcileRequestImages=true]
+ * @param {boolean} [options.reconcileWebSearch=true]
+ * @returns {Record<string, any>}
+ */
+export function reconcileGeminiStickyToggles(requestBody, {
+    plainTextTools = false,
+    reconcileRequestImages = true,
+    reconcileWebSearch = true,
+} = {}) {
+    if (!requestBody || typeof requestBody !== 'object') return requestBody;
+    const source = String(requestBody.chat_completion_source || '').toLowerCase();
+    if (source !== 'makersuite' && source !== 'vertexai' && source !== 'gemini') {
+        return requestBody;
+    }
+    const caps = resolveGeminiCapabilities(requestBody.model);
+    if (reconcileRequestImages && requestBody.request_images && caps.media.imageOutput === 'unsupported') {
+        requestBody.request_images = false;
+    }
+    const hasNativeFunctionTools = !plainTextTools
+        && Array.isArray(requestBody.tools)
+        && requestBody.tools.some(tool => tool?.type === 'function');
+    if (reconcileWebSearch && requestBody.enable_web_search) {
+        if (caps.tools.webSearch === 'unsupported'
+            || (hasNativeFunctionTools && caps.tools.combineBuiltinAndFunction === 'unsupported')) {
+            requestBody.enable_web_search = false;
+        }
+    }
+    return requestBody;
 }

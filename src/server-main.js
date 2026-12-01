@@ -125,7 +125,7 @@ import basicAuthMiddleware from './middleware/basicAuth.js';
 import getWhitelistMiddleware from './middleware/whitelist.js';
 import accessLoggerMiddleware, { getAccessLogPath, migrateAccessLog } from './middleware/accessLogWriter.js';
 import multerMonkeyPatch from './middleware/multerMonkeyPatch.js';
-import initRequestProxy from './request-proxy.js';
+import initRequestProxy, { hasSystemProxyResolver } from './request-proxy.js';
 import initPrivateRequestFilter from './private-request-filter.js';
 import cacheBuster from './middleware/cacheBuster.js';
 import corsProxyMiddleware from './middleware/corsProxy.js';
@@ -134,8 +134,6 @@ import userCssMiddleware from './middleware/userCss.js';
 import { storageErrorHandler } from './middleware/storage-errors.js';
 import {
     getVersion,
-    checkRemoteVersion,
-    isUpdateCheckDisabled,
     color,
     removeColorFormatting,
     getSeparator,
@@ -145,6 +143,7 @@ import {
     getConfigValue,
     ensureDirectory,
 } from './util.js';
+import { createSystemUpdateRouter, runStartupUpdateCheck } from './endpoints/system-update.js';
 import { installLogCapture } from './log-capture.js';
 import { getBufferForHandle as getInspectorBufferForHandle } from './request-inspector.js';
 import {
@@ -610,16 +609,7 @@ app.use(multerMonkeyPatch);
 // below this line by setupPrivateEndpoints.
 app.use(syncWriteGateMiddleware());
 
-app.get('/version', async function (_, response) {
-    const data = await getVersion();
-    response.send({ ...data, updateCheckDisabled: isUpdateCheckDisabled() });
-});
-
-app.post('/api/system/update-check', async function (request, response) {
-    const includePrerelease = request.body?.includePrerelease === true;
-    const data = await checkRemoteVersion({ includePrerelease });
-    response.send(data);
-});
+app.use('/', createSystemUpdateRouter());
 
 setupPrivateEndpoints(app);
 
@@ -637,11 +627,10 @@ async function preSetupTasks() {
         const date = new Date(version.commitDate);
         const localDate = date.toLocaleString('en-US', { timeZoneName: 'short' });
         console.log(`Running '${version.gitBranch}' (${version.gitRevision}) - ${localDate}`);
-        checkRemoteVersion().then((remoteData) => {
-            if (!remoteData.isLatest && ['staging', 'release'].includes(version.gitBranch)) {
-                console.log('INFO: A newer tagged Luker version is available.');
-                console.log('      Pull latest tags/changes to update.');
-            }
+    }
+    if (version.gitManageable) {
+        runStartupUpdateCheck(version).catch((err) => {
+            console.warn('Startup update check failed:', err?.message || err);
         });
     }
     console.log();
@@ -772,12 +761,20 @@ async function preSetupTasks() {
         logAllowed: !!getConfigValue('privateAddressWhitelist.log.allowedRequests', false, 'boolean'),
         allowUnresolvedHosts: !!getConfigValue('privateAddressWhitelist.allowUnresolvedHosts', false, 'boolean'),
         enableKeepAlive: cliArgs.enableKeepAlive,
-        requestProxyEnabled: !!cliArgs.requestProxyEnabled,
+        requestProxyEnabled: Boolean(cliArgs.requestProxyEnabled || cliArgs.systemProxyUrl || hasSystemProxyResolver()),
     };
     initPrivateRequestFilter(requestFilterOptions);
 
     // Add request proxy.
-    initRequestProxy({ enabled: cliArgs.requestProxyEnabled, url: cliArgs.requestProxyUrl, bypass: cliArgs.requestProxyBypass, enableKeepAlive: cliArgs.enableKeepAlive, privateRequestFilterEnabled: requestFilterOptions.enabled });
+    initRequestProxy({
+        enabled: cliArgs.requestProxyEnabled,
+        url: cliArgs.requestProxyUrl,
+        bypass: cliArgs.requestProxyBypass,
+        systemProxyUrl: cliArgs.systemProxyUrl,
+        systemProxyBypass: cliArgs.systemProxyBypass,
+        enableKeepAlive: cliArgs.enableKeepAlive,
+        privateRequestFilterEnabled: requestFilterOptions.enabled,
+    });
 
     // Wait for frontend libs to compile
     await webpackMiddleware.runWebpackCompiler({ pruneCache: true });

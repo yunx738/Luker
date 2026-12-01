@@ -455,6 +455,32 @@ describe('settings-view UX reorganization & bug fixes', () => {
         expect(helpBtn.getAttribute('data-luker-field-help-body')).toContain('当模型只发出一部分图谱更新工具调用');
     });
 
+    test('renders injection position help popover with complete English copy in en locale and localized copy in zh-cn', () => {
+        const { view } = mountSettingsView();
+        const zhBtn = view.el.querySelector('[data-field-key="recallInjectPosition"] .luker-field-help');
+        expect(zhBtn).toBeTruthy();
+        const zhBody = zhBtn.getAttribute('data-luker-field-help-body');
+
+        const origGetContext = globalThis.Luker.getContext;
+        globalThis.Luker.getContext = () => ({
+            ...origGetContext(),
+            getCurrentLocale: () => 'en',
+            translate: (text) => text,
+        });
+        try {
+            const { view: enView } = mountSettingsView();
+            const enBtn = enView.el.querySelector('[data-field-key="recallInjectPosition"] .luker-field-help');
+            expect(enBtn).toBeTruthy();
+            const enBody = enBtn.getAttribute('data-luker-field-help-body');
+            expect(enBody.length).toBeGreaterThan(40);
+            expect(enBody.endsWith('.')).toBe(true);
+            expect(zhBody).toBeTruthy();
+            expect(zhBody).not.toBe(enBody);
+        } finally {
+            globalThis.Luker.getContext = origGetContext;
+        }
+    });
+
     test('marks deleted embeddingProfileId and rerankProfileId with (missing)', () => {
         const { view } = mountSettingsView();
         const embSelect = view.el.querySelector('[data-field-key="embeddingProfileId"] select');
@@ -780,7 +806,7 @@ describe('Workbench providers for memory-graph', () => {
             } : null,
         };
         const askProvider = createMemoryAskProvider(() => fakeCtx, {
-            getSettings: () => ({}),
+            getSettings: () => ({ enabled: true }),
             ensureMemoryStoreLoaded: async () => ({ nodes: {} }),
             getMemoryGraphReadApi: () => ({
                 listNodes: () => [
@@ -822,5 +848,28 @@ describe('Workbench providers for memory-graph', () => {
         for (const rule of suggestProvider.rules) {
             expect(rule.check(snap)).toBeTruthy();
         }
+    });
+
+    test('AskProvider skips ensureMemoryStoreLoaded when memory graph is disabled', async () => {
+        const fakeCtx = {
+            chat: [{ is_user: true }, { is_user: false, mes: 'hi' }],
+            getCurrentChatId: () => 'chat_disabled',
+            getExtensionApi: (name) => name === 'memory-graph' ? {
+                getSchemaScopeInfo: () => ({ schema: [], scope: 'global' }),
+                getAdvancedScopeInfo: () => ({ settings: {}, scope: 'global' }),
+                getLastRecallProjection: jest.fn(async () => null),
+            } : null,
+        };
+        const ensureMemoryStoreLoaded = jest.fn(async () => ({ nodes: {} }));
+        const askProvider = createMemoryAskProvider(() => fakeCtx, {
+            getSettings: () => ({ enabled: false }),
+            ensureMemoryStoreLoaded,
+            getMemoryGraphReadApi: () => ({ listNodes: () => [] }),
+        });
+
+        const snap = await askProvider.getSnapshot(fakeCtx);
+        expect(snap.enabled).toBe(false);
+        expect(snap.nodes).toBe(0);
+        expect(ensureMemoryStoreLoaded).not.toHaveBeenCalled();
     });
 });

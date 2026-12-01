@@ -17,6 +17,7 @@ import {
     extension_prompt_roles,
     extension_prompt_types,
     Generate,
+    getCharacterName,
     getCurrentChatId,
     getExtensionPrompt,
     getExtensionPromptMaxDepth,
@@ -63,7 +64,7 @@ import { getNetworkProxy } from './extensions/connection-manager/network-proxy.j
 import { withProfileRetry } from './extensions/connection-manager/profile-retry.js';
 
 import { getEventSourceStream } from './sse-stream.js';
-import { getLukerResponseMeta, onLukerResponseMeta } from './ws-delivery.js';
+import { bindLukerResponseMeta, getLukerResponseMeta, onLukerResponseMeta } from './ws-delivery.js';
 import { createGenerationMetaTracker } from './lib/response-meta-subscription.js';
 import { chat_completion_sources, extractStreamingReply } from './lib/openai-streaming-reply.js';
 export { chat_completion_sources };
@@ -73,16 +74,22 @@ import {
     resolveModelCapabilities,
     resolveModelContextWindow,
 } from './lib/provider-capabilities.js';
+import { reconcileGeminiStickyToggles } from './lib/capabilities/index.js';
 import {
     ProtocolParseError,
     createProtocolStreamParser,
+    extractChatCompletionErrorMessage,
+    getSseEventName,
     isParsedTurnEmpty,
     parseCompatChatCompletionResponse,
     parsedTurnToChatCompletion,
     resolveWireProtocol,
+    syncParsedTurnIntoStreamState,
 } from './lib/protocol-parser/index.js';
 import { resolveStreamingToolReplyTarget } from './lib/streaming-tool-reply.js';
+import { hasNativePartsInlineImage, matchesNativePartsImageRef } from './lib/native-parts-media.js';
 import { readPresetDocument } from './named-resource-read.js';
+import { peekPresetSlot, readPresetDocumentSync, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
 import { hydrateIndexedPresetEntries } from './util/preset-hydration.js';
 import {
     areLookupNamesEqual,
@@ -90,6 +97,7 @@ import {
     createThumbnail,
     delay,
     download,
+    escapeHtml,
     getAudioDurationFromDataURL,
     getBase64Async,
     getFileText,
@@ -404,14 +412,27 @@ export function getActiveCardBoundGhostSnapshot() {
  * the same object identity mirrors the global preset list: a consumer that
  * already holds `presets[i]` must observe the saved values.
  *
- * @param {{ghostValue: string, body: object}} snapshot Invocation-time runtime slot.
+ * @param {{ghostValue: string, body: object}|string} snapshot Invocation-time runtime slot or preset name.
  * @param {object} body
  * @returns {boolean} true when a matching runtime slot was refreshed
  */
 export function refreshCharacterBoundPresetRuntimeBody(snapshot, body) {
-    if (!snapshot || typeof snapshot !== 'object' || !snapshot.ghostValue) return false;
-    const cached = characterBoundPresetState.runtimeOptions.get(snapshot.ghostValue);
-    if (!cached || cached.body !== snapshot.body) return false;
+    if (!snapshot) return false;
+    let cached = null;
+    if (typeof snapshot === 'string') {
+        for (const entry of characterBoundPresetState.runtimeOptions.values()) {
+            if (entry?.name === snapshot) {
+                cached = entry;
+                break;
+            }
+        }
+        if (!cached?.body) return false;
+    } else if (typeof snapshot === 'object' && snapshot.ghostValue) {
+        cached = characterBoundPresetState.runtimeOptions.get(snapshot.ghostValue);
+        if (!cached || cached.body !== snapshot.body) return false;
+    } else {
+        return false;
+    }
     const stripped = stripOpenAIConnectionFieldsFromPreset(body);
     const target = cached.body;
     for (const key of Object.keys(target)) {
@@ -1580,8 +1601,7 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             if (attached) {
                 const keepGeminiNativeForImage = media.type === MEDIA_TYPE.IMAGE
                     && chatMessage.role === 'assistant'
-                    && Array.isArray(chatMessage.native_parts)
-                    && chatMessage.native_parts.some(p => p && !p.thought && (p.inlineData || p.inline_data));
+                    && hasNativePartsInlineImage(chatMessage.native_parts);
                 if (!keepGeminiNativeForImage) {
                     chatMessage.native_parts = null;
                 }
@@ -1603,8 +1623,8 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             }
         }
 
-        if (Array.isArray(chatMessage.native_parts) && chatMessage.native_parts.some(p => p && (p.inlineData || p.inline_data))) {
-            const hasNonThoughtInlineImage = chatMessage.native_parts.some(p => p && !p.thought && (p.inlineData || p.inline_data));
+        if (hasNativePartsInlineImage(chatMessage.native_parts, { includeThought: true })) {
+            const hasNonThoughtInlineImage = hasNativePartsInlineImage(chatMessage.native_parts);
             if (!imageInlining) {
                 chatMessage.native_parts = null;
             } else if (hasNonThoughtInlineImage && activeMedia.length === 0) {
@@ -2345,9 +2365,7 @@ export async function prepareOpenAIMessages({
  * @returns {string} Error message to display and throw
  */
 function getChatCompletionErrorMessage(data, response) {
-    const error = data?.error ?? data?.detail?.error;
-    const message = typeof error === 'string' ? error : (error?.message || error?.code || error?.type);
-    return String(message || (!response.ok && response.statusText) || t`Unknown error`);
+    return extractChatCompletionErrorMessage(data, response, t`Unknown error`);
 }
 
 /**
@@ -4023,20 +4041,7 @@ export async function createGenerationParameters(settings, model, type, messages
     // "Request inline images" or "Web search" checked across model switches does not
     // trigger a protocol conflict error. Wire-parameter stripping & clamping run
     // authoritatively on the backend via `normalizeChatRequest`.
-    if ([chat_completion_sources.MAKERSUITE, chat_completion_sources.VERTEXAI].includes(settings.chat_completion_source)) {
-        if (generate_data.request_images && modelCaps.media.imageOutput === 'unsupported') {
-            generate_data.request_images = false;
-        }
-        const hasNativeFunctionTools = !isPlainTextTools
-            && Array.isArray(generate_data.tools)
-            && generate_data.tools.some(tool => tool?.type === 'function');
-        if (generate_data.enable_web_search) {
-            if (modelCaps.tools.webSearch === 'unsupported'
-                || (hasNativeFunctionTools && modelCaps.tools.combineBuiltinAndFunction === 'unsupported')) {
-                generate_data.enable_web_search = false;
-            }
-        }
-    }
+    reconcileGeminiStickyToggles(generate_data, { plainTextTools: isPlainTextTools });
 
     if (jsonSchema) {
         generate_data.json_schema = jsonSchema;
@@ -4237,6 +4242,8 @@ export function isChatCompletionResponseEmpty(data, chatCompletionSource = null)
  *   installed by third-party scripts (non-streaming tool-call consumption
  *   hooks, etc.) transform the payload. The empty-response peek inside
  *   the fetcher parses a clone and must never feed the caller.
+ * @property {string} requestId Correlation ID sent in the request payload and
+ *   header so WS metadata lookup survives header-stripping fetch wrappers.
  */
 
 /**
@@ -4276,17 +4283,35 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         ? { ...requestBodyWithTimeout, network_proxy: networkProxy }
         : requestBodyWithTimeout;
 
+    let activeRequestId = '';
     const response = await withProfileRetry(async () => {
         const preparedPayload = unescapeMacroBracesInRequestData(requestBodyWithProxy);
         if (typeof onPreparedRequest === 'function') {
             onPreparedRequest({ requestApi: 'openai', payload: JSON.parse(JSON.stringify(preparedPayload)) });
         }
+        const existingJobId = String(preparedPayload?.luker_generation?.job_id || '').trim();
+        const correlationRequestId = existingJobId || uuidv4();
+        activeRequestId = correlationRequestId;
+        const outboundPayload = existingJobId
+            ? preparedPayload
+            : {
+                ...preparedPayload,
+                luker_generation: {
+                    ...(preparedPayload?.luker_generation || {}),
+                    job_id: correlationRequestId,
+                },
+            };
         const r = await fetch('/api/backends/chat-completions/generate', {
             method: 'POST',
-            body: JSON.stringify(preparedPayload),
-            headers: { ...getRequestHeaders(), ...sessionHeaders },
+            body: JSON.stringify(outboundPayload),
+            headers: {
+                ...getRequestHeaders(),
+                ...sessionHeaders,
+                'x-luker-request-id': correlationRequestId,
+            },
             signal,
         });
+        bindLukerResponseMeta(r, correlationRequestId);
         if (!shouldDetectEmpty || !r.ok) return r;
 
         // Clone and await body completion FIRST so the WS `meta` frame (emitted
@@ -4304,7 +4329,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         // its authoritative out-of-band WS meta instead of inspecting Attempt 1's
         // raw HTTP body (which may have been repaired by a backend retry or
         // explicitly rejected with a parse/abort/network error).
-        const ptMeta = getLukerResponseMeta(r)?.plain_text_function_call;
+        const ptMeta = getLukerResponseMeta(r, correlationRequestId)?.plain_text_function_call;
         if (ptMeta?.enabled) {
             if (ptMeta.status === 'parsed'
                 || ptMeta.status === 'parse_failed'
@@ -4354,7 +4379,7 @@ async function postChatCompletionGenerateRequest(requestBody, signal, {
         throw err;
     }
 
-    return { response };
+    return { response, requestId: activeRequestId };
 }
 
 /**
@@ -4426,7 +4451,7 @@ async function sendOpenAIRequest(type, messages, signal, {
         const canonicalLlmPresetName = resolveExistingOpenAIPresetName(requestedLlmPresetName);
         if (canonicalLlmPresetName) {
             const presetIndex = openai_setting_names?.[canonicalLlmPresetName];
-            const presetBody = Number.isInteger(presetIndex) ? openai_settings?.[presetIndex] : null;
+            const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
             if (!presetBody || typeof presetBody !== 'object') {
                 await ensureOpenAIPresetHydrated(canonicalLlmPresetName, { signal });
             }
@@ -4452,6 +4477,8 @@ async function sendOpenAIRequest(type, messages, signal, {
         promptNames,
         plainTextFunctionCalling: usePromptXmlFunctionCalls,
     });
+    const stickyRequestImages = Boolean(generate_data.request_images);
+    const stickyWebSearch = Boolean(generate_data.enable_web_search);
     const shouldRunChatCompletionHooks = requestScope !== 'extension_internal';
     if (shouldRunChatCompletionHooks) {
         await eventSource.emit(event_types.CHAT_COMPLETION_SETTINGS_READY, generate_data);
@@ -4463,6 +4490,13 @@ async function sendOpenAIRequest(type, messages, signal, {
     // configured format-correction retries) entirely to the backend runner via
     // the internal `luker_plain_text_tools` envelope (stripped before upstream).
     const plainTextActive = usePromptXmlFunctionCalls && Array.isArray(requestBody.tools) && requestBody.tools.length > 0;
+    // Re-reconcile sticky UI toggles after CHAT_COMPLETION_SETTINGS_READY hooks
+    // in case a hook injected native function tools or overrode the model/source.
+    reconcileGeminiStickyToggles(requestBody, {
+        plainTextTools: plainTextActive,
+        reconcileRequestImages: stickyRequestImages,
+        reconcileWebSearch: stickyWebSearch,
+    });
     const replyPreview = resolveStreamingToolReplyTarget({
         requestBody,
         requestSettings,
@@ -4536,7 +4570,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             });
         }
     }
-    const { response } = await postChatCompletionGenerateRequest(requestBody, signal, {
+    const { response, requestId: responseRequestId } = await postChatCompletionGenerateRequest(requestBody, signal, {
         apiPresetName,
         transientSessionId,
         onPreparedRequest,
@@ -4585,7 +4619,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     }
                 }
                 if (plainTextActive) {
-                    const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+                    const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
                     try {
                         data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
                         if (ptMeta?.enabled && (ptMeta.status === 'parsed' || (ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object'))) {
@@ -4736,7 +4770,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             // flashes into the chat bubble while streaming. Parsing, validation,
             // and retries run exclusively on the backend.
             let streamDisplayMask = null;
-            let latestPlainTextMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+            let latestPlainTextMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
             const ensureDisplayMask = (ptMeta) => {
                 if (ptMeta && typeof ptMeta === 'object') {
                     latestPlainTextMeta = ptMeta;
@@ -4753,7 +4787,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     if (meta?.plain_text_function_call) {
                         ensureDisplayMask(meta.plain_text_function_call);
                     }
-                })
+                }, responseRequestId)
                 : () => {};
 
             let plainTextToolCallFinalized = false;
@@ -4762,7 +4796,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                     return false;
                 }
                 plainTextToolCallFinalized = true;
-                const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || latestPlainTextMeta;
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || latestPlainTextMeta;
                 if (!ptMeta?.enabled || ptMeta.status === 'pending') {
                     throw new Error('Plain-text function call evaluation metadata was missing or incomplete.');
                 }
@@ -4811,60 +4845,7 @@ async function sendOpenAIRequest(type, messages, signal, {
                 }
                 return changed;
             };
-            const syncTurnIntoState = (turn) => {
-                let changed = false;
-                if (turn.signature && state.signature !== turn.signature) {
-                    state.signature = turn.signature;
-                    changed = true;
-                }
-                const syncArrayField = (key, incoming) => {
-                    if (!Array.isArray(incoming) || incoming.length === 0) return;
-                    const prevJson = Array.isArray(state[key]) && state[key].length > 0 ? JSON.stringify(state[key]) : '';
-                    const nextJson = JSON.stringify(incoming);
-                    if (prevJson !== nextJson) changed = true;
-                    state[key] = incoming;
-                };
-                syncArrayField('reasoningBlocks', turn.reasoningBlocks);
-                syncArrayField('reasoningDetails', turn.reasoningDetails);
-                syncArrayField('nativeParts', turn.nativeParts);
-                syncArrayField('nativeContentBlocks', turn.nativeContentBlocks);
-                syncArrayField('responsesOutputItems', turn.responsesOutputItems);
-                syncArrayField('citations', turn.citations);
-                if (turn.refusal && state.refusal !== turn.refusal) {
-                    state.refusal = turn.refusal;
-                    changed = true;
-                }
-                if (turn.usage) {
-                    if (JSON.stringify(state.usage) !== JSON.stringify(turn.usage)) changed = true;
-                    state.usage = turn.usage;
-                }
-                if (turn.finishReason && state.finishReason !== turn.finishReason) {
-                    state.finishReason = turn.finishReason;
-                    changed = true;
-                }
-                if (turn.nativeFinishReason && state.nativeFinishReason !== turn.nativeFinishReason) {
-                    state.nativeFinishReason = turn.nativeFinishReason;
-                    changed = true;
-                }
-                if (turn.stopSequence && state.stopSequence !== turn.stopSequence) {
-                    state.stopSequence = turn.stopSequence;
-                    changed = true;
-                }
-                if (turn.stopDetails && JSON.stringify(state.stopDetails) !== JSON.stringify(turn.stopDetails)) {
-                    state.stopDetails = turn.stopDetails;
-                    changed = true;
-                }
-                if (Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0) {
-                    const prevJson = Array.isArray(toolCalls[0]) ? JSON.stringify(toolCalls[0]) : '';
-                    const nextJson = JSON.stringify(turn.toolCalls);
-                    if (prevJson !== nextJson) changed = true;
-                    toolCalls[0] = turn.toolCalls;
-                }
-                if (syncToolSignaturesFromTurn(turn)) {
-                    changed = true;
-                }
-                return changed;
-            };
+            const syncTurnIntoState = (turn) => syncParsedTurnIntoStreamState(state, toolCalls, turn);
             const getToolCallPreview = () => {
                 if (!replyPreview || previewSuperseded) {
                     return undefined;
@@ -4943,7 +4924,7 @@ async function sendOpenAIRequest(type, messages, signal, {
 
                     let frameDelta;
                     try {
-                        frameDelta = streamParser.feedFrame(rawData, value.event);
+                        frameDelta = streamParser.feedFrame(rawData, getSseEventName(value));
                     } catch (err) {
                         if (err instanceof ProtocolParseError && err.stage === 'provider_error') {
                             tryParseStreamingError(response, rawData);
@@ -4983,6 +4964,9 @@ async function sendOpenAIRequest(type, messages, signal, {
                         } else {
                             text += frameDelta.refusalDelta;
                         }
+                    }
+                    if (frameDelta.usageDelta) {
+                        state.usage = frameDelta.usageDelta;
                     }
                     if (frameDelta.hasMetadataUpdate) {
                         syncTurnIntoState(streamParser.getSnapshot());
@@ -5041,7 +5025,7 @@ async function sendOpenAIRequest(type, messages, signal, {
             }
 
             if (plainTextActive) {
-                const ptMeta = getLukerResponseMeta(response)?.plain_text_function_call || null;
+                const ptMeta = getLukerResponseMeta(response, responseRequestId)?.plain_text_function_call || null;
                 try {
                     data = applyBackendPlainTextResultToNonStreamData(data, ptMeta);
                 } catch (err) {
@@ -5542,6 +5526,7 @@ class Message {
     async addImage(image) {
         this.content = this.ensureContentIsArray();
         const isDataUrl = isDataURL(image);
+        const rawImageUrl = isDataUrl ? '' : String(image || '');
         if (!isDataUrl) {
             try {
                 const response = await fetch(image, { method: 'GET', cache: 'force-cache' });
@@ -5558,28 +5543,11 @@ class Message {
         // already present in `this.native_parts` when targeting Gemini so
         // `convertGooglePrompt` can replay verbatim per-Part `thoughtSignature`s
         // without canvas re-encoding mismatch (e.g. 2K/4K PNG outputs > 2 MiB).
-        const normalizeImageMime = (mime) => {
-            const lower = String(mime || '').toLowerCase();
-            return lower === 'image/jpg' ? 'image/jpeg' : lower;
-        };
         const isGeminiSource = oai_settings.chat_completion_source === chat_completion_sources.MAKERSUITE
             || oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
         const matchesNativeGeminiImage = isGeminiSource
             && this.role === 'assistant'
-            && Array.isArray(this.native_parts)
-            && (() => {
-                const match = /^data:([^;]+);base64,(.*)$/s.exec(image);
-                if (!match) return false;
-                const rawMime = normalizeImageMime(match[1]);
-                const rawData = match[2];
-                return this.native_parts.some((p) => {
-                    if (!p || p.thought) return false;
-                    const inline = p.inlineData ?? p.inline_data;
-                    if (!inline) return false;
-                    return normalizeImageMime(inline.mimeType ?? inline.mime_type) === rawMime
-                        && String(inline.data ?? '') === rawData;
-                });
-            })();
+            && matchesNativePartsImageRef(this.native_parts, { url: rawImageUrl, dataUrl: image });
 
         if (!matchesNativeGeminiImage) {
             image = await this.compressImage(image);
@@ -6316,6 +6284,7 @@ export function hydrateOpenAIPresetData(data = {}, options = {}) {
         nextNamesInput: data.openai_setting_names,
         nextBodiesInput: data.openai_settings,
         preserveExisting: options?.preserveExisting === true,
+        lazy: { apiId: 'openai', loadSync: readPresetDocumentSync },
     });
     openai_setting_names = hydrated.names;
     openai_settings = hydrated.bodies;
@@ -6398,7 +6367,7 @@ function loadOpenAISettings(data, settings) {
     }
 
     const activePresetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
-    const activePresetBody = Number.isInteger(activePresetIndex) ? openai_settings?.[activePresetIndex] : null;
+    const activePresetBody = Number.isInteger(activePresetIndex) ? peekPresetSlot(openai_settings, activePresetIndex) : null;
     if (wasCharacterBoundSession && activePresetBody && typeof activePresetBody === 'object') {
         // When the previous session ended on a character-bound preset, settings.json
         // holds that card slot's fields and extensions (including regex_scripts).
@@ -6795,8 +6764,9 @@ function getCurrentPresetBodyForBinding() {
 
     const currentPreset = String(oai_settings.preset_settings_openai ?? '').trim();
     const presetIndex = openai_setting_names?.[currentPreset];
-    if (Number.isInteger(presetIndex) && openai_settings[presetIndex]) {
-        return structuredClone(openai_settings[presetIndex]);
+    const currentBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
+    if (currentBody) {
+        return structuredClone(currentBody);
     }
 
     return getChatCompletionPreset(oai_settings, { includeConnectionFields: false });
@@ -7049,14 +7019,17 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
     // OVERWRITING the card copy, not creating a new one. Otherwise the
     // additive Bind is what they expect.
     const existing = getCharacterBoundPreset(character, currentPreset);
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
+    const escapedPresetName = escapeHtml(currentPreset);
     const confirmation = existing
         ? await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Preset '${currentPreset}' is already bound to '${character.name}'. Overwrite the card copy?`,
+            t`Preset '${escapedPresetName}' is already bound to '${escapedCharacterName}'. Overwrite the card copy?`,
         )
         : await Popup.show.confirm(
             t`Bind Character Preset`,
-            t`Bind current chat completion preset '${currentPreset}' to character '${character.name}'?`,
+            t`Bind current chat completion preset '${escapedPresetName}' to character '${escapedCharacterName}'?`,
         );
 
     if (!confirmation) {
@@ -7079,7 +7052,7 @@ async function bindCurrentChatCompletionPresetToCharacter(characterId = this_chi
         toastr.error(t`Failed to bind character preset.`);
         return;
     }
-    toastr.success(t`Bound preset '${currentPreset}' to '${character.name}'.`, t`Character Preset Bound`);
+    toastr.success(t`Bound preset '${escapedPresetName}' to '${escapedCharacterName}'.`, t`Character Preset Bound`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -7120,9 +7093,11 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
     // presets[]). There is nothing to salvage in that case — the binding
     // is a plain name reference to a global preset the user retains
     // control of. Just confirm and wipe.
+    const characterName = getCharacterName(character);
+    const escapedCharacterName = escapeHtml(characterName);
     const confirmation = await Popup.show.confirm(
         t`Clear Character Preset`,
-        t`Clear ALL bound chat completion presets from '${character.name}'?`,
+        t`Clear ALL bound chat completion presets from '${escapedCharacterName}'?`,
     );
 
     if (!confirmation) {
@@ -7136,7 +7111,7 @@ async function clearCharacterBoundChatCompletionPreset(characterId = this_chid) 
         toastr.error(t`Failed to clear character preset.`);
         return;
     }
-    toastr.success(t`Cleared all bound presets from '${character.name}'.`, t`Character Preset Cleared`);
+    toastr.success(t`Cleared all bound presets from '${escapedCharacterName}'.`, t`Character Preset Cleared`);
     await maybeApplyCharacterBoundPreset();
 }
 
@@ -7158,7 +7133,7 @@ function getActiveOpenAIPresetBody() {
         return ghost.body;
     }
     const presetIndex = openai_setting_names?.[oai_settings.preset_settings_openai];
-    const presetBody = Number.isInteger(presetIndex) ? openai_settings?.[presetIndex] : null;
+    const presetBody = Number.isInteger(presetIndex) ? peekPresetSlot(openai_settings, presetIndex) : null;
     return presetBody && typeof presetBody === 'object' ? presetBody : null;
 }
 
@@ -7416,7 +7391,7 @@ async function saveOpenAIPresetBody(name, presetBody, triggerUi = true) {
     const existingName = findCanonicalNameInList(Object.keys(openai_setting_names || {}), data.name);
     if (existingName) {
         const value = openai_setting_names[existingName];
-        openai_settings[value] = mergeStoredOpenAIPreset(openai_settings[value], structuredClone(presetBody));
+        openai_settings[value] = mergeStoredOpenAIPreset(peekPresetSlot(openai_settings, value), structuredClone(presetBody));
 
         if (triggerUi) {
             oai_settings.preset_settings_openai = existingName;
@@ -7681,14 +7656,11 @@ async function onExportPresetClick() {
         }
         preset = hit.preset;
     } else {
-        preset = getOpenAIPresetByName(presetName);
-        if (!preset) {
-            try {
-                preset = await ensureOpenAIPresetHydrated(presetName);
-            } catch (error) {
-                console.error(`Failed to hydrate preset "${presetName}" for export`, error);
-                preset = null;
-            }
+        try {
+            preset = await ensureOpenAIPresetHydrated(presetName);
+        } catch (error) {
+            console.error(`Failed to hydrate preset "${presetName}" for export`, error);
+            preset = null;
         }
         if (!preset || typeof preset !== 'object') {
             toastr.error(t`Failed to resolve preset for export`);
@@ -7783,7 +7755,7 @@ async function onDeletePresetClick() {
 
     const nameToDelete = oai_settings.preset_settings_openai;
     let value = openai_setting_names[nameToDelete];
-    if (Number.isInteger(value) && !openai_settings[value]) {
+    if (Number.isInteger(value) && !peekPresetSlot(openai_settings, value)) {
         try {
             await ensureOpenAIPresetHydrated(nameToDelete);
         } catch (error) {
@@ -7791,9 +7763,12 @@ async function onDeletePresetClick() {
         }
         value = openai_setting_names[nameToDelete];
     }
-    const presetBodyToDelete = structuredClone(openai_settings[value] || {});
+    const presetBodyToDelete = structuredClone(peekPresetSlot(openai_settings, value) || {});
     $(`#settings_preset_openai option[value="${value}"]`).remove();
     delete openai_setting_names[oai_settings.preset_settings_openai];
+    if (Number.isInteger(value)) {
+        setPresetSlotHydrated(openai_settings, value, undefined);
+    }
     oai_settings.preset_settings_openai = null;
     oai_settings.global_preset_settings_openai = '';
     oai_settings.character_bound_preset_active = false;
@@ -8085,7 +8060,7 @@ export function getPresetApplicationPromise() {
 function getCachedOpenAIPresetClone(presetName) {
     const canonical = resolveExistingOpenAIPresetName(presetName) || String(presetName ?? '').trim();
     const idx = openai_setting_names?.[canonical];
-    const entry = Number.isInteger(idx) ? openai_settings?.[idx] : null;
+    const entry = Number.isInteger(idx) ? peekPresetSlot(openai_settings, idx) : null;
     if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
         return structuredClone(entry);
     }
@@ -8100,7 +8075,7 @@ export async function ensureOpenAIPresetHydrated(presetName, { signal } = {}) {
 
     const canonicalBefore = resolveExistingOpenAIPresetName(requested) || requested;
     const existingIdx = openai_setting_names?.[canonicalBefore];
-    const existingBody = Number.isInteger(existingIdx) ? openai_settings?.[existingIdx] : null;
+    const existingBody = Number.isInteger(existingIdx) ? peekPresetSlot(openai_settings, existingIdx) : null;
     if (existingBody && typeof existingBody === 'object' && !Array.isArray(existingBody)) {
         return existingBody;
     }
@@ -8117,7 +8092,7 @@ export async function ensureOpenAIPresetHydrated(presetName, { signal } = {}) {
         idx = openai_settings.length - 1;
         openai_setting_names[canonicalAfter] = idx;
     } else {
-        const current = openai_settings?.[idx];
+        const current = peekPresetSlot(openai_settings, idx);
         if (!current || typeof current !== 'object' || Array.isArray(current)) {
             openai_settings[idx] = structuredClone(fetched);
         }

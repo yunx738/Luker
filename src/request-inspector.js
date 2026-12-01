@@ -550,6 +550,8 @@ function markEntryAborted(entry, reason) {
         entry.plainTextFunctionCall.error = entry.error;
         entry.plainTextFunctionCall.finalStatus = 'aborted';
     }
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
     emitEntryUpsert(entry);
     return true;
 }
@@ -1356,6 +1358,8 @@ export function failImageInspection(request, errorMessage, httpStatus) {
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = httpStatus ?? null;
     entry.error = redactText(errorMessage || 'Unknown error');
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
     emitEntryUpsert(entry);
 }
 
@@ -1514,12 +1518,12 @@ export function startEmbeddingInspection(request, meta) {
     };
     entry.attribution = attributeInspectorEntry(entry);
 
-    pushEntry(handle, entry);
     const abortController = new AbortController();
     inspectionAbortControllers.set(entry.id, abortController);
     request.__inspectorAbortController = abortController;
     request.__inspectorId = entry.id;
     request.__inspectorTimestamp = entry.timestamp;
+    pushEntry(handle, entry);
 }
 
 /**
@@ -1548,6 +1552,8 @@ export function completeEmbeddingInspection(request, resultMeta) {
         if (Number.isFinite(resultMeta.vectorDim)) entry.vectorDim = resultMeta.vectorDim;
         if (Array.isArray(resultMeta.hits)) entry.hits = resultMeta.hits;
     }
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
     emitEntryUpsert(entry);
 }
 
@@ -1567,6 +1573,8 @@ export function failEmbeddingInspection(request, errorMessage, httpStatus) {
     entry.durationMs = Date.now() - entry.timestamp;
     entry.httpStatus = httpStatus ?? null;
     entry.error = redactText(errorMessage || 'Unknown error');
+    inspectorLedger.retouch(entry);
+    enforceByteBudget();
     emitEntryUpsert(entry);
 }
 

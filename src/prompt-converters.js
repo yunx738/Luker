@@ -534,6 +534,67 @@ export function convertClaudeMessages(messages, prefillString, useSysPrompt, use
     return { messages: compactedMessages, systemPrompt: systemPrompt };
 }
 
+const CLAUDE_USER_CONTENT_BLOCK_TYPES = new Set([
+    'text',
+    'image',
+    'document',
+    'tool_result',
+    'search_result',
+]);
+
+/**
+ * Convert a trailing Claude assistant message into a valid user message when
+ * thinking or no-prefill constraints prohibit trailing assistant prefill.
+ * Strips assistant-only blocks (`thinking`, `redacted_thinking`, `tool_use`,
+ * `server_tool_use`, `web_search_tool_result`, etc.) and assistant-only block
+ * properties such as `citations`.
+ *
+ * @param {object[]} messages Converted Claude messages array (mutated in place)
+ */
+export function convertTrailingClaudeAssistantToUser(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+
+    while (messages.length > 0) {
+        const last = messages[messages.length - 1];
+        if (!last || last.role !== 'assistant') return;
+
+        const rawBlocks = Array.isArray(last.content)
+            ? last.content
+            : (typeof last.content === 'string' && last.content.trim() !== ''
+                ? [{ type: 'text', text: last.content }]
+                : []);
+        const sanitizedBlocks = [];
+        for (const block of rawBlocks) {
+            if (!block || typeof block !== 'object') continue;
+            if (!CLAUDE_USER_CONTENT_BLOCK_TYPES.has(block.type)) continue;
+            if (block.type === 'text') {
+                if (typeof block.text !== 'string' || block.text.trim() === '') continue;
+                const cleanText = { type: 'text', text: block.text };
+                if (block.cache_control) {
+                    cleanText.cache_control = block.cache_control;
+                }
+                sanitizedBlocks.push(cleanText);
+            } else {
+                sanitizedBlocks.push(block);
+            }
+        }
+
+        if (sanitizedBlocks.length === 0) {
+            if (messages.length > 1) {
+                messages.pop();
+                continue;
+            }
+            last.role = 'user';
+            last.content = [{ type: 'text', text: PROMPT_PLACEHOLDER }];
+            return;
+        }
+
+        last.role = 'user';
+        last.content = sanitizedBlocks;
+        return;
+    }
+}
+
 /**
  * Strip provider-specific internal replay envelopes that non-owning chat
  * completion endpoints reject as unknown message keys.
@@ -653,6 +714,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
         // When exact native Gemini Parts were captured for this model turn, replay them
         // verbatim in original order so per-Part thoughtSignature, interleaved text,
         // functionCall ids, and inlineData remain intact.
+        let replayedContentImages = [];
         const canReplayNativeParts = (() => {
             if (message.role !== 'model' || !Array.isArray(message.native_parts) || message.native_parts.length === 0) {
                 return false;
@@ -708,15 +770,24 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                 return lower === 'image/jpg' ? 'image/jpeg' : lower;
             };
             const nativeInlineImages = parts
-                .filter(part => !part.thought && (part.inlineData || part.inline_data))
+                .filter(part => !part.thought && (part.inlineData || part.inline_data || part.inlineDataRef))
                 .map(part => {
                     const inline = part.inlineData ?? part.inline_data;
+                    if (inline && typeof inline === 'object') {
+                        return {
+                            kind: 'inline',
+                            mimeType: normalizeImageMime(inline.mimeType ?? inline.mime_type),
+                            data: String(inline.data ?? ''),
+                        };
+                    }
+                    const ref = part.inlineDataRef;
                     return {
-                        mimeType: normalizeImageMime(inline?.mimeType ?? inline?.mime_type),
-                        data: String(inline?.data ?? ''),
+                        kind: 'ref',
+                        mimeType: normalizeImageMime(ref?.mimeType ?? ref?.mime_type),
+                        url: String(ref?.url ?? ''),
                     };
                 })
-                .filter(img => img.mimeType && img.data);
+                .filter(img => img.mimeType && (img.kind === 'ref' ? Boolean(img.url) : Boolean(img.data)));
 
             if (Array.isArray(message.content)) {
                 const contentTexts = [];
@@ -745,11 +816,18 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                     return false;
                 }
                 for (let imgIdx = 0; imgIdx < contentImages.length; imgIdx++) {
-                    if (contentImages[imgIdx].mimeType !== nativeInlineImages[imgIdx].mimeType
-                        || contentImages[imgIdx].data !== nativeInlineImages[imgIdx].data) {
+                    if (contentImages[imgIdx].mimeType !== nativeInlineImages[imgIdx].mimeType) {
+                        return false;
+                    }
+                    if (nativeInlineImages[imgIdx].kind === 'inline'
+                        && contentImages[imgIdx].data !== nativeInlineImages[imgIdx].data) {
+                        return false;
+                    }
+                    if (nativeInlineImages[imgIdx].kind === 'ref' && !contentImages[imgIdx].data) {
                         return false;
                     }
                 }
+                replayedContentImages = contentImages;
             } else {
                 if (nativeInlineImages.length > 0) {
                     return false;
@@ -765,9 +843,23 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
         })();
 
         if (canReplayNativeParts) {
+            let replayedImageCursor = 0;
             const nativeParts = message.native_parts
                 .filter(part => part && typeof part === 'object')
-                .map(part => structuredClone(part));
+                .map((part) => {
+                    const cloned = structuredClone(part);
+                    if (!cloned.thought && (cloned.inlineData || cloned.inline_data || cloned.inlineDataRef)) {
+                        const contentImage = replayedContentImages[replayedImageCursor++];
+                        if (!cloned.inlineData && !cloned.inline_data && cloned.inlineDataRef && contentImage) {
+                            cloned.inlineData = {
+                                mimeType: contentImage.mimeType,
+                                data: contentImage.data,
+                            };
+                            delete cloned.inlineDataRef;
+                        }
+                    }
+                    return cloned;
+                });
             const fallbackToolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
             let nativeCallIdx = 0;
             for (const part of nativeParts) {
@@ -902,7 +994,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                             args: tryParse(toolCall.function.arguments) ?? toolCall.function.arguments,
                             ...(wireId ? { id: wireId } : {}),
                         },
-                        ...(toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
+                        ...(message.role === 'model' && toolCall.signature ? { thoughtSignature: toolCall.signature } : {}),
                     });
 
                     if (rawId) {
@@ -930,7 +1022,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
 
         // https://ai.google.dev/gemini-api/docs/gemini-3#migrating_from_other_models
         // Inject stored thought signatures, or fall back to bypass magic for Gemini 3/4
-        if (geminiCaps.media.thoughtSignature) {
+        if (geminiCaps.media.thoughtSignature && message.role === 'model') {
             const skipSignatureMagic = 'skip_thought_signature_validator';
             const textSignature = message.signature;
 
@@ -945,7 +1037,7 @@ export function convertGooglePrompt(messages, model, useSysPrompt, names) {
                     if (part.functionCall && !part.thoughtSignature) {
                         part.thoughtSignature = skipSignatureMagic;
                     }
-                    if (geminiCaps.media.requiresImageThoughtSignature && message.role === 'model') {
+                    if (geminiCaps.media.requiresImageThoughtSignature) {
                         if (typeof part.text === 'string' || part.inlineData) {
                             part.thoughtSignature = skipSignatureMagic;
                         }

@@ -1,13 +1,13 @@
 import { Fuse } from '../lib.js';
 
-import { saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getOneCharacter, select_selected_character } from '../script.js';
+import { saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getCharacterName, getOneCharacter, select_selected_character } from '../script.js';
 import { readWorldInfoDocument } from './named-resource-read.js';
-import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, escapeRegex, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
+import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext, writeExtensionField } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
 import { isMobile } from './RossAscends-mods.js';
 import { FILTER_TYPES, FilterHelper, WORLD_INFO_SEARCH_MODES, keywordSearchWorldInfo } from './filters.js';
-import { getTokenCountAsync } from './tokenizers.js';
+import { getTokenCountAsync, getTokenCountFramingOverheadAsync } from './tokenizers.js';
 import { power_user } from './power-user.js';
 import { getTagKeyForEntity } from './tags.js';
 import { debounce_timeout, GENERATION_TYPE_TRIGGERS } from './constants.js';
@@ -36,6 +36,18 @@ import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
 import { downloadTextFilesAsZip } from './zip-export.js';
 import { showUndoToast } from './undo-toast.js';
 import { createWorldInfoPersistenceCoordinator } from './lib/world-info-cache-coordinator.js';
+import {
+    parseRegexFromString,
+    WorldInfoBufferCore,
+    WorldInfoTimedEffectsCore,
+} from './lib/world-info-scan-core.js';
+import { IncrementalBudgetCounter } from './lib/world-info-budget.js';
+import {
+    prepareWorldInfoEntriesFromBook,
+    cloneWorldInfoEntriesForLoadEvent,
+    finalizePreparedWorldInfoEntry,
+} from './lib/world-info-entry-prep.js';
+export { parseRegexFromString };
 import {
     WORLD_INFO_PROGRESSIVE_BATCH_SIZE,
     WORLD_INFO_PROGRESSIVE_PREFETCH_OFFSET,
@@ -249,7 +261,6 @@ export const DEFAULT_DEPTH = 4;
 export const DEFAULT_WEIGHT = 100;
 export const MAX_SCAN_DEPTH = 1000;
 const MAX_COMMENT_LENGTH = 100;
-const KNOWN_DECORATORS = ['@@activate', '@@dont_activate'];
 const WI_ACTIVATION_TRACE_SCAN_LIMIT = 12;
 const wiActivationTraceByScope = new Map();
 
@@ -535,7 +546,7 @@ async function refreshWorldInfoManagerSearchResults() {
     renderWorldInfoManager();
 
     const names = Array.isArray(world_names) ? [...world_names] : [];
-    const worldData = await loadWorldInfoBatch(names);
+    const worldData = await worldInfoPersistence.loadWorldInfoBatch(names, { clone: false });
 
     if (worldInfoManagerEntrySearchState.requestId !== requestId) {
         return;
@@ -976,434 +987,29 @@ const defaultGlobalScanData = Object.freeze({
 /**
  * Represents a scanning buffer for one evaluation of World Info.
  */
-class WorldInfoBuffer {
-    /**
-     * @type {Map<string, object>} Map of entries that need to be activated no matter what
-     */
-    static externalActivations = new Map();
-
-    /**
-     * @type {WIGlobalScanData} Chat independent data to be scanned, such as persona and character descriptions
-     */
-    #globalScanData = null;
-
-    /**
-     * @type {string[]} Array of messages sorted by ascending depth
-     */
-    #depthBuffer = [];
-
-    /**
-     * @type {string[]} Array of strings added by recursive scanning
-     */
-    #recurseBuffer = [];
-
-    /**
-     * @type {string[]} Array of strings added by prompt injections that are valid for the current scan
-     */
-    #injectBuffer = [];
-
-    /**
-     * @type {number} The skew of the global scan depth. Used in "min activations"
-     */
-    #skew = 0;
-
-    /**
-     * @type {number} The starting depth of the global scan depth.
-     */
-    #startDepth = 0;
-
+class WorldInfoBuffer extends WorldInfoBufferCore {
     /**
      * Initialize the buffer with the given messages.
      * @param {string[]} messages Array of messages to add to the buffer
      * @param {WIGlobalScanData} globalScanData Chat independent context to be scanned
      */
     constructor(messages, globalScanData) {
-        this.#initDepthBuffer(messages);
-        this.#globalScanData = globalScanData;
-    }
-
-    /**
-     * Populates the buffer with the given messages.
-     * @param {string[]} messages Array of messages to add to the buffer
-     * @returns {void} Hardly seen nothing down here
-     */
-    #initDepthBuffer(messages) {
-        for (let depth = 0; depth < MAX_SCAN_DEPTH; depth++) {
-            if (messages[depth]) {
-                this.#depthBuffer[depth] = messages[depth].trim();
-            }
-            // break if last message is reached
-            if (depth === messages.length - 1) {
-                break;
-            }
-        }
-    }
-
-    /**
-     * Gets a string that respects the case sensitivity setting
-     * @param {string} str The string to transform
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {string} The transformed string
-    */
-    #transformString(str, entry) {
-        const caseSensitive = entry.caseSensitive ?? world_info_case_sensitive;
-        return caseSensitive ? str : str.toLowerCase();
-    }
-
-    /**
-     * Gets all messages up to the given depth + recursion buffer.
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @param {number} scanState The state of the scan
-     * @returns {string} A slice of buffer until the given depth (inclusive)
-     */
-    get(entry, scanState) {
-        let depth = entry.scanDepth ?? this.getDepth();
-        if (depth <= this.#startDepth) {
-            return '';
-        }
-
-        if (depth < 0) {
-            console.error(`[WI] Invalid WI scan depth ${depth}. Must be >= 0`);
-            return '';
-        }
-
-        if (depth > MAX_SCAN_DEPTH) {
-            console.warn(`[WI] Invalid WI scan depth ${depth}. Truncating to ${MAX_SCAN_DEPTH}`);
-            depth = MAX_SCAN_DEPTH;
-        }
-
-        const MATCHER = '\x01';
-        const JOINER = '\n' + MATCHER;
-        let result = MATCHER + this.#depthBuffer.slice(this.#startDepth, depth).join(JOINER);
-
-        if (entry.matchPersonaDescription && this.#globalScanData.personaDescription) {
-            result += JOINER + this.#globalScanData.personaDescription;
-        }
-        if (entry.matchCharacterDescription && this.#globalScanData.characterDescription) {
-            result += JOINER + this.#globalScanData.characterDescription;
-        }
-        if (entry.matchCharacterPersonality && this.#globalScanData.characterPersonality) {
-            result += JOINER + this.#globalScanData.characterPersonality;
-        }
-        if (entry.matchCharacterDepthPrompt && this.#globalScanData.characterDepthPrompt) {
-            result += JOINER + this.#globalScanData.characterDepthPrompt;
-        }
-        if (entry.matchScenario && this.#globalScanData.scenario) {
-            result += JOINER + this.#globalScanData.scenario;
-        }
-        if (entry.matchCreatorNotes && this.#globalScanData.creatorNotes) {
-            result += JOINER + this.#globalScanData.creatorNotes;
-        }
-
-        if (this.#injectBuffer.length > 0) {
-            result += JOINER + this.#injectBuffer.join(JOINER);
-        }
-
-        // Min activations should not include the recursion buffer
-        if (this.#recurseBuffer.length > 0 && scanState !== scan_state.MIN_ACTIVATIONS) {
-            result += JOINER + this.#recurseBuffer.join(JOINER);
-        }
-
-        return result;
-    }
-
-    /**
-     * Matches the given string against the buffer.
-     * @param {string} haystack The string to search in
-     * @param {string} needle The string to search for
-     * @param {WIScanEntry} entry The entry that triggered the scan
-     * @returns {boolean} True if the string was found in the buffer
-     */
-    matchKeys(haystack, needle, entry) {
-        // If the needle is a regex, we do regex pattern matching and override all the other options
-        const keyRegex = parseRegexFromString(needle);
-        if (keyRegex) {
-            return keyRegex.test(haystack);
-        }
-
-        // Otherwise we do normal matching of plaintext with the chosen entry settings
-        haystack = this.#transformString(haystack, entry);
-        const transformedString = this.#transformString(needle, entry);
-        const matchWholeWords = entry.matchWholeWords ?? world_info_match_whole_words;
-
-        if (matchWholeWords) {
-            const keyWords = transformedString.split(/\s+/);
-
-            if (keyWords.length > 1) {
-                return haystack.includes(transformedString);
-            } else {
-                // Use custom boundaries to include punctuation and other non-alphanumeric characters
-                const regex = new RegExp(`(?:^|\\W)(${escapeRegex(transformedString)})(?:$|\\W)`);
-                if (regex.test(haystack)) {
-                    return true;
-                }
-            }
-        } else {
-            return haystack.includes(transformedString);
-        }
-
-        return false;
-    }
-
-    /**
-     * Returns match source hints for a key.
-     * @param {WIScanEntry} entry WI entry
-     * @param {string} needle Key text/regex to match
-     * @param {number} scanState The current scan state
-     * @returns {Array<object>} Match source hints
-     */
-    getMatchSourceHints(entry, needle, scanState) {
-        const hints = [];
-        const key = String(needle || '').trim();
-        if (!key) {
-            return hints;
-        }
-
-        let depth = entry.scanDepth ?? this.getDepth();
-        if (!Number.isFinite(depth)) {
-            depth = this.getDepth();
-        }
-        depth = Math.max(0, Math.min(MAX_SCAN_DEPTH, Math.floor(depth)));
-
-        for (let index = this.#startDepth; index < depth; index++) {
-            const message = this.#depthBuffer[index];
-            if (!message) {
-                continue;
-            }
-            if (this.matchKeys(message, key, entry)) {
-                hints.push({
-                    source: 'chat_depth',
-                    depth: index + 1,
-                });
-            }
-        }
-
-        const globalMatchers = [
-            ['personaDescription', entry.matchPersonaDescription, this.#globalScanData.personaDescription],
-            ['characterDescription', entry.matchCharacterDescription, this.#globalScanData.characterDescription],
-            ['characterPersonality', entry.matchCharacterPersonality, this.#globalScanData.characterPersonality],
-            ['characterDepthPrompt', entry.matchCharacterDepthPrompt, this.#globalScanData.characterDepthPrompt],
-            ['scenario', entry.matchScenario, this.#globalScanData.scenario],
-            ['creatorNotes', entry.matchCreatorNotes, this.#globalScanData.creatorNotes],
-        ];
-        for (const [name, enabled, text] of globalMatchers) {
-            if (!enabled || !text) {
-                continue;
-            }
-            if (this.matchKeys(text, key, entry)) {
-                hints.push({ source: name });
-            }
-        }
-
-        for (let index = 0; index < this.#injectBuffer.length; index++) {
-            const text = this.#injectBuffer[index];
-            if (!text) {
-                continue;
-            }
-            if (this.matchKeys(text, key, entry)) {
-                hints.push({
-                    source: 'extension_inject',
-                    index: index + 1,
-                });
-            }
-        }
-
-        if (scanState !== scan_state.MIN_ACTIVATIONS) {
-            for (let index = 0; index < this.#recurseBuffer.length; index++) {
-                const text = this.#recurseBuffer[index];
-                if (!text) {
-                    continue;
-                }
-                if (this.matchKeys(text, key, entry)) {
-                    hints.push({
-                        source: 'wi_recursion',
-                        index: index + 1,
-                    });
-                }
-            }
-        }
-
-        if (hints.length === 0) {
-            hints.push({ source: 'scan_buffer' });
-        }
-        return hints;
-    }
-
-    /**
-     * Adds a message to the recursion buffer.
-     * @param {string} message The message to add
-     */
-    addRecurse(message) {
-        this.#recurseBuffer.push(message);
-    }
-
-    /**
-     * Adds an injection to the buffer.
-     * @param {string} message The injection to add
-     */
-    addInject(message) {
-        this.#injectBuffer.push(message);
-    }
-
-    /**
-     * Checks if the recursion buffer is not empty.
-     * @returns {boolean} Returns true if the recursion buffer is not empty, otherwise false
-     */
-    hasRecurse() {
-        return this.#recurseBuffer.length > 0;
-    }
-
-    /**
-     * Increments skew to advance the scan range.
-     */
-    advanceScan() {
-        this.#skew++;
-    }
-
-    /**
-     * @returns {number} Settings' depth + current skew.
-     */
-    getDepth() {
-        return world_info_depth + this.#skew;
-    }
-
-    /**
-     * Get the externally activated version of the entry, if there is one.
-     * @param {object} entry WI entry to check
-     * @returns {object|undefined} the external version if the entry is forcefully activated, undefined otherwise
-     */
-    getExternallyActivated(entry) {
-        return WorldInfoBuffer.externalActivations.get(`${entry.world}.${entry.uid}`);
-    }
-
-    /**
-     * Clean-up the external effects for entries.
-     */
-    resetExternalEffects() {
-        WorldInfoBuffer.externalActivations = new Map();
-    }
-
-    /**
-     * Gets the match score for the given entry.
-     * @param {WIScanEntry} entry Entry to check
-     * @param {number} scanState The state of the scan
-     * @returns {number} The number of key activations for the given entry
-     */
-    getScore(entry, scanState) {
-        const bufferState = this.get(entry, scanState);
-        let numberOfPrimaryKeys = 0;
-        let numberOfSecondaryKeys = 0;
-        let primaryScore = 0;
-        let secondaryScore = 0;
-
-        // Increment score for every key found in the buffer
-        if (Array.isArray(entry.key)) {
-            numberOfPrimaryKeys = entry.key.length;
-            for (const key of entry.key) {
-                if (this.matchKeys(bufferState, key, entry)) {
-                    primaryScore++;
-                }
-            }
-        }
-
-        // Increment score for every secondary key found in the buffer
-        if (Array.isArray(entry.keysecondary)) {
-            numberOfSecondaryKeys = entry.keysecondary.length;
-            for (const key of entry.keysecondary) {
-                if (this.matchKeys(bufferState, key, entry)) {
-                    secondaryScore++;
-                }
-            }
-        }
-
-        // No keys == no score
-        if (!numberOfPrimaryKeys) {
-            return 0;
-        }
-
-        // Only positive logic influences the score
-        if (numberOfSecondaryKeys > 0) {
-            switch (entry.selectiveLogic) {
-                // AND_ANY: Add both scores
-                case world_info_logic.AND_ANY:
-                    return primaryScore + secondaryScore;
-                // AND_ALL: Add both scores if all secondary keys are found, otherwise only primary score
-                case world_info_logic.AND_ALL:
-                    return secondaryScore === numberOfSecondaryKeys ? primaryScore + secondaryScore : primaryScore;
-            }
-        }
-
-        return primaryScore;
+        super(messages, globalScanData, {
+            maxScanDepth: MAX_SCAN_DEPTH,
+            getGlobalDepth: () => world_info_depth,
+            getCaseSensitive: () => world_info_case_sensitive,
+            getMatchWholeWords: () => world_info_match_whole_words,
+            scanStateMinActivations: scan_state.MIN_ACTIVATIONS,
+            logicAndAny: world_info_logic.AND_ANY,
+            logicAndAll: world_info_logic.AND_ALL,
+        });
     }
 }
 
 /**
  * Represents a timed effects manager for World Info.
  */
-class WorldInfoTimedEffects {
-    /**
-     * Array of chat messages.
-     * @type {string[]}
-     */
-    #chat = [];
-
-    /**
-     * Array of entries.
-     * @type {WIScanEntry[]}
-     */
-    #entries = [];
-
-    /**
-     * Is this a dry run?
-     * @type {boolean}
-     */
-    #isDryRun = false;
-
-    /**
-     * Buffer for active timed effects.
-     * @type {Record<TimedEffectType, WIScanEntry[]>}
-     */
-    #buffer = {
-        'sticky': [],
-        'cooldown': [],
-        'delay': [],
-    };
-
-    /**
-     * Callbacks for effect types ending.
-     * @type {Record<TimedEffectType, (entry: WIScanEntry) => void>}
-     */
-    #onEnded = {
-        /**
-         * Callback for when a sticky entry ends.
-         * Sets an entry on cooldown immediately if it has a cooldown.
-         * @param {WIScanEntry} entry Entry that ended sticky
-         */
-        'sticky': (entry) => {
-            if (!entry.cooldown) {
-                return;
-            }
-
-            const key = this.#getEntryKey(entry);
-            const effect = this.#getEntryTimedEffect('cooldown', entry, true);
-            chat_metadata.timedWorldInfo.cooldown[key] = effect;
-            console.log(`[WI] Adding cooldown entry ${key} on ended sticky: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-            // Set the cooldown immediately for this evaluation
-            this.#buffer.cooldown.push(entry);
-        },
-
-        /**
-         * Callback for when a cooldown entry ends.
-         * No-op, essentially.
-         * @param {WIScanEntry} entry Entry that ended cooldown
-         */
-        'cooldown': (entry) => {
-            console.debug('[WI] Cooldown ended for entry', entry.uid);
-        },
-
-        'delay': () => { },
-    };
-
+class WorldInfoTimedEffects extends WorldInfoTimedEffectsCore {
     /**
      * Initialize the timed effects with the given messages.
      * @param {string[]} chat Array of chat messages
@@ -1411,248 +1017,7 @@ class WorldInfoTimedEffects {
      * @param {boolean} isDryRun Whether the operation is a dry run
      */
     constructor(chat, entries, isDryRun = false) {
-        this.#chat = chat;
-        this.#entries = entries;
-        this.#isDryRun = isDryRun;
-        this.#ensureChatMetadata();
-    }
-
-    /**
-     * Verify correct structure of chat metadata.
-     */
-    #ensureChatMetadata() {
-        if (!chat_metadata.timedWorldInfo) {
-            chat_metadata.timedWorldInfo = {};
-        }
-
-        ['sticky', 'cooldown'].forEach(type => {
-            // Ensure the property exists and is an object
-            if (!chat_metadata.timedWorldInfo[type] || typeof chat_metadata.timedWorldInfo[type] !== 'object') {
-                chat_metadata.timedWorldInfo[type] = {};
-            }
-
-            // Clean up invalid entries
-            Object.entries(chat_metadata.timedWorldInfo[type]).forEach(([key, value]) => {
-                if (!value || typeof value !== 'object') {
-                    delete chat_metadata.timedWorldInfo[type][key];
-                }
-            });
-        });
-    }
-
-    /**
-    * Gets a hash for a WI entry.
-    * @param {WIScanEntry} entry WI entry
-    * @returns {number} String hash
-    */
-    #getEntryHash(entry) {
-        return entry.hash;
-    }
-
-    /**
-     * Gets a unique-ish key for a WI entry.
-     * @param {WIScanEntry} entry WI entry
-     * @returns {string} String key for the entry
-     */
-    #getEntryKey(entry) {
-        return `${entry.world}.${entry.uid}`;
-    }
-
-    /**
-     * Gets a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @param {boolean} isProtected If the effect should be protected
-     * @returns {WITimedEffect} Timed effect for the entry
-     */
-    #getEntryTimedEffect(type, entry, isProtected) {
-        return {
-            hash: this.#getEntryHash(entry),
-            start: this.#chat.length,
-            end: this.#chat.length + Number(entry[type]),
-            protected: !!isProtected,
-        };
-    }
-
-    /**
-     * Processes entries for a given type of timed effect.
-     * @param {TimedEffectType} type Identifier for the type of timed effect
-     * @param {WIScanEntry[]} buffer Buffer to store the entries
-     * @param {(entry: WIScanEntry) => void} onEnded Callback for when a timed effect ends
-     */
-    #checkTimedEffectOfType(type, buffer, onEnded) {
-        /** @type {[string, WITimedEffect][]} */
-        const effects = Object.entries(chat_metadata.timedWorldInfo[type]);
-        for (const [key, value] of effects) {
-            console.log(`[WI] Processing ${type} entry ${key}`, value);
-            const entry = this.#entries.find(x => String(this.#getEntryHash(x)) === String(value.hash));
-
-            if (this.#chat.length <= Number(value.start) && !value.protected) {
-                console.log(`[WI] Removing ${type} entry ${key} from timedWorldInfo: chat not advanced`, value);
-                delete chat_metadata.timedWorldInfo[type][key];
-                continue;
-            }
-
-            // Missing entries (they could be from another character's lorebook)
-            if (!entry) {
-                if (this.#chat.length >= Number(value.end)) {
-                    console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not found and interval passed`, entry);
-                    delete chat_metadata.timedWorldInfo[type][key];
-                }
-                continue;
-            }
-
-            // Ignore invalid entries (not configured for timed effects)
-            if (!entry[type]) {
-                console.log(`[WI] Removing ${type} entry from timedWorldInfo: entry not ${type}`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
-                continue;
-            }
-
-            if (this.#chat.length >= Number(value.end)) {
-                console.log(`[WI] Removing ${type} entry from timedWorldInfo: ${type} interval passed`, entry);
-                delete chat_metadata.timedWorldInfo[type][key];
-                if (typeof onEnded === 'function') {
-                    onEnded(entry);
-                }
-                continue;
-            }
-
-            buffer.push(entry);
-            console.log(`[WI] Timed effect "${type}" applied to entry`, entry);
-        }
-    }
-
-    /**
-     * Processes entries for the "delay" timed effect.
-     * @param {WIScanEntry[]} buffer Buffer to store the entries
-     */
-    #checkDelayEffect(buffer) {
-        for (const entry of this.#entries) {
-            if (!entry.delay) {
-                continue;
-            }
-
-            if (this.#chat.length < entry.delay) {
-                buffer.push(entry);
-                console.log('[WI] Timed effect "delay" applied to entry', entry);
-            }
-        }
-    }
-
-    /**
-     * Checks for timed effects on chat messages.
-     */
-    checkTimedEffects() {
-        if (!this.#isDryRun) {
-            this.#checkTimedEffectOfType('sticky', this.#buffer.sticky, this.#onEnded.sticky.bind(this));
-            this.#checkTimedEffectOfType('cooldown', this.#buffer.cooldown, this.#onEnded.cooldown.bind(this));
-        }
-        this.#checkDelayEffect(this.#buffer.delay);
-    }
-
-    /**
-     * Gets raw timed effect metadatum for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @returns {WITimedEffect} Timed effect for the entry
-     */
-    getEffectMetadata(type, entry) {
-        if (!this.isValidEffectType(type)) {
-            return null;
-        }
-
-        const key = this.#getEntryKey(entry);
-        return chat_metadata.timedWorldInfo[type][key];
-    }
-
-    /**
-     * Sets a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry to check
-     */
-    #setTimedEffectOfType(type, entry) {
-        // Skip if entry does not have the type (sticky or cooldown)
-        if (!entry[type]) {
-            return;
-        }
-
-        const key = this.#getEntryKey(entry);
-
-        if (!chat_metadata.timedWorldInfo[type][key]) {
-            const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
-
-            console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-        }
-    }
-
-    /**
-     * Sets timed effects on chat messages.
-     * @param {WIScanEntry[]} activatedEntries Entries that were activated
-     */
-    setTimedEffects(activatedEntries) {
-        if (this.#isDryRun) return;
-        for (const entry of activatedEntries) {
-            this.#setTimedEffectOfType('sticky', entry);
-            this.#setTimedEffectOfType('cooldown', entry);
-        }
-    }
-
-    /**
-     * Force set a timed effect for a WI entry.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry
-     * @param {boolean} newState The state of the effect
-     */
-    setTimedEffect(type, entry, newState) {
-        if (!this.isValidEffectType(type)) {
-            return;
-        }
-        if (this.#isDryRun && type !== 'delay') {
-            return;
-        }
-
-        const key = this.#getEntryKey(entry);
-        delete chat_metadata.timedWorldInfo[type][key];
-
-        if (newState) {
-            const effect = this.#getEntryTimedEffect(type, entry, false);
-            chat_metadata.timedWorldInfo[type][key] = effect;
-            console.log(`[WI] Adding ${type} entry ${key}: start=${effect.start}, end=${effect.end}, protected=${effect.protected}`);
-        }
-    }
-
-    /**
-     * Check if the string is a valid timed effect type.
-     * @param {string} type Name of the timed effect
-     * @returns {boolean} Is recognized type
-     */
-    isValidEffectType(type) {
-        return typeof type === 'string' && ['sticky', 'cooldown', 'delay'].includes(type.trim().toLowerCase());
-    }
-
-    /**
-     * Check if the current entry is sticky activated.
-     * @param {TimedEffectType} type Type of timed effect
-     * @param {WIScanEntry} entry WI entry to check
-     * @returns {boolean} True if the entry is active
-     */
-    isEffectActive(type, entry) {
-        if (!this.isValidEffectType(type)) {
-            return false;
-        }
-
-        return this.#buffer[type]?.some(x => this.#getEntryHash(x) === this.#getEntryHash(entry)) ?? false;
-    }
-
-    /**
-     * Clean-up previously set timed effects.
-     */
-    cleanUp() {
-        for (const buffer of Object.values(this.#buffer)) {
-            buffer.splice(0, buffer.length);
-        }
+        super(chat, entries, isDryRun, () => chat_metadata);
     }
 }
 
@@ -1944,7 +1309,7 @@ export function setWorldInfoSettings(settings, data) {
         const hasWorldInfo = hasChatWorldInfoSelection();
         $('.chat_lorebook_button').toggleClass('world_set', hasWorldInfo);
         // Pre-cache the world info data for the chat for quicker first prompt generation
-        await getSortedEntries();
+        await preloadActiveWorldInfo();
     });
 
     eventSource.on(event_types.WORLDINFO_UPDATED, async (name, payload) => {
@@ -2107,7 +1472,7 @@ function registerWorldInfoSlashCommands() {
         }
 
         if (isTrueBoolean(String(create)) && books.length === 0) {
-            const newName = await createWorldWithName(name, `Character Book ${character.name}`.replace(/[^a-z0-9 -]/gi, '_').replace(/_{2,}/g, '_').substring(0, 64));
+            const newName = await createWorldWithName(name, `Character Book ${getCharacterName(character)}`.replace(/[^a-z0-9 -]/gi, '_').replace(/_{2,}/g, '_').substring(0, 64));
             if (!newName) return '';
             // Also assign the book now - additional if requested, otherwise as primary
             if (type === 'additional') {
@@ -5902,7 +5267,61 @@ function disconnectWorldEntriesProgressiveState() {
     if (activeWorldEntriesPageState?.observer) {
         activeWorldEntriesPageState.observer.disconnect();
     }
+    if (activeWorldEntriesPageState?.dormancyObserver) {
+        activeWorldEntriesPageState.dormancyObserver.disconnect();
+    }
+    if (activeWorldEntriesPageState?.listEl) {
+        for (const el of activeWorldEntriesPageState.listEl.querySelectorAll(':scope > .world_entry.wi_entry_dormant')) {
+            el.classList.remove('wi_entry_dormant');
+        }
+    }
     activeWorldEntriesPageState = null;
+}
+
+function ensureWorldEntriesDormancyObserver(state) {
+    if (!state || state !== activeWorldEntriesPageState || typeof IntersectionObserver !== 'function') {
+        return null;
+    }
+    if (state.dormancyObserver) {
+        return state.dormancyObserver;
+    }
+    const root = findProgressiveScrollRoot(state.listEl);
+    const observer = new IntersectionObserver((entries) => {
+        if (state !== activeWorldEntriesPageState || !state.listEl.isConnected) {
+            return;
+        }
+        for (let i = 0; i < entries.length; i++) {
+            const item = entries[i];
+            const el = item.target;
+            if (!(el instanceof HTMLElement)) {
+                continue;
+            }
+            if (item.isIntersecting || isWorldEntryBlockInteractive(el)) {
+                el.classList.remove('wi_entry_dormant');
+            } else {
+                el.classList.add('wi_entry_dormant');
+            }
+        }
+    }, {
+        root,
+        rootMargin: '600px 0px 600px 0px',
+        threshold: 0,
+    });
+    state.dormancyObserver = observer;
+    return observer;
+}
+
+function observeWorldEntriesForDormancy(state, elements) {
+    const observer = ensureWorldEntriesDormancyObserver(state);
+    if (!observer || !elements) {
+        return;
+    }
+    for (const el of elements) {
+        if (el instanceof HTMLElement) {
+            el.classList.remove('wi_entry_dormant');
+            observer.observe(el);
+        }
+    }
 }
 
 function destroyWorldEntryBlock($block) {
@@ -6582,6 +6001,7 @@ function mountNextWorldEntriesBatch(state, { count = WORLD_INFO_PROGRESSIVE_BATC
     state.mountingBatch = true;
     try {
         const fragment = document.createDocumentFragment();
+        const mountedBlocks = [];
         const newCommentTextareas = [];
         const needsManualAutosize = !supportsWorldInfoFieldSizing();
 
@@ -6599,6 +6019,7 @@ function mountNextWorldEntriesBatch(state, { count = WORLD_INFO_PROGRESSIVE_BATC
                     delegated: true,
                 });
                 fragment.appendChild(blockEl);
+                mountedBlocks.push(blockEl);
                 if (needsManualAutosize) {
                     const commentEl = blockEl.querySelector('textarea[name="comment"]');
                     if (commentEl instanceof HTMLElement) {
@@ -6612,6 +6033,7 @@ function mountNextWorldEntriesBatch(state, { count = WORLD_INFO_PROGRESSIVE_BATC
 
         state.listEl.appendChild(fragment);
         state.mountedCount = range.end;
+        observeWorldEntriesForDormancy(state, mountedBlocks);
 
         if (needsManualAutosize && newCommentTextareas.length > 0) {
             void resetWorldInfoTextareaHeights(newCommentTextareas, { preserveScroll: true });
@@ -6800,8 +6222,10 @@ async function renderWorldEntriesPage(worldEntriesList, name, data, page, render
         templatePrototype,
         mountedCount: initialCount,
         observer: null,
+        dormancyObserver: null,
         mountingBatch: false,
     };
+    observeWorldEntriesForDormancy(activeWorldEntriesPageState, nextBlocks);
     observeProgressiveAnchor(activeWorldEntriesPageState);
 }
 
@@ -7460,42 +6884,6 @@ function isValidRegex(input) {
 }
 
 /**
- * Gets a real regex object from a slash-delimited regex string
- *
- * This function works with `/` as delimiter, and each occurance of it inside the regex has to be escaped.
- * Flags are optional, but can only be valid flags supported by JavaScript's `RegExp` (`g`, `i`, `m`, `s`, `u`, `y`).
- *
- * @param {string} input - A delimited regex string
- * @returns {RegExp|null} The regex object, or null if not a valid regex
- */
-export function parseRegexFromString(input) {
-    // Extracting the regex pattern and flags
-    let match = input.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
-    if (!match) {
-        return null; // Not a valid regex format
-    }
-
-    let [, pattern, flags] = match;
-
-    // If we find any unescaped slash delimiter, we also exit out.
-    // JS doesn't care about delimiters inside regex patterns, but for this to be a valid regex outside of our implementation,
-    // we have to make sure that our delimiter is correctly escaped. Or every other engine would fail.
-    if (pattern.match(/(^|[^\\])\//)) {
-        return null;
-    }
-
-    // Now we need to actually unescape the slash delimiters, because JS doesn't care about delimiters
-    pattern = pattern.replace('\\/', '/');
-
-    // Then we return the regex. If it fails, it was invalid syntax.
-    try {
-        return new RegExp(pattern, flags);
-    } catch (e) {
-        return null;
-    }
-}
-
-/**
  * Enables the input helper for keys in a World Info entry.
  * @param {object} params - Parameters for enabling the keys input helper.
  * @param {JQuery<HTMLElement>} params.template - The template element containing the input.
@@ -7678,7 +7066,7 @@ function fillCharacterAndTagOptionsHelper({ characterFilter, entry }) {
     const characters = getContext().characters;
     characters.forEach((character) => {
         const option = document.createElement('option');
-        const name = character.avatar.replace(/\.[^/.]+$/, '') ?? character.name;
+        const name = character.avatar.replace(/\.[^/.]+$/, '') ?? getCharacterName(character);
         option.innerText = name;
         option.selected = entry.characterFilter?.names?.includes(name);
         option.setAttribute('data-type', 'character');
@@ -8907,10 +8295,12 @@ async function updateWorldInfoLinks(oldName, newName, { retargetPersonaLore } = 
                     activeCharacterUpdated = true;
                 }
 
-                toastr.success(`Successfully updated link for ${character.name}.`);
+                const characterName = getCharacterName(character);
+                toastr.success(`Successfully updated link for ${characterName}.`, '', { escapeHtml: true });
             } catch (e) {
-                toastr.error(`Failed to update link for ${character.name}.`);
-                console.error(`Backend update for character ${character.name} failed:`, e);
+                const characterName = getCharacterName(character);
+                toastr.error(`Failed to update link for ${characterName}.`, '', { escapeHtml: true });
+                console.error(`Backend update for character ${characterName} failed:`, e);
             }
         }
 
@@ -9201,7 +8591,37 @@ export async function createNewWorldInfo(worldName, { interactive = false } = {}
     return true;
 }
 
-async function getCharacterLore() {
+async function preloadActiveWorldInfo() {
+    const names = new Set();
+    if (Array.isArray(selected_world_info)) {
+        for (const worldName of selected_world_info) {
+            if (worldName) names.add(worldName);
+        }
+    }
+    const character = characters[this_chid];
+    const baseWorldName = character?.data?.extensions?.world;
+    if (baseWorldName) {
+        names.add(baseWorldName);
+    }
+    const fileName = getCharaFilename(this_chid);
+    const extraCharLore = world_info.charLore?.find((e) => e.name === fileName);
+    if (Array.isArray(extraCharLore?.extraBooks)) {
+        for (const worldName of extraCharLore.extraBooks) {
+            if (worldName) names.add(worldName);
+        }
+    }
+    for (const worldName of getChatWorldInfoNames()) {
+        if (worldName) names.add(worldName);
+    }
+    if (power_user.persona_description_lorebook) {
+        names.add(power_user.persona_description_lorebook);
+    }
+    if (names.size > 0) {
+        await worldInfoPersistence.loadWorldInfoBatch([...names], { prefetchOnly: true });
+    }
+}
+
+async function getCharacterLore({ forLoadEvent = false } = {}) {
     const character = characters[this_chid];
     const name = character?.name;
     const chatWorlds = getChatWorldInfoNames();
@@ -9228,8 +8648,9 @@ async function getCharacterLore() {
         !selected_world_info.includes(worldName)
         && !chatWorlds.includes(worldName)
         && power_user.persona_description_lorebook !== worldName);
-    const worldData = await loadWorldInfoBatch(worldsToLoad);
-    let entries = [];
+    const worldData = await worldInfoPersistence.loadWorldInfoBatch(worldsToLoad, { clone: false });
+    const extractEntries = forLoadEvent ? cloneWorldInfoEntriesForLoadEvent : prepareWorldInfoEntriesFromBook;
+    const entries = [];
     for (const worldName of worldsToSearch) {
         if (selected_world_info.includes(worldName)) {
             console.debug(`[WI] Character ${name}'s world ${worldName} is already activated in global world info! Skipping...`);
@@ -9247,8 +8668,10 @@ async function getCharacterLore() {
         }
 
         const data = worldData.get(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
-        entries = entries.concat(newEntries);
+        const newEntries = extractEntries(data, worldName);
+        for (let i = 0; i < newEntries.length; i++) {
+            entries.push(newEntries[i]);
+        }
 
         if (!newEntries.length) {
             console.debug(`[WI] Character ${name}'s world ${worldName} could not be found or is empty`);
@@ -9259,17 +8682,20 @@ async function getCharacterLore() {
     return entries;
 }
 
-async function getGlobalLore() {
+async function getGlobalLore({ forLoadEvent = false } = {}) {
     if (!selected_world_info?.length) {
         return [];
     }
 
-    const worldData = await loadWorldInfoBatch(selected_world_info);
-    let entries = [];
+    const worldData = await worldInfoPersistence.loadWorldInfoBatch(selected_world_info, { clone: false });
+    const extractEntries = forLoadEvent ? cloneWorldInfoEntriesForLoadEvent : prepareWorldInfoEntriesFromBook;
+    const entries = [];
     for (const worldName of selected_world_info) {
         const data = worldData.get(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
-        entries = entries.concat(newEntries);
+        const newEntries = extractEntries(data, worldName);
+        for (let i = 0; i < newEntries.length; i++) {
+            entries.push(newEntries[i]);
+        }
     }
 
     console.debug(`[WI] Global world info has ${entries.length} entries`, selected_world_info);
@@ -9277,7 +8703,7 @@ async function getGlobalLore() {
     return entries;
 }
 
-async function getChatLore() {
+async function getChatLore({ forLoadEvent = false } = {}) {
     const chatWorlds = getChatWorldInfoNames();
 
     if (!chatWorlds.length) {
@@ -9285,8 +8711,9 @@ async function getChatLore() {
     }
 
     const worldsToLoad = chatWorlds.filter((worldName) => !selected_world_info.includes(worldName));
-    const worldData = await loadWorldInfoBatch(worldsToLoad);
-    let entries = [];
+    const worldData = await worldInfoPersistence.loadWorldInfoBatch(worldsToLoad, { clone: false });
+    const extractEntries = forLoadEvent ? cloneWorldInfoEntriesForLoadEvent : prepareWorldInfoEntriesFromBook;
+    const entries = [];
 
     for (const worldName of chatWorlds) {
         if (selected_world_info.includes(worldName)) {
@@ -9295,8 +8722,10 @@ async function getChatLore() {
         }
 
         const data = worldData.get(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
-        entries = entries.concat(newEntries);
+        const newEntries = extractEntries(data, worldName);
+        for (let i = 0; i < newEntries.length; i++) {
+            entries.push(newEntries[i]);
+        }
     }
 
     console.debug(`[WI] Chat lore has ${entries.length} entries`, chatWorlds);
@@ -9304,7 +8733,7 @@ async function getChatLore() {
     return entries;
 }
 
-async function getPersonaLore() {
+async function getPersonaLore({ forLoadEvent = false } = {}) {
     const chatWorlds = getChatWorldInfoNames();
     const personaWorld = power_user.persona_description_lorebook;
 
@@ -9322,8 +8751,12 @@ async function getPersonaLore() {
         return [];
     }
 
-    const data = await loadWorldInfo(personaWorld);
-    const entries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: personaWorld, ...rest })) : [];
+    const resolvedName = resolveWorldInfoName(personaWorld);
+    const data = resolvedName
+        ? (await worldInfoPersistence.loadWorldInfoBatch([resolvedName], { clone: false })).get(resolvedName) ?? null
+        : null;
+    const extractEntries = forLoadEvent ? cloneWorldInfoEntriesForLoadEvent : prepareWorldInfoEntriesFromBook;
+    const entries = extractEntries(data, personaWorld);
 
     console.debug(`[WI] Persona lore has ${entries.length} entries`, [personaWorld]);
 
@@ -9332,19 +8765,20 @@ async function getPersonaLore() {
 
 export async function getSortedEntries({ isolated = false } = {}) {
     try {
+        const forLoadEvent = !isolated && Boolean(eventSource.events?.[event_types.WORLDINFO_ENTRIES_LOADED]?.length);
         const [
             globalLore,
             characterLore,
             chatLore,
             personaLore,
         ] = await Promise.all([
-            getGlobalLore(),
-            getCharacterLore(),
-            getChatLore(),
-            getPersonaLore(),
+            getGlobalLore({ forLoadEvent }),
+            getCharacterLore({ forLoadEvent }),
+            getChatLore({ forLoadEvent }),
+            getPersonaLore({ forLoadEvent }),
         ]);
 
-        if (!isolated) {
+        if (forLoadEvent) {
             await eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore });
         }
 
@@ -9369,77 +8803,17 @@ export async function getSortedEntries({ isolated = false } = {}) {
         // Chat lore always goes first, then persona lore, then the rest
         entries = [...chatLore.sort(sortFn), ...personaLore.sort(sortFn), ...entries];
 
-        // Calculate hash and parse decorators. Split maps to preserve old hashes.
-        entries = entries.map((entry) => {
-            const [decorators, content] = parseDecorators(entry.content || '');
-            return { ...entry, decorators, content };
-        }).map((entry) => {
-            const hash = getStringHash(JSON.stringify(entry));
-            return { ...entry, hash };
-        });
+        if (forLoadEvent) {
+            entries = entries.map(finalizePreparedWorldInfoEntry);
+        }
 
         console.debug(`[WI] Found ${entries.length} world lore entries. Sorted by strategy`, Object.entries(world_info_insertion_strategy).find((x) => x[1] === world_info_character_strategy));
 
-        // Need to deep clone the entries to avoid modifying the cached data
-        return structuredClone(entries);
+        return entries;
     } catch (e) {
         console.error(e);
         return [];
     }
-}
-
-
-/**
- * Parse decorators from worldinfo content
- * @param {string} content The content to parse
- * @returns {[string[],string]} The decorators found in the content and the content without decorators
-*/
-function parseDecorators(content) {
-    /**
-     * Check if the decorator is known
-     * @param {string} data string to check
-     * @returns {boolean} true if the decorator is known
-    */
-    const isKnownDecorator = (data) => {
-        if (data.startsWith('@@@')) {
-            data = data.substring(1);
-        }
-
-        for (let i = 0; i < KNOWN_DECORATORS.length; i++) {
-            if (data.startsWith(KNOWN_DECORATORS[i])) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    if (content.startsWith('@@')) {
-        let newContent = content;
-        const splited = content.split('\n');
-        let decorators = [];
-        let fallbacked = false;
-
-        for (let i = 0; i < splited.length; i++) {
-            if (splited[i].startsWith('@@')) {
-                if (splited[i].startsWith('@@@') && !fallbacked) {
-                    continue;
-                }
-
-                if (isKnownDecorator(splited[i])) {
-                    decorators.push(splited[i].startsWith('@@@') ? splited[i].substring(1) : splited[i]);
-                    fallbacked = false;
-                } else {
-                    fallbacked = true;
-                }
-            } else {
-                newContent = splited.slice(i).join('\n');
-                break;
-            }
-        }
-        return [decorators, newContent];
-    }
-
-    return [[], content];
 }
 
 /**
@@ -9603,6 +8977,8 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
     }
 
     console.debug(`[WI] --- SEARCHING ENTRIES (on ${sortedEntries.length} entries) ---`);
+    /** @type {Map<WIScanEntry, number>|null} */
+    let sortedEntriesIndex = null;
 
     while (scanState) {
         //if world_info_max_recursion_steps is non-zero min activations are disabled, and vice versa
@@ -9923,7 +9299,12 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         // Sort the entries for the probability and the budget limit checks
         let newEntries;
         if (activatedNow.size > 1) {
-            const sortedEntriesIndex = new Map(sortedEntries.map((entry, index) => [entry, index]));
+            if (!sortedEntriesIndex) {
+                sortedEntriesIndex = new Map();
+                for (let i = 0; i < sortedEntries.length; i++) {
+                    sortedEntriesIndex.set(sortedEntries[i], i);
+                }
+            }
             newEntries = [...activatedNow]
                 .sort((a, b) => {
                     const isASticky = timedEffects.isEffectActive('sticky', a) ? 1 : 0;
@@ -9936,19 +9317,20 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         }
 
 
-        let newContent = '';
-        const textToScanTokens = await getTokenCountAsync(allActivatedText);
         const entriesBeforeGroupFilter = [...newEntries];
         filterByInclusionGroups(newEntries, allActivatedEntries, buffer, scanState, timedEffects);
-        for (const groupedOutEntry of entriesBeforeGroupFilter) {
-            if (!newEntries.includes(groupedOutEntry)) {
-                recordActivationAttempt(
-                    groupedOutEntry,
-                    'inclusion_group_filtered',
-                    withRecursionTraceSources({
-                        group: String(groupedOutEntry.group || ''),
-                    }),
-                );
+        if (entriesBeforeGroupFilter.length > newEntries.length) {
+            const survivingEntries = new Set(newEntries);
+            for (const groupedOutEntry of entriesBeforeGroupFilter) {
+                if (!survivingEntries.has(groupedOutEntry)) {
+                    recordActivationAttempt(
+                        groupedOutEntry,
+                        'inclusion_group_filtered',
+                        withRecursionTraceSources({
+                            group: String(groupedOutEntry.group || ''),
+                        }),
+                    );
+                }
             }
         }
 
@@ -9956,9 +9338,23 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
         !newEntries.length && console.debug('[WI] No probability checks to do');
 
         let ignoresBudget = newEntries.filter(e => e.ignoreBudget).length;
+        let remainingBudgeted = newEntries.length - ignoresBudget;
+        const textToScanTokens = (!token_budget_overflowed && remainingBudgeted > 0 && allActivatedText)
+            ? await getTokenCountAsync(allActivatedText)
+            : 0;
+        const budgetCounter = new IncrementalBudgetCounter({
+            budget,
+            baseTokens: textToScanTokens,
+            countTokens: getTokenCountAsync,
+            getFramingOverhead: getTokenCountFramingOverheadAsync,
+        });
 
         for (const entry of newEntries) {
-            ignoresBudget -= (entry.ignoreBudget ? 1 : 0);
+            if (entry.ignoreBudget) {
+                ignoresBudget -= 1;
+            } else {
+                remainingBudgeted -= 1;
+            }
             if (token_budget_overflowed && !entry.ignoreBudget) {
                 if (ignoresBudget > 0) {
                     continue;
@@ -10011,9 +9407,13 @@ export async function checkWorldInfo(chat, maxContext, isDryRun, globalScanData 
             // request boundary, so the LLM sees literal `{{...}}` while
             // authoring sources keep the backslash.
             entry.content = resolveMacro(entry.content);
-            newContent += `${entry.content}\n`;
+            const chunk = `${entry.content}\n`;
+            const budgetExceeded = await budgetCounter.addChunk(chunk, {
+                checkBudget: !entry.ignoreBudget,
+                trackForLaterBudget: !token_budget_overflowed && remainingBudgeted > 0,
+            });
 
-            if (!entry.ignoreBudget && (textToScanTokens + (await getTokenCountAsync(newContent))) >= budget) {
+            if (budgetExceeded) {
                 if (!token_budget_overflowed) {
                     console.debug('[WI] --- BUDGET OVERFLOW CHECK ---');
                     if (!isolated && world_info_overflow_alert) {
@@ -10924,8 +10324,8 @@ export function checkEmbeddedWorld(chid) {
             } else {
                 toastr.info(
                     'To import and use it, select "Import Card Lore" in the "More..." dropdown menu on the character panel.',
-                    `${characters[chid].name} has an embedded World/Lorebook`,
-                    { timeOut: 5000, extendedTimeOut: 10000 },
+                    `${getCharacterName(characters[chid])} has an embedded World/Lorebook`,
+                    { timeOut: 5000, extendedTimeOut: 10000, escapeHtml: true },
                 );
             }
         }
@@ -10994,7 +10394,7 @@ export async function importEmbeddedWorldInfo(skipPopup = false, character = cha
     const worldSource = JSON.stringify(character.data?.extensions?.world);
     const previousOperation = primaryWorldOperations.get(character);
     const ownsBook = () => character.data?.character_book === book && JSON.stringify(book) === bookSource;
-    const bookName = String(book.name || '').trim() || `${character.name}'s Lorebook`;
+    const bookName = String(book.name || '').trim() || `${getCharacterName(character)}'s Lorebook`;
     result.bookName = bookName;
     const existingBookName = resolveWorldInfoName(bookName);
     let worldVersion;
@@ -11002,7 +10402,7 @@ export async function importEmbeddedWorldInfo(skipPopup = false, character = cha
     let operation;
 
     if (!skipPopup) {
-        const confirmation = await Popup.show.confirm(t`Are you sure you want to import '${bookName}'?`, existingBookName ? t`It will overwrite the World/Lorebook with the same name.` : '');
+        const confirmation = await Popup.show.confirm(t`Are you sure you want to import '${escapeHtml(bookName)}'?`, existingBookName ? t`It will overwrite the World/Lorebook with the same name.` : '');
         if (!confirmation) {
             return result;
         }
@@ -12066,7 +11466,7 @@ export function initWorldInfo() {
             }
 
             try {
-                const dataByName = await loadWorldInfoBatch(worldNames);
+                const dataByName = await worldInfoPersistence.loadWorldInfoBatch(worldNames, { clone: false });
                 const files = [];
                 const missing = [];
 
