@@ -2,6 +2,57 @@
 
 This changelog covers every Luker release, from v1.0.0 to the current development version.
 
+## Unreleased
+
+### Connections & Models
+
+- Fixed legacy connection profiles retaining stale Additional Parameters on profile switches and isolated profile requests inheriting Additional Parameters from the active API connection.
+
+### Client Apps
+
+- Unified memory snapshot and performance trace capture in the Android and HarmonyOS apps across both local and custom endpoints, switching HarmonyOS to native capture with full trace details.
+- Enabled Safari Web Inspector debugging in the iOS app and included MetricKit hang, CPU, disk, and launch diagnostics alongside performance metrics in iOS diagnostics bundles.
+
+### Platform
+
+- Hid JS Self-Profiling menu items in browsers that do not support the JS Self-Profiling API.
+- Moved tool-call parameter schema validation into per-call execution across Workbench, Multi-Agent Orchestrator, Memory Graph, Search Tools, Image Generation, CardApp Studio, TTS, and chat tool calling.
+- Added stateless single-turn tool-calling primitives to the Iteration Library and deprecated the legacy retry wrapper.
+- Fixed Multi-Agent Orchestrator loop mode dropping provider-native replay fields across rounds and fixed JSON Schema combinator validation skipping sibling properties.
+- Added independent startup onboarding prompts for Generation Complete Notification, per-device notification permission authorization when notifications are already enabled, and per-platform Background keep-alive on mobile.
+- Unified the config.yaml editor, announcement Markdown editor, theme custom CSS editor, inline skill editor, orchestrator custom tool editor, Memory Graph raw JSON editor, and CardApp Studio onto a shared CodeMirror 6 editor with syntax highlighting, search and replace, folding, and theme synchronization.
+- Removed the branch restriction on Git updates and resolved the target remote and local branch dynamically.
+- Fixed the first settings save after page load triggering a full upload instead of an incremental patch.
+- Fixed request compression configuration in config.yaml not taking effect when saving large settings or chats.
+- Isolated Impersonate onto the Chat Completion task pipeline with built-in plugin-only as the default preset, global connection profile, preset, and prompt settings in User Settings and the options menu, and isolation from main-generation extension hooks.
+- Optimized frontend console log serialization into a single linear pass with shared-reference deduplication, host and binary summaries, and buffer-budget early exit.
+- Optimized chat saves to reuse detached chat snapshots and avoid redundant full-history clones.
+- Optimized solo character chat loading to fetch full character data and chat history in parallel.
+- Moved active World Info preloading on chat switch to the background.
+
+### Presets
+
+- Added collapsible multi-level preset groups and search across plugin, popup, Workbench, Multi-Agent Orchestrator, and Memory Graph preset selectors, and exposed read-only preset group lookup on the extension and CardApp APIs.
+- Fixed preset group headers leaking into preset lists, stale group markup remaining after deleting the last group, card-bound presets colliding with grouped global presets, and primary preset search skipping presets inside collapsed groups.
+- Added read-only built-in presets plugin-only and agent-director loaded on demand as the default selection across plugin, AI iteration, and Multi-Agent Orchestrator Director mode preset selectors, alongside an option to follow the active main preset.
+- Added a read-only built-in preset viewer to inspect full parameters and prompt entries, save editable copies to the preset library, and open built-in presets as comparison references in Preset AI iteration.
+- Fixed console logging and context enumeration triggering synchronous loading of all unselected presets and stalling the page.
+- Fixed same-chat refreshes re-triggering character-bound preset switches and reverting manual preset selections.
+
+### Storage & Sync
+
+- Added a demand-driven, protocol-only managed LAN listener for pairing, LAN sync, and one-time LAN migration when LAN web listening is off, surfacing active endpoints in the interface and shutting down automatically when no paired LAN device, pairing link, or migration link remains.
+- Fixed LAN pairing acceptance treating retryable network, firewall, IP whitelist, and self-loopback failures as expired pairing codes and clearing the pasted link.
+- Fixed LAN interface candidate selection ranking virtual tunnel, VPN, proxy, and cellular interfaces ahead of physical LAN and hotspot interfaces.
+- Fixed HTTP 403 IP whitelist rejections during LAN pairing health checks and reverse callbacks being misreported as an outdated peer protocol version.
+- Fixed LAN migration offers omitting reachable LAN interface candidates and fixed archive downloads routing through global HTTP proxies, rejecting carrier-grade NAT overlay addresses, or leaving incomplete archive streams open on client disconnect.
+- Fixed overwrite-mode backup restore failing on bind-mounted, read-only-parent, or symlinked target directories.
+
+### Notifications
+
+- Fixed custom theme container or card width overrides collapsing, stretching, or failing to apply to docked notifications.
+- Optimized notification dismissal to skip top-bar layout measurements when fading out or clearing the final notification.
+
 ## v2.10.0 (2026-12-01)
 
 ### Documentation

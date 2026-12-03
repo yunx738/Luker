@@ -23,6 +23,7 @@ import './api.js';
 // isn't loaded — memory-graph stays independently functional.
 import { registerMemoryGraphOrchestrationTools } from './orchestrator-tools.js';
 import { i18n, i18nFormat } from './i18n.js';
+import { resolveMgPresetRef } from './preset-ref.js';
 import {
     DEFAULT_PER_TYPE_INSTRUCTIONS,
     computeActiveExtractionTypes,
@@ -87,10 +88,13 @@ import { computeDepthsFromEnd } from '../../lib/chat-regex.js';
 import { cookPluginFloorText } from '../../lib/plugin-floors.js';
 import { markPluginFloorMessage } from '../../lib/plugin-prompt-regex.js';
 import {
-    appendStandardToolRoundMessages,
+    buildAssistantTurnMessage,
+    executeToolTurn,
     normalizeToolCallRetryMax,
-    requestToolCallsWithRetry,
+    requestToolTurn,
+    validateToolCall,
 } from '../../lib/iter-tool-calling.js';
+import { buildToolSchemaMap } from '../../lib/tool-call-validation.js';
 import { getConnectionProfileNames, getOpenAIPresetNames } from '../../lens-shared/preset-selectors.js';
 import { runRagRecall, hasRecallableNodes } from './retriever.js';
 import {
@@ -164,7 +168,7 @@ const UI_BLOCK_ID = 'memory_graph_settings';
 const SHARED_LOREBOOK_NAME = '__MEMORY_GRAPH__';
 const RUNTIME_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_RUNTIME';
 const PERSISTENT_LOREBOOK_COMMENT_PREFIX = 'MEMORY_GRAPH_PERSISTENT';
-const RECALL_ALLOWED_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe', 'impersonate']);
+const RECALL_ALLOWED_GENERATION_TYPES = new Set(['normal', 'continue', 'regenerate', 'swipe']);
 const RECALL_REUSE_GENERATION_TYPES = new Set(['continue', 'regenerate', 'swipe']);
 const GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID = `${MODULE_NAME}_generation_visible_history`;
 const GENERATION_VISIBLE_HISTORY_REGEX_SCRIPT_ID = `${MODULE_NAME}_generation_visible_history_runtime_script`;
@@ -2557,7 +2561,7 @@ async function summarizeRollupWithLLM(context, settings, spec, instruction, grou
         ].join('\n'),
         userPrompt,
         apiPresetName: settings.extractApiPresetName || '',
-        promptPresetName: settings.extractPresetName || '',
+        promptPresetName: resolveMgPresetRef(context, settings.extractPresetName),
         functionName: 'luker_rpg_summary',
         functionDescription: 'Return compressed memory summary text for the higher-level rollup node.',
         parameters: {
@@ -2668,7 +2672,19 @@ async function runRecallScoped(recallRunToken, abortSignal, run) {
     }
 }
 
-// Single-function request on the shared runner. The function is forced
+function isNonRetryableMgRequestError(error, abortSignal) {
+    if (isAbortError(error, abortSignal)) {
+        return true;
+    }
+    return Boolean(
+        error?.nonRetryable === true
+        || error?.code === 'capability_conflict'
+        || error?.cause?.nonRetryable === true
+        || error?.cause?.code === 'capability_conflict',
+    );
+}
+
+// Single-function request on the shared turn primitives. The function is forced
 // (tool_choice + requiredFunctionName) unless the caller allows a preamble.
 // Requests count against memory-graph's own RPM window and render macros
 // in the task messages, as memory-graph requests always have.
@@ -2698,24 +2714,86 @@ async function requestMgFunctionCall(context, settings, {
             parameters: parameters && typeof parameters === 'object' ? parameters : { type: 'object', additionalProperties: true },
         },
     }];
-    const calls = await runRecallScoped(recallRunToken, abortSignal, signal => requestToolCallsWithRetry(context, settings, {
-        taskMessages,
-        runtimeWorldInfo,
-        apiPresetName: String(apiPresetName || '').trim(),
-        llmPresetName: String(llmPresetName || '').trim(),
-        tools,
-        allowedNames: [fnName],
-        retriesOverride,
-        toolChoice: allowPreamble ? 'auto' : { type: 'function', function: { name: fnName } },
-        requiredFunctionName: allowPreamble ? '' : fnName,
-        validateArgs,
-        substituteMacros: true,
-        rpmBucket: MODULE_NAME,
-        logLabel: `${MODULE_NAME}:${fnName}`,
-        abortSignal: signal,
-        onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
-    }));
-    return calls[0].args;
+    const maxRetries = retriesOverride === null || retriesOverride === undefined
+        ? normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0)
+        : normalizeToolCallRetryMax(retriesOverride, 0);
+    const emptyMsg = `Model response did not contain a '${fnName}' tool call.`;
+
+    return await runRecallScoped(recallRunToken, abortSignal, async (signal) => {
+        const activeMessages = [...taskMessages];
+        const usedToolCallIds = new Set();
+
+        for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+            throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+            let turn;
+            try {
+                turn = await requestToolTurn(context, settings, {
+                    taskMessages: activeMessages,
+                    runtimeWorldInfo,
+                    apiPresetName: String(apiPresetName || '').trim(),
+                    llmPresetName: String(llmPresetName || '').trim(),
+                    tools,
+                    retriesOverride: 0,
+                    toolChoice: allowPreamble ? 'auto' : { type: 'function', function: { name: fnName } },
+                    requiredFunctionName: allowPreamble ? '' : fnName,
+                    substituteMacros: true,
+                    reservedToolCallIds: usedToolCallIds,
+                    rpmBucket: MODULE_NAME,
+                    logLabel: `${MODULE_NAME}:${fnName}`,
+                    abortSignal: signal,
+                });
+            } catch (error) {
+                throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+                if (isNonRetryableMgRequestError(error, signal) || attempt >= maxRetries) {
+                    throw error;
+                }
+                notifyExtractionRetry('request', attempt, maxRetries);
+                continue;
+            }
+            throwIfRecallRunInvalid(recallRunToken, signal, 'Memory recall aborted.');
+            const calls = Array.isArray(turn?.toolCalls) ? turn.toolCalls : [];
+            if (calls.length === 0) {
+                if (attempt >= maxRetries) {
+                    throw new Error(emptyMsg);
+                }
+                notifyExtractionRetry('request', attempt, maxRetries);
+                continue;
+            }
+
+            let matchedArgs = null;
+            const { assistantMessage, toolMessages, outcomes } = await executeToolTurn(turn, {
+                tools,
+                allowedNames: [fnName],
+                abortSignal: signal,
+                assistantExtra: { substituteMacros: false, applyPluginRegex: false },
+                toolMessageExtra: { substituteMacros: false, applyPluginRegex: false },
+                execute: (call) => {
+                    if (typeof validateArgs === 'function') {
+                        const invalidReason = validateArgs(call.args, call);
+                        if (invalidReason) {
+                            throw new Error(String(invalidReason));
+                        }
+                    }
+                    if (matchedArgs === null) {
+                        matchedArgs = call.args;
+                    }
+                    return { ok: true };
+                },
+            });
+            if (matchedArgs !== null) {
+                return matchedArgs;
+            }
+            if (attempt >= maxRetries) {
+                throw new Error(outcomes.find(o => !o.ok)?.error || emptyMsg);
+            }
+            for (const outcome of outcomes) {
+                if (outcome.id) usedToolCallIds.add(outcome.id);
+            }
+            activeMessages.push(assistantMessage, ...toolMessages);
+            notifyExtractionRetry('invalid', attempt, maxRetries);
+        }
+        throw new Error(emptyMsg);
+    });
 }
 
 async function runFunctionCallTask(context, settings, {
@@ -3749,6 +3827,8 @@ function resolveValidEditableTarget(editableNodes, deletedNodeIds, nodeId, expec
 }
 
 function evaluateExtractionToolRound(calls, {
+    tools = [],
+    allowedNames = null,
     specByToolName,
     editableNodes,
     requiredTypes,
@@ -3758,6 +3838,7 @@ function evaluateExtractionToolRound(calls, {
     deletedNodeIds,
 }) {
     const executedCalls = [];
+    const schemaMap = buildToolSchemaMap(tools);
     let roundInvalidReason = '';
     let roundFailure = null;
     let doneAccepted = false;
@@ -3772,6 +3853,11 @@ function evaluateExtractionToolRound(calls, {
     for (let idx = 0; idx < calls.length; idx++) {
         const call = calls[idx];
         const toolName = String(call?.name || '').trim();
+        const schemaError = validateToolCall(call, schemaMap, { allowedNames });
+        if (schemaError) {
+            recordInvalid(call, schemaError);
+            continue;
+        }
         if (toolName === 'luker_rpg_extract_done') {
             if (roundInvalidReason) {
                 executedCalls.push({
@@ -3941,7 +4027,7 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
     }
 
     const apiPresetName = String(settings.extractApiPresetName || '').trim();
-    const promptPresetName = String(settings.extractPresetName || '').trim();
+    const promptPresetName = resolveMgPresetRef(context, settings.extractPresetName);
     const forceUpdateTypes = new Set(
         schema
             .filter(item => item && typeof item === 'object' && item.forceUpdate)
@@ -4100,20 +4186,15 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
         for (let continuation = 0; continuation <= maxContinuations; continuation++) {
             let response = null;
             try {
-                response = await requestToolCallsWithRetry(context, settings, {
+                response = await requestToolTurn(context, settings, {
                     taskMessages: roundMessages,
                     runtimeWorldInfo: resolvedExtractWorldInfo,
                     apiPresetName,
                     llmPresetName: promptPresetName,
                     tools,
-                    allowedNames,
                     retriesOverride: 0,
                     abortSignal: options?.abortSignal || null,
-                    // An empty or text-only reply returns [] so the attempt
-                    // immediately fails the refusal gate and advances to retry.
-                    includeAssistantText: true,
                     substituteMacros: true,
-                    allowEmptyResponse: true,
                     reservedToolCallIds: usedToolCallIds,
                     rpmBucket: MODULE_NAME,
                     logLabel: `${MODULE_NAME}:extract`,
@@ -4127,7 +4208,7 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
                 }
                 lastRetryableError = error;
                 retryReason = `request_error: ${String(error?.message || error)}`;
-                retryCategory = error?.__toolCallValidation ? 'invalid' : 'request';
+                retryCategory = 'request';
                 console.warn(`[${MODULE_NAME}] Extract request failed. Retrying semantic pass (${attempt + 1}/${semanticRetries})...`, error);
                 break;
             }
@@ -4140,6 +4221,8 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
             }
 
             const { executedCalls, doneAccepted, roundFailure } = evaluateExtractionToolRound(calls, {
+                tools,
+                allowedNames,
                 specByToolName,
                 editableNodes,
                 requiredTypes,
@@ -4159,25 +4242,19 @@ async function extractNodesWithLLM(context, store, settings, schema, messageBatc
                         usedToolCallIds.add(id);
                     }
                 }
-                const prevLen = roundMessages.length;
-                appendStandardToolRoundMessages(
-                    roundMessages,
-                    executedCalls,
-                    response?.assistantText || '',
-                    {
-                        reasoning: response?.reasoning || '',
-                        signature: response?.signature || null,
-                        reasoningBlocks: response?.reasoningBlocks || null,
-                        reasoningDetails: response?.reasoningDetails || null,
-                        nativeParts: response?.nativeParts || null,
-                        nativeContentBlocks: response?.nativeContentBlocks || null,
-                        responsesOutputItems: response?.responsesOutputItems || null,
-                    },
-                );
-                for (let m = prevLen; m < roundMessages.length; m++) {
-                    roundMessages[m].substituteMacros = false;
-                    roundMessages[m].applyPluginRegex = false;
-                }
+                const assistantMessage = buildAssistantTurnMessage(response, {
+                    extra: { substituteMacros: false, applyPluginRegex: false },
+                });
+                const toolMessages = executedCalls.map(executed => ({
+                    role: 'tool',
+                    tool_call_id: executed.id,
+                    content: typeof executed.result === 'string'
+                        ? executed.result
+                        : JSON.stringify(executed.result ?? {}),
+                    substituteMacros: false,
+                    applyPluginRegex: false,
+                }));
+                roundMessages.push(assistantMessage, ...toolMessages);
                 continue;
             }
 
@@ -5182,29 +5259,32 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
             `Exploration round ${round}/${maxRounds}. Reads used: ${readKeys.size}/${maxReads}.`,
             'Call one or more read tools, or call luker_rpg_extract_crawl_done.',
         ].filter(Boolean).join('\n\n');
-        const calls = await requestToolCallsWithRetry(context, settings, {
+        const turn = await requestToolTurn(context, settings, {
             taskMessages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }],
             apiPresetName: settings.extractApiPresetName || '',
-            llmPresetName: settings.extractPresetName || '',
+            llmPresetName: resolveMgPresetRef(context, settings.extractPresetName),
             tools,
-            allowedNames: CRAWL_READ_TOOL_NAMES,
             // Crawl is a read-only warm-up; unlike the extract pass there is no
-            // semantic-retry loop around this call, so transient tool-parse
+            // semantic-retry loop around this call, so transient transport/parse
             // failures fall back to the user's toolCallRetryMax instead of
             // hard-failing the whole extraction.
             retriesOverride: normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0),
             abortSignal: options?.abortSignal || null,
-            // A reply without read calls ends exploration (the
-            // `calls.length === 0` break below) instead of retrying.
             substituteMacros: true,
-            allowEmptyResponse: true,
             rpmBucket: MODULE_NAME,
             logLabel: `${MODULE_NAME}:crawl`,
             onRetry: ({ attemptIndex, maxRetries }) => notifyExtractionRetry('request', attemptIndex, maxRetries),
         });
+        const calls = Array.isArray(turn?.toolCalls) ? turn.toolCalls : [];
+        const crawlSchemaMap = buildToolSchemaMap(tools);
         let done = false;
         for (const call of calls) {
             const name = String(call?.name || '');
+            const schemaErr = validateToolCall(call, crawlSchemaMap, { allowedNames: CRAWL_READ_TOOL_NAMES });
+            if (schemaErr) {
+                observations.push({ tool: name, args: call?.args, result: null, error: schemaErr });
+                continue;
+            }
             const args = call?.args && typeof call.args === 'object' ? call.args : {};
             if (name === 'luker_rpg_extract_crawl_done') {
                 done = true;
@@ -6236,7 +6316,7 @@ async function runQueryRewrite(context, settings, queryBundle, opts = {}) {
     if (!apiPresetName) {
         return null;
     }
-    const llmPresetName = String(settings?.ragRewriteLlmPresetName || '').trim();
+    const llmPresetName = resolveMgPresetRef(context, settings?.ragRewriteLlmPresetName);
     const systemPrompt = readStoredPrompt(settings?.ragRewriteSystemPrompt, 'Query rewrite system prompt');
     const recentMessages = Array.isArray(queryBundle?.recent_messages) ? queryBundle.recent_messages : [];
     if (recentMessages.length === 0) {
@@ -6720,7 +6800,7 @@ async function chooseRecallRoute(context, settings, recallState) {
                 { role: 'user', content: routeInputTail },
             ],
             apiPresetName: settings.recallApiPresetName || '',
-            promptPresetName: String(settings.recallPresetName || '').trim(),
+            promptPresetName: resolveMgPresetRef(context, settings.recallPresetName),
             includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
@@ -6927,7 +7007,7 @@ async function chooseFocusNodes(context, settings, recallState) {
                 { role: 'user', content: finalizeInputTail },
             ],
             apiPresetName: settings.recallApiPresetName || '',
-            promptPresetName: String(settings.recallPresetName || '').trim(),
+            promptPresetName: resolveMgPresetRef(context, settings.recallPresetName),
             includeWorldInfo: settings?.recallIncludeWorldInfo !== false,
             worldInfoMessages: Array.isArray(recallState?.worldInfoMessages) ? recallState.worldInfoMessages : null,
             runtimeWorldInfo: recallState?.runtimeWorldInfo && typeof recallState.runtimeWorldInfo === 'object'
