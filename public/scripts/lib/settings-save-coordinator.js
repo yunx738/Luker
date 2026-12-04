@@ -21,6 +21,89 @@ function parseNormalizedSettingsObject(serialized) {
     return isPlainObject(parsed) ? parsed : {};
 }
 
+// Incremental settings serialization & diff (restored from 12a6f1e and adapted
+// for the coordinator architecture). Serializes per section up to 4 levels deep,
+// reuses previously parsed leaf objects when the serialized leaf string is
+// unchanged, and diffs only changed leaves without full-tree cloning or worker
+// round-trips on small edits.
+const SETTINGS_DIFF_DEPTH = 4;
+const SETTINGS_MAX_PATCH_OPERATIONS = 4000;
+const defaultBuildObjectPatchOperations = () => [];
+
+function escapeSettingsPointerSegment(segment) {
+    return String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
+}
+
+function prefixPatchOperations(operations, prefix) {
+    if (!prefix) {
+        return operations;
+    }
+    return operations.map(operation => {
+        const next = { ...operation, path: prefix + operation.path };
+        if (typeof operation.from === 'string') {
+            next.from = prefix + operation.from;
+        }
+        return next;
+    });
+}
+
+function buildSettingsNode(value, prev, prevEntry, hasPrev, depth, diffLeaf) {
+    if (depth > 0 && isPlainObject(value) && typeof value.toJSON !== 'function') {
+        const canReuse = hasPrev && prevEntry instanceof Map && isPlainObject(prev);
+        const entry = new Map();
+        const out = {};
+        const parts = [];
+        const removes = [];
+        const ops = [];
+        for (const key of Object.keys(value)) {
+            const childHasPrev = canReuse && Object.hasOwn(prev, key) && prevEntry.has(key);
+            const child = buildSettingsNode(
+                value[key],
+                childHasPrev ? prev[key] : undefined,
+                childHasPrev ? prevEntry.get(key) : undefined,
+                childHasPrev,
+                depth - 1,
+                diffLeaf,
+            );
+            if (child.json === undefined) {
+                continue;
+            }
+            entry.set(key, child.entry);
+            out[key] = child.value;
+            parts.push(`${JSON.stringify(key)}:${child.json}`);
+            if (!canReuse) {
+                continue;
+            }
+            const path = '/' + escapeSettingsPointerSegment(key);
+            if (!childHasPrev) {
+                ops.push({ op: 'add', path, value: child.value });
+            } else if (child.ops.length > 0) {
+                ops.push(...prefixPatchOperations(child.ops, path));
+            }
+        }
+        if (canReuse) {
+            for (const key of Object.keys(prev)) {
+                if (!Object.hasOwn(out, key)) {
+                    const path = '/' + escapeSettingsPointerSegment(key);
+                    removes.push({ op: 'test', path, value: prev[key] }, { op: 'remove', path });
+                }
+            }
+        } else if (hasPrev) {
+            return { value: out, entry, ops: diffLeaf(prev, out), json: `{${parts.join(',')}}` };
+        }
+        return { value: out, entry, ops: removes.concat(ops), json: `{${parts.join(',')}}` };
+    }
+    const serialized = JSON.stringify(value);
+    if (serialized === undefined) {
+        return { value: undefined, entry: undefined, ops: [], json: undefined };
+    }
+    if (hasPrev && prevEntry === serialized) {
+        return { value: prev, entry: serialized, ops: [], json: serialized };
+    }
+    const next = JSON.parse(serialized);
+    return { value: next, entry: serialized, ops: hasPrev ? diffLeaf(prev, next) : [], json: serialized };
+}
+
 function buildSavedOutcome(serialized) {
     let cachedPayload;
     let hasCachedPayload = false;
@@ -94,7 +177,7 @@ export function createSettingsSaveCoordinator({
     onSettingsPersisted = () => {},
     applyPersistedSettingsPatch = null,
     diffSerializedSettingsWithWorker = null,
-    buildObjectPatchOperations = () => [],
+    buildObjectPatchOperations = defaultBuildObjectPatchOperations,
     applyCommittedSnapshotOperations = (previousSnapshot) => previousSnapshot,
     shouldUseSettingsPatch = () => false,
     getRequestHeaders = () => ({ 'Content-Type': 'application/json' }),
@@ -104,8 +187,12 @@ export function createSettingsSaveCoordinator({
     notifySaveError = () => {},
 }) {
     let settingsSaveInFlight = null;
+    let settingsSectionCache = null;
+    const canIncrementalDiff = typeof buildObjectPatchOperations === 'function'
+        && buildObjectPatchOperations !== defaultBuildObjectPatchOperations;
+    const diffSettingsLeaf = (prev, next) => buildObjectPatchOperations(prev, next, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
 
-    async function saveSettingsInternal(payloadOrSerialized, options = {}) {
+    async function saveSettingsInternal(payloadOrSerialized, options = {}, incremental = null) {
         async function rejectDeletedWorldReference(response) {
             let refusal;
             try {
@@ -124,50 +211,67 @@ export function createSettingsSaveCoordinator({
             const serializedPayload = typeof payloadOrSerialized === 'string'
                 ? payloadOrSerialized
                 : JSON.stringify(payloadOrSerialized);
-            let nextSnapshot = null;
+            let nextSnapshot = incremental?.payload ?? null;
             let committedPatchOperations = null;
             let saved = false;
             const previousSnapshot = getSettingsSnapshot();
+            const useIncrementalOperations = Boolean(
+                incremental
+                && incremental.snapshotRef === previousSnapshot
+                && Array.isArray(incremental.operations)
+                && incremental.operations.length <= SETTINGS_MAX_PATCH_OPERATIONS,
+            );
 
             if (!options.directSave && isPlainObject(previousSnapshot)) {
-                if (options.asyncDiff && typeof diffSerializedSettingsWithWorker === 'function') {
-                    try {
-                        workerDiff = await diffSerializedSettingsWithWorker(previousSnapshot, serializedPayload, { maxOperations: 4000 });
-                    } catch (error) {
-                        console.warn('Falling back to synchronous object patch diff', error);
-                        workerDiff = null;
-                    }
-                }
-
                 let operations;
-                if (workerDiff) {
-                    operations = workerDiff.operations;
+                if (useIncrementalOperations) {
+                    operations = incremental.operations;
                 } else {
-                    nextSnapshot = parseNormalizedSettingsObject(serializedPayload);
-                    operations = buildObjectPatchOperations(previousSnapshot, nextSnapshot, { maxOperations: 4000 });
+                    if (options.asyncDiff && typeof diffSerializedSettingsWithWorker === 'function') {
+                        try {
+                            workerDiff = await diffSerializedSettingsWithWorker(previousSnapshot, serializedPayload, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
+                        } catch (error) {
+                            console.warn('Falling back to synchronous object patch diff', error);
+                            workerDiff = null;
+                        }
+                    }
+
+                    if (workerDiff) {
+                        operations = workerDiff.operations;
+                    } else {
+                        nextSnapshot = nextSnapshot ?? parseNormalizedSettingsObject(serializedPayload);
+                        operations = buildObjectPatchOperations(previousSnapshot, nextSnapshot, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
+                    }
                 }
 
                 if (operations.length === 0) {
                     workerDiff?.discard();
                     workerDiff = null;
+                    if (incremental?.entry instanceof Map && isPlainObject(previousSnapshot)) {
+                        settingsSectionCache = { snapshot: previousSnapshot, entry: incremental.entry };
+                    }
                     return buildSavedOutcome(serializedPayload);
                 } else if (shouldUseSettingsPatch(operations)) {
-                    incrementReadPublication();
-                    const patchResult = await fetch('/api/settings/patch', {
-                        method: 'POST',
-                        headers: getRequestHeaders(),
-                        body: JSON.stringify({ operations }),
-                        cache: 'no-cache',
-                    });
-                    saved = patchResult.ok;
-                    if (patchResult.status === 409) await rejectDeletedWorldReference(patchResult);
-                    if (saved) {
-                        workerDiff?.commit();
-                        committedPatchOperations = operations;
-                        nextSnapshot = nextSnapshot ?? applyCommittedSnapshotOperations(previousSnapshot, operations);
-                    } else {
-                        workerDiff?.discard();
-                        workerDiff = null;
+                    try {
+                        incrementReadPublication();
+                        const patchResult = await fetch('/api/settings/patch', {
+                            method: 'POST',
+                            headers: getRequestHeaders(),
+                            body: JSON.stringify({ operations }),
+                            cache: 'no-cache',
+                        });
+                        saved = patchResult.ok;
+                        if (patchResult.status === 409) await rejectDeletedWorldReference(patchResult);
+                        if (saved) {
+                            workerDiff?.commit();
+                            committedPatchOperations = operations;
+                            nextSnapshot = nextSnapshot ?? applyCommittedSnapshotOperations(previousSnapshot, operations);
+                        } else {
+                            workerDiff?.discard();
+                            workerDiff = null;
+                        }
+                    } catch (error) {
+                        throw error;
                     }
                 }
             }
@@ -203,11 +307,15 @@ export function createSettingsSaveCoordinator({
                 syncWorker: !workerDiff,
                 takeOwnership: true,
             });
+            settingsSectionCache = (incremental?.entry instanceof Map && isPlainObject(nextSnapshot))
+                ? { snapshot: nextSnapshot, entry: incremental.entry }
+                : null;
             return buildSavedOutcome(serializedPayload);
         } catch (error) {
             workerDiff?.discard();
             if (error?.code !== 'world_deleted' && error?.code !== 'world_deletion_unknown') {
                 rememberSettingsSnapshot(null);
+                settingsSectionCache = null;
             }
             console.error('Error saving settings:', error);
             notifySaveError(error);
@@ -239,10 +347,33 @@ export function createSettingsSaveCoordinator({
 
         let serializedPayload;
         let cardPresetSave;
+        let incremental = null;
         try {
             const rawPayload = buildSettingsPayload();
             cardPresetSave = captureCharacterBoundSettingsSave(rawPayload?.oai_settings, options?.cardPresetOwner);
-            serializedPayload = JSON.stringify(rawPayload);
+            if (!settingsSaveInFlight && canIncrementalDiff && isPlainObject(rawPayload)) {
+                const previousSnapshot = getSettingsSnapshot();
+                const cache = settingsSectionCache && settingsSectionCache.snapshot === previousSnapshot
+                    ? settingsSectionCache
+                    : null;
+                const built = buildSettingsNode(
+                    rawPayload,
+                    cache?.snapshot,
+                    cache?.entry,
+                    Boolean(cache),
+                    SETTINGS_DIFF_DEPTH,
+                    diffSettingsLeaf,
+                );
+                serializedPayload = built.json;
+                incremental = {
+                    payload: built.value,
+                    entry: built.entry,
+                    snapshotRef: cache ? cache.snapshot : null,
+                    operations: cache ? built.ops : null,
+                };
+            } else {
+                serializedPayload = JSON.stringify(rawPayload);
+            }
             if (typeof serializedPayload !== 'string') {
                 throw new TypeError('Settings payload is not JSON serializable');
             }
@@ -255,7 +386,7 @@ export function createSettingsSaveCoordinator({
         const previous = settingsSaveInFlight;
         const attempt = (async () => {
             if (previous) await previous;
-            return saveSettingsInternal(serializedPayload, normalizedOptions);
+            return saveSettingsInternal(serializedPayload, normalizedOptions, incremental);
         })();
         settingsSaveInFlight = attempt;
         const outcome = await attempt;
@@ -281,12 +412,14 @@ export function createSettingsSaveCoordinator({
  */
 export function createSettingsSnapshotStore() {
     let snapshot = null;
+    let lazySnapshotSerialized = null;
     let pendingSerialized = null;
     let workerSeeded = false;
 
     function remember(nextSettings = null, { serialized = null, syncWorker = true, takeOwnership = false, worker = null } = {}) {
         if (!isPlainObject(nextSettings)) {
             snapshot = null;
+            lazySnapshotSerialized = null;
             pendingSerialized = null;
             workerSeeded = false;
             if (syncWorker && worker) {
@@ -299,19 +432,30 @@ export function createSettingsSnapshotStore() {
             return;
         }
 
-        snapshot = takeOwnership ? nextSettings : structuredClone(nextSettings);
+        const serializedValue = typeof serialized === 'string' && serialized.length > 0 ? serialized : null;
+        if (takeOwnership) {
+            snapshot = nextSettings;
+            lazySnapshotSerialized = null;
+        } else if (serializedValue !== null) {
+            // Defer full structuredClone/JSON.parse off the startup critical path;
+            // materialize lazily on first get() while keeping caller isolation.
+            snapshot = null;
+            lazySnapshotSerialized = serializedValue;
+        } else {
+            snapshot = structuredClone(nextSettings);
+            lazySnapshotSerialized = null;
+        }
         if (!syncWorker) {
             pendingSerialized = null;
             return;
         }
 
-        const serializedValue = typeof serialized === 'string' ? serialized : null;
         if (worker) {
             try {
                 worker.postMessage({
                     action: 'setSnapshot',
                     snapshotKey: 'settings',
-                    serialized: serializedValue ?? JSON.stringify(nextSettings),
+                    serialized: serializedValue ?? JSON.stringify(snapshot),
                 });
                 workerSeeded = true;
                 pendingSerialized = null;
@@ -326,7 +470,15 @@ export function createSettingsSnapshotStore() {
     }
 
     function get() {
-        return isPlainObject(snapshot) ? snapshot : null;
+        if (isPlainObject(snapshot)) {
+            return snapshot;
+        }
+        if (typeof lazySnapshotSerialized === 'string') {
+            snapshot = parseNormalizedSettingsObject(lazySnapshotSerialized);
+            lazySnapshotSerialized = null;
+            return snapshot;
+        }
+        return null;
     }
 
     function getWorkerSeedPayload(previousSnapshot) {
@@ -334,7 +486,7 @@ export function createSettingsSnapshotStore() {
             return {};
         }
         return {
-            previousSerialized: pendingSerialized ?? JSON.stringify(previousSnapshot),
+            previousSerialized: pendingSerialized ?? lazySnapshotSerialized ?? JSON.stringify(previousSnapshot),
         };
     }
 
