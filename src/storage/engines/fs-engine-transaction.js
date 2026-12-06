@@ -20,7 +20,12 @@ import { ConflictError, UnreadableResourceError } from '../errors.js';
 import { chatHeaderWithIntegrity, parseChatJson } from './chat-record.js';
 import { STAGING_PREFIX } from '../../sync/staging.js';
 import { failpoint, FAILPOINTS } from '../../sync/pipeline/failpoints.js';
-import { invalidateCurrentJsonFile, readCurrentJsonFile, readCurrentJsonFileEntry } from './current-json-file.js';
+import {
+    invalidateCurrentJsonFile,
+    readCurrentJsonFileEntry,
+    readSingletonJsonFile,
+    readSingletonJsonFileEntry,
+} from './current-json-file.js';
 import { jsonTypeOf } from './json-value.js';
 import { HAS_WASM } from '../../runtime-capabilities.js';
 import { ByteBoundedLruMap } from '../../util/byte-budget.js';
@@ -493,13 +498,13 @@ function registerSettingsHandler(tx) {
             return JSON.parse(fs.readFileSync(fp, 'utf-8'));
         },
         read(key) {
-            const entry = readCurrentJsonFileEntry(filePath(key));
+            const entry = readSingletonJsonFileEntry(filePath(key));
             if (entry == null) return { exists: false };
             return { exists: true, valid: true, value: entry.value, cacheEntry: entry };
         },
         getResourceField(key, segments) {
             const fp = filePath(key);
-            const entry = readCurrentJsonFileEntry(fp);
+            const entry = readSingletonJsonFileEntry(fp);
             if (entry == null) {
                 return { exists: false };
             }
@@ -511,13 +516,13 @@ function registerSettingsHandler(tx) {
                     return { exists: false };
                 }
                 parentType = jsonTypeOf(current);
-                current = current[segment];
+                current = Object.getOwnPropertyDescriptor(current, segment).value;
             }
             return { exists: true, value: current, type: jsonTypeOf(current), parentType, cacheEntry: entry };
         },
         getResourceFieldType(key, segments) {
             const fp = filePath(key);
-            const doc = readCurrentJsonFile(fp);
+            const doc = readSingletonJsonFile(fp);
             if (doc == null) {
                 return { exists: false };
             }
@@ -527,7 +532,7 @@ function registerSettingsHandler(tx) {
                     || !Object.prototype.hasOwnProperty.call(current, segment)) {
                     return { exists: false };
                 }
-                current = current[segment];
+                current = Object.getOwnPropertyDescriptor(current, segment).value;
             }
             return { exists: true, type: jsonTypeOf(current) };
         },

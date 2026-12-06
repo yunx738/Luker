@@ -76,7 +76,7 @@ function buildSettingsNode(value, prev, prevEntry, hasPrev, depth, diffLeaf) {
             }
             const path = '/' + escapeSettingsPointerSegment(key);
             if (!childHasPrev) {
-                ops.push({ op: 'add', path, value: child.value });
+                ops.push({ op: 'add', path, value: structuredClone(child.value) });
             } else if (child.ops.length > 0) {
                 ops.push(...prefixPatchOperations(child.ops, path));
             }
@@ -188,6 +188,7 @@ export function createSettingsSaveCoordinator({
 }) {
     let settingsSaveInFlight = null;
     let settingsSectionCache = null;
+    let pendingSectionCache = null;
     const canIncrementalDiff = typeof buildObjectPatchOperations === 'function'
         && buildObjectPatchOperations !== defaultBuildObjectPatchOperations;
     const diffSettingsLeaf = (prev, next) => buildObjectPatchOperations(prev, next, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
@@ -252,26 +253,22 @@ export function createSettingsSaveCoordinator({
                     }
                     return buildSavedOutcome(serializedPayload);
                 } else if (shouldUseSettingsPatch(operations)) {
-                    try {
-                        incrementReadPublication();
-                        const patchResult = await fetch('/api/settings/patch', {
-                            method: 'POST',
-                            headers: getRequestHeaders(),
-                            body: JSON.stringify({ operations }),
-                            cache: 'no-cache',
-                        });
-                        saved = patchResult.ok;
-                        if (patchResult.status === 409) await rejectDeletedWorldReference(patchResult);
-                        if (saved) {
-                            workerDiff?.commit();
-                            committedPatchOperations = operations;
-                            nextSnapshot = nextSnapshot ?? applyCommittedSnapshotOperations(previousSnapshot, operations);
-                        } else {
-                            workerDiff?.discard();
-                            workerDiff = null;
-                        }
-                    } catch (error) {
-                        throw error;
+                    incrementReadPublication();
+                    const patchResult = await fetch('/api/settings/patch', {
+                        method: 'POST',
+                        headers: getRequestHeaders(),
+                        body: JSON.stringify({ operations }),
+                        cache: 'no-cache',
+                    });
+                    saved = patchResult.ok;
+                    if (patchResult.status === 409) await rejectDeletedWorldReference(patchResult);
+                    if (saved) {
+                        workerDiff?.commit();
+                        committedPatchOperations = operations;
+                        nextSnapshot = nextSnapshot ?? applyCommittedSnapshotOperations(previousSnapshot, operations);
+                    } else {
+                        workerDiff?.discard();
+                        workerDiff = null;
                     }
                 }
             }
@@ -304,7 +301,8 @@ export function createSettingsSaveCoordinator({
             }
             rememberSettingsSnapshot(nextSnapshot, {
                 serialized: serializedPayload,
-                syncWorker: !workerDiff,
+                syncWorker: !workerDiff && !canIncrementalDiff,
+                deferWorkerSync: !workerDiff && canIncrementalDiff,
                 takeOwnership: true,
             });
             settingsSectionCache = (incremental?.entry instanceof Map && isPlainObject(nextSnapshot))
@@ -316,6 +314,9 @@ export function createSettingsSaveCoordinator({
             if (error?.code !== 'world_deleted' && error?.code !== 'world_deletion_unknown') {
                 rememberSettingsSnapshot(null);
                 settingsSectionCache = null;
+                pendingSectionCache = null;
+            } else {
+                pendingSectionCache = settingsSectionCache;
             }
             console.error('Error saving settings:', error);
             notifySaveError(error);
@@ -351,16 +352,19 @@ export function createSettingsSaveCoordinator({
         try {
             const rawPayload = buildSettingsPayload();
             cardPresetSave = captureCharacterBoundSettingsSave(rawPayload?.oai_settings, options?.cardPresetOwner);
-            if (!settingsSaveInFlight && canIncrementalDiff && isPlainObject(rawPayload)) {
+            if (canIncrementalDiff && isPlainObject(rawPayload)) {
                 const previousSnapshot = getSettingsSnapshot();
-                const cache = settingsSectionCache && settingsSectionCache.snapshot === previousSnapshot
+                const committedCache = settingsSectionCache && settingsSectionCache.snapshot === previousSnapshot
                     ? settingsSectionCache
                     : null;
+                const baseCache = settingsSaveInFlight
+                    ? (pendingSectionCache ?? committedCache)
+                    : committedCache;
                 const built = buildSettingsNode(
                     rawPayload,
-                    cache?.snapshot,
-                    cache?.entry,
-                    Boolean(cache),
+                    baseCache?.snapshot,
+                    baseCache?.entry,
+                    Boolean(baseCache),
                     SETTINGS_DIFF_DEPTH,
                     diffSettingsLeaf,
                 );
@@ -368,16 +372,22 @@ export function createSettingsSaveCoordinator({
                 incremental = {
                     payload: built.value,
                     entry: built.entry,
-                    snapshotRef: cache ? cache.snapshot : null,
-                    operations: cache ? built.ops : null,
+                    snapshotRef: baseCache ? baseCache.snapshot : null,
+                    operations: baseCache ? built.ops : null,
+                };
+                pendingSectionCache = {
+                    snapshot: built.value,
+                    entry: built.entry,
                 };
             } else {
                 serializedPayload = JSON.stringify(rawPayload);
+                pendingSectionCache = null;
             }
             if (typeof serializedPayload !== 'string') {
                 throw new TypeError('Settings payload is not JSON serializable');
             }
         } catch (error) {
+            pendingSectionCache = settingsSectionCache;
             console.error('Error capturing settings:', error);
             notifySaveError(error);
             return { ok: false, status: 'failed', error: String(error?.message || error) };
@@ -390,7 +400,10 @@ export function createSettingsSaveCoordinator({
         })();
         settingsSaveInFlight = attempt;
         const outcome = await attempt;
-        if (settingsSaveInFlight === attempt) settingsSaveInFlight = null;
+        if (settingsSaveInFlight === attempt) {
+            settingsSaveInFlight = null;
+            pendingSectionCache = settingsSectionCache;
+        }
         if (outcome.ok) {
             normalizedOptions.onSaved?.();
             await emitSettingsUpdated({ cardPresetSave });
@@ -416,7 +429,7 @@ export function createSettingsSnapshotStore() {
     let pendingSerialized = null;
     let workerSeeded = false;
 
-    function remember(nextSettings = null, { serialized = null, syncWorker = true, takeOwnership = false, worker = null } = {}) {
+    function remember(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, takeOwnership = false, worker = null } = {}) {
         if (!isPlainObject(nextSettings)) {
             snapshot = null;
             lazySnapshotSerialized = null;
@@ -444,6 +457,11 @@ export function createSettingsSnapshotStore() {
         } else {
             snapshot = structuredClone(nextSettings);
             lazySnapshotSerialized = null;
+        }
+        if (deferWorkerSync) {
+            workerSeeded = false;
+            pendingSerialized = serializedValue;
+            return;
         }
         if (!syncWorker) {
             pendingSerialized = null;

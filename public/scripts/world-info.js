@@ -2,7 +2,8 @@ import { Fuse } from '../lib.js';
 
 import { saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getCharacterName, getOneCharacter, select_selected_character } from '../script.js';
 import { readWorldInfoDocument } from './named-resource-read.js';
-import { areLookupNamesEqual, download, debounce, findCanonicalIndexInList, findCanonicalNameInList, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
+import { createCanonicalNameIndex, normalizeLookupText } from './util/lookup-name.js';
+import { areLookupNamesEqual, download, debounce, initScrollHeight, resetScrollHeight, parseJsonFile, extractDataFromPng, getFileBuffer, getCharaFilename, PAGINATION_TEMPLATE, navigation_option, waitUntilCondition, isTrueBoolean, setValueByPath, flashHighlight, select2ModifyOptions, getSelect2OptionId, dynamicSelect2DataViaAjax, highlightRegex, select2ChoiceClickSubscribe, isFalseBoolean, getSanitizedFilename, checkOverwriteExistingData, getStringHash, parseStringArray, cancelDebounce, findChar, onlyUnique, equalsIgnoreCaseAndAccents, uuidv4, normalizeArray, getUniqueName, logSlashCommandWarn, addLongPressEvent, escapeHtml, setInfoBlock, clearInfoBlock } from './utils.js';
 import { extension_settings, getContext, writeExtensionField } from './extensions.js';
 import { NOTE_MODULE_NAME, metadata_keys, shouldWIAddPrompt } from './authors-note.js';
 import { isMobile } from './RossAscends-mods.js';
@@ -264,16 +265,71 @@ const MAX_COMMENT_LENGTH = 100;
 const WI_ACTIVATION_TRACE_SCAN_LIMIT = 12;
 const wiActivationTraceByScope = new Map();
 
+let worldNamesLookupCache = null;
+let worldNamesLookupResetQueued = false;
+
+function invalidateWorldNamesLookupCache() {
+    worldNamesLookupCache = null;
+}
+
+function getWorldNamesLookupIndex() {
+    if (!Array.isArray(world_names) || world_names.length === 0) {
+        return null;
+    }
+    const len = world_names.length;
+    if (
+        worldNamesLookupCache
+        && worldNamesLookupCache.source === world_names
+        && worldNamesLookupCache.length === len
+        && worldNamesLookupCache.first === world_names[0]
+        && worldNamesLookupCache.last === world_names[len - 1]
+    ) {
+        return worldNamesLookupCache.index;
+    }
+    const index = createCanonicalNameIndex(world_names);
+    worldNamesLookupCache = {
+        source: world_names,
+        length: len,
+        first: world_names[0],
+        last: world_names[len - 1],
+        index,
+    };
+    if (!worldNamesLookupResetQueued) {
+        worldNamesLookupResetQueued = true;
+        queueMicrotask(() => {
+            worldNamesLookupResetQueued = false;
+            worldNamesLookupCache = null;
+        });
+    }
+    return index;
+}
+
+function lookupCanonicalWorldInfoRecord(name) {
+    const index = getWorldNamesLookupIndex();
+    if (!index) {
+        return null;
+    }
+    const record = index.lookupRecord(name);
+    if (!record) {
+        return null;
+    }
+    if (world_names[record.index] === record.item) {
+        return record;
+    }
+    invalidateWorldNamesLookupCache();
+    return getWorldNamesLookupIndex()?.lookupRecord(name) ?? null;
+}
+
 function resolveWorldInfoName(name) {
-    return findCanonicalNameInList(Array.isArray(world_names) ? world_names : [], name) || String(name || '').trim();
+    return lookupCanonicalWorldInfoRecord(name)?.item || String(name || '').trim();
 }
 
 function resolveWorldInfoIndex(name) {
-    return findCanonicalIndexInList(Array.isArray(world_names) ? world_names : [], name);
+    return lookupCanonicalWorldInfoRecord(name)?.index ?? -1;
 }
 
 function hasWorldInfoName(name) {
-    return Boolean(findCanonicalNameInList(Array.isArray(world_names) ? world_names : [], name));
+    return Boolean(lookupCanonicalWorldInfoRecord(name));
 }
 
 function hasSelectedWorldInfo(name) {
@@ -4584,10 +4640,6 @@ function getPinnedWorldInfoNames() {
         : [];
 }
 
-function isWorldInfoPinned(name) {
-    return getPinnedWorldInfoNames().some((entry) => areLookupNamesEqual(entry, name));
-}
-
 async function setWorldInfoPinned(name, pinned) {
     const resolvedName = resolveWorldInfoName(name);
     if (!resolvedName) {
@@ -4618,6 +4670,9 @@ function setWorldInfoManagerMetadata(name, extensions = {}) {
 }
 
 function getWorldInfoManagerMetadata(name) {
+    if (typeof name === 'string' && worldInfoManagerMetadata.has(name)) {
+        return worldInfoManagerMetadata.get(name) || {};
+    }
     const resolvedName = resolveWorldInfoName(name) || String(name || '').trim();
     return worldInfoManagerMetadata.get(resolvedName) || {};
 }
@@ -4859,14 +4914,26 @@ function pruneWorldInfoManagerSelection() {
 }
 
 function getWorldInfoManagerItems() {
-    return Array.isArray(world_names)
-        ? world_names.map((name) => ({
+    if (!Array.isArray(world_names) || world_names.length === 0) {
+        return [];
+    }
+    const selectedNormalized = new Set(
+        Array.isArray(selected_world_info)
+            ? selected_world_info.map(normalizeLookupText).filter(Boolean)
+            : [],
+    );
+    const pinnedNormalized = new Set(
+        getPinnedWorldInfoNames().map(normalizeLookupText).filter(Boolean),
+    );
+    return world_names.map((name) => {
+        const normalized = normalizeLookupText(name);
+        return {
             name,
-            active: hasSelectedWorldInfo(name),
-            pinned: isWorldInfoPinned(name),
+            active: Boolean(normalized && selectedNormalized.has(normalized)),
+            pinned: Boolean(normalized && pinnedNormalized.has(normalized)),
             tags: getWorldInfoTags(name),
-        }))
-        : [];
+        };
+    });
 }
 
 function sortWorldInfoManagerItems(items, { searchActive = false } = {}) {
@@ -4878,10 +4945,10 @@ function sortWorldInfoManagerItems(items, { searchActive = false } = {}) {
     );
 }
 
-function getVisibleWorldInfoManagerItems() {
+function getVisibleWorldInfoManagerItems(precomputedItems = null) {
     const tagFilter = String(worldInfoManagerState.tag || '').trim();
     const searchValue = String(worldInfoManagerState.search || '').trim();
-    let items = getWorldInfoManagerItems();
+    let items = Array.isArray(precomputedItems) ? precomputedItems : getWorldInfoManagerItems();
 
     if (tagFilter) {
         items = items.filter((item) => item.tags.includes(tagFilter));
@@ -5191,7 +5258,7 @@ function renderWorldInfoManager() {
     updateWorldInfoManagerSearchInputState();
 
     const allItems = getWorldInfoManagerItems();
-    const items = getVisibleWorldInfoManagerItems();
+    const items = getVisibleWorldInfoManagerItems(allItems);
     const searchValue = String(worldInfoManagerState.search || '').trim();
     const searchKey = getWorldInfoManagerEntrySearchKey();
     const isEntrySearchPending = Boolean(worldInfoManagerState.searchEntries && searchValue)

@@ -9,6 +9,11 @@ import { SqliteTransaction } from './sqlite-engine-transaction.js';
 import { initSchema, CURRENT_SCHEMA_VERSION } from './sqlite-schema.js';
 import { RestoreDumpInvalidError } from '../errors.js';
 import { TransactionOutcomeUnknownError } from '../transaction-outcome.js';
+import { HAS_WASM } from '../../runtime-capabilities.js';
+
+const IS_TIGHT_MEMORY_RUNTIME = process.platform === 'android' || !HAS_WASM;
+const SQLITE_SETTINGS_IDLE_TTL_MS = 15_000;
+const SQLITE_SETTINGS_MAX_ENTRIES = 4;
 
 const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'latin1');
 
@@ -220,6 +225,87 @@ export class SqliteEngine {
         // is synchronous per-call but `withTransaction` accepts async work,
         // which the language alone can't serialize.
         this._txTail = new Map();
+        this._settingsCache = new Map();
+        this._settingsMutationSeq = 0;
+    }
+
+    _invalidateSettingsCache(handle = null) {
+        this._settingsMutationSeq += 1;
+        if (handle === null || handle === undefined) {
+            for (const entry of this._settingsCache.values()) {
+                if (entry.timer !== null) clearTimeout(entry.timer);
+            }
+            this._settingsCache.clear();
+            return;
+        }
+        const existing = this._settingsCache.get(handle);
+        if (existing) {
+            if (existing.timer !== null) clearTimeout(existing.timer);
+            this._settingsCache.delete(handle);
+        }
+    }
+
+    _touchSettingsCacheIdleTimer(handle, entry) {
+        if (!IS_TIGHT_MEMORY_RUNTIME) {
+            return;
+        }
+        if (entry.timer !== null) {
+            clearTimeout(entry.timer);
+        }
+        entry.timer = setTimeout(() => {
+            entry.timer = null;
+            if (this._settingsCache.get(handle) === entry) {
+                this._settingsCache.delete(handle);
+            }
+        }, SQLITE_SETTINGS_IDLE_TTL_MS);
+        entry.timer.unref?.();
+    }
+
+    _readCachedSettingsEntry(handle, db, loadRow) {
+        const dataVersion = db.pragma('data_version', { simple: true });
+        const existing = this._settingsCache.get(handle);
+        if (existing && existing.db === db && existing.mutationSeq === this._settingsMutationSeq && existing.dataVersion === dataVersion) {
+            this._settingsCache.delete(handle);
+            this._settingsCache.set(handle, existing);
+            this._touchSettingsCacheIdleTimer(handle, existing);
+            return existing;
+        }
+
+        const row = loadRow();
+        if (!row) {
+            this._invalidateSettingsCache(handle);
+            return null;
+        }
+        let value;
+        try {
+            value = JSON.parse(row.doc);
+        } catch (err) {
+            throw new SyntaxError(`Corrupt settings JSON for handle "${handle}": ${err.message}`, { cause: err });
+        }
+
+        if (existing?.timer != null) {
+            clearTimeout(existing.timer);
+            this._settingsCache.delete(handle);
+        }
+        while (this._settingsCache.size >= SQLITE_SETTINGS_MAX_ENTRIES) {
+            const oldestKey = this._settingsCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            const oldest = this._settingsCache.get(oldestKey);
+            if (oldest?.timer != null) clearTimeout(oldest.timer);
+            this._settingsCache.delete(oldestKey);
+        }
+
+        const created = {
+            db,
+            mutationSeq: this._settingsMutationSeq,
+            dataVersion,
+            value,
+            cacheEntry: { derived: new Map() },
+            timer: null,
+        };
+        this._settingsCache.set(handle, created);
+        this._touchSettingsCacheIdleTimer(handle, created);
+        return created;
     }
 
     _dbFor(handle) {
@@ -262,6 +348,7 @@ export class SqliteEngine {
      * @param {string} handle
      */
     async deleteUser(handle) {
+        this._invalidateSettingsCache(handle);
         const existing = this._dbs.get(handle);
         if (existing) {
             try { existing.close(); } catch { /* db may already be closed */ }
@@ -346,6 +433,7 @@ export class SqliteEngine {
                     fsPromises.rm(`${finalPath}-shm`, { force: true }),
                 ]);
                 await fsPromises.rename(tmpPath, finalPath);
+                this._invalidateSettingsCache(handle);
             } catch (err) {
                 try {
                     await fsPromises.rm(tmpPath, { force: true });
@@ -374,7 +462,7 @@ export class SqliteEngine {
         const prev = this._txTail.get(handle) || Promise.resolve();
         const run = prev.then(async () => {
             const db = this._dbFor(handle);
-            const tx = new SqliteTransaction({ db, handle, directoriesByHandle: this._directoriesByHandle });
+            const tx = new SqliteTransaction({ db, handle, directoriesByHandle: this._directoriesByHandle, engine: this });
             // better-sqlite3 `db.transaction()` only wraps sync functions; we need to
             // await an async closure, so drive BEGIN/COMMIT/ROLLBACK manually.
             db.exec('BEGIN IMMEDIATE');
@@ -383,6 +471,7 @@ export class SqliteEngine {
                 db.exec('COMMIT');
                 return result;
             } catch (err) {
+                this._invalidateSettingsCache(handle);
                 if (db.inTransaction !== false) {
                     try {
                         db.exec('ROLLBACK');
@@ -426,6 +515,7 @@ export class SqliteEngine {
     }
 
     close() {
+        this._invalidateSettingsCache();
         for (const db of this._dbs.values()) {
             db.close();
         }
@@ -456,6 +546,7 @@ export class SqliteEngine {
      * @param {string} handle
      */
     closeHandle(handle) {
+        this._invalidateSettingsCache(handle);
         const db = this._dbs.get(handle);
         if (db) {
             db.close();

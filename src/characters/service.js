@@ -35,6 +35,8 @@ import { TavernCardValidator } from '../validator/TavernCardValidator.js';
 import { loadAvatarImageBuffer } from './avatar.js';
 import {
     getCachedCharacterResourceView,
+    getCachedShallowCharacter,
+    getCacheKey,
     getOrStartResourceViewLoad,
     invalidateAllCharacterCaches,
     invalidateCharacterCardMemoryCache,
@@ -43,6 +45,7 @@ import {
     queueDiskCacheSync,
     readCharacterData,
     rememberCharacterResourceView,
+    rememberShallowCharacter,
     useShallowCharactersDefault,
 } from './cache.js';
 import {
@@ -87,6 +90,8 @@ import {
 
 /** Maximum number of characters processed concurrently during bulk attribute merges. */
 const BULK_MERGE_CONCURRENCY = 10;
+const ANDROID_SHALLOW_SNAPSHOT_CONCURRENCY = 8;
+const ANDROID_FULL_SNAPSHOT_CONCURRENCY = 2;
 
 const FORMAT_IMPORTERS = Object.freeze({
     yaml: importFromYaml,
@@ -185,14 +190,31 @@ async function calculateChatSize(handle, charDir) {
 async function processCharacter(item, owner, { shallow }) {
     try {
         const imgFile = path.join(owner.directories.characters, item);
+        const charStem = item.replace(/\.png$/i, '');
+        const handle = typeof owner?.handle === 'string' ? owner.handle.trim() : '';
+
+        if (shallow && fs.existsSync(imgFile)) {
+            const initialStat = fs.statSync(imgFile);
+            const initialCacheKey = `card-v2:${imgFile}-${initialStat.mtimeMs}`;
+            const cachedShallow = getCachedShallowCharacter(initialCacheKey);
+            if (cachedShallow) {
+                const { chatSize, dateLastChat } = handle
+                    ? await calculateChatSize(handle, charStem)
+                    : { chatSize: 0, dateLastChat: 0 };
+                cachedShallow.date_added = initialStat.ctimeMs;
+                cachedShallow.date_last_chat = dateLastChat;
+                cachedShallow.chat_size = chatSize;
+                return cachedShallow;
+            }
+        }
+
         const imgData = await readCharacterData(imgFile);
         if (imgData === undefined) {
             throw new Error('Failed to read character file');
         }
 
         const charStat = fs.statSync(imgFile);
-        const charStem = item.replace(/\.png$/i, '');
-        const handle = typeof owner?.handle === 'string' ? owner.handle.trim() : '';
+        const cacheKey = `card-v2:${imgFile}-${charStat.mtimeMs}`;
         const { chatSize, dateLastChat } = handle
             ? await calculateChatSize(handle, charStem)
             : { chatSize: 0, dateLastChat: 0 };
@@ -207,7 +229,14 @@ async function processCharacter(item, owner, { shallow }) {
                 chat_size: chatSize,
             },
         });
-        return shallow ? toShallow(character) : character;
+        if (!shallow) {
+            return character;
+        }
+        const shallowCharacter = toShallow(character);
+        if (getCacheKey(imgFile) === cacheKey) {
+            rememberShallowCharacter(cacheKey, shallowCharacter);
+        }
+        return shallowCharacter;
     } catch (err) {
         console.error(`Could not process character: ${item}`);
         if (err instanceof SyntaxError) {
@@ -543,7 +572,7 @@ export async function getCharactersSnapshot(owner, { shallow } = {}) {
 
     const characters = await mapWithConcurrency(
         pngFiles,
-        1,
+        useShallow ? ANDROID_SHALLOW_SNAPSHOT_CONCURRENCY : ANDROID_FULL_SNAPSHOT_CONCURRENCY,
         file => processCharacter(file, owner, { shallow: useShallow }),
     );
     return characters.filter(character => _.get(character, 'data.name', character.name));

@@ -2,15 +2,16 @@ import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
 import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
-import { toSqlJsonPath } from './json-field-path.js';
+import { jsonTypeOf } from './json-value.js';
 import { randomUUID } from 'node:crypto';
 import { findNameMatch } from '../../util.js';
 
 export class SqliteTransaction {
-    constructor({ db, handle, directoriesByHandle }) {
+    constructor({ db, handle, directoriesByHandle, engine = null }) {
         this._db = db;
         this._handle = handle;
         this._directoriesByHandle = directoriesByHandle;
+        this._engine = engine;
         this._handlers = new Map();
         registerChatHandler(this);
         registerSettingsHandler(this);
@@ -239,12 +240,22 @@ export function registerSettingsHandler(tx) {
     const db = tx._db;
     const stmt = {
         get: db.prepare('SELECT doc FROM settings WHERE handle = ?'),
-        field: db.prepare('SELECT json_type(doc, ?) AS type, json_extract(doc, ?) AS value FROM settings WHERE handle = ?'),
-        fieldType: db.prepare('SELECT json_type(doc, ?) AS type FROM settings WHERE handle = ?'),
         upsert: db.prepare(`INSERT INTO settings (handle, doc, updated_at) VALUES (?, ?, ?)
                             ON CONFLICT(handle) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at`),
         del: db.prepare('DELETE FROM settings WHERE handle = ?'),
     };
+    function readCachedEntry(handle) {
+        if (tx._engine) {
+            return tx._engine._readCachedSettingsEntry(handle, db, () => stmt.get.get(handle));
+        }
+        const row = stmt.get.get(handle);
+        if (!row) return null;
+        try {
+            return { value: JSON.parse(row.doc), cacheEntry: null };
+        } catch (err) {
+            throw new SyntaxError(`Corrupt settings JSON for handle "${handle}": ${err.message}`, { cause: err });
+        }
+    }
     tx._handlers.set('settings', {
         get(key) {
             const row = stmt.get.get(key.handle);
@@ -256,46 +267,45 @@ export function registerSettingsHandler(tx) {
             }
         },
         read(key) {
-            const row = stmt.get.get(key.handle);
-            if (!row) return { exists: false };
-            try {
-                return { exists: true, valid: true, value: JSON.parse(row.doc) };
-            } catch (err) {
-                throw new SyntaxError(`Corrupt settings JSON for handle "${key.handle}": ${err.message}`, { cause: err });
-            }
+            const entry = readCachedEntry(key.handle);
+            if (!entry) return { exists: false };
+            return { exists: true, valid: true, value: entry.value, cacheEntry: entry.cacheEntry };
         },
         getResourceField(key, segments) {
-            const path = toSqlJsonPath(segments);
-            const row = stmt.field.get(path, path, key.handle);
-            if (!row || row.type == null) return { exists: false };
-            let value = row.value;
-            if (row.type === 'null') value = null;
-            else if (row.type === 'true') value = true;
-            else if (row.type === 'false') value = false;
-            else if (row.type === 'object' || row.type === 'array') value = JSON.parse(value);
-            const type = row.type === 'true' || row.type === 'false'
-                ? 'boolean'
-                : (row.type === 'integer' || row.type === 'real'
-                    ? 'number'
-                    : (row.type === 'text' ? 'string' : row.type));
-            return { exists: true, value, type };
+            const entry = readCachedEntry(key.handle);
+            if (!entry) return { exists: false };
+            let current = entry.value;
+            let parentType;
+            for (const segment of segments) {
+                if (current === null || typeof current !== 'object' || Array.isArray(current)
+                    || !Object.prototype.hasOwnProperty.call(current, segment)) {
+                    return { exists: false };
+                }
+                parentType = jsonTypeOf(current);
+                current = Object.getOwnPropertyDescriptor(current, segment).value;
+            }
+            return { exists: true, value: current, type: jsonTypeOf(current), parentType, cacheEntry: entry.cacheEntry };
         },
         getResourceFieldType(key, segments) {
-            const path = toSqlJsonPath(segments);
-            const row = stmt.fieldType.get(path, key.handle);
-            if (!row || row.type == null) return { exists: false };
-            const type = row.type === 'true' || row.type === 'false'
-                ? 'boolean'
-                : (row.type === 'integer' || row.type === 'real'
-                    ? 'number'
-                    : (row.type === 'text' ? 'string' : row.type));
-            return { exists: true, type };
+            const entry = readCachedEntry(key.handle);
+            if (!entry) return { exists: false };
+            let current = entry.value;
+            for (const segment of segments) {
+                if (current === null || typeof current !== 'object' || Array.isArray(current)
+                    || !Object.prototype.hasOwnProperty.call(current, segment)) {
+                    return { exists: false };
+                }
+                current = Object.getOwnPropertyDescriptor(current, segment).value;
+            }
+            return { exists: true, type: jsonTypeOf(current) };
         },
         put(key, record) {
             stmt.upsert.run(key.handle, JSON.stringify(record.doc), Date.now());
+            tx._engine?._invalidateSettingsCache(key.handle);
         },
         delete(key) {
             const result = stmt.del.run(key.handle);
+            tx._engine?._invalidateSettingsCache(key.handle);
             return result.changes > 0;
         },
         list() { throw new Error('SqliteTransaction.list: settings is a singleton'); },

@@ -90,3 +90,72 @@ export function findCanonicalIndexInList(list, name, options = undefined) {
     const canonical = findCanonicalNameInList(list, name, options);
     return canonical ? list.indexOf(canonical) : -1;
 }
+
+/**
+ * Builds an O(1) lookup index over `list` matching the exact precedence of
+ * `findCanonicalNameInList` / `findCanonicalIndexInList` (exact trimmed ->
+ * lookup-normalized -> optional case-insensitive lookup-normalized).
+ *
+ * @param {string[]} list
+ */
+export function createCanonicalNameIndex(list) {
+    const exact = new Map();
+    const normalized = new Map();
+    const lower = new Map();
+
+    if (Array.isArray(list)) {
+        for (let index = 0; index < list.length; index += 1) {
+            const item = list[index];
+            const trimmed = String(item ?? '').trim();
+            if (!trimmed) {
+                continue;
+            }
+            const record = { item, index };
+            if (!exact.has(trimmed)) {
+                exact.set(trimmed, record);
+            }
+            const norm = normalizeLookupText(trimmed);
+            if (norm && !normalized.has(norm)) {
+                normalized.set(norm, record);
+            }
+            if (norm) {
+                const folded = norm.toLowerCase();
+                if (!lower.has(folded)) {
+                    lower.set(folded, record);
+                }
+            }
+        }
+    }
+
+    function lookupRecord(name, { caseInsensitive = false } = {}) {
+        const requested = String(name ?? '').trim();
+        if (!requested) {
+            return null;
+        }
+        const exactHit = exact.get(requested);
+        if (exactHit) {
+            return exactHit;
+        }
+        const norm = normalizeLookupText(requested);
+        if (norm) {
+            const normHit = normalized.get(norm);
+            if (normHit) {
+                return normHit;
+            }
+            if (caseInsensitive) {
+                return lower.get(norm.toLowerCase()) ?? null;
+            }
+        }
+        return null;
+    }
+
+    return {
+        lookupRecord,
+        findName(name, options = undefined) {
+            return lookupRecord(name, options)?.item ?? '';
+        },
+        findIndex(name, options = undefined) {
+            return lookupRecord(name, options)?.index ?? -1;
+        },
+    };
+}

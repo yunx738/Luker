@@ -200,4 +200,49 @@ describe.each(ENDPOINT_HARNESSES)('settings field resources on $name', ({ mode }
             hashSpy.mockRestore();
         }
     });
+
+    test('reuses cached representations across /fields and /field even when settings exceeds the 16 MB tight-memory LRU ceiling', async () => {
+        // 9M UTF-16 chars = ~18 MB in estimateHeapBytes, plus derived serialized copies > 36 MB.
+        const oversizedDoc = {
+            user_name: 'power-user',
+            extension_settings: {
+                huge_plugin_a: { payload: 'a'.repeat(4_500_000) },
+                huge_plugin_b: { payload: 'b'.repeat(4_500_000) },
+                small_plugin: { enabled: true },
+            },
+        };
+        await getSettingsRepo().save(harness.handle, oversizedDoc);
+
+        await request(harness.server)
+            .get('/api/settings/fields')
+            .query({ account: harness.handle })
+            .expect(200);
+
+        const readFileSpy = jest.spyOn(fs, 'readFileSync');
+        const hashSpy = jest.spyOn(crypto, 'createHash');
+        try {
+            readFileSpy.mockClear();
+            hashSpy.mockClear();
+
+            const smallField = await request(harness.server)
+                .get('/api/settings/field')
+                .query({ account: harness.handle, path: '/extension_settings/small_plugin' })
+                .expect(200);
+            expect(smallField.body).toEqual({ enabled: true });
+
+            const userField = await request(harness.server)
+                .get('/api/settings/field')
+                .query({ account: harness.handle, path: '/user_name' })
+                .expect(200);
+            expect(userField.body).toBe('power-user');
+
+            const fsReadsDuringFieldBurst = mode === 'fs' ? readFileSpy.mock.calls.length : 0;
+            expect(fsReadsDuringFieldBurst).toBe(0);
+            // Both fs and sqlite reuse derived field ETag/text representations without re-hashing!
+            expect(hashSpy).not.toHaveBeenCalled();
+        } finally {
+            readFileSpy.mockRestore();
+            hashSpy.mockRestore();
+        }
+    });
 });

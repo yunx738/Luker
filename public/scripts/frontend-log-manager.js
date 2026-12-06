@@ -788,12 +788,41 @@ function summarizeJsonBodyForLog(payload) {
     return summary;
 }
 
-function summarizeRequestBodyForLog(body) {
+export const MAX_PARSED_FETCH_LOG_BODY_CHARS = 65_536;
+
+function looksLikeJsonEnvelope(text) {
+    let start = 0;
+    const len = text.length;
+    while (start < len && text.charCodeAt(start) <= 32) {
+        start += 1;
+    }
+    if (start >= len) {
+        return false;
+    }
+    const first = text.charCodeAt(start);
+    if (first !== 123 /* { */ && first !== 91 /* [ */) {
+        return false;
+    }
+    let end = len - 1;
+    while (end > start && text.charCodeAt(end) <= 32) {
+        end -= 1;
+    }
+    const last = text.charCodeAt(end);
+    return (first === 123 && last === 125 /* } */) || (first === 91 && last === 93 /* ] */);
+}
+
+export function summarizeRequestBodyForLog(body) {
     if (body === undefined || body === null) {
         return undefined;
     }
 
     if (typeof body === 'string') {
+        if (body.length > MAX_PARSED_FETCH_LOG_BODY_CHARS) {
+            return {
+                kind: looksLikeJsonEnvelope(body) ? 'json_oversized' : 'string',
+                chars: body.length,
+            };
+        }
         const trimmedBody = body.trim();
         if ((trimmedBody.startsWith('{') && trimmedBody.endsWith('}')) || (trimmedBody.startsWith('[') && trimmedBody.endsWith(']'))) {
             try {
@@ -901,13 +930,15 @@ function buildFetchRequestLogEntry(requestId, input, init) {
     }
 
     const queryKeys = [...new Set(resolvedUrl.searchParams.keys())].filter(Boolean).sort();
+    const requestHeadersSummary = summarizeHeadersForLog(init?.headers || request?.headers);
+    const requestBodySummary = summarizeRequestBodyForLog(init?.body);
     return {
         request_id: requestId,
         method,
         path: resolvedUrl.pathname,
         ...(queryKeys.length > 0 ? { query_keys: queryKeys } : {}),
-        ...(summarizeHeadersForLog(init?.headers || request?.headers) ? { headers: summarizeHeadersForLog(init?.headers || request?.headers) } : {}),
-        ...(summarizeRequestBodyForLog(init?.body) ? { body: summarizeRequestBodyForLog(init?.body) } : {}),
+        ...(requestHeadersSummary ? { headers: requestHeadersSummary } : {}),
+        ...(requestBodySummary ? { body: requestBodySummary } : {}),
         ...(init?.cache ? { cache: String(init.cache) } : {}),
     };
 }
@@ -1029,6 +1060,7 @@ export function installFrontendLogCapture() {
             try {
                 const response = await originalFetch(input, init);
                 if (requestLog) {
+                    const responseHeadersSummary = summarizeHeadersForLog(response.headers, { response: true });
                     console.debug(FRONTEND_FETCH_LOG_PREFIX, {
                         phase: 'response',
                         request_id: requestId,
@@ -1037,7 +1069,7 @@ export function installFrontendLogCapture() {
                         status: response.status,
                         ok: response.ok,
                         duration_ms: getRequestDurationMs(startTime),
-                        ...(summarizeHeadersForLog(response.headers, { response: true }) ? { headers: summarizeHeadersForLog(response.headers, { response: true }) } : {}),
+                        ...(responseHeadersSummary ? { headers: responseHeadersSummary } : {}),
                     });
                 }
                 return response;

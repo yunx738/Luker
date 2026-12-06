@@ -9,10 +9,16 @@ import { parse } from '../character-card-parser.js';
 import { createPrivateRepresentation } from '../http-resource-cache.js';
 import { getUserDirectories } from '../users.js';
 import { MemoryLimitedMap, getConfigValue } from '../util.js';
+import { ByteBoundedLruMap } from '../util/byte-budget.js';
 
 // With 100 MB limit it would take roughly 3000 characters to reach this limit
 const memoryCacheCapacity = getConfigValue('performance.memoryCacheCapacity', '100mb');
 const memoryCache = new MemoryLimitedMap(memoryCacheCapacity);
+// Shallow list projections strip descriptions/books down to ~0.5-1.5 KB per card;
+// keeping an 8 MB LRU even on Android avoids re-reading and re-parsing hundreds of
+// full card JSON payloads on every /api/bootstrap reload without pressuring RAM.
+const SHALLOW_CHARACTER_CACHE_BYTES = 8 * 1024 * 1024;
+const shallowCharacterCache = new ByteBoundedLruMap(SHALLOW_CHARACTER_CACHE_BYTES);
 // Some Android devices require tighter memory management
 const isAndroid = process.platform === 'android';
 // Use shallow character data for the character list
@@ -272,6 +278,37 @@ export function invalidateCharacterCardMemoryCache(filePaths) {
             memoryCache.delete(key);
         }
     }
+    for (const key of [...shallowCharacterCache.keys()]) {
+        if (matchers.some(({ filePath, prefix }) => key === filePath || key.startsWith(prefix))) {
+            shallowCharacterCache.delete(key);
+        }
+    }
+}
+
+/**
+ * Returns a detached copy of a cached shallow character projection for `cacheKey`, if present.
+ * @param {string} cacheKey
+ * @returns {object | undefined}
+ */
+export function getCachedShallowCharacter(cacheKey) {
+    if (typeof cacheKey !== 'string' || !cacheKey) {
+        return undefined;
+    }
+    const cached = shallowCharacterCache.get(cacheKey);
+    return cached ? structuredClone(cached) : undefined;
+}
+
+/**
+ * Stores a detached copy of a shallow character projection under `cacheKey`.
+ * @param {string} cacheKey
+ * @param {object} shallowCharacter
+ * @returns {void}
+ */
+export function rememberShallowCharacter(cacheKey, shallowCharacter) {
+    if (typeof cacheKey !== 'string' || !cacheKey || !shallowCharacter || typeof shallowCharacter !== 'object') {
+        return;
+    }
+    shallowCharacterCache.set(cacheKey, structuredClone(shallowCharacter));
 }
 
 /**
@@ -298,6 +335,7 @@ export async function primeCharacterCardCache(outputImagePath, preferredData) {
 
     const outputCacheKey = getCacheKey(outputImagePath);
     if (outputCacheKey) {
+        shallowCharacterCache.delete(outputCacheKey);
         if (!isAndroid) {
             memoryCache.set(outputCacheKey, preferredData);
         }

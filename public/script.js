@@ -431,6 +431,7 @@ import { bootSelfProfilerFromStorage } from './scripts/self-profiler.js';
 import { createLukerDelivery, installFetchProxy, installFetchProxyForAllIframes, installLifecycleHooks, onLukerResponseMeta } from './scripts/ws-delivery.js';
 import { createGenerationMetaTracker } from './scripts/lib/response-meta-subscription.js';
 import { createSettingsSaveCoordinator, createSettingsSnapshotStore, persistFirstRunCompletion } from './scripts/lib/settings-save-coordinator.js';
+import { loadResourceBootstrap } from './scripts/resource-read.js';
 import { activePresetApiId, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
 import { PRESET_API_IDS, listPresetDocuments, loadPresetResources, readPresetDocument } from './scripts/named-resource-read.js';
 import { initWorkbench } from './scripts/workbench/index.js';
@@ -1499,7 +1500,13 @@ export const DEFAULT_SAVE_EDIT_TIMEOUT = debounce_timeout.relaxed;
 /** @type {debounce_timeout} The debounce timeout used for printing. debounce_timeout.quick: 100 ms */
 export const DEFAULT_PRINT_TIMEOUT = debounce_timeout.quick;
 
-export const saveSettingsDebounced = debounce((loopCounter = 0, options = undefined) => saveSettings(loopCounter, options), DEFAULT_SAVE_EDIT_TIMEOUT);
+export const saveSettingsDebounced = debounce((loopCounter = 0, options = undefined) => {
+    if (!initialStartupReady && settingsSaveCoordinator.getInFlightPromise()) {
+        saveSettingsDebounced(loopCounter, options);
+        return;
+    }
+    return saveSettings(loopCounter, options);
+}, DEFAULT_SAVE_EDIT_TIMEOUT);
 export const saveCharacterDebounced = debounce(() => $('#create_button').trigger('click'), DEFAULT_SAVE_EDIT_TIMEOUT);
 
 /**
@@ -1977,11 +1984,17 @@ async function firstLoadInit() {
     applyBrowserFixes();
     await clientVersionPromise;
     await initSecrets();
-    console.debug('[init] fetching bootstrap snapshot...');
-    const bootstrapSnapshot = await bootstrapPromise;
-    console.debug('[init] bootstrap snapshot received');
-    if (bootstrapSnapshot?.secret_state) {
-        primeSecretStateSnapshot(bootstrapSnapshot.secret_state);
+    const resourceBootstrap = await loadResourceBootstrap().catch(() => null);
+    let earlyBootstrapSnapshot;
+    if (resourceBootstrap?.secret_state) {
+        primeSecretStateSnapshot(resourceBootstrap.secret_state);
+    } else {
+        console.debug('[init] fetching bootstrap snapshot for secret state...');
+        earlyBootstrapSnapshot = await bootstrapPromise;
+        console.debug('[init] bootstrap snapshot received');
+        if (earlyBootstrapSnapshot?.secret_state) {
+            primeSecretStateSnapshot(earlyBootstrapSnapshot.secret_state);
+        }
     }
     await readSecretState();
     await initLocales();
@@ -2045,6 +2058,9 @@ async function firstLoadInit() {
     await initPresetManager();
     console.debug('[init] initPresetManager done');
 
+    const bootstrapSnapshot = earlyBootstrapSnapshot !== undefined
+        ? earlyBootstrapSnapshot
+        : await bootstrapPromise;
     if (bootstrapSnapshot) {
         primeUserAvatarsSnapshot(bootstrapSnapshot.avatars);
         primeGroupsSnapshot(bootstrapSnapshot.groups);
@@ -16473,7 +16489,9 @@ export async function getSettings(options = {}) {
     }
 
     if (data.result != 'file not find' && data.settings) {
-        settings = JSON.parse(data.settings);
+        settings = isPlainObject(data._parsedSettings)
+            ? data._parsedSettings
+            : JSON.parse(data.settings);
         // `loadSettingsEnvelope({ bootstrap: true })` loads the complete
         // `settings.json` document (only external presets/themes/quick-replies
         // are deferred). Capture the server baseline before loaders and
@@ -16641,10 +16659,11 @@ function primeCharactersSnapshot(snapshot) {
 
 let persistedSettingsSynced = false;
 
-function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, takeOwnership = false } = {}) {
+function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, takeOwnership = false } = {}) {
     settingsSnapshotStore.remember(nextSettings, {
         serialized,
         syncWorker,
+        deferWorkerSync,
         takeOwnership,
         worker: objectPatchWorker,
     });
