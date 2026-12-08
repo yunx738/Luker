@@ -11,6 +11,7 @@ import { debounce } from './utils.js';
 import { downloadFromServer } from './luker-download.js';
 import { openDataWindow } from './data-window.js';
 import { resetResourceReads } from './resource-read.js';
+import { invalidateSettingsResourceReads } from './settings-resource-read.js';
 
 /**
  * @type {import('../../src/users.js').UserViewModel} Logged in user
@@ -1019,6 +1020,7 @@ export async function requestMakeSnapshot() {
  */
 export async function requestRestoreSnapshot(name) {
     await postUserApi('/api/settings/restore-snapshot', { name });
+    invalidateSettingsResourceReads();
 }
 
 // ---------- admin requests (throw on failure) ----------

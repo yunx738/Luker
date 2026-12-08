@@ -666,7 +666,11 @@ export function debounce(func, timeout = debounce_timeout.standard) {
     let timer;
     let fn = (...args) => {
         clearTimeout(timer);
-        timer = setTimeout(() => { func.apply(this, args); }, timeout);
+        timer = setTimeout(() => {
+            debounceMap.delete(func);
+            debounceMap.delete(fn);
+            func.apply(this, args);
+        }, timeout);
         debounceMap.set(func, timer);
         debounceMap.set(fn, timer);
     };
@@ -707,6 +711,9 @@ export function debounceAsync(func, timeout = debounce_timeout.standard) {
  * @param {function} func The function to cancel. Either the original or the debounced function.
  */
 export function cancelDebounce(func) {
+    if (typeof func?.cancel === 'function') {
+        func.cancel();
+    }
     if (debounceMap.has(func)) {
         clearTimeout(debounceMap.get(func));
         debounceMap.delete(func);

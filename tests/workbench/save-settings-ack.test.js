@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import { compare, applyPatch } from '../../public/scripts/util/fast-json-patch.js';
+import { compare, applyPatch, applyCommittedSnapshotOperations } from '../../public/scripts/util/fast-json-patch.js';
+import { buildPlainObjectPatchOperations } from '../../public/scripts/lib/object-patch-diff.js';
 import { createSettingsSaveCoordinator, createSettingsSnapshotStore } from '../../public/scripts/lib/settings-save-coordinator.js';
+import { shouldUseSettingsPatch } from '../../public/scripts/util/settings-patch-threshold.js';
 import { saveSettingsChecked } from '../../public/scripts/workbench/model/patch.js';
 
 describe('settings-save-coordinator saveSettings onSaved ack chain', () => {
@@ -142,6 +144,7 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
     function createStatefulHarness(overrides = {}) {
         const live = { extension_settings: { ledger: { value: 'baseline' } }, oai_settings: { extensions: {} } };
         let snapshot = null;
+        let snapshotSerialized = null;
         let persisted = null;
         let ready = true;
         let blocked = false;
@@ -163,14 +166,18 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
             },
             buildSettingsPayload: () => JSON.parse(JSON.stringify(live)),
             getSettingsSnapshot: () => snapshot,
-            rememberSettingsSnapshot: (next) => {
+            getSettingsSerialized: () => snapshotSerialized,
+            rememberSettingsSnapshot: (next, meta = {}) => {
                 snapshot = next ? JSON.parse(JSON.stringify(next)) : null;
+                snapshotSerialized = next
+                    ? (typeof meta?.serialized === 'string' ? meta.serialized : JSON.stringify(next))
+                    : null;
             },
             onSettingsPersisted: (next) => {
                 persisted = next;
             },
-            buildObjectPatchOperations: (prev, next) => compare(prev, next),
-            applyCommittedSnapshotOperations: (prev, ops) => applyPatch(JSON.parse(JSON.stringify(prev)), ops, true, false).newDocument,
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations: (prev, ops) => applyCommittedSnapshotOperations(JSON.parse(JSON.stringify(prev)), ops),
             shouldUseSettingsPatch: (ops) => ops.length > 0,
             getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
             incrementReadPublication: () => { readPublications += 1; },
@@ -509,6 +516,188 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         expect(fetchCalls[0].init.headers['Content-Encoding']).toBe('gzip');
         expect(fetchCalls[0].init.body).toBe(compressedBytes);
     });
+
+    test('zero-op fail-safe invariant falls back to /api/settings/save when diff returns 0 ops on a changed payload, without poisoning section cache', async () => {
+        const store = createSettingsSnapshotStore();
+        let live = {
+            power_user: { theme: 'dark' },
+            extension_settings: {
+                d2: {
+                    d3: {
+                        // Depth-4 leaf is a plain object (depth === 0 in buildSettingsNode), so diffSettingsLeaf invokes buildObjectPatchOperations.
+                        broken_leaf: { a: 1 },
+                    },
+                },
+            },
+        };
+        store.remember(structuredClone(live), {
+            serialized: JSON.stringify(live),
+            syncWorker: false,
+            takeOwnership: true,
+        });
+
+        const requests = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            requests.push({ url, body: JSON.parse(init.body) });
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        let forceEmptyDiff = false;
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
+            buildObjectPatchOperations: (prev, next, opts) => {
+                if (forceEmptyDiff) {
+                    return [];
+                }
+                return buildPlainObjectPatchOperations(prev, next, opts);
+            },
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        // Genuine no-op (even with re-ordered top-level keys from startup assembly) performs 0 network writes and warms section cache.
+        live = {
+            extension_settings: { d2: { d3: { broken_leaf: { a: 1 } } } },
+            power_user: { theme: 'dark' },
+        };
+        const noopRes = await coord.saveSettings(0, { asyncDiff: false });
+        expect(noopRes.ok).toBe(true);
+        expect(requests).toHaveLength(0);
+
+        // Simulated buggy differ returning [] on a changed depth-4 plain-object leaf MUST trigger fail-safe full save, never silent data loss!
+        forceEmptyDiff = true;
+        live.extension_settings.d2.d3.broken_leaf = { a: 2 };
+        const recovered = await coord.saveSettings(0, { asyncDiff: false });
+        expect(recovered.ok).toBe(true);
+        expect(requests).toHaveLength(1);
+        expect(requests[0].url).toBe('/api/settings/save');
+        expect(requests[0].body.extension_settings.d2.d3.broken_leaf).toEqual({ a: 2 });
+        expect(console.error).toHaveBeenCalled();
+
+        // Subsequent normal save still diffs accurately against the committed { a: 2 } snapshot (cache not poisoned).
+        forceEmptyDiff = false;
+        live.extension_settings.d2.d3.broken_leaf = { a: 3 };
+        const followUp = await coord.saveSettings(0, { asyncDiff: false });
+        expect(followUp.ok).toBe(true);
+        expect(requests).toHaveLength(2);
+        expect(requests[1].url).toBe('/api/settings/patch');
+        expect(requests[1].body.operations).toContainEqual({
+            op: 'replace',
+            path: '/extension_settings/d2/d3/broken_leaf/a',
+            value: 3,
+        });
+    });
+
+    test('fast-paths incremental overflow straight to /api/settings/save without redundant worker re-diff', async () => {
+        const store = createSettingsSnapshotStore();
+        const live = { extension_settings: { bulk: { seed: 0 } } };
+        store.remember(structuredClone(live), {
+            serialized: JSON.stringify(live),
+            syncWorker: false,
+            takeOwnership: true,
+        });
+
+        const workerSpy = jest.fn(async () => ({ operations: [], commit: () => {}, discard: () => {} }));
+        const requests = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            requests.push({ url, body: JSON.parse(init.body) });
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
+            diffSerializedSettingsWithWorker: workerSpy,
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        // Warm incremental cache on first small edit.
+        live.extension_settings.bulk.seed = 1;
+        expect((await coord.saveSettings(0, { asyncDiff: false })).ok).toBe(true);
+        expect(requests[0].url).toBe('/api/settings/patch');
+        workerSpy.mockClear();
+
+        // Mutate > 256 keys (exceeding shouldUseSettingsPatch threshold) -> skips workerSpy and posts directly to /save.
+        for (let i = 0; i < 300; i += 1) {
+            live.extension_settings.bulk[`k_${i}`] = i;
+        }
+        const bulkOutcome = await coord.saveSettings(0, { asyncDiff: true });
+        expect(bulkOutcome.ok).toBe(true);
+        expect(workerSpy).not.toHaveBeenCalled();
+        expect(requests[1].url).toBe('/api/settings/save');
+        expect(requests[1].body.extension_settings.bulk.k_299).toBe(299);
+    });
+
+    test('dispatches <= 48 KiB keepalive patch/save synchronously before first await and tracks isNonKeepaliveInFlight accurately', async () => {
+        const store = createSettingsSnapshotStore();
+        const live = { power_user: { theme: 'dark' }, extension_settings: {} };
+        store.remember(structuredClone(live), {
+            serialized: JSON.stringify(live),
+            syncWorker: false,
+            takeOwnership: true,
+        });
+
+        const fetchCalls = [];
+        const gates = [];
+        globalThis.fetch = jest.fn((url, init) => {
+            fetchCalls.push({ url, init });
+            const gate = Promise.withResolvers();
+            gates.push(gate);
+            return gate.promise;
+        });
+
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        // 1. Small keepalive patch dispatches fetch synchronously before awaiting!
+        live.power_user.theme = 'light';
+        const pKeepalivePatch = coord.saveSettings(0, { asyncDiff: false, keepalive: true });
+        expect(fetchCalls).toHaveLength(1);
+        expect(fetchCalls[0].url).toBe('/api/settings/patch');
+        expect(fetchCalls[0].init.keepalive).toBe(true);
+        expect(coord.isNonKeepaliveInFlight()).toBe(false);
+        gates[0].resolve({ ok: true, status: 200, statusText: 'OK' });
+        await pKeepalivePatch;
+        expect(coord.getInFlightPromise()).toBeNull();
+
+        // 2. Small keepalive directSave dispatches /api/settings/save synchronously with keepalive:true.
+        live.power_user.theme = 'ocean';
+        const pKeepaliveSave = coord.saveSettings(0, { directSave: true, keepalive: true });
+        expect(fetchCalls).toHaveLength(2);
+        expect(fetchCalls[1].url).toBe('/api/settings/save');
+        expect(fetchCalls[1].init.keepalive).toBe(true);
+        expect(coord.isNonKeepaliveInFlight()).toBe(false);
+        gates[1].resolve({ ok: true, status: 200, statusText: 'OK' });
+        await pKeepaliveSave;
+
+        // 3. Oversized (> 48 KiB) keepalive directSave omits keepalive flag and marks isNonKeepaliveInFlight() === true.
+        live.extension_settings.huge = { blob: 'h'.repeat(55 * 1024) };
+        const pOversized = coord.saveSettings(0, { directSave: true, keepalive: true });
+        expect(fetchCalls).toHaveLength(3);
+        expect(fetchCalls[2].url).toBe('/api/settings/save');
+        expect(fetchCalls[2].init.keepalive).toBeUndefined();
+        expect(coord.isNonKeepaliveInFlight()).toBe(true);
+        gates[2].resolve({ ok: true, status: 200, statusText: 'OK' });
+        await pOversized;
+        expect(coord.isNonKeepaliveInFlight()).toBe(false);
+    });
 });
 
 describe('createSettingsSnapshotStore', () => {
@@ -562,6 +751,7 @@ describe('createSettingsSnapshotStore', () => {
         // Invalidating snapshot clears worker state too.
         store.remember(null, { syncWorker: true, worker });
         expect(store.get()).toBeNull();
+        expect(store.getSerialized()).toBeNull();
         expect(posted.at(-1)).toEqual({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
     });
 });

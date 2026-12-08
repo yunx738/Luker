@@ -1,4 +1,4 @@
-import { assembleResourceFields, loadResourceBootstrap } from './resource-read.js';
+import { assembleResourceFields, invalidateResourceReadsByPrefix, loadResourceBootstrap } from './resource-read.js';
 import { assembleJsonFields } from './util/resource-fields.js';
 import {
     listThemeDirectory,
@@ -76,6 +76,10 @@ export function selectedPresetNames(settings, { activeApiOnly = false } = {}) {
         textgenerationwebui: activeApi === 'textgenerationwebui' ? full.textgenerationwebui : [],
         kobold: activeApi === 'kobold' ? full.kobold : [],
     };
+}
+
+export function invalidateSettingsResourceReads() {
+    invalidateResourceReadsByPrefix('/api/settings/');
 }
 
 export async function loadSettingsDocument({ signal } = {}) {

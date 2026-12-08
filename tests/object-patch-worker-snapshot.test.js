@@ -5,6 +5,12 @@ import {
     createObjectPatchWorkerState,
     handleObjectPatchWorkerMessage,
 } from '../public/scripts/workers/object-patch-worker.js';
+import {
+    buildContainerPatchOperations,
+    buildPlainObjectPatchOperations,
+    diffNormalizedJsonValue,
+    isPlainObject,
+} from '../public/scripts/lib/object-patch-diff.js';
 import { fingerprintJsonValue } from '../public/scripts/lib/json-fingerprint.js';
 import { applyJsonPatch } from '../src/storage/repositories/json-patch.js';
 
@@ -176,5 +182,112 @@ describe('object-patch-worker stateful serialized snapshot protocol', () => {
         expect(JSON.stringify(reply.operations).length).toBeLessThan(hugeNew.length + 1000);
         // Server-side applyJsonPatch verifies and applies the worker's operations end-to-end.
         expect(applyJsonPatch(initial, reply.operations)).toEqual(next);
+    });
+
+    test('unconditionally reseeds over an already-populated worker snapshot when previousSerialized is supplied (deferWorkerSync revert)', () => {
+        const workerState = createObjectPatchWorkerState();
+        const s0 = { power_user: { theme: 'dark' }, swipes: true };
+        const s1 = { power_user: { theme: 'light' }, swipes: true };
+        const s2 = { power_user: { theme: 'solarized' }, swipes: false };
+
+        // Step 1: Worker diffs S0 -> S1 and commits S1.
+        const r1 = handleObjectPatchWorkerMessage(workerState, {
+            id: 1,
+            action: 'diffSerializedSnapshot',
+            snapshotKey: 'settings',
+            previousSerialized: JSON.stringify(s0),
+            nextSerialized: JSON.stringify(s1),
+            maxOperations: 4000,
+            attachTests: true,
+        });
+        expect(r1.ok).toBe(true);
+        handleObjectPatchWorkerMessage(workerState, { action: 'commitSnapshot', stageId: 1 });
+        expect(workerState.snapshots.get('settings')).toEqual(s1);
+
+        // Leave a dangling staged entry for 'settings' and an unrelated key 'other' to verify scoped cleanup.
+        workerState.staged.set(99, { snapshotKey: 'settings', state: { stale: true } });
+        workerState.staged.set(100, { snapshotKey: 'other', state: { keep: true } });
+
+        // Step 2: Main thread performed an incremental save S1 -> S2 with deferWorkerSync:true.
+        // Step 3: Next save reverts S2 -> S1 via worker, passing previousSerialized: JSON.stringify(s2).
+        const r3 = handleObjectPatchWorkerMessage(workerState, {
+            id: 2,
+            action: 'diffSerializedSnapshot',
+            snapshotKey: 'settings',
+            previousSerialized: JSON.stringify(s2),
+            nextSerialized: JSON.stringify(s1),
+            maxOperations: 4000,
+            attachTests: true,
+        });
+
+        expect(r3.ok).toBe(true);
+        expect(workerState.staged.has(99)).toBe(false);
+        expect(workerState.staged.has(100)).toBe(true);
+        // Must NOT return 0 operations by diffing stale S1 against S1!
+        expect(r3.operations.length).toBeGreaterThan(0);
+        expect(applyJsonPatch(s2, r3.operations)).toEqual(s1);
+
+        handleObjectPatchWorkerMessage(workerState, { action: 'commitSnapshot', stageId: 2 });
+        expect(workerState.snapshots.get('settings')).toEqual(s1);
+    });
+});
+
+describe('shared object-patch-diff container & normalized JSON value helpers', () => {
+    test('buildContainerPatchOperations diffs top-level Arrays with attachTests:false for main-thread chat fallback', () => {
+        const prevMessages = [
+            { name: 'User', is_user: true, mes: 'Hello' },
+            { name: 'Bot', is_user: false, mes: 'Old reply' },
+        ];
+        const nextMessages = [
+            { name: 'User', is_user: true, mes: 'Hello' },
+            { name: 'Bot', is_user: false, mes: 'Edited reply' },
+            { name: 'User', is_user: true, mes: 'Follow-up' },
+        ];
+
+        const untestedOps = buildContainerPatchOperations(prevMessages, nextMessages, {
+            maxOperations: 500,
+            attachTests: false,
+        });
+        expect(untestedOps).toEqual([
+            { op: 'replace', path: '/1/mes', value: 'Edited reply' },
+            { op: 'add', path: '/2', value: { name: 'User', is_user: true, mes: 'Follow-up' } },
+        ]);
+
+        const testedOps = buildContainerPatchOperations(prevMessages, nextMessages, {
+            maxOperations: 500,
+            attachTests: true,
+        });
+        expect(testedOps).toEqual([
+            { op: 'test', path: '/1/mes', value: 'Old reply' },
+            { op: 'replace', path: '/1/mes', value: 'Edited reply' },
+            { op: 'add', path: '/2', value: { name: 'User', is_user: true, mes: 'Follow-up' } },
+        ]);
+
+        // Plain-object-only wrapper continues to reject root Arrays for sidecar state callers.
+        expect(buildPlainObjectPatchOperations(prevMessages, nextMessages)).toEqual([]);
+    });
+
+    test('isPlainObject and diffNormalizedJsonValue enforce strict container & overflow semantics', () => {
+        class CustomBox {
+            constructor() {
+                this.a = 1;
+            }
+        }
+        expect(isPlainObject({})).toBe(true);
+        expect(isPlainObject(Object.create(null))).toBe(true);
+        expect(isPlainObject([])).toBe(false);
+        expect(isPlainObject(null)).toBe(false);
+        expect(isPlainObject(new Date())).toBe(false);
+        expect(isPlainObject(new CustomBox())).toBe(false);
+
+        const overflow = diffNormalizedJsonValue({ a: 1, b: 2, c: 3 }, { a: 10, b: 20, c: 30 }, { maxOperations: 2 });
+        expect(overflow).toEqual({ operations: [], overflowed: true });
+
+        const arrayToObj = diffNormalizedJsonValue([10, 20], { 0: 99, a: 1 });
+        expect(arrayToObj.overflowed).toBe(false);
+        expect(arrayToObj.operations).toEqual([
+            { op: 'test', path: '', hash: fingerprintJsonValue([10, 20]) },
+            { op: 'replace', path: '', value: { 0: 99, a: 1 } },
+        ]);
     });
 });

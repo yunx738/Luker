@@ -1,128 +1,7 @@
-import { applyCommittedSnapshotOperations, compare as compareJsonPatch } from '../util/fast-json-patch.js';
-import { createPatchTestOperation } from '../lib/json-fingerprint.js';
+import { applyCommittedSnapshotOperations } from '../util/fast-json-patch.js';
+import { buildContainerPatchOperations, isDiffableContainer } from '../lib/object-patch-diff.js';
 
 export { applyCommittedSnapshotOperations };
-
-function isPlainObject(value) {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-        return false;
-    }
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null || Object.prototype.toString.call(value) === '[object Object]';
-}
-
-function cloneAsJsonWire(value) {
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? undefined : JSON.parse(serialized);
-}
-
-function decodeJsonPointerSegment(segment) {
-    return String(segment || '').replace(/~1/g, '/').replace(/~0/g, '~');
-}
-
-function getJsonPointerValue(root, path) {
-    if (path === '') {
-        return { found: true, value: root };
-    }
-    if (typeof path !== 'string' || !path.startsWith('/')) {
-        return { found: false, value: undefined };
-    }
-
-    const segments = path.slice(1).split('/').map(decodeJsonPointerSegment);
-    let cursor = root;
-
-    for (const segment of segments) {
-        if (Array.isArray(cursor)) {
-            if (segment === '-') {
-                return { found: false, value: undefined };
-            }
-            const index = Number(segment);
-            if (!Number.isInteger(index) || index < 0 || index >= cursor.length) {
-                return { found: false, value: undefined };
-            }
-            cursor = cursor[index];
-            continue;
-        }
-
-        if (!cursor || typeof cursor !== 'object' || !(segment in cursor)) {
-            return { found: false, value: undefined };
-        }
-        cursor = cursor[segment];
-    }
-
-    return { found: true, value: cursor };
-}
-
-function attachObjectPatchTests(previousState, operations) {
-    const sourceOperations = Array.isArray(operations)
-        ? operations.filter(op => op && typeof op === 'object')
-        : [];
-    if (sourceOperations.length === 0) {
-        return sourceOperations;
-    }
-
-    let lastTestedPath = null;
-    const guardedOperations = [];
-
-    for (const operation of sourceOperations) {
-        const opName = String(operation.op || '').trim().toLowerCase();
-        const path = typeof operation.path === 'string' ? operation.path : null;
-
-        if (opName === 'test') {
-            guardedOperations.push(operation);
-            if (typeof path === 'string') {
-                lastTestedPath = path;
-            }
-            continue;
-        }
-
-        const shouldAddTest = (opName === 'replace' || opName === 'remove')
-            && typeof path === 'string'
-            && path !== lastTestedPath;
-
-        if (shouldAddTest) {
-            const resolved = getJsonPointerValue(previousState, path);
-            if (resolved.found) {
-                guardedOperations.push(createPatchTestOperation(path, resolved.value));
-                lastTestedPath = path;
-            }
-        }
-
-        guardedOperations.push(operation);
-
-        if (opName === 'add' || opName === 'remove') {
-            lastTestedPath = null;
-        }
-    }
-
-    return guardedOperations;
-}
-
-function isDiffableContainer(value) {
-    return isPlainObject(value) || Array.isArray(value);
-}
-
-function buildObjectPatchOperations(previousState, nextState, options = {}) {
-    const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
-        ? options.maxOperations
-        : 2000;
-    const attachTests = options?.attachTests !== false;
-    const alreadyNormalized = options?.alreadyNormalized === true;
-
-    if (!isDiffableContainer(nextState)) {
-        return [];
-    }
-
-    const previous = isDiffableContainer(previousState)
-        ? previousState
-        : (Array.isArray(nextState) ? [] : {});
-    const operations = compareJsonPatch(previous, nextState, { alreadyNormalized });
-    if (operations.length > maxOperations) {
-        return [{ op: 'replace', path: '', value: alreadyNormalized ? nextState : cloneAsJsonWire(nextState) }];
-    }
-
-    return attachTests ? attachObjectPatchTests(previous, operations) : operations;
-}
 
 export function createObjectPatchWorkerState() {
     return {
@@ -194,17 +73,20 @@ export function handleObjectPatchWorkerMessage(workerState, data) {
             if (!snapshotKey) {
                 return { id, ok: false, error: 'Missing snapshotKey' };
             }
-            if (!workerState.snapshots.has(snapshotKey) && typeof data?.previousSerialized === 'string') {
+            if (typeof data?.previousSerialized === 'string') {
+                clearStagedSnapshotsForKey(workerState, snapshotKey);
                 const seeded = JSON.parse(data.previousSerialized);
                 if (isDiffableContainer(seeded)) {
                     workerState.snapshots.set(snapshotKey, seeded);
+                } else {
+                    workerState.snapshots.delete(snapshotKey);
                 }
             }
             if (!workerState.snapshots.has(snapshotKey)) {
                 return { id, ok: false, code: 'missing_snapshot', error: `Missing worker snapshot for ${snapshotKey}` };
             }
             const nextState = JSON.parse(String(data?.nextSerialized ?? 'null'));
-            const operations = buildObjectPatchOperations(workerState.snapshots.get(snapshotKey), nextState, {
+            const operations = buildContainerPatchOperations(workerState.snapshots.get(snapshotKey), nextState, {
                 maxOperations: normalizedMaxOperations,
                 attachTests,
                 alreadyNormalized: true,
@@ -217,7 +99,7 @@ export function handleObjectPatchWorkerMessage(workerState, data) {
     }
 
     try {
-        const operations = buildObjectPatchOperations(data?.previousState, data?.nextState, {
+        const operations = buildContainerPatchOperations(data?.previousState, data?.nextState, {
             maxOperations: normalizedMaxOperations,
             attachTests,
             alreadyNormalized: data?.alreadyNormalized === true,

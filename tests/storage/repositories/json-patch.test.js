@@ -206,4 +206,114 @@ describe('applyJsonPatch', () => {
             { op: 'test', path: '/missing', hash: '' },
         ])).toThrow(PatchTestFailedError);
     });
+
+    test('malformed test op without value or hash throws UnsupportedPatchOpError', () => {
+        for (const path of ['', '/a', '/missing']) {
+            let caught;
+            try {
+                applyJsonPatch({ a: 1 }, [{ op: 'test', path }]);
+            } catch (err) {
+                caught = err;
+            }
+            expect(caught).toBeInstanceOf(UnsupportedPatchOpError);
+            expect(caught.op).toBe('test');
+        }
+    });
+
+    test('requires existing own property or valid in-bounds array index on test op', () => {
+        expect(() => applyJsonPatch({}, [
+            { op: 'test', path: '/missing', value: undefined },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(() => applyJsonPatch({ a: 'scalar' }, [
+            { op: 'test', path: '/a/b', value: undefined },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(() => applyJsonPatch({ xs: [10, 20] }, [
+            { op: 'test', path: '/xs/2', value: undefined },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(() => applyJsonPatch({ xs: [10, 20] }, [
+            { op: 'test', path: '/xs/-', value: 20 },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(() => applyJsonPatch({ xs: [10, 20] }, [
+            { op: 'test', path: '/xs/01', value: 20 },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(() => applyJsonPatch({ xs: [10, 20] }, [
+            { op: 'test', path: '/xs/length', value: 2 },
+        ])).toThrow(PatchTestFailedError);
+
+        expect(applyJsonPatch({ xs: [10, 20] }, [
+            { op: 'test', path: '/xs/1', value: 20 },
+            { op: 'replace', path: '/xs/1', value: 99 },
+        ])).toEqual({ xs: [10, 99] });
+    });
+
+    test('non-numeric and out-of-bounds array indices throw PatchMissingParentError without NaN splice or sparse arrays', () => {
+        const doc = { xs: ['first', 'second'] };
+
+        // Non-numeric keys must NOT splice at index 0 via Number('foo') -> NaN
+        for (const badSeg of ['foo', '01', '-1', '1.5', '', 'length']) {
+            expect(() => applyJsonPatch(doc, [{ op: 'add', path: `/xs/${badSeg}`, value: 'bad' }]))
+                .toThrow(PatchMissingParentError);
+            expect(() => applyJsonPatch(doc, [{ op: 'replace', path: `/xs/${badSeg}`, value: 'bad' }]))
+                .toThrow(PatchMissingParentError);
+            expect(() => applyJsonPatch(doc, [{ op: 'remove', path: `/xs/${badSeg}` }]))
+                .toThrow(PatchMissingParentError);
+        }
+        expect(doc).toEqual({ xs: ['first', 'second'] });
+
+        // Out-of-bounds indices and '-' constraints
+        expect(applyJsonPatch(doc, [{ op: 'add', path: '/xs/2', value: 'third' }]))
+            .toEqual({ xs: ['first', 'second', 'third'] });
+        expect(() => applyJsonPatch(doc, [{ op: 'add', path: '/xs/3', value: 'sparse' }]))
+            .toThrow(PatchMissingParentError);
+        expect(() => applyJsonPatch(doc, [{ op: 'replace', path: '/xs/2', value: 'sparse' }]))
+            .toThrow(PatchMissingParentError);
+        expect(() => applyJsonPatch(doc, [{ op: 'replace', path: '/xs/-', value: 'end' }]))
+            .toThrow(PatchMissingParentError);
+        expect(() => applyJsonPatch(doc, [{ op: 'remove', path: '/xs/2' }]))
+            .toThrow(PatchMissingParentError);
+        expect(() => applyJsonPatch(doc, [{ op: 'remove', path: '/xs/-' }]))
+            .toThrow(PatchMissingParentError);
+
+        // Intermediate array traversal guards
+        expect(() => applyJsonPatch({ xs: [{ a: 1 }] }, [{ op: 'add', path: '/xs/foo/b', value: 2 }]))
+            .toThrow(PatchMissingParentError);
+        expect(() => applyJsonPatch({ xs: [{ a: 1 }] }, [{ op: 'add', path: '/xs/5/b', value: 2 }]))
+            .toThrow(PatchMissingParentError);
+        expect(applyJsonPatch({ xs: [null] }, [{ op: 'add', path: '/xs/0/b', value: 2 }]))
+            .toEqual({ xs: [{ b: 2 }] });
+    });
+
+    test('primitive parents and intermediates throw PatchMissingParentError (409) instead of TypeError (500) while preserving null auto-vivification', () => {
+        for (const primitive of ['str', 42, true, false]) {
+            for (const [op, spec] of [
+                ['add', { op: 'add', path: '/leaf/child', value: 1 }],
+                ['add', { op: 'add', path: '/leaf/deep/child', value: 1 }],
+                ['replace', { op: 'replace', path: '/leaf/child', value: 1 }],
+                ['remove', { op: 'remove', path: '/leaf/child' }],
+            ]) {
+                let caught;
+                try {
+                    applyJsonPatch({ leaf: primitive }, [spec]);
+                } catch (err) {
+                    caught = err;
+                }
+                expect(caught).toBeInstanceOf(PatchMissingParentError);
+                expect(caught.op).toBe(op);
+                expect(caught.path).toBe(spec.path);
+            }
+        }
+
+        // Array element that is a primitive cannot be traversed as an intermediate container
+        expect(() => applyJsonPatch({ xs: ['scalar'] }, [{ op: 'add', path: '/xs/0/child', value: 1 }]))
+            .toThrow(PatchMissingParentError);
+
+        // Null and missing intermediates preserve {} auto-vivification for add
+        expect(applyJsonPatch({ a: null }, [{ op: 'add', path: '/a/b/c', value: 7 }]))
+            .toEqual({ a: { b: { c: 7 } } });
+    });
 });

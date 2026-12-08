@@ -30,7 +30,15 @@ import {
     createSettingsSaveCoordinator,
     createSettingsSnapshotStore,
 } from '../public/scripts/lib/settings-save-coordinator.js';
-import { applyCommittedSnapshotOperations, compare } from '../public/scripts/util/fast-json-patch.js';
+import { buildPlainObjectPatchOperations } from '../public/scripts/lib/object-patch-diff.js';
+import { fingerprintJsonValue } from '../public/scripts/lib/json-fingerprint.js';
+import {
+    createObjectPatchWorkerState,
+    handleObjectPatchWorkerMessage,
+} from '../public/scripts/workers/object-patch-worker.js';
+import { applyCommittedSnapshotOperations } from '../public/scripts/util/fast-json-patch.js';
+import { shouldUseSettingsPatch } from '../public/scripts/util/settings-patch-threshold.js';
+import { applyJsonPatch } from '../src/storage/repositories/json-patch.js';
 import {
     createCanonicalNameIndex,
     findCanonicalIndexInList,
@@ -222,15 +230,16 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         const coord = createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
             getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
             rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, { ...meta, worker: fakeWorker }),
             onSettingsPersisted: (next) => { persisted = next; },
             applyPersistedSettingsPatch: (ops) => {
-                persisted = applyCommittedSnapshotOperations(persisted, ops);
+                persisted = applyJsonPatch(persisted, ops);
             },
             diffSerializedSettingsWithWorker: diffWorkerMock,
-            buildObjectPatchOperations: (prev, next) => compare(prev, next),
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
             applyCommittedSnapshotOperations,
-            shouldUseSettingsPatch: (ops) => ops.length > 0,
+            shouldUseSettingsPatch,
             getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         });
 
@@ -278,6 +287,219 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         const lazySeed = store.getWorkerSeedPayload(store.get());
         expect(typeof lazySeed.previousSerialized).toBe('string');
         expect(JSON.parse(lazySeed.previousSerialized).extension_settings.counter).toBe(3);
+    });
+
+    test('persists primitives, arrays, depths 0-5, all 16 JSON type transitions, and / ~ escaped keys with real plain-object-only buildObjectPatchOperations', async () => {
+        const store = createSettingsSnapshotStore();
+        const live = {
+            swipes: true,
+            amount_gen: 200,
+            username: 'UserA',
+            tags: ['fantasy', 'rpg'],
+            power_user: {
+                theme: 'Dark',
+                fast_ui_mode: false,
+            },
+            extension_settings: {
+                __userscripts: {
+                    shujuku__userscript_settings_v1: {
+                        __acuSettingsWrittenAt: 1000,
+                        config_blob: JSON.stringify({ enabled: true, preset: 'alpha', note: 'x'.repeat(80) }),
+                    },
+                },
+                'third-party/shujuku~1': {
+                    'nested/flag~0': 'v1',
+                    deep1: {
+                        deep2: {
+                            deep3: {
+                                deep4_leaf: 'd5-initial',
+                                deep4_arr: [1, 2],
+                            },
+                        },
+                    },
+                },
+                removable_large: {
+                    payload: 'r'.repeat(5_000),
+                },
+                morph: 'prim-start',
+            },
+        };
+
+        let serverDoc = JSON.parse(JSON.stringify(live));
+        store.remember(JSON.parse(JSON.stringify(live)), {
+            serialized: JSON.stringify(live),
+            syncWorker: false,
+            takeOwnership: true,
+        });
+
+        const requests = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            const parsedBody = JSON.parse(init.body);
+            requests.push({ url, body: parsedBody });
+            if (url === '/api/settings/patch') {
+                serverDoc = applyJsonPatch(serverDoc, parsedBody.operations);
+            } else if (url === '/api/settings/save') {
+                serverDoc = parsedBody;
+            }
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        // 1. Warm section cache on first edit (shujuku depth-4 primitive + long JSON string).
+        live.extension_settings.__userscripts.shujuku__userscript_settings_v1.__acuSettingsWrittenAt = 2000;
+        live.extension_settings.__userscripts.shujuku__userscript_settings_v1.config_blob = JSON.stringify({
+            enabled: false,
+            preset: 'beta',
+            note: 'y'.repeat(80),
+        });
+        expect((await coord.saveSettings(0, { asyncDiff: false })).ok).toBe(true);
+        expect(serverDoc).toEqual(JSON.parse(JSON.stringify(live)));
+
+        // 2. Warm-cache edits across depths 1..5, arrays, booleans, numbers, strings, and `/` + `~` keys!
+        live.swipes = false;
+        live.amount_gen = 512;
+        live.username = 'UserB';
+        live.tags = ['fantasy', 'sci-fi', 'mystery'];
+        live.power_user.theme = 'Light';
+        live.power_user.fast_ui_mode = true;
+        live.extension_settings.__userscripts.shujuku__userscript_settings_v1.__acuSettingsWrittenAt = 3000;
+        live.extension_settings['third-party/shujuku~1']['nested/flag~0'] = 'v2';
+        live.extension_settings['third-party/shujuku~1'].deep1.deep2.deep3.deep4_leaf = 'd5-updated';
+        live.extension_settings['third-party/shujuku~1'].deep1.deep2.deep3.deep4_arr = [1, 99, 3];
+        delete live.extension_settings.removable_large;
+
+        const warmSave = await coord.saveSettings(0, { asyncDiff: false });
+        expect(warmSave.ok).toBe(true);
+        expect(requests.at(-1).url).toBe('/api/settings/patch');
+        // Deleted large section uses compact hashed test op rather than inlining 5 KB payload.
+        expect(requests.at(-1).body.operations).toContainEqual({
+            op: 'test',
+            path: '/extension_settings/removable_large',
+            hash: fingerprintJsonValue({ payload: 'r'.repeat(5_000) }),
+        });
+        expect(serverDoc).toEqual(JSON.parse(JSON.stringify(live)));
+
+        // 3. Exhaustive 16-transition cycle across { primitive, null, array, plainObject } (including empty {} and []).
+        const states = [
+            { kind: 'primitive', val: 'alpha' },
+            { kind: 'primitive2', val: 42 },
+            { kind: 'null', val: null },
+            { kind: 'emptyObj', val: {} },
+            { kind: 'null2', val: null },
+            { kind: 'emptyArr', val: [] },
+            { kind: 'nonEmptyObj', val: { 0: 99, a: 1 } },
+            { kind: 'nonEmptyArr', val: [10, 20] },
+            { kind: 'nonEmptyObj2', val: { 0: 99, a: 1, b: true } },
+            { kind: 'primitive3', val: false },
+            { kind: 'nonEmptyObj3', val: { nested: 'ok' } },
+            { kind: 'null3', val: null },
+            { kind: 'primitive4', val: 'back-to-str' },
+            { kind: 'nonEmptyArr2', val: ['x', 'y'] },
+            { kind: 'primitive5', val: 0 },
+            { kind: 'emptyObj2', val: {} },
+            { kind: 'emptyArr2', val: [] },
+            { kind: 'nonEmptyArr3', val: ['only'] },
+            { kind: 'null4', val: null },
+        ];
+
+        for (const step of states) {
+            live.extension_settings.morph = structuredClone(step.val);
+            const res = await coord.saveSettings(0, { asyncDiff: false });
+            expect(res.ok).toBe(true);
+            expect(serverDoc.extension_settings.morph).toEqual(step.val);
+        }
+    });
+
+    test('deferWorkerSync followed by worker-diff fallback reseeds worker and persists revert S0 -> S1 -> S2 -> S1', async () => {
+        const workerState = createObjectPatchWorkerState();
+        const fakeWorker = {
+            postMessage: (msg) => {
+                handleObjectPatchWorkerMessage(workerState, msg);
+            },
+        };
+        const store = createSettingsSnapshotStore();
+        const s0 = { power_user: { theme: 'dark' }, extension_settings: { flag: 'v0' } };
+        let live = structuredClone(s0);
+        let serverDoc = structuredClone(s0);
+
+        store.remember(structuredClone(s0), {
+            serialized: JSON.stringify(s0),
+            syncWorker: false,
+            takeOwnership: true,
+            worker: fakeWorker,
+        });
+
+        let seq = 0;
+        const diffWithWorker = jest.fn(async (previousSnapshot, nextSerialized, options = {}) => {
+            const id = ++seq;
+            const reply = handleObjectPatchWorkerMessage(workerState, {
+                id,
+                action: 'diffSerializedSnapshot',
+                snapshotKey: 'settings',
+                nextSerialized,
+                maxOperations: options.maxOperations ?? 4000,
+                attachTests: true,
+                ...store.getWorkerSeedPayload(previousSnapshot),
+            });
+            if (!reply?.ok) {
+                throw new Error(reply?.error || 'worker diff failed');
+            }
+            store.markWorkerSeeded();
+            return {
+                operations: reply.operations,
+                commit: () => handleObjectPatchWorkerMessage(workerState, { action: 'commitSnapshot', stageId: id }),
+                discard: () => handleObjectPatchWorkerMessage(workerState, { action: 'discardSnapshot', stageId: id }),
+            };
+        });
+
+        globalThis.fetch = jest.fn(async (url, init) => {
+            const body = JSON.parse(init.body);
+            serverDoc = url === '/api/settings/patch' ? applyJsonPatch(serverDoc, body.operations) : body;
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const makeCoord = () => createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, { ...meta, worker: fakeWorker }),
+            diffSerializedSettingsWithWorker: diffWithWorker,
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        const coord1 = makeCoord();
+
+        // Save #1 (S0 -> S1): section cache is cold -> uses worker diff, worker commits S1.
+        live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
+        expect((await coord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect(diffWithWorker).toHaveBeenCalledTimes(1);
+        expect(serverDoc).toEqual(live);
+
+        // Save #2 (S1 -> S2): section cache is warm -> incremental diff runs with deferWorkerSync:true (worker still holds S1!).
+        live = { power_user: { theme: 'solarized' }, extension_settings: { flag: 'v2' } };
+        expect((await coord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect(diffWithWorker).toHaveBeenCalledTimes(1);
+        expect(serverDoc).toEqual(live);
+
+        // Save #3 (S2 -> S1): cold section cache on a fresh coordinator sharing store & worker forces worker diff fallback!
+        const coord2 = makeCoord();
+        live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
+        expect((await coord2.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect(diffWithWorker).toHaveBeenCalledTimes(2);
+        expect(serverDoc).toEqual(live);
     });
 });
 

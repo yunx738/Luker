@@ -308,7 +308,7 @@ import {
 import { getCurrentLocale, initLocales, t, translate } from './scripts/i18n.js';
 import { setToastTranslator } from './scripts/luker-toast.js';
 import { hasUnloadGuard } from './scripts/activity-guard.js';
-import { createBeforeUnloadCoordinator } from './scripts/lib/before-unload-coordinator.js';
+import { createBeforeUnloadCoordinator, createSettingsDebouncedScheduler } from './scripts/lib/before-unload-coordinator.js';
 import {
     createChatTransitionCoordinator,
     loadSoloCharacterAndChat,
@@ -416,6 +416,7 @@ import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { applyCommittedSnapshotOperations, applyPatch as applyJsonPatch, compare as compareJsonPatch } from './scripts/util/fast-json-patch.js';
 import { createPatchTestOperation } from './scripts/lib/json-fingerprint.js';
+import { buildContainerPatchOperations } from './scripts/lib/object-patch-diff.js';
 import { shouldUseSettingsPatch } from './scripts/util/settings-patch-threshold.js';
 import { cloneAsJsonWire } from './scripts/util/json-clone.js';
 import { AudioPlayer } from './scripts/audio-player.js';
@@ -432,7 +433,7 @@ import { createLukerDelivery, installFetchProxy, installFetchProxyForAllIframes,
 import { createGenerationMetaTracker } from './scripts/lib/response-meta-subscription.js';
 import { createSettingsSaveCoordinator, createSettingsSnapshotStore, persistFirstRunCompletion } from './scripts/lib/settings-save-coordinator.js';
 import { loadResourceBootstrap } from './scripts/resource-read.js';
-import { activePresetApiId, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
+import { activePresetApiId, invalidateSettingsResourceReads, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
 import { PRESET_API_IDS, listPresetDocuments, loadPresetResources, readPresetDocument } from './scripts/named-resource-read.js';
 import { initWorkbench } from './scripts/workbench/index.js';
 import { peekPresetSlot } from './scripts/util/lazy-preset-slots.js';
@@ -1500,13 +1501,11 @@ export const DEFAULT_SAVE_EDIT_TIMEOUT = debounce_timeout.relaxed;
 /** @type {debounce_timeout} The debounce timeout used for printing. debounce_timeout.quick: 100 ms */
 export const DEFAULT_PRINT_TIMEOUT = debounce_timeout.quick;
 
-export const saveSettingsDebounced = debounce((loopCounter = 0, options = undefined) => {
-    if (!initialStartupReady && settingsSaveCoordinator.getInFlightPromise()) {
-        saveSettingsDebounced(loopCounter, options);
-        return;
-    }
-    return saveSettings(loopCounter, options);
-}, DEFAULT_SAVE_EDIT_TIMEOUT);
+export const saveSettingsDebounced = createSettingsDebouncedScheduler({
+    saveSettings: (loopCounter, options) => saveSettings(loopCounter, options),
+    shouldDeferForStartup: () => !initialStartupReady && Boolean(settingsSaveCoordinator.getInFlightPromise()),
+    timeoutMs: DEFAULT_SAVE_EDIT_TIMEOUT,
+});
 export const saveCharacterDebounced = debounce(() => $('#create_button').trigger('click'), DEFAULT_SAVE_EDIT_TIMEOUT);
 
 /**
@@ -1876,6 +1875,14 @@ export async function pingServer() {
 
 //MARK: firstLoadInit
 async function firstLoadInit() {
+    try {
+        return await runFirstLoadInit();
+    } finally {
+        initialStartupReady = true;
+    }
+}
+
+async function runFirstLoadInit() {
     startupDiagnostics.begin();
     startupDiagnostics.enterStage('csrf-and-ws');
     console.debug('[init] firstLoadInit start');
@@ -12681,6 +12688,7 @@ export function buildObjectPatchOperations(previousState, nextState, options = {
     const maxOperations = Number.isInteger(options?.maxOperations) && options.maxOperations > 0
         ? options.maxOperations
         : 2000;
+    const attachTests = options?.attachTests !== false;
     const alreadyNormalized = options?.alreadyNormalized === true;
     const next = isPlainObject(nextState) ? nextState : null;
     if (!next) {
@@ -12691,7 +12699,7 @@ export function buildObjectPatchOperations(previousState, nextState, options = {
     if (operations.length > maxOperations) {
         return [{ op: 'replace', path: '', value: alreadyNormalized ? next : cloneAsJsonWire(next) }];
     }
-    return attachDiffPatchTests(previous, operations);
+    return attachTests ? attachDiffPatchTests(previous, operations) : operations;
 }
 
 function cleanupObjectPatchWorker(error = null) {
@@ -12774,7 +12782,11 @@ async function buildObjectPatchOperationsWithWorker(previousState, nextState, op
 
     const worker = ensureObjectPatchWorker();
     if (!worker) {
-        return buildObjectPatchOperations(previousState, nextState, { maxOperations, alreadyNormalized });
+        return buildContainerPatchOperations(previousState, nextState, {
+            maxOperations,
+            attachTests,
+            alreadyNormalized,
+        });
     }
 
     return await new Promise((resolve, reject) => {
@@ -16679,14 +16691,19 @@ function getSettingsSnapshot() {
 }
 
 function normalizeSettingsSaveOptions(options = null) {
+    const keepalive = options?.keepalive === true;
+    const explicitSync = options?.asyncDiff === false || options?.diffMode === 'sync';
     const normalized = {
         onSaved: options?.onSaved,
-        asyncDiff: options?.asyncDiff !== false && options?.diffMode !== 'sync',
+        asyncDiff: !explicitSync && !keepalive,
         directSave: options?.directSave === true,
+        keepalive,
     };
 
     if (forceAsyncDiffForNextSettingsSave) {
-        normalized.asyncDiff = true;
+        if (!explicitSync && !keepalive) {
+            normalized.asyncDiff = true;
+        }
         forceAsyncDiffForNextSettingsSave = false;
         if (forceAsyncDiffForNextSettingsSaveTimer) {
             clearTimeout(forceAsyncDiffForNextSettingsSaveTimer);
@@ -16747,6 +16764,7 @@ const settingsSaveCoordinator = createSettingsSaveCoordinator({
     buildSettingsPayload: buildRawSettingsObject,
     captureCharacterBoundSettingsSave,
     getSettingsSnapshot,
+    getSettingsSerialized: () => settingsSnapshotStore.getSerialized?.() ?? null,
     rememberSettingsSnapshot,
     onSettingsPersisted: (nextSnapshot) => {
         settings = nextSnapshot;
@@ -16754,11 +16772,15 @@ const settingsSaveCoordinator = createSettingsSaveCoordinator({
     },
     applyPersistedSettingsPatch: (operations, serialized) => {
         if (persistedSettingsSynced && isPlainObject(settings)) {
-            settings = applyCommittedSnapshotOperations(settings, operations);
-        } else {
-            settings = JSON.parse(serialized);
-            persistedSettingsSynced = true;
+            try {
+                settings = applyCommittedSnapshotOperations(settings, operations);
+                return;
+            } catch {
+                // Fall back to fresh wire parse if exported `settings` drifted.
+            }
         }
+        settings = JSON.parse(serialized);
+        persistedSettingsSynced = true;
     },
     diffSerializedSettingsWithWorker,
     buildObjectPatchOperations,
@@ -16766,7 +16788,10 @@ const settingsSaveCoordinator = createSettingsSaveCoordinator({
     shouldUseSettingsPatch,
     getRequestHeaders,
     compressRequest,
-    incrementReadPublication: () => { settingsReadPublication += 1; },
+    incrementReadPublication: () => {
+        settingsReadPublication += 1;
+        invalidateSettingsResourceReads();
+    },
     emitSettingsUpdated: (payload) => eventSource.emit(event_types.SETTINGS_UPDATED, payload),
     notifySaveError: () => {
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Settings could not be saved`);
@@ -20668,6 +20693,14 @@ const beforeUnloadCoordinator = createBeforeUnloadCoordinator({
     getSendTextareaValue: () => $('#send_textarea').val(),
     isChatSaving: () => isChatSaving,
     hasPendingChatSaveTimeout: () => chatSaveTimeout !== null && chatSaveTimeout !== undefined,
+    isSettingsSaving: () => Boolean(settingsSaveCoordinator.getInFlightPromise()),
+    hasPendingSettingsSave: () => saveSettingsDebounced.isPending(),
+    flushPendingSettingsSave: () => saveSettingsDebounced.flush({ unload: true }),
+    isNonKeepaliveSettingsSaveInFlight: () => Boolean(
+        typeof settingsSaveCoordinator.isNonKeepaliveInFlight === 'function'
+            ? settingsSaveCoordinator.isNonKeepaliveInFlight()
+            : settingsSaveCoordinator.getInFlightPromise(),
+    ),
     cancelTtsPlay: (...args) => cancelTtsPlay(...args),
     getStreamingProcessor: () => streamingProcessor,
     isStreamingRecoverable: (proc) => shouldUseLukerServerPersistenceForType(proc.type) && supportsLukerServerPersistence(main_api),
@@ -20675,6 +20708,10 @@ const beforeUnloadCoordinator = createBeforeUnloadCoordinator({
     flushItemizedPromptsSave: (...args) => flushItemizedPromptsSave(...args),
     saveChatConditional: (...args) => saveChatConditional(...args),
 });
+
+function handlePageHide() {
+    return beforeUnloadCoordinator.handlePageHide();
+}
 
 /**
  * Evaluates whether leaving or reloading the page would lose active work.
@@ -23263,6 +23300,7 @@ jQuery(async function () {
     });
 
     window.addEventListener('beforeunload', handleBeforeUnload);
+    window.addEventListener('pagehide', handlePageHide);
 
 
     var isManualInput = false;
