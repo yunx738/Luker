@@ -51,6 +51,9 @@ describe('group generation controller activity lease, epoch fencing, and delete 
     let GenerateMock;
     let stopGenerationMock;
     let confirmChatSwitchGuardMock;
+    let endChatTransitionMock;
+    let onReplayPersistedSettledMock;
+    let editGroupMock;
     let sendMessageAsUserMock;
     let saveChatConditionalMock;
     let shouldAutoContinueMock;
@@ -90,6 +93,9 @@ describe('group generation controller activity lease, epoch fencing, and delete 
         GenerateMock = jest.fn(async () => Object.assign(new String('reply'), { messageChunk: 'reply' }));
         stopGenerationMock = jest.fn();
         confirmChatSwitchGuardMock = jest.fn(async () => true);
+        endChatTransitionMock = jest.fn();
+        onReplayPersistedSettledMock = jest.fn(async () => {});
+        editGroupMock = jest.fn(async () => {});
         sendMessageAsUserMock = jest.fn(async () => {});
         saveChatConditionalMock = jest.fn(async () => true);
         shouldAutoContinueMock = jest.fn(() => false);
@@ -154,6 +160,8 @@ describe('group generation controller activity lease, epoch fencing, and delete 
                 epoch += 1;
                 return epoch;
             },
+            endChatTransition: (...args) => endChatTransitionMock(...args),
+            onReplayPersistedSettled: (...args) => onReplayPersistedSettledMock(...args),
             confirmChatSwitchGuard: (...args) => confirmChatSwitchGuardMock(...args),
             shouldBlockChatSwitchWhileSaving: () => false,
             waitForChatSwitchAvailability: async () => true,
@@ -180,12 +188,16 @@ describe('group generation controller activity lease, epoch fencing, and delete 
             activatePooledOrder: () => [],
             shuffle: (arr) => arr,
             resetSelectedGroup: () => { selectedGroup = null; },
-            clearChat: async () => {},
+            clearChat: async ({ clearData = false } = {}) => {
+                if (!clearData) return null;
+                epoch += 1;
+                return epoch;
+            },
             cancelTtsPlay: () => {},
             setEditedMessageId: () => {},
             updateChatMetadata: () => {},
             getGroupChat: async () => {},
-            editGroup: async () => {},
+            editGroup: (...args) => editGroupMock(...args),
             deleteGroup: (...args) => deleteGroupMock(...args),
             captureGroupChatEntryOwnership,
             confirmDialog: (...args) => popupConfirmMock(...args),
@@ -470,5 +482,38 @@ describe('group generation controller activity lease, epoch fencing, and delete 
         await controller.onDeleteGroupClick();
         expect(order).toEqual(['delete-confirm', 'switch-guard']);
         expect(deleteGroupMock).not.toHaveBeenCalled();
+    });
+
+    test('openGroupChat releases chat transition with the originating clearEpoch when editGroup fails', async () => {
+        editGroupMock.mockRejectedValueOnce(new Error('network failure'));
+        await expect(controller.openGroupChat('grp-1', 'grp-chat-2', { skipSwitchGuard: true })).rejects.toThrow('network failure');
+        expect(endChatTransitionMock).toHaveBeenCalledTimes(1);
+        expect(endChatTransitionMock).toHaveBeenCalledWith(epoch);
+    });
+
+    test('replay_persisted stops remaining group members and drains recovery only after group generation unlocks', async () => {
+        const order = [];
+        const finishedSpy = jest.fn(() => { order.push('group_wrapper_finished'); });
+        eventSource.on(EVENT_TYPES.GROUP_WRAPPER_FINISHED, finishedSpy);
+        onReplayPersistedSettledMock.mockImplementationOnce(async () => {
+            expect(isGroupGenerating).toBe(false);
+            order.push('replay_persisted_settled');
+        });
+        GenerateMock.mockImplementationOnce(async () => Object.defineProperties(new String(''), {
+            messageChunk: { value: '' },
+            fromStream: { value: true },
+            lukerReplayPersisted: { value: true },
+        }));
+
+        try {
+            await controller.generateGroupWrapper(false, 'normal');
+            expect(GenerateMock).toHaveBeenCalledTimes(1);
+            expect(isGroupGenerating).toBe(false);
+            expect(activateSendButtonsMock).toHaveBeenCalled();
+            expect(onReplayPersistedSettledMock).toHaveBeenCalledTimes(1);
+            expect(order).toEqual(['group_wrapper_finished', 'replay_persisted_settled']);
+        } finally {
+            eventSource.removeListener(EVENT_TYPES.GROUP_WRAPPER_FINISHED, finishedSpy);
+        }
     });
 });

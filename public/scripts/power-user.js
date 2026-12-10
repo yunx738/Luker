@@ -105,6 +105,12 @@ import { setAndroidDebugRecordingEnabled, isAndroidDebugTrailAvailable, getAndro
 import { t, translate } from './i18n.js';
 import { getActiveThemePaletteColor, initThemePalettes, normalizeThemePalettes, syncThemePalettes } from './theme-palettes.js';
 import {
+    initThemeAppearance,
+    refreshTypographySizeReadout,
+    syncThemeAppearance,
+} from './theme-appearance.js';
+import {
+    CUSTOM_STYLE_ID,
     createThemeManager,
     reconcileThemeCssDraft,
     sanitizeImportedTheme,
@@ -251,6 +257,7 @@ export const power_user = {
     movingUIPreset: '',
     noShadows: false,
     theme: 'Lens',
+    theme_overrides: {},
 
     gestures: true,
     arrow_key_swipes: true,
@@ -697,8 +704,8 @@ const themeManager = createThemeManager({
         }
         renderCustomCssDraftNotice();
     },
-    onPalettesApplied: (themeKey, palettes) => {
-        syncThemePalettes(themeKey, palettes);
+    onPalettesApplied: (themeKey, palettes, themeName) => {
+        syncThemePalettes(themeKey, palettes, { legacyThemeName: themeName || themeKey, notify: false });
         refreshComposerDraftLayout();
         syncThemeChromeColors();
     },
@@ -724,6 +731,66 @@ function syncThemeSourceSetting(name, source) {
     } else {
         delete power_user.theme_source;
     }
+}
+
+function isPlainThemeOverrideObject(value) {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeThemeOverridesMap(raw) {
+    if (!isPlainThemeOverrideObject(raw)) {
+        return {};
+    }
+    /** @type {Record<string, Record<string, any>>} */
+    const normalized = {};
+    for (const [key, entry] of Object.entries(raw)) {
+        if (typeof key === 'string' && key && isPlainThemeOverrideObject(entry) && Object.keys(entry).length > 0) {
+            normalized[key] = entry;
+        }
+    }
+    return normalized;
+}
+
+function getThemeOverride(themeKey) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return null;
+    }
+    const map = power_user.theme_overrides;
+    if (!isPlainThemeOverrideObject(map)) {
+        return null;
+    }
+    const entry = map[themeKey];
+    return isPlainThemeOverrideObject(entry) ? entry : null;
+}
+
+function patchThemeOverride(themeKey, patch) {
+    if (typeof themeKey !== 'string' || !themeKey || !isPlainThemeOverrideObject(patch)) {
+        return;
+    }
+    if (!isPlainThemeOverrideObject(power_user.theme_overrides)) {
+        power_user.theme_overrides = {};
+    }
+    const prevEntry = isPlainThemeOverrideObject(power_user.theme_overrides[themeKey])
+        ? power_user.theme_overrides[themeKey]
+        : null;
+    const nextEntry = prevEntry ? { ...prevEntry } : {};
+    for (const [key, value] of Object.entries(patch)) {
+        if (value === undefined || value === null || (isPlainThemeOverrideObject(value) && Object.keys(value).length === 0)) {
+            delete nextEntry[key];
+        } else {
+            nextEntry[key] = value;
+        }
+    }
+    const nextValue = Object.keys(nextEntry).length > 0 ? nextEntry : null;
+    if (JSON.stringify(prevEntry) === JSON.stringify(nextValue)) {
+        return;
+    }
+    if (nextValue) {
+        power_user.theme_overrides[themeKey] = nextValue;
+    } else {
+        delete power_user.theme_overrides[themeKey];
+    }
+    saveSettingsDebounced();
 }
 
 function renderCustomCssDraftNotice() {
@@ -1029,14 +1096,66 @@ function sampleCompositeBarColor(selectors, fallbackCssColor) {
 }
 
 const pendingIosBarSyncStyleLinks = new WeakSet();
+const observedIosBarSyncStyles = new WeakSet();
+let iosSystemBarsWatchersInstalled = false;
+
+function styleElementHasImportRule(style) {
+    try {
+        const rules = style?.sheet?.cssRules;
+        if (rules) {
+            const importRuleType = typeof CSSRule !== 'undefined' ? CSSRule.IMPORT_RULE : 3;
+            const charsetRuleType = typeof CSSRule !== 'undefined' ? CSSRule.CHARSET_RULE : 2;
+            for (const rule of rules) {
+                if (rule.type === importRuleType) {
+                    return true;
+                }
+                // CSS requires @import to precede all rules other than @charset and statement @layer.
+                if (rule.type !== charsetRuleType
+                    && !(typeof globalThis.CSSLayerStatementRule === 'function' && rule instanceof globalThis.CSSLayerStatementRule)) {
+                    return false;
+                }
+            }
+            return false;
+        }
+    } catch {
+        // Fall through to text check if CSSOM access is unavailable.
+    }
+    return /@import\b/i.test(style?.textContent || '');
+}
+
+function installIosSystemBarsWatchers() {
+    if (iosSystemBarsWatchersInstalled) {
+        return;
+    }
+    iosSystemBarsWatchersInstalled = true;
+
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
+        if (typeof colorSchemeQuery.addEventListener === 'function') {
+            colorSchemeQuery.addEventListener('change', () => {
+                syncIosSystemBarsColor();
+            });
+        }
+    }
+
+    if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+        const rootClassObserver = new MutationObserver(() => {
+            syncIosSystemBarsColor();
+        });
+        rootClassObserver.observe(document.documentElement, {
+            attributes: true,
+            attributeFilter: ['class'],
+        });
+    }
+}
 
 function scheduleIosSystemBarsSyncAfterPendingStylesheets() {
     if (typeof document === 'undefined') {
         return;
     }
     // WebKit defers active stylesheet recalculation while any <link rel="stylesheet">
-    // is still loading, causing getComputedStyle() after style.innerHTML mutations
-    // to read pre-update colors. Re-sync once in-flight stylesheets settle.
+    // or <style> @import rule is still loading, causing getComputedStyle() after
+    // style mutations to read pre-update colors. Re-sync once in-flight stylesheets settle.
     const links = document.querySelectorAll('link[rel~="stylesheet" i]');
     for (const link of links) {
         if (link.disabled || link.sheet || pendingIosBarSyncStyleLinks.has(link)) {
@@ -1052,12 +1171,32 @@ function scheduleIosSystemBarsSyncAfterPendingStylesheets() {
         link.addEventListener('load', onSettle);
         link.addEventListener('error', onSettle);
     }
+
+    // Keep persistent listeners on #custom-style and any @import-bearing <style>:
+    // when textContent is updated with @import rules, WebKit emits an initial pre-import
+    // load event before applying rules, followed by a post-settle load or error event.
+    const styles = document.querySelectorAll('style');
+    for (const style of styles) {
+        if (style.disabled || observedIosBarSyncStyles.has(style)) {
+            continue;
+        }
+        if (style.id !== CUSTOM_STYLE_ID && !styleElementHasImportRule(style)) {
+            continue;
+        }
+        observedIosBarSyncStyles.add(style);
+        const onStyleSettle = () => {
+            syncIosSystemBarsColor();
+        };
+        style.addEventListener('load', onStyleSettle);
+        style.addEventListener('error', onStyleSettle);
+    }
 }
 
 function syncIosSystemBarsColor() {
     if (!canUseIosSystemBarsColorBridge()) {
         return;
     }
+    installIosSystemBarsWatchers();
     scheduleIosSystemBarsSyncAfterPendingStylesheets();
     const fallback = getEffectiveThemeColor();
     const baseSelectors = [document.documentElement, document.body, '#bg1'];
@@ -2410,11 +2549,13 @@ function applyFontScale(type) {
     if (type === 'forced') {
         document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
         refreshComposerDraftLayout();
+        refreshTypographySizeReadout();
     } else {
         //this is to prevent the slider from updating page in real time
         $('#font_scale').off('mouseup touchend').on('mouseup touchend', () => {
             document.documentElement.style.setProperty('--fontScale', String(power_user.font_scale));
             refreshComposerDraftLayout();
+            refreshTypographySizeReadout();
         });
     }
 
@@ -2713,7 +2854,8 @@ async function applyTheme(name, { source = undefined } = {}) {
     reconcileActiveThemeCssDraft();
     applyCustomCSS();
     const themeKey = themeManager.getThemeKey(theme.name, theme.source);
-    syncThemePalettes(themeKey, normalizeThemePalettes(theme.palettes));
+    syncThemePalettes(themeKey, normalizeThemePalettes(theme.palettes), { legacyThemeName: theme.name, notify: false });
+    syncThemeAppearance(themeKey);
     syncThemeChromeColors();
 
     console.log('theme applied: ' + name);
@@ -2824,11 +2966,13 @@ export function applyPowerUserSettings() {
     applyBlurStrength();
     applyShadowWidth();
     const activeTheme = themeManager.getActiveTheme();
+    const activeThemeName = activeTheme?.name || power_user.theme || '';
     const activeThemeKey = getActiveThemeKey();
     void themeManager.mountBuiltinStylesheet(activeTheme?.builtin ? activeTheme.builtin_stylesheet : '');
     reconcileActiveThemeCssDraft();
     applyCustomCSS();
-    syncThemePalettes(activeThemeKey, power_user.palettes);
+    syncThemePalettes(activeThemeKey, power_user.palettes, { legacyThemeName: activeThemeName, notify: false });
+    syncThemeAppearance(activeThemeKey);
     syncThemeChromeColors();
     switchMovingUI();
     applyNoShadows();
@@ -2947,6 +3091,7 @@ export async function loadPowerUserSettings(settings, data) {
         delete powerUserSnapshot.palettes;
         Object.assign(power_user, powerUserSnapshot);
     }
+    power_user.theme_overrides = normalizeThemeOverridesMap(power_user.theme_overrides);
     power_user.message_complete_notification_detail_mode = normalizeMessageNotificationDetailMode(power_user.message_complete_notification_detail_mode);
     power_user.luker_onboarding_completed = normalizeOnboardingCompleted(power_user.luker_onboarding_completed);
     power_user.impersonate = normalizeImpersonateSettings(power_user.impersonate);
@@ -3956,6 +4101,16 @@ async function deleteTheme() {
         pendingCssDraftState = null;
     }
     themeManager.removeDeletedTheme(themeName, 'user');
+    if (isPlainThemeOverrideObject(power_user.theme_overrides)) {
+        delete power_user.theme_overrides[deletedThemeKey];
+        if (hadCollision) {
+            const builtinOverrideKey = `builtin:${themeName}`;
+            if (isPlainThemeOverrideObject(power_user.theme_overrides[builtinOverrideKey])) {
+                power_user.theme_overrides[themeName] = power_user.theme_overrides[builtinOverrideKey];
+                delete power_user.theme_overrides[builtinOverrideKey];
+            }
+        }
+    }
     const remainingEntries = themeManager.listThemeEntries();
     const nextEntry = (hadCollision && themeManager.hasBuiltinTheme(themeName))
         ? { name: themeName, source: 'builtin' }
@@ -3981,7 +4136,8 @@ async function deleteTheme() {
         }
         await themeManager.mountBuiltinStylesheet('');
         applyCustomCSS();
-        syncThemePalettes('', null);
+        syncThemePalettes('', null, { notify: false });
+        syncThemeAppearance('');
         syncThemeChromeColors();
     }
     saveSettingsDebounced();
@@ -4035,13 +4191,32 @@ async function deriveTheme({
         sourceTheme,
     });
 
+    const sourceOverrideKey = themeManager.getThemeKey(resolvedSourceName, sourceTheme?.source ?? source);
     await persistThemeDocToServer(targetName, standaloneTheme);
+    const sourceOverride = getThemeOverride(sourceOverrideKey);
+    const hadPrevTargetOverride = isPlainThemeOverrideObject(power_user.theme_overrides)
+        && Object.prototype.hasOwnProperty.call(power_user.theme_overrides, targetName);
+    const prevTargetOverride = hadPrevTargetOverride
+        ? JSON.parse(JSON.stringify(power_user.theme_overrides[targetName]))
+        : undefined;
+    if (sourceOverride) {
+        if (!isPlainThemeOverrideObject(power_user.theme_overrides)) {
+            power_user.theme_overrides = {};
+        }
+        power_user.theme_overrides[targetName] = JSON.parse(JSON.stringify(sourceOverride));
+    }
     power_user.theme = targetName;
     syncThemeSourceSetting(targetName, 'user');
     renderThemeSelectOptions(targetName, 'user');
     const applied = await applyTheme(targetName, { source: 'user' });
     if (applied) {
         saveSettingsDebounced();
+    } else if (sourceOverride && isPlainThemeOverrideObject(power_user.theme_overrides)) {
+        if (hadPrevTargetOverride) {
+            power_user.theme_overrides[targetName] = prevTargetOverride;
+        } else {
+            delete power_user.theme_overrides[targetName];
+        }
     }
 
     if (focusCustomCss) {
@@ -4821,9 +4996,19 @@ export function forceCharacterEditorTokenize() {
 jQuery(() => {
     initThemePalettes({
         translate,
+        readSavedMode: (themeKey) => getThemeOverride(themeKey)?.palette ?? null,
+        writeSavedMode: (themeKey, mode) => patchThemeOverride(themeKey, { palette: mode ?? null }),
         onPaletteChange: () => {
             refreshComposerDraftLayout();
             syncThemeChromeColors();
+        },
+    });
+    initThemeAppearance({
+        translate,
+        getOverride: getThemeOverride,
+        patchOverride: patchThemeOverride,
+        onUiFontChange: () => {
+            refreshComposerDraftLayout();
         },
     });
 

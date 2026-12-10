@@ -4,18 +4,30 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 ## Unreleased
 
+### Documentation
+
+- Added the [Themes](/features/themes) guide and [Theme Authoring Guide](/development/themes) covering built-in themes, declarative palettes, per-theme font and reading typography overrides, and Custom CSS drafts.
+
 ### Connections & Models
 
+- Fixed attached media being silently dropped across compatible channels, custom proxies, special-character file paths, and multimodal prompt merging, and added warnings when attachments are skipped or fail to load.
 - Fixed AI Studio requests combining web search with function calling failing on Gemini 3 and Gemini 4 models.
 - Fixed legacy connection profiles retaining stale Additional Parameters on profile switches and isolated profile requests inheriting Additional Parameters from the active API connection.
 
 ### Client Apps
 
+- Fixed iOS status bar and bottom area colors falling out of sync when custom CSS imports external stylesheets or switches color schemes.
+- Added right-click context menus in the desktop app for copying and saving images, saving audio and video, copying media and link addresses, opening links in the browser, editing input fields, and copying selected text.
 - Unified memory snapshot and performance trace capture in the Android and HarmonyOS apps across both local and custom endpoints, switching HarmonyOS to native capture with full trace details.
 - Enabled Safari Web Inspector debugging in the iOS app and included MetricKit hang, CPU, disk, and launch diagnostics alongside performance metrics in iOS diagnostics bundles.
 
 ### Platform
 
+- Fixed chat reloads, metadata-only updates, and cross-turn generation state causing empty chat overwrites, premature generation acknowledgements, or redundant full saves.
+- Fixed streaming tool-call replies, retries, and server-persisted responses hanging or losing sync after mobile backgrounding, stalled handshakes, or transient disconnects.
+- Fixed World Info entry sizing and editor opening hanging indefinitely when triggered while the page is backgrounded.
+- Fixed temporary reference image previews, Character Archive profile saves, and temporary media session cleanup failing when configured with a relative data directory.
+- Fixed message code blocks with long lines or omitted language tags freezing rendering and spiking memory on iOS and Safari.
 - Hid JS Self-Profiling menu items in browsers that do not support the JS Self-Profiling API.
 - Moved tool-call parameter schema validation into per-call execution across Workbench, Multi-Agent Orchestrator, Memory Graph, Search Tools, Image Generation, CardApp Studio, TTS, and chat tool calling.
 - Added stateless single-turn tool-calling primitives to the Iteration Library and deprecated the legacy retry wrapper.
@@ -33,6 +45,7 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 ### Presets
 
+- Fixed preset-scoped regex scripts from character-bound and auto-selected presets not taking effect on initial message rendering when opening an existing chat.
 - Added collapsible multi-level preset groups and search across plugin, popup, Workbench, Multi-Agent Orchestrator, and Memory Graph preset selectors, and exposed read-only preset group lookup on the extension and CardApp APIs.
 - Fixed preset group headers leaking into preset lists, stale group markup remaining after deleting the last group, card-bound presets colliding with grouped global presets, and primary preset search skipping presets inside collapsed groups.
 - Added read-only built-in presets plugin-only and agent-director loaded on demand as the default selection across plugin, AI iteration, and Multi-Agent Orchestrator Director mode preset selectors, alongside an option to follow the active main preset.
@@ -53,6 +66,12 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 - Fixed custom theme container or card width overrides collapsing, stretching, or failing to apply to docked notifications.
 - Optimized notification dismissal to skip top-bar layout measurements when fading out or clearing the final notification.
+
+### Themes
+
+- Hosted built-in themes read-only with on-demand loading, independent editable copies, same-name user and built-in coexistence, and explicit Custom CSS draft saving with cross-device conflict prompts.
+- Moved the declarative theme palette switcher under User Settings → UI Theme and synchronized per-theme palette selections across devices with user settings.
+- Added per-theme Interface Font, Reading Font, and Reading Typography overrides under User Settings → UI Theme → Reading & Appearance.
 
 ## v2.10.0 (2026-12-01)
 

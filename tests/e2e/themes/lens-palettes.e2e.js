@@ -3,7 +3,7 @@ import path from 'node:path';
 import { test, expect } from '../../harness/playwright.js';
 import { startServer } from '../../harness/server.js';
 import { markOnboarded } from '../_lib/fixtures.js';
-import { awaitMainUI } from '../_lib/page.js';
+import { awaitMainUI, selectCharacterByName } from '../_lib/page.js';
 import { expectCodeEditorReadOnly, readCodeEditorText, replaceCodeEditorText } from '../_lib/code-editor.js';
 
 let server;
@@ -53,14 +53,6 @@ async function selectTheme(page, themeName) {
     await closeUserSettingsDrawerIfOpen(page);
 }
 
-async function openOptionsMenu(page) {
-    const options = page.locator('#options');
-    if (!(await options.isVisible())) {
-        await page.locator('#options_button').click();
-    }
-    await expect(options).toBeVisible();
-}
-
 test('Lens theme declarative palettes switch styles, persist across reload, sync native bars, and clean up on theme switch', async ({ page }) => {
     await installNativeBarSpies(page);
     await page.emulateMedia({ colorScheme: 'dark' });
@@ -104,9 +96,12 @@ test('Lens theme declarative palettes switch styles, persist across reload, sync
     expect(layerOrder.beforeDisplay).toBe('block');
     expect(layerOrder.beforeZIndex).toBeLessThan(layerOrder.bg1ZIndex);
 
-    // Open #options menu and verify 5 palette radios
-    await openOptionsMenu(page);
-    const strip = page.locator('#theme-palette-strip');
+    // Open User Settings drawer and verify 5 palette radios in #theme-palette-row
+    await expect(page.locator('#options #theme-palette-strip')).toHaveCount(0);
+    await openUserSettingsDrawer(page);
+    const paletteRow = page.locator('#theme-palette-row');
+    await expect(paletteRow).toBeVisible();
+    const strip = paletteRow.locator('#theme-palette-strip');
     await expect(strip).toBeVisible();
     const radios = strip.locator('[role="radio"]');
     await expect(radios).toHaveCount(5);
@@ -164,8 +159,13 @@ test('Lens theme declarative palettes switch styles, persist across reload, sync
         meta: '#0f1219',
     });
 
-    // Wait for debounced settings save before reloading
-    await page.waitForTimeout(1500);
+    // Confirm non-default palette persists into settings.json under power_user.theme_overrides
+    const settingsPath = path.join(server.dataRoot, 'default-user', 'settings.json');
+    await expect.poll(() => {
+        const persisted = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        return persisted.power_user?.theme_overrides?.Lens?.palette ?? null;
+    }, { timeout: 5000 }).toBe('ink');
+
     await awaitMainUI(page, server.baseURL);
 
     await expect.poll(() => page.evaluate(() => ({
@@ -180,7 +180,7 @@ test('Lens theme declarative palettes switch styles, persist across reload, sync
         lastAndroid: ['#0f1219', '#0f1219'],
     });
 
-    // Switch away to Azure: strip hides, attributes clear, and meta + Android receive Azure's blur tint (not stale #333)
+    // Switch away to Azure: palette row hides, attributes clear, and meta + Android receive Azure's blur tint
     await selectTheme(page, 'Azure');
     await expect.poll(() => page.evaluate(() => ({
         active: document.documentElement.classList.contains('theme-palettes-active'),
@@ -194,8 +194,8 @@ test('Lens theme declarative palettes switch styles, persist across reload, sync
         lastAndroid: ['rgba(23, 30, 33, 0.61)', 'rgba(23, 30, 33, 0.61)'],
     });
 
-    await openOptionsMenu(page);
-    await expect(page.locator('#theme-palette-strip')).toBeHidden();
+    await openUserSettingsDrawer(page);
+    await expect(page.locator('#theme-palette-row')).toBeHidden();
 });
 
 test('imported themes honor declarative palettes without leaking palettes from Lens', async ({ page }) => {
@@ -251,11 +251,11 @@ test('imported themes honor declarative palettes without leaking palettes from L
         meta: 'rgba(18, 24, 32, 1)',
     });
 
-    // Selecting Dual Tone renders its own 2-button strip (no Auto) and switches cleanly
+    // Selecting Dual Tone renders its own 2-button palette row (no Auto) inside User Settings and switches cleanly
     await page.locator('#themes').selectOption('Dual Tone');
-    await closeUserSettingsDrawerIfOpen(page);
-    await openOptionsMenu(page);
-    const strip = page.locator('#theme-palette-strip');
+    const paletteRow = page.locator('#theme-palette-row');
+    await expect(paletteRow).toBeVisible();
+    const strip = paletteRow.locator('#theme-palette-strip');
     await expect(strip).toBeVisible();
     await expect(strip.locator('[role="radio"]')).toHaveCount(2);
 
@@ -273,27 +273,23 @@ test('imported themes honor declarative palettes without leaking palettes from L
     });
 });
 
-test('palette strip stays within viewport and mobile drawers disable backdrop blur on narrow screens', async ({ page }) => {
+test('palette row stays within viewport and mobile drawers disable backdrop blur on narrow screens', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await awaitMainUI(page, server.baseURL);
     await selectTheme(page, 'Lens');
 
-    // Open User Settings drawer on mobile and confirm full-screen drawer disables blur
+    // Open User Settings drawer on mobile, confirm full-screen drawer disables blur, and verify every palette radio fits inside drawer and viewport
     await openUserSettingsDrawer(page);
-    const drawerBlur = await page.evaluate(() => {
-        const drawer = document.querySelector('#user-settings-block')?.closest('.drawer-content');
-        return drawer ? getComputedStyle(drawer).backdropFilter : null;
-    });
-    expect(drawerBlur).toBe('none');
-    await closeUserSettingsDrawerIfOpen(page);
+    const paletteRow = page.locator('#theme-palette-row');
+    await expect(paletteRow).toBeVisible();
+    await paletteRow.scrollIntoViewIfNeeded();
 
-    // Open #options menu and verify every palette radio fits inside #options and viewport
-    await openOptionsMenu(page);
     const layout = await page.evaluate(() => {
-        const options = document.getElementById('options');
-        const strip = document.getElementById('theme-palette-strip');
-        const optionsRect = options.getBoundingClientRect();
-        const stripRect = strip.getBoundingClientRect();
+        const drawer = document.querySelector('#user-settings-block')?.closest('.drawer-content');
+        const row = document.getElementById('theme-palette-row');
+        const strip = row.querySelector('#theme-palette-strip');
+        const drawerRect = drawer.getBoundingClientRect();
+        const rowRect = row.getBoundingClientRect();
         const items = Array.from(strip.querySelectorAll('[role="radio"]')).map((btn) => {
             const r = btn.getBoundingClientRect();
             const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
@@ -301,27 +297,33 @@ test('palette strip stays within viewport and mobile drawers disable backdrop bl
                 mode: btn.dataset.mode,
                 width: r.width,
                 height: r.height,
+                left: r.left,
+                right: r.right,
                 hitOk: Boolean(hit && btn.contains(hit)),
             };
         });
         return {
+            drawerBlur: getComputedStyle(drawer).backdropFilter,
             viewportWidth: window.innerWidth,
-            optionsLeft: optionsRect.left,
-            optionsRight: optionsRect.right,
-            stripLeft: stripRect.left,
-            stripRight: stripRect.right,
+            drawerLeft: drawerRect.left,
+            drawerRight: drawerRect.right,
+            rowLeft: rowRect.left,
+            rowRight: rowRect.right,
             items,
         };
     });
 
-    expect(layout.optionsLeft).toBeGreaterThanOrEqual(0);
-    expect(layout.optionsRight).toBeLessThanOrEqual(layout.viewportWidth);
-    expect(layout.stripLeft).toBeGreaterThanOrEqual(layout.optionsLeft - 1);
-    expect(layout.stripRight).toBeLessThanOrEqual(layout.optionsRight + 1);
+    expect(layout.drawerBlur).toBe('none');
+    expect(layout.drawerLeft).toBeGreaterThanOrEqual(0);
+    expect(layout.drawerRight).toBeLessThanOrEqual(layout.viewportWidth + 1);
+    expect(layout.rowLeft).toBeGreaterThanOrEqual(layout.drawerLeft - 1);
+    expect(layout.rowRight).toBeLessThanOrEqual(layout.drawerRight + 1);
     expect(layout.items).toHaveLength(5);
     for (const item of layout.items) {
         expect(item.width).toBeGreaterThan(0);
         expect(item.height).toBeGreaterThanOrEqual(40);
+        expect(item.left).toBeGreaterThanOrEqual(0);
+        expect(item.right).toBeLessThanOrEqual(layout.viewportWidth + 1);
         expect(item.hitOk).toBe(true);
     }
 });
@@ -456,4 +458,186 @@ test('built-in themes lazy-load without duplicating CSS into settings, enforce r
     const originalAfterForkEdit = JSON.parse(fs.readFileSync(derivedPath, 'utf8'));
     expect(originalAfterForkEdit.custom_css).toContain('--e2e-theme-patch: 42px;');
     expect(originalAfterForkEdit.custom_css).not.toContain('--e2e-fork-only');
+});
+
+test('Reading & Appearance applies per-theme UI font, reading font, and typography across themes without disrupting code blocks or nested card markup', async ({ page }) => {
+    await awaitMainUI(page, server.baseURL);
+    await selectCharacterByName(page, 'Seraphina');
+    await expect(page.locator('#chat .mes .mes_text').first()).toBeVisible();
+
+    const sampleMessage = [
+        '/sendas name="Narrator" First story paragraph.',
+        '',
+        'Second story paragraph.',
+        '',
+        '```js',
+        'const intact = true;',
+        '```',
+        '',
+        '<div class="status-card" style="font-family: monospace; font-size: 12px; line-height: 1.25;"><p class="card-p1" style="margin-bottom: 2px;">HP: 100</p><p class="card-p2">MP: 50</p></div>',
+    ].join('\n');
+    const sendInput = page.locator('#send_textarea');
+    await sendInput.waitFor({ state: 'visible', timeout: 10_000 });
+    await sendInput.click();
+    await sendInput.fill(sampleMessage);
+    await sendInput.press('Enter');
+    await expect(page.locator('#chat .mes .mes_text .custom-status-card .custom-card-p1')).toBeVisible({ timeout: 10_000 });
+
+    await selectTheme(page, 'Lens');
+
+    // Capture baseline computed styles for nested status card and code block under Lens defaults
+    const baseline = await page.evaluate(() => {
+        const cardEl = document.querySelector('#chat .mes .mes_text .custom-status-card');
+        const mesText = cardEl.closest('.mes_text');
+        const codeEl = mesText.querySelector('pre code');
+        const nestedP1 = cardEl.querySelector('.custom-card-p1');
+        return {
+            codeFont: getComputedStyle(codeEl).fontFamily,
+            nestedPFont: getComputedStyle(nestedP1).fontFamily,
+            nestedPFontSize: parseFloat(getComputedStyle(nestedP1).fontSize),
+            nestedPLineHeight: parseFloat(getComputedStyle(nestedP1).lineHeight),
+            nestedPMarginBottom: parseFloat(getComputedStyle(nestedP1).marginBottom),
+        };
+    });
+
+    await openUserSettingsDrawer(page);
+
+    // Default state injects zero override attributes
+    const initialAttrs = await page.evaluate(() => ({
+        uiFont: document.documentElement.getAttribute('data-ui-font'),
+        readingFont: document.documentElement.getAttribute('data-reading-font'),
+        readingSize: document.documentElement.getAttribute('data-reading-size'),
+        readingWeight: document.documentElement.getAttribute('data-reading-weight'),
+        readingLineHeight: document.documentElement.getAttribute('data-reading-line-height'),
+        readingParaSpacing: document.documentElement.getAttribute('data-reading-para-spacing'),
+    }));
+    expect(initialAttrs).toEqual({
+        uiFont: null,
+        readingFont: null,
+        readingSize: null,
+        readingWeight: null,
+        readingLineHeight: null,
+        readingParaSpacing: null,
+    });
+
+    // Expand Reading & Appearance drawer and configure UI font, reading font, and reading typography
+    const drawer = page.locator('#theme-appearance-drawer');
+    await expect(drawer).toBeVisible();
+    await drawer.locator('.inline-drawer-toggle').click();
+
+    await page.locator('#theme_ui_font_preset').selectOption('sys-sans');
+    await page.locator('#theme_reading_font_preset').selectOption('sys-serif');
+    await drawer.locator('.theme-weight-item[data-weight="300"]').click();
+    await page.locator('#theme_typo_font_size_offset').fill('3');
+    await page.locator('#theme_typo_font_size_offset').dispatchEvent('change');
+    await page.locator('#theme_typo_line_height').fill('1.6');
+    await page.locator('#theme_typo_line_height').dispatchEvent('change');
+    await page.locator('#theme_typo_para_spacing').fill('1.5');
+    await page.locator('#theme_typo_para_spacing').dispatchEvent('change');
+
+    // Verify real computed styles: UI vs reading font split, direct paragraph spacing, code block & nested status card preserved
+    const styles = await page.evaluate(() => {
+        const cardEl = document.querySelector('#chat .mes .mes_text .custom-status-card');
+        const mesText = cardEl.closest('.mes_text');
+        const directP1 = mesText.querySelector(':scope > p');
+        const codeEl = mesText.querySelector('pre code');
+        const nestedP1 = cardEl.querySelector('.custom-card-p1');
+        return {
+            bodyFont: getComputedStyle(document.body).fontFamily,
+            mesFont: getComputedStyle(mesText).fontFamily,
+            mesWeight: getComputedStyle(mesText).fontWeight,
+            directPLineHeight: parseFloat(getComputedStyle(directP1).lineHeight),
+            directPFontSize: parseFloat(getComputedStyle(directP1).fontSize),
+            directPMarginBottom: parseFloat(getComputedStyle(directP1).marginBottom),
+            codeFont: getComputedStyle(codeEl).fontFamily,
+            nestedPFont: getComputedStyle(nestedP1).fontFamily,
+            nestedPFontSize: parseFloat(getComputedStyle(nestedP1).fontSize),
+            nestedPMarginBottom: parseFloat(getComputedStyle(nestedP1).marginBottom),
+            nestedPLineHeight: parseFloat(getComputedStyle(nestedP1).lineHeight),
+            badgeHidden: document.getElementById('theme-appearance-badge')?.hidden ?? true,
+        };
+    });
+    expect(styles.bodyFont).not.toBe(styles.mesFont);
+    expect(styles.mesFont.toLowerCase()).toContain('serif');
+    expect(styles.mesWeight).toBe('300');
+    expect(styles.directPFontSize).toBeGreaterThanOrEqual(17);
+    expect(styles.directPLineHeight / styles.directPFontSize).toBeCloseTo(1.6, 1);
+    expect(styles.directPMarginBottom / styles.directPFontSize).toBeCloseTo(1.5, 1);
+    expect(styles.codeFont).toBe(baseline.codeFont);
+    expect(styles.codeFont.toLowerCase()).toContain('mono');
+    expect(styles.nestedPFont).toBe(baseline.nestedPFont);
+    expect(styles.nestedPFontSize).toBeCloseTo(baseline.nestedPFontSize, 1);
+    expect(styles.nestedPMarginBottom).toBeCloseTo(2, 0);
+    expect(styles.nestedPLineHeight).toBeCloseTo(baseline.nestedPLineHeight, 1);
+    expect(styles.badgeHidden).toBe(false);
+
+    // Confirm sparse persistence in settings.json under Lens
+    const settingsPath = path.join(server.dataRoot, 'default-user', 'settings.json');
+    await expect.poll(() => {
+        const persisted = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        return persisted.power_user?.theme_overrides?.Lens ?? null;
+    }, { timeout: 5000 }).toEqual({
+        ui_font: { preset: 'sys-sans' },
+        reading_font: { preset: 'sys-serif' },
+        typography: {
+            font_size_offset: 3,
+            font_weight: 300,
+            line_height: 1.6,
+            para_spacing: 1.5,
+        },
+    });
+
+    // Switch to non-Lens theme (Azure): Lens overrides clear cleanly, and Azure supports its own independent overrides
+    await page.locator('#themes').selectOption('Azure');
+    await expect.poll(() => page.evaluate(() => ({
+        uiFont: document.documentElement.getAttribute('data-ui-font'),
+        readingFont: document.documentElement.getAttribute('data-reading-font'),
+        readingSize: document.documentElement.getAttribute('data-reading-size'),
+    }))).toEqual({
+        uiFont: null,
+        readingFont: null,
+        readingSize: null,
+    });
+
+    await page.locator('#theme_reading_font_preset').selectOption('sys-kaiti');
+    await expect.poll(() => page.evaluate(() => document.documentElement.getAttribute('data-reading-font'))).toBe('custom');
+
+    // Switch back to Lens, reload page, and confirm Lens overrides survive reload
+    await page.locator('#themes').selectOption('Lens');
+    await expect.poll(() => page.evaluate(() => document.documentElement.getAttribute('data-ui-font'))).toBe('custom');
+    await page.waitForTimeout(1000);
+    await awaitMainUI(page, server.baseURL);
+
+    await expect.poll(() => page.evaluate(() => ({
+        uiFont: document.documentElement.getAttribute('data-ui-font'),
+        readingFont: document.documentElement.getAttribute('data-reading-font'),
+        readingWeight: document.documentElement.style.getPropertyValue('--luker-reading-weight'),
+    }))).toEqual({
+        uiFont: 'custom',
+        readingFont: 'custom',
+        readingWeight: '300',
+    });
+
+    // One-click reset clears Lens overrides both in DOM and sparsely in settings.json
+    await openUserSettingsDrawer(page);
+    const drawerAfterReload = page.locator('#theme-appearance-drawer');
+    await drawerAfterReload.locator('.inline-drawer-toggle').click();
+    await page.locator('#theme-appearance-reset-btn').click();
+
+    await expect.poll(() => page.evaluate(() => ({
+        uiFont: document.documentElement.getAttribute('data-ui-font'),
+        readingFont: document.documentElement.getAttribute('data-reading-font'),
+        readingSize: document.documentElement.getAttribute('data-reading-size'),
+        badgeHidden: document.getElementById('theme-appearance-badge')?.hidden ?? false,
+    }))).toEqual({
+        uiFont: null,
+        readingFont: null,
+        readingSize: null,
+        badgeHidden: true,
+    });
+
+    await expect.poll(() => {
+        const persisted = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+        return persisted.power_user?.theme_overrides?.Lens ?? null;
+    }, { timeout: 5000 }).toBeNull();
 });

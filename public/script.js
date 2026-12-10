@@ -122,6 +122,7 @@ import {
     applyMobileKeepAliveChoice,
 } from './scripts/power-user.js';
 
+import { encodeRelativeMediaUrl } from './scripts/lib/media-inlining.js';
 import {
     setOpenAIMessageExamples,
     setOpenAIMessages,
@@ -340,7 +341,7 @@ import { BulkEditOverlay } from './scripts/BulkEditOverlay.js';
 import { initTextGenModels, initTextGenModelSelects } from './scripts/textgen-models.js';
 import { appendFileContent, hasPendingFileAttachment, populateFileAttachment, decodeStyleTags, encodeStyleTags, hideChatMessageRange, isExternalMediaAllowed, preserveNeutralChat, restoreNeutralChat, formatCreatorNotes, initChatUtilities, addDOMPurifyHooks } from './scripts/chats.js';
 import { wireEntryPoints as wireChatMergeSplit } from './scripts/chat-merge-split.js';
-import { getPresetManager, initPresetManager } from './scripts/preset-manager.js';
+import { autoSelectPreset, getPresetManager, initPresetManager } from './scripts/preset-manager.js';
 import { evaluateMacros, getLastMessageId, initMacros } from './scripts/macros.js';
 import { initVariableOpLog, extractMessageById, pushFloorVarOp } from './scripts/variable-op-log/index.js';
 import { extractFromText as extractSideEffectMacrosFromText } from './scripts/variable-op-log/extractor.js';
@@ -755,18 +756,21 @@ function removeLukerRecoveryPreview() {
  *
  * @param {string} finalText Terminal job text (may be empty on failure)
  */
-async function finalizeLukerRecoveredGeneration(finalText = '') {
+async function finalizeLukerRecoveredGeneration(finalText = '', {
+    expectedChatId = undefined,
+    allowLoadedMessageText = false,
+} = {}) {
     if (lukerRecoveryFinalizeBusy) {
         return;
     }
     lukerRecoveryFinalizeBusy = true;
     try {
-        const finalizingChatId = lukerRecoveryChatId;
+        const finalizingChatId = expectedChatId !== undefined ? expectedChatId : lukerRecoveryChatId;
         const wasBusyAnnounced = is_send_press;
         stopLukerGenerationRecovery();
         await reloadCurrentChat();
 
-        if (!finalText || wasBusyAnnounced || isGenerating() || !selected_group && this_chid === undefined) {
+        if (wasBusyAnnounced || isGenerating() || (!selected_group && this_chid === undefined)) {
             return;
         }
         if (finalizingChatId !== getCurrentChatId()) {
@@ -776,6 +780,10 @@ async function finalizeLukerRecoveredGeneration(finalText = '') {
         const messageId = chat.length - 1;
         const message = chat[messageId];
         if (!message || message.is_user) {
+            return;
+        }
+        const effectiveText = finalText || (allowLoadedMessageText ? String(message.mes || '') : '');
+        if (!effectiveText) {
             return;
         }
 
@@ -794,6 +802,63 @@ async function finalizeLukerRecoveredGeneration(finalText = '') {
     } finally {
         lukerRecoveryFinalizeBusy = false;
     }
+}
+
+let pendingReplayPersistedRecovery = null;
+
+function queueReplayPersistedRecovery(requestId) {
+    const normalizedId = String(requestId || '').trim();
+    const mainGenerationId = getLastLukerGenerationIdForApi();
+    if (!normalizedId || !mainGenerationId || normalizedId !== String(mainGenerationId)) {
+        return false;
+    }
+    pendingReplayPersistedRecovery = {
+        requestId: normalizedId,
+        chatId: getCurrentChatId(),
+        epoch: getChatTransitionEpoch(),
+    };
+    return true;
+}
+
+export async function drainPendingReplayPersistedRecovery() {
+    const pending = pendingReplayPersistedRecovery;
+    if (!pending) {
+        return false;
+    }
+    const currentGenerationId = getLastLukerGenerationIdForApi();
+    if (getChatTransitionEpoch() !== pending.epoch
+        || getCurrentChatId() !== pending.chatId
+        || (currentGenerationId && String(currentGenerationId) !== pending.requestId)) {
+        pendingReplayPersistedRecovery = null;
+        return false;
+    }
+    if (isGenerating()) {
+        return false;
+    }
+    pendingReplayPersistedRecovery = null;
+    await finalizeLukerRecoveredGeneration('', {
+        expectedChatId: pending.chatId,
+        allowLoadedMessageText: true,
+    });
+    return true;
+}
+
+async function reconcileServerPersistedReply(isStale) {
+    // Backend persisted the reply after ACK timeout and rotated chat integrity.
+    // Re-sync local write snapshot + integrity from server BEFORE emitting
+    // MESSAGE_RECEIVED or accepting the next turn so subsequent saves stay
+    // incremental instead of tripping a 409 and falling back to full save.
+    const syncedSnapshot = await refreshChatWriteSnapshotsFromServer();
+    if (isStale?.()) {
+        return;
+    }
+    if (syncedSnapshot && !syncedSnapshot.existsOnServer) {
+        return;
+    }
+    // When snapshot refresh fails (null), still run saveChatConditional() so its
+    // conflict/error path reconciles or surfaces an actionable failure rather
+    // than silently dropping local extra updates and leaving integrity stale.
+    await saveChatConditional();
 }
 
 function stopLukerGenerationRecovery() {
@@ -1911,6 +1976,19 @@ async function runFirstLoadInit() {
         stopGeneration();
     }
 
+    function handleReplayPersisted(requestId) {
+        if (!queueReplayPersistedRecovery(requestId)) {
+            return;
+        }
+        // If generation is already unlocked, finalize immediately; otherwise
+        // Generate() / group-generation-controller drains deterministically
+        // right after unlocking send and group generation state (safe under
+        // smooth_streaming delays and multi-member group queues).
+        if (!isGenerating()) {
+            void drainPendingReplayPersistedRecovery();
+        }
+    }
+
     // Boot the WebSocket delivery channel and install the fetch proxy that
     // tunnels long-running /generate requests through it. The proxy replaces
     // window.fetch so all subsequent generate calls stream chunks over WS.
@@ -1925,6 +2003,7 @@ async function runFirstLoadInit() {
         installFetchProxy(delivery, {
             getExtraHeaders: () => getRequestHeaders({ omitContentType: true }),
             onServerAbort: handleServerAbort,
+            onReplayPersisted: handleReplayPersisted,
         });
         // Also patch every same-origin iframe's own fetch, current and future.
         // Script runtimes that sandbox user scripts inside their own
@@ -1938,27 +2017,29 @@ async function runFirstLoadInit() {
         installFetchProxyForAllIframes(delivery, {
             getExtraHeaders: () => getRequestHeaders({ omitContentType: true }),
             onServerAbort: handleServerAbort,
+            onReplayPersisted: handleReplayPersisted,
         });
         window.__lukerDelivery = delivery;
-        await delivery.connect(async () => {
-            const resp = await fetch('/api/ws-ticket', {
-                method: 'POST',
-                headers: getRequestHeaders(),
+        try {
+            await delivery.connect(async () => {
+                const resp = await fetch('/api/ws-ticket', {
+                    method: 'POST',
+                    headers: getRequestHeaders(),
+                });
+                if (!resp.ok) throw new Error(`ws-ticket HTTP ${resp.status}`);
+                const data = await resp.json();
+                if (!data || typeof data.ticket !== 'string' || !data.ticket) {
+                    throw new Error('ws-ticket: malformed response');
+                }
+                return data.ticket;
             });
-            if (!resp.ok) throw new Error(`ws-ticket HTTP ${resp.status}`);
-            const data = await resp.json();
-            if (!data || typeof data.ticket !== 'string' || !data.ticket) {
-                throw new Error('ws-ticket: malformed response');
-            }
-            return data.ticket;
-        });
-        // Page-lifecycle hooks: force a reconnect on tab-becomes-visible and
-        // on network-back-online. Covers the mobile suspend / laptop sleep /
-        // network-handoff cases where the WS TCP dies silently and neither
-        // the browser's onclose nor the OS TCP keepalive notices for
-        // minutes to hours. Installed AFTER connect so we don't fight the
-        // initial connect race.
-        installLifecycleHooks(delivery);
+        } finally {
+            // Page-lifecycle hooks: force a reconnect on tab-becomes-visible and
+            // on network-back-online. Installed in `finally` after initial connect
+            // settles so we don't fight the initial connect race while still
+            // ensuring recovery if the initial connect times out or fails.
+            installLifecycleHooks(delivery);
+        }
     } catch (err) {
         console.error('[ws-delivery] Boot failed — /generate requests will hang or 400:', err?.message || err);
         try {
@@ -3327,30 +3408,55 @@ export async function deleteCharacterChatByName(characterId, fileName, options =
 }
 
 export async function replaceCurrentChat() {
-    await clearChat({ clearData: true });
+    const expectedChid = this_chid;
+    const replaceEpoch = await clearChat({ clearData: true });
+    let enteredGetChat = false;
 
-    const chatsResponse = await fetch('/api/characters/chats', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ avatar_url: characters[this_chid].avatar }),
-    });
+    try {
+        if (replaceEpoch === null || getChatTransitionEpoch() !== replaceEpoch || this_chid !== expectedChid || !characters[this_chid]) {
+            return;
+        }
+        const chatsResponse = await fetch('/api/characters/chats', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({ avatar_url: characters[this_chid].avatar }),
+        });
 
-    if (chatsResponse.ok) {
-        const chats = Object.values(await chatsResponse.json());
-        chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
+        if (getChatTransitionEpoch() !== replaceEpoch || this_chid !== expectedChid) {
+            return;
+        }
+        if (chatsResponse.ok) {
+            const chats = Object.values(await chatsResponse.json());
+            if (getChatTransitionEpoch() !== replaceEpoch || this_chid !== expectedChid) {
+                return;
+            }
+            chats.sort((a, b) => sortMoments(timestampToMoment(a.last_mes), timestampToMoment(b.last_mes)));
 
-        if (chats.length && typeof chats[0] === 'object') {
-            // pick existing chat
-            characters[this_chid].chat = chats[0].file_name.replace(/\.jsonl$/i, '');
-            $('#selected_chat_pole').val(characters[this_chid].chat);
-            await updateRemoteChatName(this_chid, characters[this_chid].chat);
-            await getChat();
-        } else {
-            // start new chat
-            characters[this_chid].chat = `${name2} - ${humanizedDateTime()}`;
-            $('#selected_chat_pole').val(characters[this_chid].chat);
-            await updateRemoteChatName(this_chid, characters[this_chid].chat);
-            await getChat();
+            if (chats.length && typeof chats[0] === 'object') {
+                // pick existing chat
+                characters[this_chid].chat = chats[0].file_name.replace(/\.jsonl$/i, '');
+                $('#selected_chat_pole').val(characters[this_chid].chat);
+                await updateRemoteChatName(this_chid, characters[this_chid].chat);
+                if (getChatTransitionEpoch() !== replaceEpoch || this_chid !== expectedChid) {
+                    return;
+                }
+                enteredGetChat = true;
+                await getChat();
+            } else {
+                // start new chat
+                characters[this_chid].chat = `${name2} - ${humanizedDateTime()}`;
+                $('#selected_chat_pole').val(characters[this_chid].chat);
+                await updateRemoteChatName(this_chid, characters[this_chid].chat);
+                if (getChatTransitionEpoch() !== replaceEpoch || this_chid !== expectedChid) {
+                    return;
+                }
+                enteredGetChat = true;
+                await getChat();
+            }
+        }
+    } finally {
+        if (!enteredGetChat && replaceEpoch !== null) {
+            endChatTransition(replaceEpoch);
         }
     }
 }
@@ -3527,11 +3633,13 @@ export function cancelDebouncedChatSave() {
 export async function clearChat({ clearData = false, isCurrent = undefined } = {}) {
     if (isCurrent) {
         await saveItemizedPrompts(getCurrentChatId());
-        if (!isCurrent()) return;
+        if (!isCurrent()) return null;
     }
 
+    let clearEpoch = null;
     if (clearData) {
-        bumpChatTransitionEpoch();
+        beginChatTransition();
+        clearEpoch = getChatTransitionEpoch();
     }
 
     stopLukerGenerationRecovery();
@@ -3552,7 +3660,14 @@ export async function clearChat({ clearData = false, isCurrent = undefined } = {
     if (!isCurrent) await saveItemizedPrompts(getCurrentChatId());
     itemizedPrompts.length = 0;
 
-    if (clearData) chat.length = 0;
+    if (clearData && (!isCurrent || isCurrent()) && getChatTransitionEpoch() === clearEpoch) {
+        chat.length = 0;
+        // Revoke write authority in the same synchronous turn as clearing chat[]
+        // so concurrent saves during reload/switch never see an empty chat with
+        // a valid integrity token.
+        chat_metadata = {};
+    }
+    return clearEpoch;
 }
 
 export async function deleteLastMessage() {
@@ -4951,7 +5066,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         const imageElement = image.get(0);
         if (imageElement instanceof HTMLImageElement) {
             prepareMessageMediaElement(imageElement, {
-                sourceUrl: attachment.url,
+                sourceUrl: encodeRelativeMediaUrl(attachment.url),
                 preserveExistingSource: false,
             });
         }
@@ -4993,7 +5108,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         const videoElement = video.get(0);
         if (videoElement instanceof HTMLVideoElement) {
             prepareMessageMediaElement(videoElement, {
-                sourceUrl: attachment.url,
+                sourceUrl: encodeRelativeMediaUrl(attachment.url),
                 preserveExistingSource: false,
             });
         }
@@ -5028,7 +5143,7 @@ export function appendMediaToMessage(mes, messageElement, scrollBehavior = SCROL
         const template = $('#message_audio_template .mes_audio_container').clone();
         template.attr('data-index', index);
         const audio = template.find('.mes_audio');
-        audio.attr('src', attachment.url);
+        audio.attr('src', encodeRelativeMediaUrl(attachment.url));
         audio.attr('title', attachment.title || mes.extra.title || '');
 
         mediaPromises.push(new Promise((resolve) => {
@@ -7003,7 +7118,10 @@ class StreamingProcessor {
         // luker_generation_id is a protocol-layer ack/dedup token; it travels in
         // the request body of append/patch, not embedded in chat[i].extra. Keeping
         // it off the message keeps it off disk and out of snapshot diffs.
-        const serverPersistedReply = isLastLukerReplyPersistedByServerForApi();
+        // Only types that initiated Luker server persistence own this tracker;
+        // swipe/continue must never inherit the previous turn's state.
+        const tracksLukerPersistence = shouldUseLukerServerPersistenceForType(this.type);
+        const serverPersistedReply = tracksLukerPersistence && isLastLukerReplyPersistedByServerForApi();
         const canUseIncrementalAppend = !isAborted
             && this.type === 'normal'
             && this.messageId >= 0
@@ -7011,25 +7129,26 @@ class StreamingProcessor {
             && !chat[this.messageId]?.is_user
             && !serverPersistedReply;
         const localSaveStrategy = serverPersistedReply ? 'skip_local_save' : canUseIncrementalAppend ? 'append' : 'save';
-        if (shouldUseLukerServerPersistenceForType(this.type)) {
+        const commitGenerationId = tracksLukerPersistence ? getLastLukerGenerationIdForApi() : '';
+        if (tracksLukerPersistence) {
             logLukerPersistenceDebug(main_api, 'save_decision', {
                 type: this.type,
                 strategy: localSaveStrategy,
-                generation_id: getLastLukerGenerationIdForApi(),
+                generation_id: commitGenerationId,
                 server_persisted: serverPersistedReply,
                 aborted: isAborted,
                 message_id: this.messageId,
             });
         }
         if (serverPersistedReply) {
-            // Backend persisted the reply after ACK timeout; avoid writing it again on the client.
+            await reconcileServerPersistedReply(() => this.isStaleEpoch());
         } else if (canUseIncrementalAppend) {
-            const appended = await appendChatMessages([chat[this.messageId]]);
+            const appended = await appendChatMessages([chat[this.messageId]], 0, { lukerGenerationId: commitGenerationId });
             if (!appended && !this.isStaleEpoch()) {
-                await saveChatConditional();
+                await saveChatConditional({ lukerGenerationId: commitGenerationId });
             }
         } else {
-            await saveChatConditional();
+            await saveChatConditional({ lukerGenerationId: commitGenerationId });
         }
         if (this.isStaleEpoch()) {
             return;
@@ -7197,6 +7316,23 @@ class StreamingProcessor {
             const seconds = (timestamps[timestamps.length - 1] - timestamps[0]) / 1000;
             console.warn(`Stream stats: ${timestamps.length} tokens, ${seconds.toFixed(2)} seconds, rate: ${Number(timestamps.length / seconds).toFixed(2)} TPS`);
         } catch (err) {
+            if (err?.lukerReplayPersisted) {
+                // Server persisted the final reply and released its WS replay buffer.
+                // Stop streaming quietly without emitting MESSAGE_RECEIVED on the
+                // incomplete placeholder; caller drains recovered finalization
+                // deterministically once generation state is unlocked.
+                queueReplayPersistedRecovery(getLastLukerGenerationIdForApi());
+                this.recoveredByServerPersistence = true;
+                this.abortController.abort();
+                this.isStopped = true;
+                if (streamingProcessor === this) {
+                    streamingProcessor = null;
+                }
+                if (!this.isStaleEpoch()) {
+                    this.markUIGenStopped();
+                }
+                return getFinalReturn();
+            }
             // in the case of a self-inflicted abort, we have already cleaned up
             if (!this.isFinished) {
                 console.error(err);
@@ -9475,7 +9611,10 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
                     showSwipeButtons,
                     appendChatMessages,
                     saveChatConditional,
-                    isLastLukerReplyPersistedByServerForApi,
+                    reconcileServerPersistedReply: () => reconcileServerPersistedReply(isStaleEpoch),
+                    // Plugin takeover bypasses main /generate server persistence;
+                    // never inherit the previous turn's generation ID or persisted flag.
+                    isLastLukerReplyPersistedByServerForApi: () => false,
                     emitEvent: (event, ...args) => eventSource.emit(event, ...args),
                     unblockThisGeneration,
                     triggerAutoContinue,
@@ -9508,6 +9647,17 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
 
                 hideSwipeButtons();
                 let getMessage = await streamProcessor.generate();
+                if (streamProcessor.recoveredByServerPersistence) {
+                    clearStreamingProcessorIfOwned();
+                    if (!isStaleEpoch() && !isGenerating()) {
+                        await drainPendingReplayPersistedRecovery();
+                    }
+                    return Object.defineProperties(new String(''), {
+                        'messageChunk': { value: '' },
+                        'fromStream': { value: true },
+                        'lukerReplayPersisted': { value: true },
+                    });
+                }
                 if (isStaleEpoch() || streamProcessor.isStaleEpoch()) {
                     return Object.defineProperties(new String(''), {
                         'messageChunk': { value: '' },
@@ -9875,31 +10025,35 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
         console.debug('/api/chats/save called by /Generate');
         // luker_generation_id is a protocol-layer ack/dedup token now — passed
         // as a separate request body field, never glued to chat[i].extra.
-        const serverPersistedReply = isLastLukerReplyPersistedByServerForApi();
+        // Only types that initiated Luker server persistence own this tracker;
+        // swipe/continue must never inherit the previous turn's state.
+        const tracksLukerPersistence = shouldUseLukerServerPersistenceForType(type);
+        const serverPersistedReply = tracksLukerPersistence && isLastLukerReplyPersistedByServerForApi();
         const canUseIncrementalAppend = type === 'normal'
             && chat.length > 0
             && !chat[chat.length - 1]?.is_user
             && !serverPersistedReply;
         const localSaveStrategy = serverPersistedReply ? 'skip_local_save' : canUseIncrementalAppend ? 'append' : 'save';
-        if (shouldUseLukerServerPersistenceForType(type)) {
+        const commitGenerationId = tracksLukerPersistence ? getLastLukerGenerationIdForApi() : '';
+        if (tracksLukerPersistence) {
             logLukerPersistenceDebug(main_api, 'save_decision', {
                 type,
                 strategy: localSaveStrategy,
-                generation_id: getLastLukerGenerationIdForApi(),
+                generation_id: commitGenerationId,
                 server_persisted: serverPersistedReply,
                 aborted: Boolean(isAborted),
                 message_id: chat.length - 1,
             });
         }
         if (serverPersistedReply) {
-            // Backend persisted the reply after ACK timeout; avoid writing it again on the client.
+            await reconcileServerPersistedReply(isStaleEpoch);
         } else if (canUseIncrementalAppend) {
-            const appended = await appendChatMessages([chat[chat.length - 1]]);
+            const appended = await appendChatMessages([chat[chat.length - 1]], 0, { lukerGenerationId: commitGenerationId });
             if (!appended && !isStaleEpoch()) {
-                await saveChatConditional();
+                await saveChatConditional({ lukerGenerationId: commitGenerationId });
             }
         } else {
-            await saveChatConditional();
+            await saveChatConditional({ lukerGenerationId: commitGenerationId });
         }
         if (isStaleEpoch()) {
             return;
@@ -9924,7 +10078,26 @@ async function generateInternalAfterCommands({ type, automatic_trigger, force_na
      * @param {Error|object} exception Error or response JSON
      * @throws {Error|object} Re-throws the exception
      */
-    function onError(exception) {
+    async function onError(exception) {
+        if (exception?.lukerReplayPersisted) {
+            if (!isStaleEpoch()) {
+                if (!sharesInFlightController) {
+                    clearMessageProgressNotification();
+                }
+                queueReplayPersistedRecovery(getLastLukerGenerationIdForApi());
+                unblockThisGeneration(type);
+                if (!sharesInFlightController) {
+                    streamingProcessor = null;
+                }
+                if (!isGenerating()) {
+                    await drainPendingReplayPersistedRecovery();
+                }
+            }
+            return Object.defineProperties(new String(''), {
+                'messageChunk': { value: '' },
+                'lukerReplayPersisted': { value: true },
+            });
+        }
         if (isStaleEpoch()) {
             console.log(exception);
             throw exception;
@@ -14454,6 +14627,10 @@ async function appendChatMessagesInternal(messages, retryCount = 0, context = nu
             rememberChatMessageSnapshot(target, [...previousMessages, ...messages]);
         }
 
+        const lukerGenerationId = typeof context?.lukerGenerationId === 'string'
+            ? context.lukerGenerationId.trim()
+            : '';
+
         if (target?.is_group) {
             const groupChatId = target.id;
             refreshSnapshotIntegrityFromActiveLive(target, metadata);
@@ -14466,7 +14643,7 @@ async function appendChatMessagesInternal(messages, retryCount = 0, context = nu
                     messages: messages,
                     chat_metadata: { ...metadata },
                     integrity: metadata.integrity,
-                    luker_generation_id: getLastLukerGenerationIdForApi(),
+                    ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
                 }),
             });
 
@@ -14543,7 +14720,7 @@ async function appendChatMessagesInternal(messages, retryCount = 0, context = nu
                 avatar_url: avatar,
                 chat_metadata: { ...metadata },
                 integrity: metadata.integrity,
-                luker_generation_id: getLastLukerGenerationIdForApi(),
+                ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
             }),
         });
 
@@ -14612,10 +14789,16 @@ async function appendChatMessagesInternal(messages, retryCount = 0, context = nu
     }
 }
 
-export async function appendChatMessages(messages, retryCount = 0) {
+export async function appendChatMessages(messages, retryCount = 0, options = {}) {
     const queuedMessages = cloneAsJsonWire(messages) ?? messages;
-    const context = selected_group ? buildActiveChatSaveContext() : null;
-    if (selected_group && !context) return false;
+    const lukerGenerationId = (options && typeof options === 'object' && typeof options.lukerGenerationId === 'string')
+        ? options.lukerGenerationId.trim()
+        : '';
+    const baseContext = selected_group ? buildActiveChatSaveContext() : null;
+    if (selected_group && !baseContext) return false;
+    const context = lukerGenerationId
+        ? { ...(baseContext || {}), lukerGenerationId }
+        : baseContext;
     return await runSerializedChatWrite(() => appendChatMessagesInternal(queuedMessages, retryCount, context));
 }
 
@@ -14678,6 +14861,10 @@ async function patchChatMessagesInternal(operations, retryCount = 0, context = n
             }
         }
 
+        const lukerGenerationId = typeof context?.lukerGenerationId === 'string'
+            ? context.lukerGenerationId.trim()
+            : '';
+
         if (target?.is_group) {
             const groupChatId = target.id;
             refreshSnapshotIntegrityFromActiveLive(target, metadata);
@@ -14690,7 +14877,7 @@ async function patchChatMessagesInternal(operations, retryCount = 0, context = n
                     operations: guardedOperations,
                     chat_metadata: { ...metadata },
                     integrity: metadata.integrity,
-                    luker_generation_id: getLastLukerGenerationIdForApi(),
+                    ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
                 }),
             });
 
@@ -14735,7 +14922,7 @@ async function patchChatMessagesInternal(operations, retryCount = 0, context = n
                 avatar_url: avatar,
                 chat_metadata: { ...metadata },
                 integrity: metadata.integrity,
-                luker_generation_id: getLastLukerGenerationIdForApi(),
+                ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
             }),
         });
 
@@ -15232,6 +15419,10 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
         const effectiveForce = force || Boolean(forceRecovery);
         const previousMessages = chatIntegrityStore.getRawMessageSnapshot(writeTarget);
 
+        const lukerGenerationId = typeof saveContext?.lukerGenerationId === 'string'
+            ? saveContext.lukerGenerationId.trim()
+            : '';
+
         if (!effectiveForce && Array.isArray(previousMessages)) {
             const operations = await buildChatMessagePatchOperations(previousMessages, trimmedChat, { nextIsWireForm: true });
 
@@ -15253,7 +15444,7 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
                         chat_metadata: metadata,
                         integrity: metadata?.integrity,
                         force: effectiveForce,
-                        luker_generation_id: getLastLukerGenerationIdForApi(),
+                        ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
                     }),
                 });
 
@@ -15321,6 +15512,7 @@ async function saveChatInternal({ chatName, withMetadata, mesId, force = false, 
                 chat: [chatHeader, ...trimmedChat],
                 avatar_url: avatar,
                 force: effectiveForce,
+                ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
             }),
         });
         const result = await fetch('/api/chats/save', saveChatRequest);
@@ -15609,7 +15801,11 @@ function beginChatTransition() {
     chatTransitionCoordinator.beginChatTransition();
 }
 
-function endChatTransition(expectedEpoch = undefined) {
+export function ensureChatTransition() {
+    return chatTransitionCoordinator.ensureChatTransition();
+}
+
+export function endChatTransition(expectedEpoch = undefined) {
     return chatTransitionCoordinator.endChatTransition(expectedEpoch);
 }
 
@@ -15624,6 +15820,9 @@ export async function getChat() {
         endChatTransition();
         return;
     }
+    ensureChatTransition();
+    // Revoke write authority until the reloaded chat payload is validated.
+    chat_metadata = {};
     const expectedAvatar = String(initialCharacter.avatar || '');
     const initialChat = String(initialCharacter.chat || '');
     let expectedChat = null;
@@ -15743,6 +15942,14 @@ export async function getChat() {
 async function getChatResult(isCurrent = () => true) {
     if (!isCurrent()) return;
     name2 = getCharacterName(characters[this_chid]);
+    // Both first-message regex processing and the display lane resolve
+    // preset-scoped regex rules, so character-bound and name-matched presets
+    // must finish applying before getFirstMessage and printMessages run.
+    // The CHAT_CHANGED handlers run after printMessages.
+    await maybeApplyCharacterBoundPreset({ preserveSelectionForSameContext: true });
+    if (!isCurrent()) return;
+    await autoSelectPreset();
+    if (!isCurrent()) return;
     let freshChat = false;
     if (chat.length === 0) {
         const message = getFirstMessage();
@@ -15766,11 +15973,6 @@ async function getChatResult(isCurrent = () => true) {
     }
 
     await loadItemizedPrompts(getCurrentChatId());
-    if (!isCurrent()) return;
-    // The display lane resolves preset-scoped regex rules while printing, so
-    // the card-bound preset has to be in effect before this render. The
-    // CHAT_CHANGED handler that applies it runs after printMessages.
-    await maybeApplyCharacterBoundPreset({ preserveSelectionForSameContext: true });
     if (!isCurrent()) return;
     await printMessages();
     if (!isCurrent()) return;
@@ -18306,12 +18508,18 @@ export async function saveMetadata(options = {}) {
     }
 }
 
-export async function saveChatConditional() {
+export async function saveChatConditional(options = {}) {
     try {
         cancelDebouncedChatSave();
         const saveContext = buildActiveChatSaveContext();
         if (!saveContext) {
             return;
+        }
+        const lukerGenerationId = (options && typeof options === 'object' && typeof options.lukerGenerationId === 'string')
+            ? options.lukerGenerationId.trim()
+            : '';
+        if (lukerGenerationId) {
+            saveContext.lukerGenerationId = lukerGenerationId;
         }
 
         await runSerializedChatWrite(async () => {

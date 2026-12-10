@@ -30,6 +30,8 @@ export function createGroupGenerationController({
     sendSystemMessage,
     getChatTransitionEpoch,
     bumpChatTransitionEpoch,
+    endChatTransition = undefined,
+    onReplayPersistedSettled = undefined,
     confirmChatSwitchGuard,
     shouldBlockChatSwitchWhileSaving,
     waitForChatSwitchAvailability,
@@ -140,6 +142,7 @@ export function createGroupGenerationController({
                 }
             }
             eventSource.on(event_types.GENERATION_STOPPED, onStop);
+            let sawReplayPersisted = false;
 
             try {
                 await unshallowGroupMembers(selectedGroup);
@@ -234,6 +237,10 @@ export function createGroupGenerationController({
                     const generateType = ['swipe', 'quiet', 'continue'].includes(type) ? type : 'normal';
                     textResult = await Generate(generateType, { automatic_trigger: byAutoMode, ...(params || {}), signal: groupAbortController.signal });
                     throwIfAborted();
+                    if (textResult?.lukerReplayPersisted) {
+                        sawReplayPersisted = true;
+                        break;
+                    }
                     let messageChunk = textResult?.messageChunk;
 
                     if (messageChunk) {
@@ -268,6 +275,9 @@ export function createGroupGenerationController({
                     activateSendButtons();
                     showSwipeButtons();
                     await eventSource.emit(event_types.GROUP_WRAPPER_FINISHED, { selected_group: getSelectedGroup(), type });
+                    if (sawReplayPersisted) {
+                        await onReplayPersistedSettled?.();
+                    }
                 }
             }
         });
@@ -298,12 +308,20 @@ export function createGroupGenerationController({
             setCharacterId(undefined);
             setCharacterName('');
             resetSelectedGroup();
-            await clearChat({ clearData: true });
-            cancelTtsPlay();
-            setSelectedGroup(groupId);
-            setEditedMessageId(undefined);
-            updateChatMetadata({}, true);
-            await getGroupChat(groupId);
+            const clearEpoch = await clearChat({ clearData: true });
+            let enteredGetGroupChat = false;
+            try {
+                cancelTtsPlay();
+                setSelectedGroup(groupId);
+                setEditedMessageId(undefined);
+                updateChatMetadata({}, true);
+                enteredGetGroupChat = true;
+                await getGroupChat(groupId);
+            } finally {
+                if (!enteredGetGroupChat && clearEpoch !== null && clearEpoch !== undefined) {
+                    endChatTransition?.(clearEpoch);
+                }
+            }
             return true;
         }
 
@@ -326,17 +344,25 @@ export function createGroupGenerationController({
         }
 
         bumpChatTransitionEpoch();
-        await clearChat({ clearData: true, isCurrent: ownsChat });
-        if (!ownsChat()) return false;
-        const currentGroup = getGroups().find(x => x.id === groupId);
-        currentGroup.chat_id = chatId;
-        currentGroup.date_last_chat = Date.now();
-        updateChatMetadata({}, true);
+        const clearEpoch = await clearChat({ clearData: true, isCurrent: ownsChat });
+        let enteredGetGroupChat = false;
+        try {
+            if (!ownsChat()) return false;
+            const currentGroup = getGroups().find(x => x.id === groupId);
+            currentGroup.chat_id = chatId;
+            currentGroup.date_last_chat = Date.now();
+            updateChatMetadata({}, true);
 
-        await editGroup(groupId, true, false);
-        if (!ownsChat(chatId)) return false;
-        await getGroupChat(groupId);
-        return true;
+            await editGroup(groupId, true, false);
+            if (!ownsChat(chatId)) return false;
+            enteredGetGroupChat = true;
+            await getGroupChat(groupId);
+            return true;
+        } finally {
+            if (!enteredGetGroupChat && clearEpoch !== null && clearEpoch !== undefined) {
+                endChatTransition?.(clearEpoch);
+            }
+        }
     }
 
     async function onDeleteGroupClick() {
