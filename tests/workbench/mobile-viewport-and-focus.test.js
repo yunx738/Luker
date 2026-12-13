@@ -4,14 +4,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, test, expect, beforeAll, beforeEach, jest } from '@jest/globals';
-import { fitToViewport } from '../../public/scripts/workbench/viewport.js';
+import { fitToViewport } from '../../public/scripts/extensions/workbench/viewport.js';
 import { scrollChildIntoView, findLocalScrollContainer } from '../../public/scripts/lens-shared/util.js';
-import { createWindow } from '../../public/scripts/workbench/ui/window.js';
-import { createAskPage } from '../../public/scripts/workbench/pages/ask.js';
-import { createHomePage } from '../../public/scripts/workbench/pages/home.js';
-import { createIteratePage } from '../../public/scripts/workbench/pages/iterate.js';
-import { mountWorkbench } from '../../public/scripts/workbench/app.js';
-import { createWorkbenchRegistry } from '../../public/scripts/workbench/registry.js';
+import { createWindow } from '../../public/scripts/extensions/workbench/ui/window.js';
+import { createAskPage } from '../../public/scripts/extensions/workbench/pages/ask.js';
+import { createHomePage } from '../../public/scripts/extensions/workbench/pages/home.js';
+import { createIteratePage } from '../../public/scripts/extensions/workbench/pages/iterate.js';
+import { mountWorkbench } from '../../public/scripts/extensions/workbench/app.js';
+import { createWorkbenchRegistry } from '../../public/scripts/extensions/workbench/registry.js';
 import { confirmDialog } from '../../public/scripts/lens-shared/ui.js';
 import { createDock } from '../../public/scripts/run-panel/dock.js';
 import { createRecorder, createMemoryStorage } from '../../public/scripts/run-panel/recorder.js';
@@ -66,6 +66,276 @@ describe('workbench mobile viewport & preventScroll focus', () => {
         expect(root.style.width).toBe('400px');
         expect(root.style.height).toBe('800px');
         handle.destroy();
+    });
+
+    test('fitToViewport skips hidden roots, avoids recalibration on keyboard dismiss, and calibrates once shown', async () => {
+        const origVV = globalThis.visualViewport;
+        const origGetCS = window.getComputedStyle;
+        const origInnerW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        const origInnerH = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+
+        const vvListeners = new Map();
+        const mockVV = {
+            width: 390,
+            height: 844,
+            offsetLeft: 0,
+            offsetTop: 0,
+            scale: 1,
+            addEventListener: (ev, fn) => {
+                if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
+                vvListeners.get(ev).add(fn);
+            },
+            removeEventListener: (ev, fn) => vvListeners.get(ev)?.delete(fn),
+            emit(ev) {
+                for (const fn of [...(vvListeners.get(ev) || [])]) fn();
+            },
+        };
+
+        const flushFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        Object.defineProperty(globalThis, 'visualViewport', { value: mockVV, configurable: true });
+        Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+        window.getComputedStyle = (el, ...rest) => {
+            const cs = origGetCS.call(window, el, ...rest);
+            if (el === document.documentElement) {
+                return new Proxy(cs, {
+                    get(target, prop) {
+                        if (prop === 'transform' || prop === 'webkitTransform') return 'matrix(1, 0, 0, 1, 0, 0)';
+                        const value = target[prop];
+                        return typeof value === 'function' ? value.bind(target) : value;
+                    },
+                });
+            }
+            return cs;
+        };
+
+        const root = document.createElement('div');
+        root.hidden = true;
+        document.body.appendChild(root);
+
+        let measureCount = 0;
+        const origGetBCR = root.getBoundingClientRect.bind(root);
+        root.getBoundingClientRect = () => {
+            measureCount++;
+            return { ...origGetBCR(), left: 0, top: 0, width: 0, height: 0 };
+        };
+
+        const handle = fitToViewport(root, { resetAnimation: false });
+        try {
+            // Hidden mount and viewport events must do zero calibration or inline style writes.
+            expect(measureCount).toBe(0);
+            expect(root.style.width).toBe('');
+            expect(root.style.height).toBe('');
+
+            Object.defineProperty(window, 'innerHeight', { value: 520, configurable: true });
+            mockVV.height = 520;
+            window.dispatchEvent(new Event('resize'));
+            mockVV.emit('resize');
+            mockVV.emit('scroll');
+            window.dispatchEvent(new Event('orientationchange'));
+            await flushFrame();
+
+            expect(measureCount).toBe(0);
+            expect(root.style.width).toBe('');
+            expect(root.style.height).toBe('');
+
+            // Showing the overlay refreshes immediately to the latest rotated/resized viewport.
+            Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+            Object.defineProperty(window, 'innerHeight', { value: 520, configurable: true });
+            mockVV.width = 390;
+            mockVV.height = 520;
+            root.hidden = false;
+            handle.refresh({ immediate: true });
+
+            expect(measureCount).toBe(1);
+            expect(root.style.width).toBe('390px');
+            expect(root.style.height).toBe('520px');
+
+            // Android keyboard dismiss: focus has already blurred (body active) and height grows by >150px at same width.
+            // Must update height smoothly without triggering a forced recalibration reflow.
+            Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+            mockVV.height = 844;
+            window.dispatchEvent(new Event('resize'));
+            mockVV.emit('resize');
+            mockVV.emit('scroll');
+            await flushFrame();
+
+            expect(root.style.height).toBe('844px');
+            expect(measureCount).toBe(1);
+
+            // Real rotation / major width change recalibrates once and updates dimensions.
+            Object.defineProperty(window, 'innerWidth', { value: 844, configurable: true });
+            Object.defineProperty(window, 'innerHeight', { value: 390, configurable: true });
+            mockVV.width = 844;
+            mockVV.height = 390;
+            window.dispatchEvent(new Event('resize'));
+            await flushFrame();
+
+            expect(root.style.width).toBe('844px');
+            expect(root.style.height).toBe('390px');
+            expect(measureCount).toBe(2);
+        } finally {
+            handle.destroy();
+            window.getComputedStyle = origGetCS;
+            Object.defineProperty(globalThis, 'visualViewport', { value: origVV, configurable: true });
+            if (origInnerW) Object.defineProperty(window, 'innerWidth', origInnerW);
+            if (origInnerH) Object.defineProperty(window, 'innerHeight', origInnerH);
+        }
+    });
+
+    test('createWindow skips hidden collapsed layout on keyboard resize and caches collapsed pill metrics', async () => {
+        const origVV = globalThis.visualViewport;
+        const origInnerW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+        const origInnerH = Object.getOwnPropertyDescriptor(window, 'innerHeight');
+
+        const vvListeners = new Map();
+        const mockVV = {
+            width: 390,
+            height: 844,
+            offsetLeft: 0,
+            offsetTop: 0,
+            scale: 1,
+            addEventListener: (ev, fn) => {
+                if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
+                vvListeners.get(ev).add(fn);
+            },
+            removeEventListener: (ev, fn) => vvListeners.get(ev)?.delete(fn),
+            emit(ev) {
+                for (const fn of [...(vvListeners.get(ev) || [])]) fn();
+            },
+        };
+        const flushViewport = () => new Promise(resolve => requestAnimationFrame(() => queueMicrotask(resolve)));
+
+        Object.defineProperty(globalThis, 'visualViewport', { value: mockVV, configurable: true });
+        Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+
+        try {
+            // Part A: fully hidden workbench (collapsed + pillVisible=false, e.g. default topbar mode)
+            const hiddenWin = createWindow({
+                title: 'Workbench',
+                theme: () => 'dark',
+                onThemeToggle: () => {},
+                startCollapsed: true,
+                pillVisible: () => false,
+            });
+            document.body.appendChild(hiddenWin.layer);
+
+            let layerMeasures = 0;
+            const origLayerBCR = hiddenWin.layer.getBoundingClientRect.bind(hiddenWin.layer);
+            hiddenWin.layer.getBoundingClientRect = () => {
+                layerMeasures++;
+                return { ...origLayerBCR(), left: 0, top: 0, width: 0, height: 0 };
+            };
+
+            try {
+                const maxBtn = hiddenWin.win.querySelector('.wb-ctl-max');
+                const initialMaxIcon = maxBtn.firstChild;
+                const winStyleBefore = hiddenWin.win.style.cssText;
+
+                Object.defineProperty(window, 'innerHeight', { value: 512, configurable: true });
+                mockVV.height = 512;
+                window.dispatchEvent(new Event('resize'));
+                mockVV.emit('resize');
+                mockVV.emit('scroll');
+                await flushViewport();
+
+                Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+                mockVV.height = 844;
+                window.dispatchEvent(new Event('resize'));
+                mockVV.emit('resize');
+                mockVV.emit('scroll');
+                await flushViewport();
+
+                expect(layerMeasures).toBe(0);
+                expect(hiddenWin.layer.style.height).toBe('');
+                expect(hiddenWin.win.style.cssText).toBe(winStyleBefore);
+                expect(maxBtn.firstChild).toBe(initialMaxIcon);
+
+                // Rotating while hidden and then expanding immediately calibrates and renders with the new dimensions.
+                Object.defineProperty(window, 'innerWidth', { value: 844, configurable: true });
+                Object.defineProperty(window, 'innerHeight', { value: 390, configurable: true });
+                mockVV.width = 844;
+                mockVV.height = 390;
+                window.dispatchEvent(new Event('orientationchange'));
+                hiddenWin.expand();
+
+                expect(layerMeasures).toBe(1);
+                expect(hiddenWin.layer.style.width).toBe('844px');
+                expect(hiddenWin.layer.style.height).toBe('390px');
+                expect(hiddenWin.win.hidden).toBe(false);
+                expect(parseInt(hiddenWin.win.style.height, 10)).toBeLessThanOrEqual(390);
+            } finally {
+                hiddenWin.destroy();
+            }
+
+            // Part B: collapsed with visible floating pill avoids rebuilding hidden window DOM and re-reading pill offsetWidth on keyboard resize
+            Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+            Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+            mockVV.width = 390;
+            mockVV.height = 844;
+
+            const pillWin = createWindow({
+                title: 'Workbench',
+                theme: () => 'dark',
+                onThemeToggle: () => {},
+                startCollapsed: true,
+                pillVisible: () => true,
+            });
+            document.body.appendChild(pillWin.layer);
+            pillWin.refresh();
+            await flushViewport();
+
+            let pillWidthReads = 0;
+            Object.defineProperty(pillWin.pill, 'offsetWidth', {
+                configurable: true,
+                get() {
+                    pillWidthReads++;
+                    return 124;
+                },
+            });
+            Object.defineProperty(pillWin.pill, 'offsetHeight', {
+                configurable: true,
+                get() {
+                    return 42;
+                },
+            });
+
+            try {
+                // Prime cached pill metrics once via setPill.
+                pillWin.setPill('Ready');
+                await flushViewport();
+                expect(pillWidthReads).toBe(1);
+
+                const maxBtn = pillWin.win.querySelector('.wb-ctl-max');
+                const maxIconBefore = maxBtn.firstChild;
+                const hiddenWinStyleBefore = pillWin.win.style.cssText;
+
+                Object.defineProperty(window, 'innerHeight', { value: 512, configurable: true });
+                mockVV.height = 512;
+                window.dispatchEvent(new Event('resize'));
+                mockVV.emit('resize');
+                mockVV.emit('scroll');
+                await flushViewport();
+
+                Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+                mockVV.height = 844;
+                window.dispatchEvent(new Event('resize'));
+                mockVV.emit('resize');
+                mockVV.emit('scroll');
+                await flushViewport();
+
+                expect(maxBtn.firstChild).toBe(maxIconBefore);
+                expect(pillWin.win.style.cssText).toBe(hiddenWinStyleBefore);
+                expect(pillWidthReads).toBe(1);
+            } finally {
+                pillWin.destroy();
+            }
+        } finally {
+            Object.defineProperty(globalThis, 'visualViewport', { value: origVV, configurable: true });
+            if (origInnerW) Object.defineProperty(window, 'innerWidth', origInnerW);
+            if (origInnerH) Object.defineProperty(window, 'innerHeight', origInnerH);
+        }
     });
 
     test('createWindow.expand and focus pass preventScroll: true so sheet animation does not scroll documentElement', () => {
@@ -444,12 +714,14 @@ describe('workbench mobile viewport & preventScroll focus', () => {
 
             mockVV.height = 512; // 300px mobile keyboard opens
             for (const fn of vvListeners.get('resize') || []) fn();
+            await new Promise(resolve => requestAnimationFrame(resolve));
             expect(dockEl.style.bottom).toBe('450px');
             expect(parseInt(dockEl.style.bottom, 10) - 300 + parseInt(dockEl.style.maxHeight, 10)).toBeLessThanOrEqual(512);
 
             // Dragging upward to the extreme top edge must stay within the 12px top margin (no negative top overflow)
             mockVV.height = 420;
             for (const fn of vvListeners.get('resize') || []) fn();
+            await new Promise(resolve => requestAnimationFrame(resolve));
             const headEl = dockEl.querySelector('.rp-dock-head');
             const fireHead = (type, clientY) => {
                 const ev = new Event(type, { bubbles: true, cancelable: true });

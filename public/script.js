@@ -436,7 +436,6 @@ import { createSettingsSaveCoordinator, createSettingsSnapshotStore, persistFirs
 import { loadResourceBootstrap } from './scripts/resource-read.js';
 import { activePresetApiId, invalidateSettingsResourceReads, loadSettingsEnvelope } from './scripts/settings-resource-read.js';
 import { PRESET_API_IDS, listPresetDocuments, loadPresetResources, readPresetDocument } from './scripts/named-resource-read.js';
-import { initWorkbench } from './scripts/workbench/index.js';
 import { peekPresetSlot } from './scripts/util/lazy-preset-slots.js';
 import { listHydratedIndexedPresetNames, listHydratedOrderedPresetNames } from './scripts/util/preset-hydration.js';
 
@@ -2200,7 +2199,6 @@ async function runFirstLoadInit() {
         { name: 'initItemizedPrompts', run: () => initItemizedPrompts() },
         { name: 'initAccessibility', run: () => initAccessibility() },
         { name: 'initSwipePicker', run: () => initSwipePicker() },
-        { name: 'initWorkbench', run: () => initWorkbench() },
         { name: 'addDebugFunctions', run: () => addDebugFunctions() },
         {
             name: 'registerSkillEmbedLifecycle',

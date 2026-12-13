@@ -5,7 +5,7 @@ import { compare, applyPatch, applyCommittedSnapshotOperations } from '../../pub
 import { buildPlainObjectPatchOperations } from '../../public/scripts/lib/object-patch-diff.js';
 import { createSettingsSaveCoordinator, createSettingsSnapshotStore } from '../../public/scripts/lib/settings-save-coordinator.js';
 import { shouldUseSettingsPatch } from '../../public/scripts/util/settings-patch-threshold.js';
-import { saveSettingsChecked } from '../../public/scripts/workbench/model/patch.js';
+import { saveSettingsChecked } from '../../public/scripts/lens-shared/model/patch.js';
 
 describe('settings-save-coordinator saveSettings onSaved ack chain', () => {
     let origFetch;

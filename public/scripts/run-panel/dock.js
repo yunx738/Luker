@@ -6,7 +6,9 @@
 
 import { h, clear, put, copyText, debounce } from '../lens-shared/util.js';
 import { accountLocalStorage, currentAccountHandle } from '../lens-shared/current-account.js';
+import { loadPrefs as loadSharedPrefs } from '../lens-shared/prefs.js';
 import { button, iconButton } from '../lens-shared/ui.js';
+import { fitToViewport } from '../lens-shared/viewport.js';
 import { icon } from './dock-icons.js';
 import { i18n, i18nFormat, listSeparator, agentName, agentRole, statusLabel, modeInfo, toneOf, agentAvatar } from './dock-i18n.js';
 import {
@@ -22,11 +24,14 @@ import {
 } from './dock-model.js';
 import { renderSections } from './dock-sections.js';
 import { createRecorder, serializeRunTrace } from './recorder.js';
+import { getWorkbenchApi } from '../lens-shared/workbench-api.js';
+import { getMountedSettingsDefs, subscribeMountedSettingsDefs } from '../lens-shared/settings-schema/index.js';
 
 const PREF_KEY = 'orchestraLens.dock.v1';
 const TOKENS_CSS_ID = 'luker-lens-shared-tokens-css';
 const DOCK_CSS_ID = 'luker-run-panel-dock-css';
-const COMPACT_QUERY = '(max-width: 640px)';
+const COMPACT_MAX_WIDTH = 640;
+const COMPACT_QUERY = `(max-width: ${COMPACT_MAX_WIDTH}px)`;
 const DEFAULT_SIZE = { width: 300, height: 560 };
 const WIDTH_RANGE = [240, 560];
 const MIN_HEIGHT = 160;
@@ -134,73 +139,10 @@ export function ensureDockStyles(doc = globalThis.document) {
     }
 }
 
-function fitToViewport(root, { layout = null } = {}) {
-    const win = root.ownerDocument?.defaultView || globalThis;
-    const vv = win.visualViewport || null;
-    let frame = 0;
-    let lateTimer = 0;
-
-    function apply() {
-        frame = 0;
-        if (!root.isConnected) return;
-        const vw = Math.round(vv?.width ?? win.innerWidth);
-        const vh = Math.round(vv?.height ?? win.innerHeight);
-        const box = layout?.(vw, vh) ?? { left: 0, top: 0, width: vw, height: vh };
-        if (box === false) return;
-        const left = Math.round(vv?.offsetLeft ?? 0) + box.left;
-        const top = Math.round(vv?.offsetTop ?? 0) + box.top;
-        const animation = root.style.animation;
-        const transform = root.style.transform;
-        const transition = root.style.transition;
-        root.style.animation = 'none';
-        root.style.transition = 'none';
-        root.style.transform = 'none';
-        root.style.position = 'fixed';
-        root.style.left = '0px';
-        root.style.top = '0px';
-        root.style.right = 'auto';
-        root.style.bottom = 'auto';
-        root.style.width = '0px';
-        root.style.height = '0px';
-        const origin = root.getBoundingClientRect();
-        root.style.left = `${left - origin.left}px`;
-        root.style.top = `${top - origin.top}px`;
-        root.style.width = `${box.width}px`;
-        root.style.height = `${box.height}px`;
-        root.style.setProperty('--rp-vh', `${vh / 100}px`);
-        void root.offsetWidth;
-        root.style.transform = transform;
-        root.style.animation = animation;
-        root.style.transition = transition;
+function applyStylePatch(style, patch) {
+    for (const [key, value] of Object.entries(patch)) {
+        if (style[key] !== value) style[key] = value;
     }
-
-    function schedule() {
-        if (!frame) frame = win.requestAnimationFrame(apply);
-    }
-    function onOrientation() {
-        if (!root.isConnected) return;
-        schedule();
-        clearTimeout(lateTimer);
-        lateTimer = setTimeout(schedule, 350);
-    }
-
-    win.addEventListener('resize', schedule);
-    win.addEventListener('orientationchange', onOrientation);
-    vv?.addEventListener('resize', schedule);
-    vv?.addEventListener('scroll', schedule);
-    apply();
-
-    return {
-        refresh: schedule,
-        destroy() {
-            win.cancelAnimationFrame(frame);
-            clearTimeout(lateTimer);
-            win.removeEventListener('resize', schedule);
-            win.removeEventListener('orientationchange', onOrientation);
-            vv?.removeEventListener('resize', schedule);
-            vv?.removeEventListener('scroll', schedule);
-        },
-    };
 }
 
 function loadPrefs(prefStorage) {
@@ -231,15 +173,8 @@ function hostTheme() {
     return globalThis.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
 }
 
-function detectTheme(prefStorage) {
-    const pref = (() => {
-        try {
-            const raw = prefStorage?.getItem?.('orchestraLens.prefs.v1');
-            return JSON.parse(raw || '{}')?.theme;
-        } catch {
-            return '';
-        }
-    })();
+function detectTheme() {
+    const pref = loadSharedPrefs()?.theme;
     if (pref === 'light' || pref === 'dark') return pref;
     return hostTheme();
 }
@@ -269,6 +204,7 @@ export function createDock({
     let prefsHandle = currentAccountHandle();
     let prefs = normalizePrefsObject(prefsHandle ? loadPrefs(prefStorage) : {});
     const compactMql = globalThis.matchMedia?.(COMPACT_QUERY);
+    const vv = globalThis.visualViewport || null;
     let state = 'closed';
     let expanded = new Set();
     let pinnedBottom = true;
@@ -278,7 +214,14 @@ export function createDock({
     let size = normalizeDefaultDockSize(prefs.defaultSize);
     let menuOpen = false;
     let shrinkTimer = 0;
-    const isCompact = () => Boolean(compactMql?.matches);
+    const isCompact = () => {
+        const layoutW = Number(globalThis.innerWidth);
+        if (Number.isFinite(layoutW) && layoutW > 0) {
+            return layoutW <= COMPACT_MAX_WIDTH;
+        }
+        return Boolean(compactMql?.matches);
+    };
+    let lastCompact = isCompact();
 
     const root = h('div', { class: 'rpdock lw-surface rp-dock', role: 'complementary', 'aria-label': i18n('Run panel'), tabIndex: -1, dataset: { state } });
     const head = h('header', { class: 'rp-dock-head' });
@@ -310,6 +253,7 @@ export function createDock({
     const pill = h('div', { class: 'rpdock lw-surface rp-dock-pill', hidden: true }, pillMain, pillClose);
     const scrim = h('div', {
         class: 'rpdock lw-surface rp-dock-scrim',
+        hidden: true,
         onClick: () => (normalizeDefaultDockSize(prefs.defaultSize) === 'large' ? collapse() : setSize('small')),
     });
 
@@ -335,12 +279,16 @@ export function createDock({
     }
 
     const viewportSize = () => {
-        const vv = globalThis.visualViewport;
+        const currentVv = globalThis.visualViewport || vv;
+        const vvW = Number(currentVv?.width);
+        const vvH = Number(currentVv?.height);
+        const inW = Number(globalThis.innerWidth);
+        const inH = Number(globalThis.innerHeight);
         return {
-            vw: Math.round(vv?.width ?? innerWidth),
-            vh: Math.round(vv?.height ?? innerHeight),
-            ox: Math.round(vv?.offsetLeft ?? 0),
-            oy: Math.round(vv?.offsetTop ?? 0),
+            vw: Math.round(Number.isFinite(vvW) && vvW > 0 ? vvW : (Number.isFinite(inW) && inW > 0 ? inW : 1280)),
+            vh: Math.round(Number.isFinite(vvH) && vvH > 0 ? vvH : (Number.isFinite(inH) && inH > 0 ? inH : 800)),
+            ox: Math.round(currentVv?.offsetLeft ?? 0),
+            oy: Math.round(currentVv?.offsetTop ?? 0),
         };
     };
     const clampNum = (n, lo, hi) => Math.round(Math.min(Math.max(lo, Number(n) || 0), Math.max(lo, hi)));
@@ -393,9 +341,14 @@ export function createDock({
     }
 
     function placeFloat() {
-        if (!root.isConnected) return;
+        if (destroyed || state !== 'open' || !root.isConnected) return;
         const { vw, vh, ox, oy } = viewportSize();
         const compact = isCompact();
+        root.classList.toggle('is-compact', compact);
+        floatPos = clampPos(wantPos, clampNum(wantSize.width, ...WIDTH_RANGE));
+        floatSize = clampSize(wantSize, floatPos);
+        const compactWidth = clampNum(MOBILE_DEFAULT_WIDTH, 220, Math.max(220, vw - 24));
+        mobileFloatPos = clampMobilePos(wantMobilePos, compactWidth);
         const st = root.style;
         if (size === 'large') {
             const marginX = compact ? 24 : 48;
@@ -404,7 +357,7 @@ export function createDock({
             const ratioH = compact ? 0.78 : 0.86;
             const width = Math.max(240, Math.min(maxW, vw - marginX)); // cap-ok: viewport hardware dimensions for centered modal readability
             const height = Math.max(200, Math.min(Math.round(vh * ratioH), maxH)); // cap-ok: viewport hardware height limit for centered modal
-            Object.assign(st, {
+            applyStylePatch(st, {
                 left: `${ox + Math.round((vw - width) / 2)}px`,
                 top: `${oy + Math.round((vh - height) / 2)}px`,
                 right: '',
@@ -417,34 +370,49 @@ export function createDock({
             return;
         }
         if (compact) {
-            const width = clampNum(MOBILE_DEFAULT_WIDTH, 220, Math.max(220, vw - 24));
-            mobileFloatPos = clampMobilePos(wantMobilePos, width);
             const maxH = clampNum(Math.min(Math.round(vh * 0.46), 340), 140, Math.max(140, vh - mobileFloatPos.bottom - 12)); // cap-ok: viewport hardware height limit for mobile floating card
             const vvRight = Math.max(0, Math.round((globalThis.innerWidth || vw) - (ox + vw)));
             const vvBottom = Math.max(0, Math.round((globalThis.innerHeight || vh) - (oy + vh)));
-            Object.assign(st, {
+            applyStylePatch(st, {
                 left: '',
                 top: '',
                 right: `${mobileFloatPos.right + vvRight}px`,
                 bottom: `${mobileFloatPos.bottom + vvBottom}px`,
-                width: `${width}px`,
+                width: `${compactWidth}px`,
                 height: '',
                 maxHeight: `${maxH}px`,
             });
-            root.classList.toggle('is-narrow', width < NARROW_WIDTH);
+            root.classList.toggle('is-narrow', compactWidth < NARROW_WIDTH);
             return;
         }
-        floatPos = clampPos(wantPos, clampNum(wantSize.width, ...WIDTH_RANGE));
-        floatSize = clampSize(wantSize, floatPos);
-        Object.assign(st, { left: '', top: '', right: `${floatPos.right}px`, bottom: `${floatPos.bottom}px`, width: `${floatSize.width}px`, height: '', maxHeight: `${floatSize.height}px` });
+        applyStylePatch(st, { left: '', top: '', right: `${floatPos.right}px`, bottom: `${floatPos.bottom}px`, width: `${floatSize.width}px`, height: '', maxHeight: `${floatSize.height}px` });
         root.classList.toggle('is-narrow', floatSize.width < NARROW_WIDTH);
     }
 
     let sizing = null;
+    function commitSizeDrag() {
+        const nextSize = wantSize;
+        const nextPos = wantPos;
+        syncPrefs();
+        wantSize = nextSize;
+        wantPos = nextPos;
+        prefs.size = wantSize;
+        prefs.pos = wantPos;
+        savePrefs(prefStorage, prefs);
+    }
+    function cancelSizeDrag() {
+        if (!sizing) return;
+        const { id, moved } = sizing;
+        sizing = null;
+        if (resizer.hasPointerCapture?.(id)) resizer.releasePointerCapture?.(id);
+        root.classList.remove('is-resizing');
+        if (moved) commitSizeDrag();
+    }
     resizer.addEventListener('pointerdown', (event) => {
         if (isCompact() || size !== 'small' || event.button !== 0) return;
+        cancelSizeDrag();
         const rect = root.getBoundingClientRect();
-        sizing = { id: event.pointerId, x: event.clientX, y: event.clientY, width: rect.width, height: rect.height, pos: { ...floatPos } };
+        sizing = { id: event.pointerId, x: event.clientX, y: event.clientY, width: rect.width, height: rect.height, pos: { ...floatPos }, moved: false };
         resizer.setPointerCapture?.(event.pointerId);
         root.classList.add('is-resizing');
         event.preventDefault();
@@ -452,6 +420,7 @@ export function createDock({
     });
     resizer.addEventListener('pointermove', (event) => {
         if (!sizing || event.pointerId !== sizing.id) return;
+        sizing.moved = true;
         const dx = Math.max(event.clientX - sizing.x, 8 - sizing.pos.right);
         const dy = Math.max(event.clientY - sizing.y, 8 - sizing.pos.bottom);
         const width = clampNum(sizing.width + dx, ...WIDTH_RANGE);
@@ -462,16 +431,11 @@ export function createDock({
     });
     const endSize = (event) => {
         if (!sizing || event.pointerId !== sizing.id) return;
+        const id = sizing.id;
         sizing = null;
+        if (resizer.hasPointerCapture?.(id)) resizer.releasePointerCapture?.(id);
         root.classList.remove('is-resizing');
-        const nextSize = wantSize;
-        const nextPos = wantPos;
-        syncPrefs();
-        wantSize = nextSize;
-        wantPos = nextPos;
-        prefs.size = wantSize;
-        prefs.pos = wantPos;
-        savePrefs(prefStorage, prefs);
+        commitSizeDrag();
     };
     resizer.addEventListener('pointerup', endSize);
     resizer.addEventListener('pointercancel', endSize);
@@ -681,7 +645,8 @@ export function createDock({
         }, delay);
     }
 
-    const scrimFit = fitToViewport(scrim);
+    const scrimFit = fitToViewport(scrim, { vhVar: null, resetAnimation: false });
+    let pillMetrics = null;
     function ownTranslate(el) {
         const tf = globalThis.getComputedStyle?.(el)?.transform;
         if (!tf || tf === 'none') return { x: 0, y: 0 };
@@ -703,16 +668,13 @@ export function createDock({
         if (custom) return clampPillPos(custom, pillW, pillH);
         if (compact) return clampPillPos(DEFAULT_MOBILE_POS, pillW, pillH);
         const { vw } = viewportSize();
+        const basePos = clampPos(wantPos, clampNum(wantSize.width, ...WIDTH_RANGE));
         const fallback = (!prefs.pos && vw <= MOBILE_COMPOSER_MAX_WIDTH)
-            ? { right: floatPos.right, bottom: DEFAULT_MOBILE_POS.bottom }
-            : floatPos;
+            ? { right: basePos.right, bottom: DEFAULT_MOBILE_POS.bottom }
+            : basePos;
         return clampPillPos(fallback, pillW, pillH);
     }
-    function placePill() {
-        if (pill.hidden || !pill.isConnected) return;
-        const { vw, vh, ox, oy } = viewportSize();
-        const compact = isCompact();
-        pill.classList.toggle('is-compact', compact);
+    function measurePillMetrics(vw, compact, innerW, sig) {
         pill.style.left = 'auto';
         pill.style.right = '0px';
         pill.style.top = '0px';
@@ -721,13 +683,39 @@ export function createDock({
         const tr = ownTranslate(pill);
         const rawScale = pill.offsetHeight > 0 && r.height > 0 ? r.height / pill.offsetHeight : 1;
         const scale = Math.abs(rawScale - 1) < 0.01 ? 1 : rawScale;
-        const { right: marginRight, bottom: marginBottom } = currentPillMargin(compact, (r.width / scale) || 180, (r.height / scale) || 38);
-        const cbRight = r.width > 0 ? (r.right - tr.x) : (globalThis.innerWidth || vw);
-        const cbTop = r.top - tr.y;
-        pill.style.left = 'auto';
-        pill.style.right = `${(cbRight - (ox + vw)) / scale + marginRight}px`;
-        pill.style.top = `${(oy + vh - r.height - cbTop) / scale - marginBottom}px`;
-        pill.style.bottom = 'auto';
+        pillMetrics = {
+            cbRight: r.width > 0 ? (r.right - tr.x) : innerW,
+            cbTop: r.top - tr.y,
+            scale,
+            visualH: r.height,
+            logicalW: (r.width / scale) || 180,
+            logicalH: (r.height / scale) || 38,
+            innerW,
+            compact,
+            sig,
+        };
+        return pillMetrics;
+    }
+    function placePill({ measure = false } = {}) {
+        if (pill.hidden || !pill.isConnected) return;
+        const { vw, vh, ox, oy } = viewportSize();
+        const compact = isCompact();
+        const innerW = globalThis.innerWidth || vw;
+        const sig = pill.dataset.sig || '';
+        pill.classList.toggle('is-compact', compact);
+        const needsMeasure = measure
+            || !pillMetrics
+            || pillMetrics.innerW !== innerW
+            || pillMetrics.compact !== compact
+            || pillMetrics.sig !== sig;
+        const metrics = needsMeasure ? measurePillMetrics(vw, compact, innerW, sig) : pillMetrics;
+        const { right: marginRight, bottom: marginBottom } = currentPillMargin(compact, metrics.logicalW, metrics.logicalH);
+        applyStylePatch(pill.style, {
+            left: 'auto',
+            right: `${(metrics.cbRight - (ox + vw)) / metrics.scale + marginRight}px`,
+            top: `${(oy + vh - metrics.visualH - metrics.cbTop) / metrics.scale - marginBottom}px`,
+            bottom: 'auto',
+        });
     }
 
     let cancelPillDrag = null;
@@ -755,6 +743,7 @@ export function createDock({
         };
         finish = (cancelled = false) => {
             cleanup();
+            if (cancelled) pillDragged = false;
             if (!draggingPill) return;
             if (cancelled && pill.hasPointerCapture?.(pointerId)) pill.releasePointerCapture?.(pointerId);
             if (compact) {
@@ -769,8 +758,10 @@ export function createDock({
                 prefs.pillPos = wantPillPos;
             }
             savePrefs(prefStorage, prefs);
-            clearTimeout(pillDragResetTimer);
-            pillDragResetTimer = setTimeout(() => { pillDragged = false; }, 0);
+            if (!cancelled) {
+                clearTimeout(pillDragResetTimer);
+                pillDragResetTimer = setTimeout(() => { pillDragged = false; }, 0);
+            }
         };
         const move = (e) => {
             if (e.pointerId !== pointerId) return;
@@ -809,27 +800,91 @@ export function createDock({
         globalThis.addEventListener('blur', onBlur);
     });
     let orientTimer = 0;
-    const onResize = () => { placeFloat(); placePill(); };
+    let resizeFrame = 0;
+    const dockWin = container?.ownerDocument?.defaultView || globalThis;
+    const cancelResizeFrame = () => {
+        if (!resizeFrame) return;
+        if (typeof dockWin.cancelAnimationFrame === 'function') dockWin.cancelAnimationFrame(resizeFrame);
+        else if (typeof globalThis.cancelAnimationFrame === 'function') globalThis.cancelAnimationFrame(resizeFrame);
+        resizeFrame = 0;
+    };
+    const hasVisibleSurface = () => state === 'open' || (state === 'pill' && !pill.hidden);
+    const syncViewportLayout = () => {
+        resizeFrame = 0;
+        if (destroyed) return;
+        const compact = isCompact();
+        if (compact !== lastCompact) {
+            lastCompact = compact;
+            pillMetrics = null;
+            cancelHeadDrag?.();
+            cancelPillDrag?.();
+            cancelSizeDrag();
+            if (menuOpen) setMenu(false);
+            root.classList.toggle('is-compact', compact);
+            pill.classList.toggle('is-compact', compact);
+        }
+        if (!hasVisibleSurface()) return;
+        if (state === 'open') {
+            if (size === 'large') scrimFit.refresh();
+            placeFloat();
+        }
+        if (!pill.hidden) placePill();
+    };
+    const scheduleViewportLayout = () => {
+        if (destroyed) return;
+        const compact = isCompact();
+        if (compact !== lastCompact) {
+            cancelResizeFrame();
+            syncViewportLayout();
+            return;
+        }
+        if (!hasVisibleSurface()) {
+            cancelResizeFrame();
+            return;
+        }
+        if (resizeFrame) return;
+        if (typeof dockWin.requestAnimationFrame === 'function') {
+            resizeFrame = dockWin.requestAnimationFrame(syncViewportLayout);
+        } else if (typeof globalThis.requestAnimationFrame === 'function') {
+            resizeFrame = globalThis.requestAnimationFrame(syncViewportLayout);
+        } else {
+            syncViewportLayout();
+        }
+    };
+    const onResize = () => scheduleViewportLayout();
+    const onStyleLoad = () => {
+        pillMetrics = null;
+        scheduleViewportLayout();
+    };
     const onOrientation = () => {
-        if (!root.isConnected) return;
-        onResize();
+        pillMetrics = null;
         clearTimeout(orientTimer);
-        orientTimer = setTimeout(onResize, 350);
+        orientTimer = 0;
+        if (destroyed || !root.isConnected || !hasVisibleSurface()) return;
+        scheduleViewportLayout();
+        orientTimer = setTimeout(() => {
+            orientTimer = 0;
+            pillMetrics = null;
+            if (!destroyed && root.isConnected && hasVisibleSurface()) {
+                scheduleViewportLayout();
+            }
+        }, 350);
     };
     const dockCssLink = (container?.ownerDocument || document).getElementById(DOCK_CSS_ID);
-    dockCssLink?.addEventListener?.('load', onResize);
+    dockCssLink?.addEventListener?.('load', onStyleLoad);
     (container?.ownerDocument || document).fonts?.ready?.then?.(() => {
-        if (!destroyed && !pill.hidden) placePill();
+        if (!destroyed && !pill.hidden) placePill({ measure: true });
     });
     globalThis.addEventListener('resize', onResize);
     globalThis.addEventListener('orientationchange', onOrientation);
-    globalThis.visualViewport?.addEventListener('resize', onResize);
-    globalThis.visualViewport?.addEventListener('scroll', onResize);
+    vv?.addEventListener('resize', onResize);
+    vv?.addEventListener('scroll', onResize);
 
     function setState(next) {
         syncPrefs();
         if (next !== 'open') {
             cancelHeadDrag?.();
+            cancelSizeDrag();
             setMenu(false);
             clearTimeout(shrinkTimer);
         }
@@ -837,12 +892,25 @@ export function createDock({
         state = next;
         root.dataset.state = state;
         const compact = isCompact();
+        lastCompact = compact;
         root.classList.toggle('is-compact', compact);
         pill.classList.toggle('is-compact', compact);
         root.dataset.size = size;
-        scrimFit.refresh();
-        placeFloat();
-        scrim.hidden = !(state === 'open' && size === 'large');
+        const showScrim = state === 'open' && size === 'large';
+        scrim.hidden = !showScrim;
+        if (showScrim) {
+            scrimFit.refresh({ immediate: true });
+        } else {
+            scrimFit.refresh();
+        }
+        if (state === 'open') {
+            placeFloat();
+        }
+        if (state === 'closed') {
+            cancelResizeFrame();
+            clearTimeout(orientTimer);
+            orientTimer = 0;
+        }
         render();
         if (!pill.hidden) placePill();
     }
@@ -1080,7 +1148,7 @@ export function createDock({
             const pillSig = `${pillClose.hidden ? '0' : '1'}:${pillText}`;
             if (pillWasHidden || pill.dataset.sig !== pillSig) {
                 pill.dataset.sig = pillSig;
-                placePill();
+                placePill({ measure: true });
             }
         }
         if (state !== 'open') return;
@@ -1155,17 +1223,24 @@ export function createDock({
         renderSoon();
     });
     const ticker = setInterval(() => { if (state !== 'closed' && recorder.isRunning()) render(); }, 1000);
-    const onCompact = () => setState(state);
-    compactMql?.addEventListener?.('change', onCompact);
+    const onCompact = () => {
+        if (destroyed) return;
+        syncViewportLayout();
+        if (state !== 'closed') {
+            setState(state);
+        }
+    };
+    if (compactMql?.addEventListener) {
+        compactMql.addEventListener('change', onCompact);
+    } else {
+        compactMql?.addListener?.(onCompact);
+    }
 
     container.appendChild(scrim);
     container.appendChild(root);
     container.appendChild(pill);
-    scrimFit.refresh();
-    scrim.hidden = true;
     root.classList.toggle('is-compact', isCompact());
     root.dataset.size = size;
-    placeFloat();
     applyTheme();
     if (currentView()?.view.status === 'running') {
         size = normalizeDefaultDockSize(prefs.defaultSize);
@@ -1206,9 +1281,11 @@ export function createDock({
             setState(state);
         },
         destroy() {
+            if (destroyed) return;
             destroyed = true;
             cancelHeadDrag?.();
             cancelPillDrag?.();
+            cancelSizeDrag();
             clearTimeout(pillDragResetTimer);
             liveDocks.delete(api);
             unsubscribe();
@@ -1216,15 +1293,20 @@ export function createDock({
             clearTimeout(shrinkTimer);
             clearTimeout(toastTimer);
             clearTimeout(orientTimer);
+            cancelResizeFrame();
             renderSoon.cancel?.();
             document.removeEventListener('pointerdown', onOutside, true);
-            compactMql?.removeEventListener?.('change', onCompact);
+            if (compactMql?.removeEventListener) {
+                compactMql.removeEventListener('change', onCompact);
+            } else {
+                compactMql?.removeListener?.(onCompact);
+            }
             scrimFit.destroy();
-            dockCssLink?.removeEventListener?.('load', onResize);
+            dockCssLink?.removeEventListener?.('load', onStyleLoad);
             globalThis.removeEventListener('resize', onResize);
             globalThis.removeEventListener('orientationchange', onOrientation);
-            globalThis.visualViewport?.removeEventListener('resize', onResize);
-            globalThis.visualViewport?.removeEventListener('scroll', onResize);
+            vv?.removeEventListener('resize', onResize);
+            vv?.removeEventListener('scroll', onResize);
             root.remove();
             pill.remove();
             scrim.remove();
@@ -1236,10 +1318,148 @@ export function createDock({
 
 // ----- Platform singleton runtime --------------------------------------------
 
+const RUN_PANEL_MENU_ID = 'luker_run_panel_menu_item';
 const sourceConfigs = new Map();
 let singletonRecorder = null;
 let singletonDock = null;
 let domReadyBound = false;
+let menuWatchersBound = false;
+let subscribedWorkbenchApi = null;
+let unsubWorkbenchMenu = null;
+
+function ensureWorkbenchMenuSubscription(ctx = globalThis.Luker?.getContext?.()) {
+    const wb = getWorkbenchApi(ctx);
+    const subscribableWb = wb && typeof wb.subscribe === 'function' ? wb : null;
+    if (subscribedWorkbenchApi === subscribableWb) return;
+    if (typeof unsubWorkbenchMenu === 'function') {
+        try {
+            unsubWorkbenchMenu();
+        } catch {
+            /* ignore stale unsubscribe failure */
+        }
+    }
+    unsubWorkbenchMenu = null;
+    subscribedWorkbenchApi = subscribableWb;
+    if (subscribableWb) {
+        const off = subscribableWb.subscribe(() => syncRunPanelMenuItem());
+        unsubWorkbenchMenu = typeof off === 'function' ? off : null;
+    }
+}
+
+/**
+ * 判断是否存在已启用的运行面板生产者（通过扩展公开 `hooks.runPanelProducer`
+ * 或 `attachDock(..., { isEnabled })` 注册），或当前已有活动/可查看任务。
+ * 平台层不硬编码任何扩展的私有 `extensionSettings` 键名。
+ * @param {object | null} recorder
+ * @returns {boolean}
+ */
+function hasEnabledRunPanelProducer(recorder) {
+    const ctx = globalThis.Luker?.getContext?.();
+    const wbDefs = getWorkbenchApi(ctx)?.getSettingsDefs?.({ withHook: 'runPanelProducer' });
+    const mountedDefs = getMountedSettingsDefs({ withHook: 'runPanelProducer' });
+    const candidateDefs = new Set([
+        ...(Array.isArray(wbDefs) ? wbDefs : []),
+        ...(Array.isArray(mountedDefs) ? mountedDefs : []),
+    ]);
+    for (const def of candidateDefs) {
+        try {
+            if (def?.hooks?.runPanelProducer?.(def.store)) return true;
+        } catch {
+            /* 忽略单个扩展生产者钩子异常 */
+        }
+    }
+    for (const cfg of sourceConfigs.values()) {
+        if (typeof cfg?.isEnabled === 'function') {
+            try {
+                if (cfg.isEnabled()) return true;
+            } catch {
+                /* 忽略单个生产者判定异常 */
+            }
+        }
+    }
+    if (recorder) {
+        if (recorder.isRunning?.()) return true;
+        const currents = recorder.currents?.();
+        if (Array.isArray(currents) && currents.some(run => run && !run.quiet)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 在魔杖菜单 #extensionsMenu 中中立按需注册/同步「运行面板」入口。
+ * 仅在存在已启用的生产者或已有活动任务时显示，避免平时常驻噪音。
+ */
+export function syncRunPanelMenuItem() {
+    ensureWorkbenchMenuSubscription();
+    if (typeof document === 'undefined') return false;
+    const menu = document.getElementById('extensionsMenu');
+    if (!menu) return false;
+
+    const visible = hasEnabledRunPanelProducer(singletonRecorder);
+    let item = document.getElementById(RUN_PANEL_MENU_ID);
+
+    if (!item) {
+        if (!visible) return false;
+        item = document.createElement('div');
+        item.id = RUN_PANEL_MENU_ID;
+        item.className = 'list-group-item flex-container flexGap5';
+        item.tabIndex = 0;
+        item.setAttribute('role', 'button');
+        const iconEl = document.createElement('div');
+        iconEl.className = 'fa-solid fa-list-check extensionsMenuExtensionButton';
+        const textEl = document.createElement('span');
+        textEl.textContent = i18n('Run panel');
+        item.append(iconEl, textEl);
+        const activate = () => { void toggleRunDock(); };
+        item.addEventListener('click', activate);
+        item.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                activate();
+            }
+        });
+        menu.appendChild(item);
+    } else {
+        const textEl = item.querySelector('span');
+        if (textEl) textEl.textContent = i18n('Run panel');
+    }
+
+    item.hidden = !visible;
+    item.style.display = visible ? '' : 'none';
+    return visible;
+}
+
+function bindRunPanelMenuWatchers() {
+    if (menuWatchersBound) return;
+    menuWatchersBound = true;
+
+    const recorder = getRunRecorder();
+    recorder?.subscribe?.(() => {
+        syncRunPanelMenuItem();
+    });
+
+    const ctx = globalThis.Luker?.getContext?.();
+    const eventSource = ctx?.eventSource;
+    const eventTypes = ctx?.eventTypes;
+    if (eventSource && typeof eventSource.on === 'function' && eventTypes) {
+        for (const evt of [eventTypes.SETTINGS_UPDATED, eventTypes.APP_READY, eventTypes.EXTENSION_SETTINGS_LOADED]) {
+            if (evt) eventSource.on(evt, () => syncRunPanelMenuItem());
+        }
+    }
+    ensureWorkbenchMenuSubscription(ctx);
+    subscribeMountedSettingsDefs(() => syncRunPanelMenuItem());
+
+    if (typeof document !== 'undefined') {
+        // 每次点击魔杖按钮打开菜单前即时重算一次显示态，防止漏掉未派发事件的开关改动
+        document.addEventListener('click', (event) => {
+            if (event.target?.closest?.('#extensionsMenuButton')) {
+                syncRunPanelMenuItem();
+            }
+        }, true);
+    }
+}
 
 export function getRunRecorder() {
     if (!singletonRecorder) {
@@ -1281,6 +1501,7 @@ export function attachDock(store, opts = {}) {
     const source = String(opts.source || 'orchestrator');
     sourceConfigs.set(source, {
         autoOpen: typeof opts.autoOpen === 'boolean' ? opts.autoOpen : undefined,
+        isEnabled: typeof opts.isEnabled === 'function' ? opts.isEnabled : null,
         getRunContext: typeof opts.getRunContext === 'function' ? opts.getRunContext : null,
         getFlow: typeof opts.getFlow === 'function' ? opts.getFlow : null,
         onInspect: typeof opts.onInspect === 'function' ? opts.onInspect : null,
@@ -1288,15 +1509,18 @@ export function attachDock(store, opts = {}) {
     });
     const recorder = getRunRecorder();
     recorder.attach(store, source);
+    bindRunPanelMenuWatchers();
     if (typeof document !== 'undefined') {
         ensureDockStyles(document);
         if (document.body) {
             ensureDock();
+            syncRunPanelMenuItem();
         } else if (!domReadyBound) {
             domReadyBound = true;
             document.addEventListener('DOMContentLoaded', () => {
                 domReadyBound = false;
                 ensureDock();
+                syncRunPanelMenuItem();
             }, { once: true });
         }
     }
