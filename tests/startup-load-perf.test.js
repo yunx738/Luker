@@ -281,9 +281,10 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         expect(persisted.extension_settings.counter).toBe(3);
         expect(store.get().extension_settings.counter).toBe(3);
 
-        // Incremental saves deferred worker sync instead of posting 40 KB strings on every save,
-        // while keeping the latest serialized payload ready if a worker diff is ever needed later.
-        expect(workerMessages).toHaveLength(0);
+        // Incremental saves cleared any previously seeded worker snapshot instead of
+        // keeping an orphaned copy or posting 40 KB strings on every save, while still
+        // allowing a lazy seed to be serialized on demand if a worker diff is ever needed.
+        expect(workerMessages).toEqual([{ action: 'setSnapshot', snapshotKey: 'settings', state: null }]);
         const lazySeed = store.getWorkerSeedPayload(store.get());
         expect(typeof lazySeed.previousSerialized).toBe('string');
         expect(JSON.parse(lazySeed.previousSerialized).extension_settings.counter).toBe(3);
@@ -468,36 +469,40 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
             return { ok: true, status: 200, statusText: 'OK' };
         });
 
-        const makeCoord = () => createSettingsSaveCoordinator({
+        const makeCoord = ({ enableIncrementalDiff = true } = {}) => createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
             getSettingsSnapshot: () => store.get(),
             getSettingsSerialized: () => store.getSerialized(),
             rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, { ...meta, worker: fakeWorker }),
             diffSerializedSettingsWithWorker: diffWithWorker,
             buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            enableIncrementalDiff,
             applyCommittedSnapshotOperations,
             shouldUseSettingsPatch,
             getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         });
 
-        const coord1 = makeCoord();
-
-        // Save #1 (S0 -> S1): section cache is cold -> uses worker diff, worker commits S1.
+        // Save #1 (S0 -> S1): worker-mode coordinator seeds worker and commits S1.
+        const workerCoord1 = makeCoord({ enableIncrementalDiff: false });
         live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
-        expect((await coord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect((await workerCoord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
         expect(diffWithWorker).toHaveBeenCalledTimes(1);
         expect(serverDoc).toEqual(live);
+        expect(workerState.snapshots.has('settings')).toBe(true);
 
-        // Save #2 (S1 -> S2): section cache is warm -> incremental diff runs with deferWorkerSync:true (worker still holds S1!).
+        // Save #2 (S1 -> S2): incremental coordinator diffs cold against S1 without calling worker
+        // and clears the worker's orphaned 'settings' snapshot.
+        const incrementalCoord = makeCoord({ enableIncrementalDiff: true });
         live = { power_user: { theme: 'solarized' }, extension_settings: { flag: 'v2' } };
-        expect((await coord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect((await incrementalCoord.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
         expect(diffWithWorker).toHaveBeenCalledTimes(1);
         expect(serverDoc).toEqual(live);
+        expect(workerState.snapshots.has('settings')).toBe(false);
 
-        // Save #3 (S2 -> S1): cold section cache on a fresh coordinator sharing store & worker forces worker diff fallback!
-        const coord2 = makeCoord();
+        // Save #3 (S2 -> S1): worker-mode fallback reseeds worker from S2 and persists revert cleanly.
+        const workerCoord2 = makeCoord({ enableIncrementalDiff: false });
         live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
-        expect((await coord2.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
+        expect((await workerCoord2.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
         expect(diffWithWorker).toHaveBeenCalledTimes(2);
         expect(serverDoc).toEqual(live);
     });

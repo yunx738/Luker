@@ -155,7 +155,7 @@ export function diffNormalizedJsonValue(prev, next, { maxOperations = 4000 } = {
     return {
         operations: [
             createPatchTestOperation('', prev),
-            { op: 'replace', path: '', value: structuredClone(next) },
+            { op: 'replace', path: '', value: next },
         ],
         overflowed: false,
     };

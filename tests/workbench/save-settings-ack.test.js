@@ -3,7 +3,7 @@
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { compare, applyPatch, applyCommittedSnapshotOperations } from '../../public/scripts/util/fast-json-patch.js';
 import { buildPlainObjectPatchOperations } from '../../public/scripts/lib/object-patch-diff.js';
-import { createSettingsSaveCoordinator, createSettingsSnapshotStore } from '../../public/scripts/lib/settings-save-coordinator.js';
+import { createSettingsSaveCoordinator, createSettingsSnapshotStore, createCopyOnWriteView } from '../../public/scripts/lib/settings-save-coordinator.js';
 import { shouldUseSettingsPatch } from '../../public/scripts/util/settings-patch-threshold.js';
 import { saveSettingsChecked } from '../../public/scripts/lens-shared/model/patch.js';
 
@@ -351,6 +351,7 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         let triggeredNested = false;
         let nestedOutcome = null;
         const h = createStatefulHarness({
+            enableIncrementalDiff: false,
             diffSerializedSettingsWithWorker: async (prev, serialized) => {
                 workerCalls.push(JSON.parse(serialized).extension_settings.ledger.value);
                 const next = JSON.parse(serialized);
@@ -753,5 +754,165 @@ describe('createSettingsSnapshotStore', () => {
         expect(store.get()).toBeNull();
         expect(store.getSerialized()).toBeNull();
         expect(posted.at(-1)).toEqual({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
+    });
+
+    test('releases lazy boot serialized string once snapshot is materialized and clears worker snapshot on clearWorkerSnapshot', () => {
+        const posted = [];
+        const worker = { postMessage: (msg) => posted.push(msg) };
+        const store = createSettingsSnapshotStore();
+        const baseline = { power_user: { theme: 'dark' }, extension_settings: { huge: 'x'.repeat(20_000) } };
+        const rawSerialized = JSON.stringify(baseline);
+
+        // Boot baseline with syncWorker:false holds serialized only until first get().
+        store.remember(baseline, { serialized: rawSerialized, syncWorker: false, worker: null });
+        expect(store.getSerialized()).toBe(rawSerialized);
+        const materialized = store.get();
+        expect(materialized.power_user.theme).toBe('dark');
+        expect(store.getSerialized()).toBeNull();
+
+        // Seed worker, then switch to incremental clearWorkerSnapshot -> frees worker's settings snapshot.
+        store.remember(materialized, { serialized: rawSerialized, syncWorker: true, takeOwnership: true, worker });
+        expect(posted).toEqual([{ action: 'setSnapshot', snapshotKey: 'settings', serialized: rawSerialized }]);
+        posted.length = 0;
+
+        const next = { ...materialized, power_user: { theme: 'light' } };
+        store.remember(next, { serialized: null, syncWorker: false, clearWorkerSnapshot: true, takeOwnership: true, worker });
+        expect(posted).toEqual([{ action: 'setSnapshot', snapshotKey: 'settings', state: null }]);
+        expect(store.getSerialized()).toBeNull();
+    });
+});
+
+describe('settings-save-coordinator OOM fixes (cold incremental diff, lazy serialization, COW view)', () => {
+    let origFetch;
+
+    beforeEach(() => {
+        origFetch = globalThis.fetch;
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        jest.spyOn(console, 'warn').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        globalThis.fetch = origFetch;
+        jest.restoreAllMocks();
+    });
+
+    test('cold first save diffs directly against previousSnapshot without worker call, full JSON.stringify, or detached JSON.parse', async () => {
+        const store = createSettingsSnapshotStore();
+        const live = {
+            power_user: { theme: 'dark' },
+            extension_settings: {
+                huge_section: { payload: 'a'.repeat(50_000) },
+                counter: 0,
+            },
+        };
+        const bootSerialized = JSON.stringify(live);
+        store.remember(live, { serialized: bootSerialized, syncWorker: false });
+
+        let persistedView = null;
+        const workerSpy = jest.fn(async () => {
+            throw new Error('worker must not be called on cold incremental save');
+        });
+        const requests = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            requests.push({ url, body: JSON.parse(init.body) });
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => store.get(),
+            getSettingsSerialized: () => store.getSerialized(),
+            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
+            onSettingsPersisted: (next) => { persistedView = next; },
+            diffSerializedSettingsWithWorker: workerSpy,
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+        });
+
+        const stringifySpy = jest.spyOn(JSON, 'stringify');
+        const parseSpy = jest.spyOn(JSON, 'parse');
+
+        // Edit 1 small field on cold cache (save #1 after boot).
+        live.power_user.theme = 'light';
+        const outcome = await coord.saveSettings(0, { asyncDiff: true });
+
+        expect(outcome.ok).toBe(true);
+        expect(workerSpy).not.toHaveBeenCalled();
+        expect(requests).toHaveLength(1);
+        expect(requests[0].url).toBe('/api/settings/patch');
+        expect(requests[0].body.operations).toEqual([
+            { op: 'test', path: '/power_user/theme', value: 'dark' },
+            { op: 'replace', path: '/power_user/theme', value: 'light' },
+        ]);
+        // Only the initial lazySnapshotSerialized materialization ran JSON.parse;
+        // no second full JSON.parse and ZERO full JSON.stringify calls!
+        const largeStringifies = stringifySpy.mock.results
+            .filter(r => r.type === 'return' && typeof r.value === 'string' && r.value.length > 10_000);
+        expect(largeStringifies).toHaveLength(0);
+        const largeParses = parseSpy.mock.calls
+            .filter(([arg]) => typeof arg === 'string' && arg.length > 10_000);
+        expect(largeParses).toHaveLength(1);
+        expect(store.getSerialized()).toBeNull();
+
+        // Copy-on-write persisted view stays isolated from snapshot on mutation without cloning the 50 KB tree.
+        expect(persistedView).not.toBe(store.get());
+        expect(persistedView.power_user.theme).toBe('light');
+        persistedView.power_user.theme = 'tampered-ext';
+        expect(persistedView.power_user.theme).toBe('tampered-ext');
+        expect(store.get().power_user.theme).toBe('light');
+        expect(store.get().extension_settings.huge_section.payload.length).toBe(50_000);
+    });
+
+    test('createCopyOnWriteView isolates sibling, nested, delete, and array mutations from underlying snapshot', () => {
+        const snapshot = {
+            power_user: { theme: 'dark', nested: { flag: false } },
+            tags: [{ name: 'a' }, { name: 'b' }],
+            extra: { keep: 1 },
+        };
+        const view = createCopyOnWriteView(snapshot);
+
+        // Mutating one branch must not expose sibling branches raw.
+        view.power_user.theme = 'light';
+        view.power_user.nested.flag = true;
+        view.tags.push({ name: 'c' });
+        view.tags[0].name = 'mutated-a';
+        delete view.extra;
+
+        expect(view.power_user).toEqual({ theme: 'light', nested: { flag: true } });
+        expect(view.tags).toEqual([{ name: 'mutated-a' }, { name: 'b' }, { name: 'c' }]);
+        expect('extra' in view).toBe(false);
+        expect(JSON.parse(JSON.stringify(view))).toEqual({
+            power_user: { theme: 'light', nested: { flag: true } },
+            tags: [{ name: 'mutated-a' }, { name: 'b' }, { name: 'c' }],
+        });
+
+        // Underlying snapshot remains 100% untouched.
+        expect(snapshot).toEqual({
+            power_user: { theme: 'dark', nested: { flag: false } },
+            tags: [{ name: 'a' }, { name: 'b' }],
+            extra: { keep: 1 },
+        });
+
+        // Array reindexing (reverse/shift) must not leak ownedKeys or allow stale childView to clobber parent slot.
+        const s2 = { arr: [{ a: 1 }, { a: 2 }], obj: { x: 10 } };
+        const v2 = createCopyOnWriteView(s2);
+        v2.arr[0] = { a: 99 };
+        v2.arr.reverse();
+        v2.arr[0].a = 777;
+        expect(s2.arr).toEqual([{ a: 1 }, { a: 2 }]);
+        expect(v2.arr).toEqual([{ a: 777 }, { a: 99 }]);
+
+        const staleElem = v2.arr[0];
+        v2.arr.shift();
+        staleElem.a = 555;
+        expect(v2.arr).toEqual([{ a: 99 }]);
+
+        const staleObj = v2.obj;
+        delete v2.obj;
+        staleObj.x = 20;
+        expect('obj' in v2).toBe(false);
+        expect(s2.obj).toEqual({ x: 10 });
     });
 });

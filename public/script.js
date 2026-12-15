@@ -12999,6 +12999,13 @@ function ensureObjectPatchWorker() {
 
         const pending = objectPatchWorkerPending.get(id);
         if (!pending) {
+            if (objectPatchWorker) {
+                try {
+                    objectPatchWorker.postMessage({ action: 'discardSnapshot', stageId: id });
+                } catch {
+                    // Ignore postMessage failure on closing worker.
+                }
+            }
             return;
         }
 
@@ -13043,7 +13050,9 @@ async function buildObjectPatchOperationsWithWorker(previousState, nextState, op
         const id = ++objectPatchWorkerSequence;
         const timeoutId = setTimeout(() => {
             objectPatchWorkerPending.delete(id);
-            reject(new Error('Object patch worker timeout'));
+            const timeoutError = new Error('Object patch worker timeout');
+            cleanupObjectPatchWorker(timeoutError);
+            reject(timeoutError);
         }, timeoutMs);
 
         objectPatchWorkerPending.set(id, { resolve, reject, timeoutId });
@@ -13095,7 +13104,9 @@ async function diffSerializedSettingsWithWorker(previousSnapshot, nextSerialized
     const operations = await new Promise((resolve, reject) => {
         const timeoutId = setTimeout(() => {
             objectPatchWorkerPending.delete(id);
-            reject(new Error('Object patch worker timeout'));
+            const timeoutError = new Error('Object patch worker timeout');
+            cleanupObjectPatchWorker(timeoutError);
+            reject(timeoutError);
         }, timeoutMs);
 
         objectPatchWorkerPending.set(id, { resolve, reject, timeoutId });
@@ -16771,7 +16782,6 @@ export async function getSettings(options = {}) {
         return;
     }
     rememberSettingsSnapshot(null);
-    persistedSettingsSynced = false;
 
     if (useBootstrap) {
         loadedPresetApis.clear();
@@ -16788,7 +16798,7 @@ export async function getSettings(options = {}) {
         // are deferred). Capture the server baseline before loaders and
         // subscribers normalize or edit live settings.
         if (establishSnapshotBaseline && !pendingSaveAtStart && !settingsSaveCoordinator.getInFlightPromise()) {
-            rememberSettingsSnapshot(settings, { serialized: data.settings });
+            rememberSettingsSnapshot(settings, { serialized: data.settings, syncWorker: false });
         }
         if (settings.username !== undefined && settings.username !== '') {
             name1 = settings.username;
@@ -16952,13 +16962,12 @@ function primeCharactersSnapshot(snapshot) {
         : null;
 }
 
-let persistedSettingsSynced = false;
-
-function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, takeOwnership = false } = {}) {
+function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, clearWorkerSnapshot = false, takeOwnership = false } = {}) {
     settingsSnapshotStore.remember(nextSettings, {
         serialized,
         syncWorker,
         deferWorkerSync,
+        clearWorkerSnapshot,
         takeOwnership,
         worker: objectPatchWorker,
     });
@@ -17051,19 +17060,6 @@ const settingsSaveCoordinator = createSettingsSaveCoordinator({
     rememberSettingsSnapshot,
     onSettingsPersisted: (nextSnapshot) => {
         settings = nextSnapshot;
-        persistedSettingsSynced = true;
-    },
-    applyPersistedSettingsPatch: (operations, serialized) => {
-        if (persistedSettingsSynced && isPlainObject(settings)) {
-            try {
-                settings = applyCommittedSnapshotOperations(settings, operations);
-                return;
-            } catch {
-                // Fall back to fresh wire parse if exported `settings` drifted.
-            }
-        }
-        settings = JSON.parse(serialized);
-        persistedSettingsSynced = true;
     },
     diffSerializedSettingsWithWorker,
     buildObjectPatchOperations,
