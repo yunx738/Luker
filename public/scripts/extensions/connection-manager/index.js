@@ -1,8 +1,9 @@
 import { DOMPurify, Fuse } from '../../../lib.js';
 
-import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
+import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, getRequestHeaders, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
-import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
+import { EmbeddingService } from '../../embedding-service.js';
+import { callGenericPopup, Popup, POPUP_TYPE } from '../../popup.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { SlashCommandAbortController } from '../../slash-commands/SlashCommandAbortController.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../slash-commands/SlashCommandArgument.js';
@@ -32,8 +33,12 @@ import {
     ALLOW_EMPTY,
     CC_COMMANDS,
     TC_COMMANDS,
+    clampPlainTextRetryAttempts,
+    clampRpmLimit,
     getCommandsForMode,
     normalizeConnectionProfile as normalizeConnectionProfileCore,
+    parseProfileBoolean,
+    parseProfilePositiveInteger,
     resolveProfileCommandExecution,
     resolveProfileMode as resolveProfileModeCore,
 } from './profile-normalization.js';
@@ -57,6 +62,7 @@ import {
     buildConnGeminiCacheSummary,
 } from './behavior-summary-models.js';
 import { getWorkbenchApi } from '../../lens-shared/workbench-api.js';
+import { createConnectionManagerWorkbenchApi, serializePublicProfile } from './workbench-api.js';
 
 const MODULE_NAME = 'connection-manager';
 const NONE = '<None>';
@@ -68,40 +74,6 @@ const DEFAULT_SETTINGS = {
     auxiliaryProfile: '',
     auxiliaryPreset: '',
 };
-
-/**
- * 序列化对外暴露的连接配置摘要（覆盖 cc / embed / rerank，绝不暴露明文 API Key、proxy-password 或 secret-id）。
- * @param {ConnectionProfile | Record<string, any>} profile
- * @param {typeof DEFAULT_SETTINGS} [settings]
- */
-function serializePublicProfile(profile, settings = extension_settings.connectionManager) {
-    const selectedId = String(settings?.selectedProfile || '');
-    const auxiliaryName = String(settings?.auxiliaryProfile || '').trim();
-    const id = String(profile?.id || '');
-    const name = String(profile?.name || '').trim();
-    const mode = resolveProfileMode(profile);
-    const api = String(profile?.api || profile?.source || '').trim();
-    const source = String(profile?.source || profile?.api || '').trim();
-    const apiUrl = String(profile?.['api-url'] || profile?.['base-url'] || '').trim();
-    const model = String(profile?.model || '').trim();
-    const hasSecret = Boolean(
-        String(profile?.['secret-id'] || '').trim()
-        || String(profile?.['proxy-password'] || '').trim(),
-    );
-    const isChatMode = mode === 'cc' || mode === 'tc';
-    return {
-        id,
-        name,
-        mode,
-        api,
-        source,
-        apiUrl,
-        model,
-        hasSecret,
-        isMain: isChatMode && Boolean(id) && id === selectedId,
-        isAuxiliary: isChatMode && Boolean(name) && name === auxiliaryName,
-    };
-}
 
 /**
  * 通知工作台刷新视图（用于顶栏插头与工作台连接状态双向实时同步）。
@@ -273,7 +245,6 @@ const profilesProvider = () => [
  * @property {string} [retry-status-whitelist] Comma-separated HTTP status codes / ranges to retry (e.g. "429, 500-599"). Empty/missing = use built-in default set (429 + 5xx).
  * @property {boolean|string} [auto-continue-on-truncated] Auto-continue main chat when finish_reason=length. Missing/false = disabled.
  * @property {number} [auto-continue-on-truncated-max-attempts] Max successive auto-continue attempts (1-10). 0/missing = disabled.
- * @property {string[]} [exclude] Commands to exclude
  */
 
 /**
@@ -309,44 +280,6 @@ function findProfileByName(value) {
 }
 
 /**
- * Parses a profile boolean value.
- * @param {unknown} value
- * @returns {boolean|null}
- */
-function parseProfileBoolean(value) {
-    if (typeof value === 'boolean') {
-        return value;
-    }
-    const normalized = String(value ?? '').trim().toLowerCase();
-    if (!normalized) {
-        return null;
-    }
-    if (['true', '1', 'yes', 'on'].includes(normalized)) {
-        return true;
-    }
-    if (['false', '0', 'no', 'off'].includes(normalized)) {
-        return false;
-    }
-    return null;
-}
-
-/**
- * Parses a profile integer value used for retry-attempts style knobs.
- * Returns null when input is non-numeric so callers can fall back to a
- * default. Floors to >=1 (0 disables the feature via a separate flag);
- * no upper bound (see `clampMaxRetries` for rationale).
- * @param {unknown} value
- * @returns {number|null}
- */
-function parseProfileInteger(value) {
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric)) {
-        return null;
-    }
-    return Math.max(1, Math.round(numeric));
-}
-
-/**
  * Parses a Claude `cachingAtDepth` value: integer >= 0 (enabled at that depth)
  * or -1 (disabled). Any non-numeric / non-integer input returns null so callers
  * can fall back to a default. Mirrors the clamp on the server side.
@@ -372,43 +305,14 @@ function normalizeConnectionProfile(profile) {
     return normalizeConnectionProfileCore(profile, { connectApiMap: CONNECT_API_MAP, mainApi: main_api });
 }
 
-function getCommandsForProfile(profile) {
-    return getCommandsForMode(resolveProfileMode(profile));
-}
-
 /**
- * Clamps the plain-text retry attempts value.
- * @param {unknown} value
- * @returns {number}
- */
-function clampPlainTextRetryAttempts(value) {
-    const parsed = parseProfileInteger(value);
-    return parsed ?? 3;
-}
-
-/**
- * Clamps the RPM-limit value. Non-numeric / negative / NaN -> 0 (disabled).
- * @param {unknown} value
- * @returns {number}
- */
-function clampRpmLimit(value) {
-    const n = Number(value);
-    if (!Number.isFinite(n) || n <= 0) return 0;
-    return Math.floor(n);
-}
-
-/**
- * Sets one command on the connection profile and ensures it is not excluded.
+ * Sets one command value on the connection profile.
  * @param {ConnectionProfile} profile
  * @param {string} command
  * @param {string} value
  */
 function setProfileCommandValue(profile, command, value) {
     profile[command] = value;
-    if (!Array.isArray(profile.exclude)) {
-        profile.exclude = [];
-    }
-    profile.exclude = profile.exclude.filter(entry => entry !== command);
 }
 
 /**
@@ -420,13 +324,8 @@ function setProfileCommandValue(profile, command, value) {
 async function readProfileFromCommands(mode, profile, cleanUp = false) {
     const commands = getCommandsForMode(mode);
     const opposingCommands = mode === 'cc' ? TC_COMMANDS : CC_COMMANDS;
-    const excludeList = Array.isArray(profile.exclude) ? profile.exclude : [];
     for (const command of commands) {
         try {
-            if (excludeList.includes(command)) {
-                continue;
-            }
-
             if (command === 'proxy') {
                 const proxyEntry = getCurrentProxyProfileEntry({ persist: true });
                 if (proxyEntry.name || proxyEntry.url || proxyEntry.password) {
@@ -491,33 +390,13 @@ async function createConnectionProfile(forceName = null) {
     const profile = {
         id,
         mode,
-        exclude: [],
     };
 
     await readProfileFromCommands(mode, profile);
+    normalizeConnectionProfile(profile);
 
     const profileForDisplay = makeFancyProfile(profile);
     const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'profile', { profile: profileForDisplay }));
-    template.find('input[name="exclude"]').on('input', function () {
-        const fancyName = String($(this).val());
-        const keyName = Object.entries(FANCY_NAMES).find(x => x[1] === fancyName)?.[0];
-        if (!keyName) {
-            console.warn('Key not found for fancy name:', fancyName);
-            return;
-        }
-
-        if (!Array.isArray(profile.exclude)) {
-            profile.exclude = [];
-        }
-
-        const excludeState = !$(this).prop('checked');
-        if (excludeState) {
-            profile.exclude.push(keyName);
-        } else {
-            const index = profile.exclude.indexOf(keyName);
-            index !== -1 && profile.exclude.splice(index, 1);
-        }
-    });
     const isNameTaken = (n) => extension_settings.connectionManager.profiles.some(p => p.name === n);
     const suggestedName = getUniqueName(collapseSpaces(`${profile.api ?? ''} ${profile.model ?? ''} - ${profile.preset ?? ''}`), isNameTaken);
     let name = forceName ?? await callGenericPopup(template, POPUP_TYPE.INPUT, suggestedName);
@@ -525,7 +404,7 @@ async function createConnectionProfile(forceName = null) {
     if (!name) {
         return null;
     }
-    name = DOMPurify.sanitize(String(name));
+    name = DOMPurify.sanitize(String(name)).trim();
     if (!name) {
         toastr.error('Name cannot be empty.');
         return null;
@@ -536,21 +415,17 @@ async function createConnectionProfile(forceName = null) {
         return null;
     }
 
-    if (Array.isArray(profile.exclude)) {
-        for (const command of profile.exclude) {
-            delete profile[command];
-        }
-    }
-
     profile.name = String(name);
     return profile;
 }
 
 /**
  * Deletes the selected connection profile.
+ * @param {string | null} [profileId]
+ * @param {{ skipConfirm?: boolean }} [options]
  * @returns {Promise<boolean>}
  */
-async function deleteConnectionProfile(profileId = extension_settings.connectionManager.selectedProfile) {
+async function deleteConnectionProfile(profileId = extension_settings.connectionManager.selectedProfile, { skipConfirm = false } = {}) {
     const selectedProfile = String(profileId || '');
     if (!selectedProfile) {
         return false;
@@ -563,7 +438,9 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
     }
 
     const name = profile.name;
-    const confirm = await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, name);
+    const confirm = skipConfirm === true
+        ? true
+        : await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, name);
 
     const index = extension_settings.connectionManager.profiles.indexOf(profile);
     if (!confirm || index === -1) {
@@ -582,7 +459,12 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
     if (clearedAuxiliary) {
         extension_settings.connectionManager.auxiliaryProfile = '';
     }
-    const saved = await saveSettings();
+    let saved;
+    try {
+        saved = await saveSettings();
+    } catch {
+        saved = { ok: false };
+    }
     if (!saved?.ok) {
         extension_settings.connectionManager.profiles.splice(index, 0, profile);
         if (wasSelected) {
@@ -658,6 +540,7 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
     }
 
     await refresh();
+    notifyWorkbench();
 
     showUndoToast({
         message: t`Connection profiles deleted.`,
@@ -768,7 +651,6 @@ async function applyConnectionProfile(profile) {
     ConnectionManagerSpinner.abort();
 
     const commands = getCommandsForMode(mode);
-    const excluded = new Set(Array.isArray(profile.exclude) ? profile.exclude : []);
     const spinner = new ConnectionManagerSpinner();
     spinner.start();
     const errors = [];
@@ -777,10 +659,6 @@ async function applyConnectionProfile(profile) {
         for (const command of commands) {
             if (spinner.isAborted()) {
                 throw new Error('Profile application aborted');
-            }
-
-            if (excluded.has(command)) {
-                continue;
             }
 
             if (command === 'proxy' && (Object.hasOwn(profile, 'proxy-url') || Object.hasOwn(profile, 'proxy-password'))) {
@@ -921,11 +799,7 @@ async function renderDetailsContent(detailsContent) {
     const profile = extension_settings.connectionManager.profiles.find(p => p.id === selectedProfile);
     if (profile) {
         const profileForDisplay = makeFancyProfile(profile);
-        const templateParams = { profile: profileForDisplay };
-        if (Array.isArray(profile.exclude) && profile.exclude.length > 0) {
-            templateParams.omitted = profile.exclude.map(e => FANCY_NAMES[e]).join(', ');
-        }
-        const template = await renderExtensionTemplateAsync(MODULE_NAME, 'view', templateParams);
+        const template = await renderExtensionTemplateAsync(MODULE_NAME, 'view', { profile: profileForDisplay });
         detailsContent.innerHTML = template;
     } else {
         detailsContent.textContent = t`No profile selected`;
@@ -1396,7 +1270,7 @@ export async function init() {
             ? parseProfileBoolean(profile['function-calling-plain-text-error-retry'])
             : null;
         const parsedRetryAttempts = profileMode === 'cc' && profile
-            ? parseProfileInteger(profile['function-calling-plain-text-error-retry-max-attempts'])
+            ? parseProfilePositiveInteger(profile['function-calling-plain-text-error-retry-max-attempts'])
             : null;
         const plainTextEnabled = parsed ?? globalValue;
         const retryEnabled = parsedRetry ?? globalRetryValue;
@@ -1542,7 +1416,7 @@ export async function init() {
 
     function toggleProfileSpecificButtons() {
         const profileId = extension_settings.connectionManager.selectedProfile;
-        const profileSpecificButtons = ['update_connection_profile', 'reload_connection_profile', 'delete_connection_profile'];
+        const profileSpecificButtons = ['update_connection_profile', 'edit_connection_profile', 'reload_connection_profile', 'delete_connection_profile'];
         profileSpecificButtons.forEach(id => document.getElementById(id).classList.toggle('disabled', !profileId));
         syncProfileEditorControls();
     }
@@ -2268,85 +2142,42 @@ export async function init() {
             console.log('No profile selected');
             return;
         }
-        if (!Array.isArray(profile.exclude)) {
-            profile.exclude = [];
-        }
 
-        let saveChanges = false;
-        const sortByViewOrder = (a, b) => Object.keys(FANCY_NAMES).indexOf(a) - Object.keys(FANCY_NAMES).indexOf(b);
-        const commands = getCommandsForProfile(profile);
-        const settings = commands.slice().sort(sortByViewOrder).reduce((acc, command) => {
-            const fancyName = FANCY_NAMES[command];
-            acc[fancyName] = !profile.exclude.includes(command);
-            return acc;
-        }, {});
-        const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'edit', { name: profile.name, settings }));
-        let newName = await callGenericPopup(template, POPUP_TYPE.INPUT, profile.name, {
-            customButtons: [{
-                text: t`Save and Update`,
-                classes: ['popup-button-ok'],
-                result: POPUP_RESULT.AFFIRMATIVE,
-                action: () => {
-                    saveChanges = true;
-                },
-            }],
-        });
+        const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'edit', { name: profile.name }));
+        let newName = await callGenericPopup(template, POPUP_TYPE.INPUT, profile.name);
 
         // If it's cancelled, it will be false
         if (!newName) {
             return;
         }
-        newName = DOMPurify.sanitize(String(newName));
+        newName = DOMPurify.sanitize(String(newName)).trim();
         if (!newName) {
             toastr.error('Name cannot be empty.');
             return;
         }
 
-        if (profile.name !== newName && extension_settings.connectionManager.profiles.some(p => p.name === newName)) {
+        if (profile.name === newName) {
+            return;
+        }
+
+        if (extension_settings.connectionManager.profiles.some(p => p.name === newName) || newName === NONE) {
             toastr.error('A profile with the same name already exists.');
             return;
         }
 
-        const newExcludeList = template.find('input[name="exclude"]:not(:checked)').map(function () {
-            return Object.entries(FANCY_NAMES).find(x => x[1] === String($(this).val()))?.[0];
-        }).get();
-
         const oldProfile = structuredClone(profile);
-        const excludeListChanged = newExcludeList.length !== profile.exclude.length || !newExcludeList.every(e => profile.exclude.includes(e));
-        if (excludeListChanged) {
-            profile.exclude = newExcludeList;
-            for (const command of newExcludeList) {
-                delete profile[command];
-            }
-        }
-        // "Save and Update" must always re-snapshot from live oai_settings,
-        // even when the exclude list is unchanged. Otherwise fields that
-        // are only mutable through side dialogs (Additional Parameters,
-        // proxy, etc.) get silently dropped: the user edits them, hits
-        // "Save and Update" expecting a snapshot, but nothing is written
-        // to the profile — and the next profile switch clobbers the live
-        // value from oai_settings.
-        if (saveChanges) {
-            await updateConnectionProfile(profile);
-        }
-
         const previousName = profile.name;
-        const renamed = previousName !== newName;
         const previousAuxiliary = extension_settings.connectionManager.auxiliaryProfile;
         const previousNameTrimmed = String(previousName || '').trim();
-        const updatedAuxiliary = renamed
-            && Boolean(previousNameTrimmed)
+        const updatedAuxiliary = Boolean(previousNameTrimmed)
             && String(previousAuxiliary || '').trim() === previousNameTrimmed;
         if (updatedAuxiliary) {
-            extension_settings.connectionManager.auxiliaryProfile = String(newName).trim();
+            extension_settings.connectionManager.auxiliaryProfile = newName;
         }
         profile.name = newName;
         const saved = await saveSettings();
         if (!saved?.ok) {
-            Object.keys(profile).forEach((key) => {
-                delete profile[key];
-            });
-            Object.assign(profile, oldProfile);
+            profile.name = previousName;
             if (updatedAuxiliary) {
                 extension_settings.connectionManager.auxiliaryProfile = previousAuxiliary;
             }
@@ -2355,12 +2186,7 @@ export async function init() {
             toggleProfileSpecificButtons();
             return;
         }
-        if (renamed) {
-            toastr.success('Connection profile renamed.');
-        }
-        if (excludeListChanged && !saveChanges) {
-            toastr.info('Press "Update" to record them into the profile.', 'Included settings list updated');
-        }
+        toastr.success('Connection profile renamed.');
         await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
         if (updatedAuxiliary) {
             await eventSource.emit(event_types.SETTINGS_UPDATED);
@@ -2510,23 +2336,25 @@ export async function init() {
             auxiliaryProfile: String(cm.auxiliaryProfile || '').trim(),
             auxiliaryPreset: String(cm.auxiliaryPreset || '').trim(),
             profiles: getChatCompletionConnectionProfiles()
-                .map((profile) => serializePublicProfile(profile, cm)),
+                .map((profile) => serializePublicProfile(profile, cm, { resolvedMode: resolveProfileMode(profile), proxyPresets: proxies })),
             embedProfiles: listEmbeddingProfiles()
                 .filter((p) => String(p?.name || '').trim())
                 .sort(sortByName)
-                .map((profile) => serializePublicProfile(profile, cm)),
+                .map((profile) => serializePublicProfile(profile, cm, { resolvedMode: 'embed' })),
             rerankProfiles: listRerankProfiles()
                 .filter((p) => String(p?.name || '').trim())
                 .sort(sortByName)
-                .map((profile) => serializePublicProfile(profile, cm)),
+                .map((profile) => serializePublicProfile(profile, cm, { resolvedMode: 'rerank' })),
         };
     }
 
     /**
      * 展开顶栏插头抽屉（#rm_api_block）并切到指定页签（默认 Chat 页签），供高级配置直达。
+     * 对于 embed / rerank 页签，如提供 profileId 则自动定位到对应配置以便直接编辑。
      * @param {'chat' | 'embed' | 'rerank'} [mode='chat']
+     * @param {string} [profileId='']
      */
-    function openPlugDrawer(mode = 'chat') {
+    function openPlugDrawer(mode = 'chat', profileId = '') {
         const panel = rmApiBlock || document.getElementById('rm_api_block');
         const iconEl = document.getElementById('API-status-top');
         const toggleEl = iconEl?.closest?.('.drawer-toggle') || iconEl;
@@ -2542,12 +2370,59 @@ export async function init() {
         }
         const targetTab = mode === EMBEDDING_MODE_NAME || mode === RERANK_MODE_NAME ? mode : 'chat';
         setActiveMode(targetTab);
+        const targetId = String(profileId || '').trim();
+        if (targetId && targetTab === EMBEDDING_MODE_NAME) {
+            if (listEmbeddingProfiles().some((p) => p && p.id === targetId)) {
+                editingEmbedId = targetId;
+                refreshEmbedSelect();
+            }
+        } else if (targetId && targetTab === RERANK_MODE_NAME) {
+            if (listRerankProfiles().some((p) => p && p.id === targetId)) {
+                editingRerankId = targetId;
+                refreshRerankSelect();
+            }
+        } else if (targetTab === 'chat' && targetId) {
+            const profilesEl = document.getElementById('connection_profiles');
+            if (profilesEl && getChatCompletionConnectionProfiles().some((p) => p && p.id === targetId)) {
+                const focusTarget = profilesEl.closest?.('.connection_profile_picker')?.querySelector?.('.select2-selection[tabindex]')
+                    || profilesEl;
+                profilesEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+                focusTarget.focus?.({ preventScroll: true });
+            }
+        }
         return true;
     }
+
+    const workbenchApi = createConnectionManagerWorkbenchApi({
+        getSettings: () => extension_settings.connectionManager,
+        saveSettings,
+        writeSecret,
+        SECRET_KEYS,
+        applySelectedMainProfile,
+        deleteConnectionProfile,
+        deleteEmbeddingProfile,
+        deleteRerankProfile,
+        listEmbeddingModels: (options) => EmbeddingService.listModels(options),
+        eventSource,
+        event_types,
+        uuidv4,
+        fetch: (...args) => globalThis.fetch(...args),
+        getRequestHeaders,
+        refreshProfiles: async () => {
+            renderConnectionProfiles(profiles);
+            await renderDetailsContent(detailsContent);
+            toggleProfileSpecificButtons();
+        },
+        refreshEmbedSelect,
+        refreshRerankSelect,
+        notifyWorkbench,
+        getProxyPresets: () => proxies,
+    });
 
     getContext()?.registerExtensionApi?.(MODULE_NAME, {
         getState,
         openPlugDrawer,
+        ...workbenchApi,
     });
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({

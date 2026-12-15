@@ -84,7 +84,7 @@ export function tierRequirements(id, tierId, ctx, registry = null) {
         if (res.disabled) disabled = true;
         missing.push(...(res.missing || []));
     }
-    for (const [hid, res] of Object.entries(health)) if (res.absent) missing.push(hid);
+    for (const [hid, res] of Object.entries(health)) if (res.absent || res.disabled) missing.push(hid);
     return { ok: !disabled && missing.length === 0, missing: [...new Set(missing)], disabled };
 }
 
@@ -492,6 +492,23 @@ export async function clearAiSlotsReferencing(profileIdsOrNames, registry = null
         }
     }
     return cleared;
+}
+
+export async function renameAiSlotsReferencing(oldName, newName, registry = null) {
+    const prev = String(oldName || '').trim();
+    const next = String(newName || '').trim();
+    if (!prev || !next || prev === next) return 0;
+    let updated = 0;
+    for (const slot of listAiSlots(registry)) {
+        const kind = slot.connection?.kind || 'chat';
+        if (kind !== 'chat') continue;
+        const cur = String(slot.connection?.value || '').trim();
+        if (cur === prev) {
+            await writeAiSlot(slot.id, 'connection', next, registry);
+            updated++;
+        }
+    }
+    return updated;
 }
 
 // ---------------------------------------------------------------------------

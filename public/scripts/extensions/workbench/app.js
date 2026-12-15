@@ -7,20 +7,41 @@ import { i18n, i18nFormat } from './i18n.js';
 import { h, put, clear, debounce, formatTokens, scrollChildIntoView } from '../../lens-shared/util.js';
 import { emptyState } from '../../lens-shared/ui.js';
 import { icon } from './icons.js';
-import { button, dot } from './ui/components.js';
+import { resolveText } from '../../lens-shared/settings-schema/core.js';
+import { button, dot, simpleNavBar } from './ui/components.js';
 import { createWindow } from './ui/window.js';
 import { loadPrefs, savePrefs } from '../../lens-shared/prefs.js';
 import { createHistory } from './model/history.js';
+import { createConfigBackupManager } from './model/config-backups.js';
+import { openPresetPackModal as mountPresetPackModal } from './presets/preset-pack-modal.js';
 import { defaultRegistry } from './registry.js';
 import { createLukerSource } from './source-luker.js';
 import { createHomePage } from './pages/home.js';
+import { createSimpleHomePage } from './pages/simple-home.js';
 import { createAskPage } from './pages/ask.js';
 import { createIteratePage } from './pages/iterate.js';
 import { createHistoryPage } from './pages/history.js';
+import { createApiSettingsPage } from './pages/api-settings.js';
 import { createSettingsPage } from './pages/settings.js';
 import { createPluginSettingsPage } from './pages/plugin-settings.js';
+import { getModule, listAiSlots, writeAiSlot } from './model/modules.js';
+import {
+    DEFAULT_RECOMMENDED_BUNDLE_ID,
+    WORKBENCH_MODULES_UNDO_KIND,
+    applyQuickModuleChange,
+    applySimplePresetBundle,
+    createWorkbenchModulesUndoHandler,
+    formatModuleChangeLines,
+} from './simple-presets.js';
+import {
+    ASK_ACTIONS_UNDO_KIND,
+    undoAskProposals,
+} from './model/ask-executors.js';
 
 const WORKBENCH_CSS_ID = 'luker-workbench-style-css';
+
+const SIMPLE_PAGE = { id: 'simple', label: () => i18n('Quick Setup'), iconName: 'home' };
+const SIMPLE_NAV_TABS = new Set(['simple', 'ask', 'hist', 'api']);
 
 const CORE_PAGES = [
     { id: 'home', label: () => i18n('Overview'), iconName: 'home' },
@@ -29,6 +50,7 @@ const CORE_PAGES = [
     { id: 'hist', label: () => i18n('Change history'), iconName: 'history' },
 ];
 
+const API_PAGE = { id: 'api', label: () => i18n('API & Presets'), fullLabel: () => i18n('API & Feature Presets'), iconName: 'plug' };
 const FOOTER_PAGE = { id: 'settings', label: () => i18n('Settings'), iconName: 'gear' };
 const PLUGINS_PAGE = { id: 'plugins', label: () => i18n('Extensions'), fullLabel: () => i18n('Extension settings'), iconName: 'list' };
 
@@ -52,10 +74,12 @@ function detectTheme() {
 }
 
 const DEFAULT_PAGE_FACTORIES = {
+    simple: createSimpleHomePage,
     home: createHomePage,
     ask: createAskPage,
     ai: createIteratePage,
     hist: createHistoryPage,
+    api: createApiSettingsPage,
     settings: createSettingsPage,
     plugins: createPluginSettingsPage,
 };
@@ -82,9 +106,9 @@ export function mountWorkbench({
     const activeSource = source || createLukerSource(registry);
     const prefs = loadPrefs();
     let theme = prefs.theme === 'light' || prefs.theme === 'dark' ? prefs.theme : detectTheme();
-    const isKnownCore = (id) => id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
-    let lastAdvancedTab = prefs.page && isKnownCore(prefs.page) ? prefs.page : 'home';
-    let activeTab = lastAdvancedTab;
+    const isKnownCore = (id) => id === SIMPLE_PAGE.id || id === API_PAGE.id || id === PLUGINS_PAGE.id || CORE_PAGES.some(p => p.id === id) || id === FOOTER_PAGE.id;
+    let lastAdvancedTab = prefs.page && prefs.page !== SIMPLE_PAGE.id && isKnownCore(prefs.page) ? prefs.page : 'home';
+    let activeTab = registry.getUiMode() === 'simple' ? SIMPLE_PAGE.id : lastAdvancedTab;
     let snapshot = null;
     let settings = activeSource.readSettings?.() || {};
     let suggestions = [];
@@ -98,9 +122,11 @@ export function mountWorkbench({
     let returnTo = null;
     let focusedWsHint = '';
     let focusedExplicitWs = '';
+    let explicitDisabledWs = '';
     let moreOpen = false;
     let preserveReturnToOnce = false;
     let lastRailSignature = '';
+    let lastSimpleNavSignature = '';
     let lastScrolledActiveTab = '';
     let railScrollRaf = 0;
     const nodeIconIds = new WeakMap();
@@ -145,9 +171,20 @@ export function mountWorkbench({
     }
 
     function closeFloatingDialogs() {
+        if (activePresetPackModal) {
+            const modalToClose = activePresetPackModal;
+            activePresetPackModal = null;
+            modalToClose.close?.();
+        }
         const doc = container?.ownerDocument || globalThis.document;
         if (!doc?.querySelectorAll) return;
-        for (const dlg of doc.querySelectorAll('dialog.wb-help-dialog, dialog.lw-pp-dialog')) {
+        for (const dlg of doc.querySelectorAll('dialog.wb-help-dialog, dialog.lw-pp-dialog, dialog.wb-fp-url-dialog')) {
+            if (typeof dlg.__wbCancelImport === 'function') {
+                try {
+                    dlg.__wbCancelImport();
+                    continue;
+                } catch { /* ignore */ }
+            }
             try {
                 if (typeof dlg.close === 'function' && dlg.open) dlg.close();
             } catch { /* ignore */ }
@@ -171,10 +208,22 @@ export function mountWorkbench({
         }
     }
 
-    function handleReturn() {
-        const ret = returnTo;
+    function handleReturn(explicitRet = returnTo) {
+        const ret = explicitRet;
         returnTo = null;
         syncTitlebar();
+        if (ret?.page || ret?.ws) {
+            const targetPage = registry.getUiMode() === 'advanced' && ret.page === SIMPLE_PAGE.id
+                ? (lastAdvancedTab || 'home')
+                : ret.page;
+            void app.open({
+                ...(targetPage ? { page: targetPage } : {}),
+                ...(ret.ws ? { ws: ret.ws } : {}),
+                chrome: ret.chrome || 'full',
+                ...(ret.opts && typeof ret.opts === 'object' ? ret.opts : {}),
+            });
+            return;
+        }
         if (!ret?.keepOpen) {
             win.collapse();
         }
@@ -197,7 +246,11 @@ export function mountWorkbench({
         startCollapsed,
         pillVisible: () => resolvePillVisible(),
         uiMode: () => registry.getUiMode(),
-        onUiModeChange: null,
+        onUiModeChange: (next) => {
+            void app.setUiMode(next).catch((err) => {
+                showToast(String(err?.message || err), { error: true });
+            });
+        },
         onExpand: () => {
             if (!shown) {
                 shown = true;
@@ -231,16 +284,49 @@ export function mountWorkbench({
         },
     });
 
+    const simpleNavHost = h('div', { class: 'wb-sh-nav-bar', hidden: true });
     const rail = h('nav', { class: 'wb-rail', role: 'tablist', 'aria-label': i18n('Workbench') });
     const main = h('main', { class: 'wb-main' });
-    put(win.body, rail, main);
+    put(win.body, simpleNavHost, rail, main);
     const toast = h('div', { class: 'wb-toast', role: 'status', 'aria-live': 'polite', hidden: true });
     put(win.layer, toast);
 
+    function refreshSurface({ reload = true } = {}) {
+        const fresh = activeSource.readSettings?.();
+        if (fresh && typeof fresh === 'object') settings = fresh;
+        computeSuggestions();
+        paintRail();
+        paintSimpleNav();
+        syncTitlebar();
+        win.refresh();
+        for (const p of Object.values(corePages)) p.onRegistryUpdate?.();
+        if (reload) {
+            if (!win.isCollapsed()) void load();
+            else dirtyWhileCollapsed = true;
+        }
+    }
+
     const storage = activeSource.historyStorage?.() ?? null;
-    const history = createHistory(storage);
-    const backups = null;
+    const liveContext = () => activeSource.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+    const backups = createConfigBackupManager({ getContext: liveContext, registry });
+    let activePresetPackModal = null;
+    let presetPackModalSeq = 0;
+    const history = createHistory(storage, {
+        undoHandlers: {
+            [WORKBENCH_MODULES_UNDO_KIND]: createWorkbenchModulesUndoHandler({
+                getContext: () => activeSource.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null,
+                getRegistry: () => registry,
+                onRestored: () => refreshSurface({ reload: false }),
+            }),
+            [ASK_ACTIONS_UNDO_KIND]: async (undoData) => {
+                const liveCtx = activeSource.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+                await undoAskProposals(undoData, { ctx: liveCtx, registry });
+                refreshSurface({ reload: true });
+            },
+        },
+    });
     const workspaceViews = new Map();
+    const mountingWorkspaces = new Set();
     let exclusiveWriteBusy = false;
 
     async function runGuardedWrite(fn, busyFallback = null) {
@@ -252,12 +338,64 @@ export function mountWorkbench({
         return run.value;
     }
 
+    async function runExclusiveApiWrite(fn) {
+        const run = await app.runExclusiveWrite(fn);
+        if (run.busy) {
+            return { ok: false, busy: true, error: i18n('Another change is in progress — please wait a moment') };
+        }
+        return run.value;
+    }
+
     const app = {
         source: activeSource,
         registry,
         history,
         backups,
         sessions: activeSource.createSessions?.() ?? null,
+        openPresetPackModal: async (opts = {}) => {
+            const openSeq = ++presetPackModalSeq;
+            if (activePresetPackModal) {
+                const prev = activePresetPackModal;
+                activePresetPackModal = null;
+                prev.close?.();
+            }
+            const host = !win.isCollapsed() && win.layer?.isConnected
+                ? win.layer
+                : (container?.ownerDocument?.body || document.body);
+            let modalHandle = null;
+            const handle = await mountPresetPackModal({
+                host,
+                ctx: liveContext(),
+                registry,
+                backups,
+                history,
+                runExclusiveWrite: (fn) => app.runExclusiveWrite(fn),
+                toast: (msg, toastOpts) => showToast(msg, toastOpts),
+                reload: () => {
+                    computeSuggestions();
+                    paintRail();
+                    paintSimpleNav();
+                    corePages.simple?.onRegistryUpdate?.();
+                    corePages.hist?.onRegistryUpdate?.();
+                    void load();
+                },
+                onMount: (mounted) => {
+                    modalHandle = mounted;
+                    if (destroyed || openSeq !== presetPackModalSeq) {
+                        mounted.close?.();
+                        return;
+                    }
+                    activePresetPackModal = mounted;
+                },
+                onClose: () => {
+                    if (activePresetPackModal === modalHandle) {
+                        activePresetPackModal = null;
+                    }
+                },
+                ...(opts && typeof opts === 'object' ? opts : {}),
+            });
+            return handle;
+        },
         isWriteBusy: () => exclusiveWriteBusy,
         async runExclusiveWrite(fn) {
             if (exclusiveWriteBusy) return { busy: true, value: null };
@@ -273,6 +411,7 @@ export function mountWorkbench({
             computeSuggestions();
             paintRail();
             corePages.home?.onSnapshot?.();
+            corePages.simple?.onSnapshot?.();
         },
         layer: win.layer,
         snapshot: () => snapshot,
@@ -282,7 +421,11 @@ export function mountWorkbench({
         isCompact: () => win.isCompact(),
         isOpen: () => !win.isCollapsed(),
         uiMode: () => registry.getUiMode(),
-        setUiMode: (mode) => registry.setUiMode(mode),
+        setUiMode: async (mode) => {
+            const nextMode = await registry.setUiMode(mode, activeSource.getContext?.() ?? null);
+            settings = { ...settings, uiMode: nextMode };
+            return nextMode;
+        },
         entryMode: () => registry.getEntryMode(),
         setEntryMode: (mode) => {
             const nextMode = registry.setEntryMode(mode);
@@ -297,10 +440,72 @@ export function mountWorkbench({
         ),
         /** Quick-tier status of every feature declared via registerSettings, keyed by declaration id. */
         describeModules: () => activeSource.describeModules?.() || {},
-        /** Switches one feature to a tier through its declaration. */
-        applyModuleTier: (id, tierId) => runGuardedWrite(async () => {
-            return (await activeSource.applyModuleTier?.(id, tierId)) ?? false;
+        /** Switches one feature to a tier (and/or facet) with durable history undo. */
+        applyModuleTier: (id, tierId = undefined, facets = null) => runGuardedWrite(async () => {
+            const def = getModule(id, registry);
+            if (!def?.quickTiers) {
+                return (await activeSource.applyModuleTier?.(id, tierId, facets)) ?? false;
+            }
+            const liveCtx = activeSource.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+            const res = await applyQuickModuleChange(id, { tier: tierId, facets }, liveCtx, registry);
+            let historyId = '';
+            if (res.changes.length > 0) {
+                const title = resolveText(def.quickTiers.label || def.title);
+                historyId = history.record({
+                    ws: 'simple',
+                    title: i18nFormat('Feature · ${0}', title),
+                    lines: formatModuleChangeLines(res.changes, registry),
+                    from: i18n('Quick Setup'),
+                    undoKind: WORKBENCH_MODULES_UNDO_KIND,
+                    undoData: {
+                        moduleId: id,
+                        changes: res.changes,
+                    },
+                });
+            }
+            computeSuggestions();
+            paintRail();
+            paintSimpleNav();
+            corePages.simple?.onRegistryUpdate?.();
+            corePages.hist?.onRegistryUpdate?.();
+            void load();
+            return { ...res, historyId };
         }, false),
+        /** Applies one of the 6 scenario bundles with durable history undo. */
+        applySimplePreset: (bundleId) => runGuardedWrite(async () => {
+            const liveCtx = activeSource.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+            if (typeof liveCtx?.getGlobalState === 'function' && typeof liveCtx?.updateGlobalState === 'function') {
+                try {
+                    await backups.createAuto('auto-bundle', i18nFormat('Before applying scenario "${0}"', bundleId));
+                } catch (backupErr) {
+                    showToast(i18nFormat('Auto-backup skipped: ${0}', backupErr?.message || backupErr), { warn: true });
+                }
+            }
+            const res = await applySimplePresetBundle(bundleId, liveCtx, registry);
+            let historyId = '';
+            if (res.changes.length > 0) {
+                historyId = history.record({
+                    ws: 'simple',
+                    title: i18nFormat('Scenario · ${0}', i18n(res.bundle.titleKey)),
+                    lines: formatModuleChangeLines(res.changes, registry),
+                    from: i18n('Quick Setup'),
+                    undoKind: WORKBENCH_MODULES_UNDO_KIND,
+                    undoData: {
+                        bundleId: res.bundleId,
+                        changes: res.changes,
+                    },
+                });
+            }
+            computeSuggestions();
+            paintRail();
+            paintSimpleNav();
+            corePages.simple?.onRegistryUpdate?.();
+            corePages.hist?.onRegistryUpdate?.();
+            void load();
+            return { ...res, historyId };
+        }, null),
+        /** Restores the recommended "Long story memory" bundle with durable undo. */
+        restoreRecommended: () => app.applySimplePreset(DEFAULT_RECOMMENDED_BUNDLE_ID),
         moduleAlerts: (id) => activeSource.moduleAlerts?.(id) || [],
         /** Declarations with quick tiers, in display order. */
         quickModules: () => registry.getSettingsDefs({ withQuickTiers: true }),
@@ -313,12 +518,91 @@ export function mountWorkbench({
             win.collapse();
             return activeSource.openConnectionManagerDrawer?.() ?? false;
         },
-        openPlugDrawer: () => {
+        openPlugDrawer: (mode = 'chat', profileId = '') => {
             win.collapse();
-            return activeSource.openPlugDrawer?.() ?? activeSource.openConnectionManagerDrawer?.() ?? false;
+            return activeSource.openPlugDrawer?.(mode, profileId) ?? activeSource.openConnectionManagerDrawer?.(mode) ?? false;
         },
+        readApiState: () => activeSource.readApiState?.() ?? {
+            available: false,
+            selectedProfileId: '',
+            auxiliaryProfile: '',
+            auxiliaryPreset: '',
+            profiles: [],
+            embedProfiles: [],
+            rerankProfiles: [],
+        },
+        getQuickProviderCatalog: (mode) => activeSource.getQuickProviderCatalog?.(mode) ?? [],
+        listModelsForDraft: (spec, opts) => activeSource.listModelsForDraft?.(spec, opts)
+            ?? Promise.resolve({ ok: false, code: 'unavailable', message: 'Connection Manager is not available yet' }),
+        listOpenAIPresetNames: () => activeSource.listOpenAIPresetNames?.() ?? [],
+        saveOpenAIPreset: (name, preset, opts) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.saveOpenAIPreset !== 'function') {
+                throw new Error(i18n('OpenAI preset manager is unavailable.'));
+            }
+            return activeSource.saveOpenAIPreset(name, preset, { ...(opts && typeof opts === 'object' ? opts : {}), select: false });
+        }),
+        selectMainApiProfile: (id) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.selectMainApiProfile !== 'function') {
+                return { ok: false, error: i18n('Connection Manager is not available yet') };
+            }
+            return activeSource.selectMainApiProfile(id);
+        }),
+        setAuxiliaryApiConfig: (cfg) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.setAuxiliaryApiConfig !== 'function') {
+                return { ok: false, error: i18n('Connection Manager is not available yet') };
+            }
+            return activeSource.setAuxiliaryApiConfig(cfg);
+        }),
+        createQuickApiProfile: (spec) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.createQuickApiProfile !== 'function') {
+                return { ok: false, error: i18n('Connection Manager is not available yet') };
+            }
+            return activeSource.createQuickApiProfile(spec);
+        }),
+        updateQuickApiProfile: (spec) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.updateQuickApiProfile !== 'function') {
+                return { ok: false, error: i18n('Connection Manager is not available yet') };
+            }
+            return activeSource.updateQuickApiProfile(spec);
+        }),
+        deleteApiProfile: (target) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.deleteApiProfile !== 'function') {
+                return { ok: false, error: i18n('Connection Manager is not available yet') };
+            }
+            return activeSource.deleteApiProfile(target);
+        }),
+        listAiSlots: () => activeSource.listAiSlots?.() ?? listAiSlots(registry),
+        writeAiSlot: (slotId, part, val) => runExclusiveApiWrite(async () => {
+            if (typeof activeSource.writeAiSlot === 'function') {
+                return activeSource.writeAiSlot(slotId, part, val);
+            }
+            return writeAiSlot(slotId, part, val, registry);
+        }),
+        updateWorkbenchDefaultAi: (patch = {}) => runExclusiveApiWrite(async () => {
+            const next = JSON.parse(JSON.stringify(settings || {}));
+            next.ai = next.ai && typeof next.ai === 'object' ? next.ai : {};
+            next.ai.default = next.ai.default && typeof next.ai.default === 'object' ? next.ai.default : {};
+            if (Object.hasOwn(patch, 'connection') && patch.connection !== undefined) {
+                next.ai.default.connection = String(patch.connection || '').trim();
+            }
+            if (Object.hasOwn(patch, 'preset') && patch.preset !== undefined) {
+                next.ai.default.preset = String(patch.preset || '').trim();
+            }
+            const wrote = activeSource.writeSettings ? await activeSource.writeSettings(next) : true;
+            if (wrote === false || wrote?.ok === false) {
+                return { ok: false, error: String(wrote?.error || i18n('Failed to save Workbench AI setting')) };
+            }
+            settings = next;
+            computeSuggestions();
+            paintRail();
+            syncTitlebar();
+            win.refresh();
+            return { ok: true };
+        }),
+        hasPage: (id) => Boolean(corePages[id]),
         workspaces: (opts = {}) => registry.getWorkspaces({ enabledOnly: true, ...opts }),
         iterateTargets: (opts = {}) => registry.getIterateTargets({ enabledOnly: true, ...opts }),
+        allIterateTargets: () => registry.getIterateTargets({ enabledOnly: false }),
         askProviders: (opts = {}) => registry.getAskProviders({ enabledOnly: true, ...opts }),
         suggestRuleProviders: (opts = {}) => registry.getSuggestRuleProviders({ enabledOnly: true, ...opts }),
         go(id, opts = {}) {
@@ -327,6 +611,9 @@ export function mountWorkbench({
             const prevTab = activeTab;
             if (!keepRet && prevTab !== id) {
                 returnTo = null;
+                if (id !== `ws:${explicitDisabledWs}`) {
+                    explicitDisabledWs = '';
+                }
                 if (chrome === 'focused' && !id.startsWith('ws:') && id !== 'ai') {
                     chrome = 'full';
                     focusedExplicitWs = '';
@@ -357,15 +644,22 @@ export function mountWorkbench({
         },
         open(opts = {}) {
             const target = resolveNavigationTarget(opts);
-            const nextChrome = opts?.chrome === 'focused' ? 'focused' : 'full';
+            const uiMode = registry.getUiMode();
+            const hasExplicitChrome = opts?.chrome === 'focused' || opts?.chrome === 'full';
+            const nextChrome = hasExplicitChrome
+                ? opts.chrome
+                : (uiMode === 'simple' && !SIMPLE_NAV_TABS.has(target) ? 'focused' : 'full');
             chrome = nextChrome;
-            if (opts && Object.hasOwn(opts, 'returnTo')) {
-                returnTo = opts.returnTo || null;
-            } else if (nextChrome === 'full') {
-                returnTo = null;
-            }
+            returnTo = opts && Object.hasOwn(opts, 'returnTo') ? (opts.returnTo || null) : null;
+            const reqPage = opts?.page ? String(opts.page) : '';
+            const targetWs = target.startsWith('ws:') ? target.slice(3) : '';
+            const isExplicitWs = Boolean(targetWs && (!reqPage || reqPage.startsWith('ws:')));
             focusedWsHint = opts?.ws ? String(opts.ws) : '';
-            focusedExplicitWs = opts?.chrome === 'focused' && opts?.ws && !opts?.page ? String(opts.ws) : '';
+            focusedExplicitWs = nextChrome === 'focused' && isExplicitWs ? targetWs : '';
+            const isTargetEnabled = targetWs
+                ? registry.getWorkspaces({ enabledOnly: true }).some(w => w.id === targetWs)
+                : false;
+            explicitDisabledWs = isExplicitWs && !isTargetEnabled ? targetWs : '';
             if (win.isCollapsed()) {
                 shown = true;
                 win.expand();
@@ -379,7 +673,9 @@ export function mountWorkbench({
             settings = next;
             activeSource.writeSettings?.(next);
             if (next?.uiMode && next.uiMode !== prevUiMode) {
-                registry.setUiMode(next.uiMode);
+                void registry.setUiMode(next.uiMode, activeSource.getContext?.() ?? null).catch((err) => {
+                    showToast(String(err?.message || err), { error: true });
+                });
             }
             if (next?.entryMode && next.entryMode !== prevEntryMode) {
                 registry.setEntryMode(next.entryMode);
@@ -390,6 +686,7 @@ export function mountWorkbench({
             win.refresh();
         },
         toast: showToast,
+        refresh: () => refreshSurface({ reload: true }),
         reload: () => load(),
         collapse: () => win.collapse(),
         setWindowSize: (mode) => win.setMaximised(mode === 'large'),
@@ -402,10 +699,12 @@ export function mountWorkbench({
     };
 
     const corePages = {
+        simple: buildCorePage(SIMPLE_PAGE),
         home: buildCorePage(CORE_PAGES[0]),
         ask: buildCorePage(CORE_PAGES[1]),
         ai: buildCorePage(CORE_PAGES[2]),
         hist: buildCorePage(CORE_PAGES[3]),
+        api: buildCorePage(API_PAGE),
         settings: buildCorePage(FOOTER_PAGE),
         plugins: buildCorePage(PLUGINS_PAGE),
     };
@@ -415,14 +714,8 @@ export function mountWorkbench({
         const reqWs = opts?.ws ? String(opts.ws) : '';
         if (reqPage && isKnownCore(reqPage)) return reqPage;
         if (reqPage && reqPage.startsWith('ws:')) return reqPage;
-        if (reqWs) {
-            if (registry.getWorkspaces({ enabledOnly: true }).some(w => w.id === reqWs)) {
-                return `ws:${reqWs}`;
-            }
-            // 聚焦态由扩展抽屉直达时，即使尚未开启总开关也允许挂载展示其内嵌引导开关
-            if (opts?.chrome === 'focused' && registry.getWorkspaces({ enabledOnly: false }).some(w => w.id === reqWs)) {
-                return `ws:${reqWs}`;
-            }
+        if (reqWs && registry.getWorkspaces({ enabledOnly: false }).some(w => w.id === reqWs)) {
+            return `ws:${reqWs}`;
         }
         return activeTab;
     }
@@ -435,12 +728,38 @@ export function mountWorkbench({
             || null;
     }
 
+    function paintSimpleNav() {
+        const mode = registry.getUiMode();
+        const show = mode === 'simple' && chrome === 'full';
+        simpleNavHost.hidden = !show;
+        if (!show) return;
+        const sig = `${activeTab}\0${i18n('Quick Setup')}\0${i18n('Q&A')}\0${i18n('Change history')}\0${i18n('API & Presets')}\0${i18n('Advanced mode')}`;
+        if (sig === lastSimpleNavSignature && simpleNavHost.childNodes.length > 0) return;
+        clear(simpleNavHost);
+        put(simpleNavHost, simpleNavBar({
+            activeTab,
+            onSelectTab: (tabId) => app.go(tabId),
+            onSwitchAdvanced: () => {
+                void app.setUiMode('advanced').catch((err) => {
+                    showToast(String(err?.message || err), { error: true });
+                });
+            },
+        }));
+        lastSimpleNavSignature = sig;
+    }
+
     function syncTitlebar() {
         const mode = registry.getUiMode();
         win.setChrome(chrome);
-        win.setSimpleShell(false);
+        win.setSimpleShell(mode === 'simple');
         win.setUiMode(mode);
-        win.setReturnTo(returnTo ? { label: returnTo.label || i18n('Back'), onReturn: handleReturn } : null);
+        paintSimpleNav();
+        const activeReturnTo = returnTo || (mode === 'simple' && chrome === 'focused'
+            ? { label: i18n('Back'), page: SIMPLE_PAGE.id, chrome: 'full' }
+            : null);
+        win.setReturnTo(activeReturnTo
+            ? { label: activeReturnTo.label || i18n('Back'), onReturn: () => handleReturn(activeReturnTo) }
+            : null);
         if (chrome !== 'focused') {
             win.setTitle(i18n('Workbench'));
             win.setFocusedActions(null);
@@ -484,7 +803,7 @@ export function mountWorkbench({
                     ariaLabel: aiLabel,
                 }));
             }
-            acts.push(expandBtn);
+            if (mode !== 'simple') acts.push(expandBtn);
             win.setFocusedActions(acts);
             return;
         }
@@ -495,7 +814,7 @@ export function mountWorkbench({
             win.setFocusedActions(mode === 'simple' ? null : [expandBtn]);
             return;
         }
-        const coreDef = [...CORE_PAGES, PLUGINS_PAGE, FOOTER_PAGE].find(p => p.id === activeTab);
+        const coreDef = [SIMPLE_PAGE, ...CORE_PAGES, API_PAGE, PLUGINS_PAGE, FOOTER_PAGE].find(p => p.id === activeTab);
         win.setTitle(coreDef ? (coreDef.fullLabel ? coreDef.fullLabel() : coreDef.label()) : i18n('Workbench'));
         win.setFocusedActions(mode === 'simple' ? null : [expandBtn]);
     }
@@ -561,6 +880,7 @@ export function mountWorkbench({
             activeTab,
             String(aiPending),
             ...CORE_PAGES.map(p => `${p.id}\0${p.label()}`),
+            `${API_PAGE.id}\0${API_PAGE.label()}`,
             `${PLUGINS_PAGE.id}\0${PLUGINS_PAGE.label()}`,
             `${FOOTER_PAGE.id}\0${FOOTER_PAGE.label()}`,
             ...enabledWorkspaces.map((ws) => {
@@ -578,7 +898,7 @@ export function mountWorkbench({
                 role: 'tab',
                 class: 'wb-tab',
                 'aria-selected': String(activeTab === def.id),
-                title: def.fullLabel ? def.fullLabel() : null,
+                title: def.fullLabel ? def.fullLabel() : def.label(),
                 onClick: () => app.go(def.id),
             },
             icon(def.iconName),
@@ -609,7 +929,7 @@ export function mountWorkbench({
                 enabledWorkspaces.length ? h('div', { class: 'wb-rail-sep', 'aria-hidden': 'true' }) : null,
                 enabledWorkspaces.length ? h('div', { class: 'wb-rail-sec', text: i18n('Enabled features') }) : null,
                 enabledWorkspaces.map(wsTab),
-                h('div', { class: 'wb-rail-foot' }, railMoreFeatures(quickFeatures), coreTab(PLUGINS_PAGE), coreTab(FOOTER_PAGE)),
+                h('div', { class: 'wb-rail-foot' }, railMoreFeatures(quickFeatures), coreTab(API_PAGE), coreTab(PLUGINS_PAGE), coreTab(FOOTER_PAGE)),
             );
             rail.scrollLeft = prevRailScrollLeft;
             lastRailSignature = railSignature;
@@ -665,7 +985,12 @@ export function mountWorkbench({
         const host = h('div', { class: 'wb-page wb-ws-host', dataset: { workspace: ws.id } });
         let instance = null;
         if (typeof ws.mount === 'function') {
-            instance = ws.mount(host, { app, opts });
+            mountingWorkspaces.add(ws.id);
+            try {
+                instance = ws.mount(host, { app, opts });
+            } finally {
+                mountingWorkspaces.delete(ws.id);
+            }
         }
         const view = {
             el: host,
@@ -693,21 +1018,23 @@ export function mountWorkbench({
         if (!next && activeTab.startsWith('ws:')) {
             const wsId = activeTab.slice(3);
             let ws = registry.getWorkspaces({ enabledOnly: true }).find(w => w.id === wsId);
-            if (!ws && chrome === 'focused' && focusedExplicitWs === wsId) {
+            if (!ws && ((chrome === 'focused' && focusedExplicitWs === wsId) || explicitDisabledWs === wsId)) {
                 ws = registry.getWorkspaces({ enabledOnly: false }).find(w => w.id === wsId);
             }
             if (ws) {
                 next = getOrMountWorkspace(ws, opts);
             } else {
-                activeTab = 'home';
-                next = corePages.home;
+                const fallbackPage = registry.getUiMode() === 'simple' ? SIMPLE_PAGE.id : 'home';
+                activeTab = fallbackPage;
+                next = corePages[fallbackPage];
                 paintRail({ scrollActive: true });
                 syncTitlebar();
             }
         }
         if (!next) {
-            activeTab = 'home';
-            next = corePages.home;
+            const fallbackPage = registry.getUiMode() === 'simple' ? SIMPLE_PAGE.id : 'home';
+            activeTab = fallbackPage;
+            next = corePages[fallbackPage];
         }
         if (current && current !== next) current.hide?.();
         current = next;
@@ -767,8 +1094,12 @@ export function mountWorkbench({
         }
         const enabledWorkspaces = registry.getWorkspaces({ enabledOnly: true });
         const enabledById = new Map(enabledWorkspaces.map(w => [w.id, w]));
+        const isExplicitWsAllowed = (wsId) => (
+            (chrome === 'focused' && focusedExplicitWs === wsId)
+            || (explicitDisabledWs === wsId && activeTab === `ws:${wsId}`)
+        );
         for (const [wsId, entry] of [...workspaceViews.entries()]) {
-            const keepFocused = chrome === 'focused' && focusedExplicitWs === wsId;
+            const keepFocused = isExplicitWsAllowed(wsId);
             const currentDef = keepFocused
                 ? registry.getWorkspaces({ enabledOnly: false }).find(w => w.id === wsId)
                 : enabledById.get(wsId);
@@ -778,12 +1109,12 @@ export function mountWorkbench({
         }
         if (activeTab.startsWith('ws:')) {
             const curWsId = activeTab.slice(3);
-            const keepFocused = chrome === 'focused' && focusedExplicitWs === curWsId
+            const keepFocused = isExplicitWsAllowed(curWsId)
                 && registry.getWorkspaces({ enabledOnly: false }).some(w => w.id === curWsId);
             if (!keepFocused && !enabledById.has(curWsId)) {
-                activeTab = 'home';
+                activeTab = registry.getUiMode() === 'simple' ? SIMPLE_PAGE.id : 'home';
                 if (shown) showPage();
-            } else if (!workspaceViews.has(curWsId) && shown) {
+            } else if (!workspaceViews.has(curWsId) && !mountingWorkspaces.has(curWsId) && shown) {
                 showPage();
             }
         }
@@ -798,8 +1129,12 @@ export function mountWorkbench({
     const unsubscribeUiMode = registry.onUiModeChange?.((nextMode) => {
         if (destroyed) return;
         const resolved = nextMode || registry.getUiMode();
-        if (resolved === 'advanced' && activeTab === 'simple') {
+        settings = { ...settings, uiMode: resolved };
+        if (resolved === 'advanced' && activeTab === SIMPLE_PAGE.id) {
             activeTab = lastAdvancedTab || 'home';
+            if (shown) showPage();
+        } else if (resolved === 'simple' && chrome === 'full' && !SIMPLE_NAV_TABS.has(activeTab)) {
+            activeTab = SIMPLE_PAGE.id;
             if (shown) showPage();
         }
         paintRail();
@@ -815,6 +1150,14 @@ export function mountWorkbench({
 
     function onKeydown(event) {
         if (event.key !== 'Escape' || event.isComposing) return;
+        if (activePresetPackModal) {
+            event.preventDefault();
+            event.stopPropagation();
+            const modalToClose = activePresetPackModal;
+            activePresetPackModal = null;
+            modalToClose.close?.();
+            return;
+        }
         if (win.isCollapsed() || !win.layer.contains(document.activeElement)) return;
         if (current?.onEscape?.()) {
             event.preventDefault();
@@ -830,6 +1173,8 @@ export function mountWorkbench({
     function close() {
         if (destroyed) return;
         destroyed = true;
+        activePresetPackModal?.close?.();
+        activePresetPackModal = null;
         closeFloatingDialogs();
         clearTimeout(toastTimer);
         cancelRailScrollRaf();
@@ -840,7 +1185,6 @@ export function mountWorkbench({
         for (const wsId of [...workspaceViews.keys()]) unmountWorkspace(wsId);
         for (const p of Object.values(corePages)) p.destroy?.();
         history.destroy?.();
-        backups?.destroy?.();
         win.destroy();
         onClose?.();
     }
@@ -864,11 +1208,14 @@ export function mountWorkbench({
     }
 
     return {
+        history,
+        backups,
         close,
         toggle: () => win.toggle(),
         expand: () => win.expand(),
         collapse: () => win.collapse(),
         open: (opts = {}) => app.open(opts),
+        openPresetPackModal: (opts = {}) => app.openPresetPackModal(opts),
         focus: () => win.focus(),
         refresh: () => {
             const fresh = activeSource.readSettings?.();

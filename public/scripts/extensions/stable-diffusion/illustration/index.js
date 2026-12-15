@@ -121,6 +121,9 @@ export async function initIllustration(bridge) {
             setIllustrationEnabled(enabled);
             regexRegistration?.refresh?.();
         },
+        onFunctionToolChanged: typeof bridge?.onFunctionToolChanged === 'function'
+            ? () => bridge.onFunctionToolChanged()
+            : null,
     });
 
     const queue = new GenerationQueue({
@@ -221,9 +224,14 @@ export async function initIllustration(bridge) {
     }
 
     const openWorkbenchStudio = () => {
-        const workbench = getWorkbenchApi(context);
-        if (workbench) {
-            void workbench.open?.({ ws: 'sd', subview: 'studio' });
+        const liveCtx = getContext() || context;
+        const workbench = getWorkbenchApi(liveCtx);
+        if (typeof workbench?.open === 'function') {
+            void workbench.open({
+                ws: 'sd',
+                subview: 'studio',
+                ...(workbench.getUiMode?.() === 'simple' ? { chrome: 'focused' } : {}),
+            });
             return;
         }
         const workspace = getSdWorkspace();

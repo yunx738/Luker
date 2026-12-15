@@ -7,7 +7,7 @@
 import { i18n, i18nFormat } from '../i18n.js';
 import { h, put, clear, prefersReducedMotion, scrollChildIntoView } from '../../../lens-shared/util.js';
 import { createBehaviorSummary } from '../../../lens-shared/behavior-summary.js';
-import { button, link, dot, checkRow, select, sectionTitle, loading } from '../ui/components.js';
+import { button, link, dot, checkRow, segmented, select, sectionTitle, loading } from '../ui/components.js';
 import { listRules } from '../model/suggest.js';
 import { resolveAiRow } from '../model/ai-source.js';
 import { buildWorkbenchAiSummary, buildWorkbenchQaSummary } from '../model/behavior-summary-models.js';
@@ -406,14 +406,18 @@ export function createSettingsPage(app) {
         const presetText = auxPreset
             ? i18nFormat('Auxiliary preset override: ${0}', auxPreset)
             : i18n('Built-in clean tool template (zero setup)');
+        const hasApiPage = typeof app.hasPage === 'function' ? app.hasPage('api') : typeof app.go === 'function';
         return h('div', { class: 'wb-aux-card' },
             h('div', { class: 'wb-aux-card-body' },
                 h('div', { class: 'wb-aux-card-title', text: i18n('Global auxiliary model source') }),
                 h('div', { class: 'wb-aux-card-meta', text: `${connText} · ${presetText}` })),
-            typeof app.openConnectionManager === 'function'
+            hasApiPage && typeof app.go === 'function'
                 ? h('div', { class: 'wb-aux-card-acts' },
-                    button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { iconName: 'plug', className: 'is-sm' }))
-                : null);
+                    button(i18n('Manage in API Settings'), () => app.go('api'), { iconName: 'plug', className: 'is-sm' }))
+                : (typeof app.openConnectionManager === 'function'
+                    ? h('div', { class: 'wb-aux-card-acts' },
+                        button(i18n('Open Connection Manager'), () => app.openConnectionManager(), { iconName: 'plug', className: 'is-sm' }))
+                    : null));
     }
 
     function aiSection() {
@@ -465,9 +469,38 @@ export function createSettingsPage(app) {
 
     function modeAndEntrySection() {
         const entry = resolvedEntryMode();
+        const uiMode = typeof app.uiMode === 'function'
+            ? app.uiMode()
+            : (currentSettings().uiMode === 'simple' ? 'simple' : 'advanced');
         return h('section', null,
             sectionTitle(i18n('Interface & entry')),
             h('div', { class: 'wb-list' },
+                setRow(
+                    i18n('Interface mode'),
+                    i18n('Simple keeps everyday setups up front. Switching modes never changes your feature settings'),
+                    segmented(
+                        [
+                            { value: 'simple', label: i18n('Easy') },
+                            { value: 'advanced', label: i18n('Expert') },
+                        ],
+                        uiMode,
+                        (v) => {
+                            if (typeof app.setUiMode === 'function') {
+                                void Promise.resolve(app.setUiMode(v))
+                                    .catch((err) => {
+                                        app.toast?.(String(err?.message || err), { error: true });
+                                    })
+                                    .finally(() => {
+                                        if (el.isConnected) paint();
+                                    });
+                            } else {
+                                edit(n => { n.uiMode = v === 'simple' ? 'simple' : 'advanced'; });
+                                paint();
+                            }
+                        },
+                        { ariaLabel: i18n('Interface mode') },
+                    ),
+                ),
                 setRow(
                     i18n('Quick entry style'),
                     i18n('Switch immediately without reload. Wand menu and shortcut always remain available'),
@@ -494,8 +527,17 @@ export function createSettingsPage(app) {
         const s = currentSettings();
         const aiSec = aiSection();
         const qaSec = qaSection();
+        const packsBtn = typeof app.openPresetPackModal === 'function'
+            ? (() => {
+                const btn = button(i18n('Preset packs'), () => { void app.openPresetPackModal({ kind: 'bundle' }); }, { ghost: true, small: true, iconName: 'download' });
+                btn.dataset.wbOpenPresetPacks = 'true';
+                return btn;
+            })()
+            : null;
         put(el,
-            h('div', null, h('h2', { class: 'wb-h2', text: i18n('Settings') })),
+            h('div', { class: 'wb-home-title-row' },
+                h('h2', { class: 'wb-h2', text: i18n('Settings') }),
+                packsBtn),
             modeAndEntrySection(),
             aiSec,
             promptSection(),

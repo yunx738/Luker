@@ -321,11 +321,11 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         reg.reset();
         expect(reg.getUiMode({})).toBe('advanced');
 
-        // askSystemPrompt stays strictly read-only without unshipped tier or editable-mode instructions
+        // askSystemPrompt stages changes via wb_propose_* tools for user confirmation before writing
         const sysPrompt = askSystemPrompt();
-        expect(sysPrompt).not.toContain('功能档位');
-        expect(sysPrompt).not.toContain('可提议修改');
-        expect(sysPrompt).not.toContain('仅只读模式下我改不了');
+        expect(sysPrompt).toContain('wb_propose_');
+        expect(sysPrompt).toContain('wb_answer');
+        expect(sysPrompt).toContain('在用户点击应用前不会写入任何设置');
 
         // captureModules preserves values > 64 KiB without skipped: true
         const hugeText = 'x'.repeat(80 * 1024);
@@ -349,16 +349,20 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         const captured = captureModules({}, { registry: capReg, core: false });
         expect(captured['big_mod:blob']).toEqual({ exists: true, value: hugeText });
 
-        // Settings page: Open Connection Manager, no Interface mode row, Restore N ignored repaints immediately
+        // Settings page: routes auxiliaryCard to API Settings when 'api' page exists, falls back to Open Connection Manager otherwise, shows Interface mode row, Restore N ignored repaints immediately
         let currentSettings = { ai: { default: {} }, ask: { sources: {} }, rules: {}, dismissed: { r1: true, r2: true } };
         const openCm = jest.fn();
         const go = jest.fn();
+        const setUiMode = jest.fn(async () => 'simple');
         const settingsApp = {
             settings: () => currentSettings,
+            uiMode: () => 'advanced',
+            setUiMode,
             saveSettings: jest.fn((next) => { currentSettings = next; }),
             toast: jest.fn(),
             go,
             openConnectionManager: openCm,
+            hasPage: (id) => id === 'api',
             iterateTargets: () => [],
             suggestRuleProviders: () => [],
             source: {
@@ -371,13 +375,25 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         settingsPage.show();
         await flush();
 
-        expect(settingsPage.el.textContent).not.toContain('Interface mode');
-        expect(settingsPage.el.textContent).not.toContain('Manage in API Settings');
-        const cmBtn = [...settingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Open Connection Manager'));
+        expect(settingsPage.el.textContent).toContain('Interface mode');
+        const easyBtn = [...settingsPage.el.querySelectorAll('.wb-setrow .lw-seg-btn')].find(b => b.textContent === 'Easy');
+        expect(easyBtn).toBeDefined();
+        easyBtn.click();
+        expect(setUiMode).toHaveBeenCalledWith('simple');
+        const apiBtn = [...settingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Manage in API Settings'));
+        expect(apiBtn).toBeDefined();
+        apiBtn.click();
+        expect(go).toHaveBeenCalledWith('api');
+        expect(openCm).not.toHaveBeenCalled();
+
+        const fallbackSettingsPage = createSettingsPage({ ...settingsApp, hasPage: () => false });
+        fallbackSettingsPage.show();
+        await flush();
+        const cmBtn = [...fallbackSettingsPage.el.querySelectorAll('.wb-aux-card button')].find(b => b.textContent.includes('Open Connection Manager'));
         expect(cmBtn).toBeDefined();
         cmBtn.click();
         expect(openCm).toHaveBeenCalledTimes(1);
-        expect(go).not.toHaveBeenCalled();
+        fallbackSettingsPage.destroy();
 
         const restoreBtn = [...settingsPage.el.querySelectorAll('#wb-rules button')].find(b => b.textContent.includes('Restore 2 ignored'));
         expect(restoreBtn).toBeDefined();

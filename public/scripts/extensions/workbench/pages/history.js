@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// 备份与改动记录页（奶人版 & 高级版共用）：
-//   1. 上半区：设置快照备份（手动备份、自动留档、跨刷新永久保留、一键无损还原、安全导出/导入 .json）
-//   2. 下半区：本次会话改动明细（筛选条 + 单条独立撤回）
+// Change history page (shared by Simple and Advanced modes):
+//   - Lists undoable Workbench changes (Quick Setup bundles, feature tier edits,
+//     Q&A fixes, and AI iteration edits) with category filters and inline Undo.
+//   - In Simple mode, offers a standalone "Restore recommended setup" button with
+//     confirmation dialog that applies the recommended setup as an undoable entry.
 
-import { i18n, i18nFormat } from '../i18n.js';
+import { i18n, i18nFormat, translate } from '../i18n.js';
 import { h, put, clear, relativeTime } from '../../../lens-shared/util.js';
 import {
     button,
+    confirmDialog,
     helpButton,
-    iconButton,
     pillTag,
 } from '../ui/components.js';
 
 const NAME_KEYS = {
+    simple: 'Quick Setup',
+    ask: 'Q&A',
+    'preset-pack': 'Preset Packs',
     memory: 'Memory graph config',
     memory_graph: 'Memory graph content',
     orch: 'Orchestration',
@@ -21,10 +26,15 @@ const NAME_KEYS = {
     card: 'Character card',
     world: 'World book',
     sd: 'Image Generation',
+    'search-tools': 'Web Search',
 };
 
 const TONE_FALLBACK = {
+    simple: 'other',
+    ask: 'other',
+    'preset-pack': 'other',
     memory_graph: 'memory',
+    'search-tools': 'other',
 };
 
 export function nameMap() {
@@ -36,9 +46,20 @@ export function formatChangeName(ws) {
     return key ? i18n(key) : '';
 }
 
-function triggerJsonDownload(filename, text) {
-    if (typeof document === 'undefined' || typeof Blob === 'undefined') return;
-    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+const TRIGGER_LABELS = {
+    manual: 'Manual',
+    'auto-bundle': 'Auto · Scenario',
+    'auto-pack': 'Auto · Pack',
+    'auto-ask': 'Auto · Q&A',
+    'auto-pre-restore': 'Auto · Before restore',
+    imported: 'Imported',
+};
+
+function triggerJsonDownload(filename, jsonText) {
+    if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        return false;
+    }
+    const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -46,31 +67,268 @@ function triggerJsonDownload(filename, text) {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL?.(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return true;
 }
 
 export function createHistoryPage(app) {
     const el = h('div', { class: 'wb-page wb-hist-page' });
     let filter = '';
-    let noteDraft = '';
-    let confirmDeleteId = '';
-    let confirmDeleteTimer = 0;
-    let restoringId = '';
     let undoingId = '';
     let resettingRecommended = false;
-    let subPainted = false;
     const expandedHistoryIds = new Set();
+
+    // Config snapshot backups state
+    let backupList = [];
+    let backupsLoading = false;
+    let backupsError = '';
+    let backupNoteDraft = '';
+    let backupBusy = '';
+    let armedBackupDeleteId = '';
+    let backupRefreshSeq = 0;
 
     function safePaint() {
         if (el.isConnected) paint();
     }
 
-    function clearDeleteConfirm() {
-        if (confirmDeleteTimer) {
-            clearTimeout(confirmDeleteTimer);
-            confirmDeleteTimer = 0;
+    async function refreshBackups() {
+        if (!app.backups || typeof app.backups.list !== 'function') return;
+        const seq = ++backupRefreshSeq;
+        backupsLoading = true;
+        backupsError = '';
+        safePaint();
+        try {
+            const items = await app.backups.list();
+            if (seq !== backupRefreshSeq) return;
+            backupList = items;
+        } catch (err) {
+            if (seq !== backupRefreshSeq) return;
+            backupsError = String(err?.message || err);
+        } finally {
+            if (seq === backupRefreshSeq) {
+                backupsLoading = false;
+                safePaint();
+            }
         }
-        confirmDeleteId = '';
+    }
+
+    async function handleCreateManualBackup() {
+        if (!app.backups || backupBusy) return;
+        const liveInput = el.querySelector('[data-wb-backup-note]');
+        if (liveInput) backupNoteDraft = String(liveInput.value || '');
+        backupBusy = 'create';
+        backupsError = '';
+        safePaint();
+        try {
+            const snap = await app.backups.createManual(backupNoteDraft);
+            backupNoteDraft = '';
+            app.toast?.(i18nFormat('Saved config snapshot "${0}"', snap.note || snap.summary || snap.id));
+            await refreshBackups();
+        } catch (err) {
+            backupsError = String(err?.message || err);
+            app.toast?.(i18nFormat('Could not save snapshot: ${0}', err?.message || err), { error: true });
+        } finally {
+            backupBusy = '';
+            safePaint();
+        }
+    }
+
+    async function handleImportBackupFile(file) {
+        if (!file || !app.backups || backupBusy) return;
+        backupBusy = 'import';
+        backupsError = '';
+        safePaint();
+        try {
+            const text = await file.text();
+            const res = await app.backups.importJson(text);
+            app.toast?.(i18nFormat('Imported backup snapshot "${0}"', res.snapshot.note || res.snapshot.summary || res.snapshot.id));
+            if (res.warnings?.length) {
+                for (const w of res.warnings) app.toast?.(w, { warn: true });
+            }
+            await refreshBackups();
+        } catch (err) {
+            backupsError = String(err?.message || err);
+            app.toast?.(i18nFormat('Could not import backup: ${0}', err?.message || err), { error: true });
+        } finally {
+            backupBusy = '';
+            safePaint();
+        }
+    }
+
+    async function handleRestoreBackup(snap) {
+        if (!snap || !app.backups || backupBusy) return;
+        const host = app.layer || el.closest?.('.wbench') || document.body;
+        const confirmed = await confirmDialog(host, {
+            title: i18n('Restore config snapshot'),
+            message: i18n('Restore settings from this snapshot in place? A safety snapshot of your current configuration will be created first, and your local API keys, endpoints, and connection profiles are preserved.'),
+            okLabel: i18n('Restore'),
+            cancelLabel: i18n('Cancel'),
+        });
+        if (!confirmed) return;
+
+        backupBusy = `restore:${snap.id}`;
+        backupsError = '';
+        safePaint();
+        try {
+            const runExclusive = typeof app.runExclusiveWrite === 'function'
+                ? app.runExclusiveWrite.bind(app)
+                : async (fn) => ({ busy: false, value: await fn() });
+            const run = await runExclusive(() => app.backups.restore(snap.id));
+            if (run?.busy) {
+                app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
+                return;
+            }
+            app.toast?.(i18n('Configuration snapshot restored'));
+            app.reload?.();
+            await refreshBackups();
+        } catch (err) {
+            backupsError = String(err?.message || err);
+            app.toast?.(i18nFormat('Could not restore snapshot: ${0}', err?.message || err), { error: true });
+        } finally {
+            backupBusy = '';
+            safePaint();
+        }
+    }
+
+    async function handleExportBackup(snap) {
+        if (!snap || !app.backups || backupBusy) return;
+        try {
+            const json = await app.backups.exportJson(snap.id);
+            const ts = String(snap.createdAt || '').replace(/[:.]/g, '-').slice(0, 19) || snap.id;
+            triggerJsonDownload(`luker-backup-${ts}.json`, json);
+            app.toast?.(i18n('Backup snapshot exported'));
+        } catch (err) {
+            app.toast?.(i18nFormat('Could not export backup: ${0}', err?.message || err), { error: true });
+        }
+    }
+
+    async function handleDeleteBackup(id) {
+        if (!id || !app.backups || backupBusy) return;
+        if (armedBackupDeleteId !== id) {
+            armedBackupDeleteId = id;
+            safePaint();
+            return;
+        }
+        armedBackupDeleteId = '';
+        backupBusy = `delete:${id}`;
+        backupsError = '';
+        safePaint();
+        try {
+            await app.backups.remove(id);
+            app.toast?.(i18n('Snapshot deleted'));
+            await refreshBackups();
+        } catch (err) {
+            backupsError = String(err?.message || err);
+            app.toast?.(i18nFormat('Could not delete snapshot: ${0}', err?.message || err), { error: true });
+        } finally {
+            backupBusy = '';
+            safePaint();
+        }
+    }
+
+    function renderBackupsSection() {
+        if (!app.backups) return null;
+
+        const fileInput = h('input', {
+            type: 'file',
+            accept: '.json,application/json',
+            class: 'wb-pp-file-input',
+            dataset: { wbBackupImportFile: 'true' },
+            onChange: (ev) => {
+                const file = ev.target?.files?.[0];
+                if (file) void handleImportBackupFile(file);
+            },
+        });
+        const importBtn = button(i18n('Import backup'), () => fileInput.click(), {
+            ghost: true,
+            small: true,
+            iconName: 'upload',
+            disabled: Boolean(backupBusy),
+        });
+        importBtn.dataset.wbBackupImport = 'true';
+
+        const noteInput = h('input', {
+            type: 'text',
+            class: 'wb-bk-note-input',
+            value: backupNoteDraft,
+            placeholder: i18n('Optional note for this snapshot…'),
+            dataset: { wbBackupNote: 'true' },
+            onInput: (ev) => { backupNoteDraft = ev.target.value; },
+            onKeydown: (ev) => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    void handleCreateManualBackup();
+                }
+            },
+        });
+        const saveBtn = button(i18n('Save snapshot'), () => { void handleCreateManualBackup(); }, {
+            primary: true,
+            small: true,
+            disabled: Boolean(backupBusy),
+        });
+        saveBtn.dataset.wbBackupCreate = 'true';
+
+        return h('section', { class: 'wb-bk-section', dataset: { wbBackupsSection: 'true' } },
+            h('div', { class: 'wb-bk-head' },
+                h('div', { class: 'wb-title-with-help' },
+                    h('h2', { class: 'wb-h2', text: i18n('Config snapshot backups') }),
+                    helpButton(i18n('Config snapshot backups'), () => [
+                        i18n('Point-in-time sanitized snapshots saved on your server, independent of settings.json.'),
+                        i18n('Restoring updates extensions in place while keeping your local API keys, endpoints, and connection profiles intact.'),
+                    ])),
+                h('div', { class: 'wb-bk-toolbar' }, fileInput, importBtn)),
+            h('div', { class: 'wb-bk-form' }, noteInput, saveBtn),
+            backupsError
+                ? h('div', { class: 'wb-pp-alert is-error', dataset: { wbBackupsError: 'true' }, text: backupsError })
+                : null,
+            backupsLoading && backupList.length === 0
+                ? h('p', { class: 'wb-note', text: i18n('Loading config snapshots…') })
+                : (backupList.length === 0
+                    ? h('p', { class: 'wb-note', text: i18n('No snapshots yet. Save a manual checkpoint or one will be created automatically before major changes.') })
+                    : h('div', { class: 'wb-bk-list' },
+                        ...backupList.map((snap) => {
+                            const isArmed = armedBackupDeleteId === snap.id;
+                            const triggerText = i18n(TRIGGER_LABELS[snap.trigger] || 'Manual');
+                            const restoreBtn = button(i18n('Restore'), () => { void handleRestoreBackup(snap); }, {
+                                primary: true,
+                                small: true,
+                                disabled: Boolean(backupBusy),
+                            });
+                            restoreBtn.dataset.wbBackupRestore = snap.id;
+
+                            const exportBtn = button(i18n('Export'), () => { void handleExportBackup(snap); }, {
+                                ghost: true,
+                                small: true,
+                                disabled: Boolean(backupBusy),
+                            });
+                            exportBtn.dataset.wbBackupExport = snap.id;
+
+                            const delBtn = button(
+                                isArmed ? i18n('Confirm delete') : i18n('Delete'),
+                                () => { void handleDeleteBackup(snap.id); },
+                                {
+                                    small: true,
+                                    ghost: !isArmed,
+                                    danger: isArmed,
+                                    disabled: Boolean(backupBusy),
+                                    className: isArmed ? 'is-danger' : '',
+                                },
+                            );
+                            delBtn.dataset.wbBackupDelete = snap.id;
+
+                            return h('article', { class: 'wb-bk-card', dataset: { wbBackupCard: snap.id } },
+                                h('div', { class: 'wb-bk-card-head' },
+                                    h('div', { class: 'wb-bk-card-title-wrap' },
+                                        pillTag(triggerText, snap.trigger === 'manual' ? 'ok' : ''),
+                                        snap.note ? h('strong', { class: 'wb-bk-card-note', text: snap.note }) : null),
+                                    h('span', {
+                                        class: 'wb-note',
+                                        title: snap.createdAt || '',
+                                        text: snap.createdAt ? relativeTime(Date.parse(snap.createdAt)) : '',
+                                    })),
+                                h('div', { class: 'wb-note', text: snap.summary || i18n('Workbench configuration') }),
+                                h('div', { class: 'wb-bk-card-acts' }, restoreBtn, exportBtn, delBtn));
+                        }))));
     }
 
     function buildFilterEntries(allRecords) {
@@ -88,7 +346,6 @@ export function createHistoryPage(app) {
             seen.add(key);
             orderedIds.push(key);
         };
-        // 动态生成筛选条：当前已启用目标 ∪ 已有历史记录的目标
         for (const t of enabledTargets) addId(t?.id);
         for (const rec of allRecords) addId(rec?.ws);
         if (!orderedIds.length) {
@@ -103,224 +360,41 @@ export function createHistoryPage(app) {
         return formatChangeName(ws) || String(ws || '');
     }
 
-    function handleCreateManual() {
-        if (!app.backups) return;
-        const nextNote = noteDraft.trim();
-        noteDraft = '';
-        subPainted = false;
+    async function handleRestoreRecommended() {
+        if (resettingRecommended || typeof app.restoreRecommended !== 'function') return;
+        const host = app.layer || el.closest?.('.wbench') || document.body;
+        const confirmed = await confirmDialog(host, {
+            title: i18n('Restore recommended setup'),
+            message: i18n('Switch to "Long story memory" (balanced Memory Graph) and turn other helpers back to Off? Your previous configuration is saved in Change history and can be undone.'),
+            okLabel: i18n('Confirm'),
+            cancelLabel: i18n('Cancel'),
+        });
+        if (!confirmed) return;
+
+        resettingRecommended = true;
+        safePaint();
         try {
-            const created = app.backups.createManual({ note: nextNote });
-            app.toast?.(i18nFormat('Saved backup "${0}"', created.title));
-            if (!subPainted) safePaint();
-        } catch (err) {
-            noteDraft = nextNote;
-            app.toast?.(String(err?.message || err), { error: true });
-            if (!subPainted) safePaint();
-        }
-    }
-
-    function renderBackupsSection() {
-        if (!app.backups) return null;
-        const entries = app.backups.list();
-
-        const noteInput = h('input', {
-            type: 'text',
-            class: 'lw-input wb-bk-input',
-            value: noteDraft,
-            maxlength: 120,
-            placeholder: i18n('Optional note, e.g. Before tweaking memory'),
-            'aria-label': i18n('Backup note'),
-            onInput: (e) => { noteDraft = e.target.value; },
-            onKeydown: (e) => {
-                if (e.key === 'Enter' && !e.isComposing) {
-                    e.preventDefault();
-                    handleCreateManual();
-                }
-            },
-        });
-
-        const fileInput = h('input', {
-            type: 'file',
-            accept: '.json,application/json',
-            hidden: true,
-            onChange: async (e) => {
-                const file = e.target?.files?.[0];
-                e.target.value = '';
-                if (!file) return;
-                try {
-                    const rawText = await file.text();
-                    subPainted = false;
-                    const imported = await app.backups.importJson(rawText);
-                    app.toast?.(i18nFormat('Imported backup "${0}"', imported.title));
-                    if (!subPainted) safePaint();
-                } catch (err) {
-                    app.toast?.(String(err?.message || err), { error: true });
-                }
-            },
-        });
-
-        const createBtn = button(
-            i18n('Backup current setup'),
-            () => handleCreateManual(),
-            { iconName: 'plus', primary: true, small: true, className: 'wb-bk-create-btn' },
-        );
-        createBtn.dataset.bkAction = 'create-manual';
-
-        const importBtn = button(
-            i18n('Import .json'),
-            () => fileInput.click(),
-            { iconName: 'upload', small: true, ghost: true, className: 'wb-bk-import-btn' },
-        );
-        importBtn.dataset.bkAction = 'import-json';
-
-        const recommendedBtn = typeof app.restoreRecommended === 'function'
-            ? button(
-                i18n('Back to recommended setup'),
-                async () => {
-                    if (resettingRecommended) return;
-                    resettingRecommended = true;
-                    subPainted = false;
-                    safePaint();
-                    try {
-                        const res = await app.restoreRecommended();
-                        if (res === null) {
-                            app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
-                            return;
-                        }
-                        app.toast?.(i18n('Recommended setup restored — the previous setup was backed up and can be undone below'));
-                        app.reload?.();
-                    } catch (err) {
-                        app.toast?.(String(err?.message || err), { error: true });
-                    } finally {
-                        resettingRecommended = false;
-                        safePaint();
+            const res = await app.restoreRecommended();
+            if (res === null) {
+                app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
+                return;
+            }
+            app.toast?.(
+                i18n('Recommended setup restored — you can undo this change in Change history'),
+                res?.historyId
+                    ? {
+                        action: translate('Undo', 'wb_undo'),
+                        onAction: () => { void undoById(res.historyId); },
                     }
-                },
-                { iconName: 'undo', small: true, ghost: true, disabled: resettingRecommended || Boolean(restoringId), className: 'wb-bk-recommended-btn' },
-            )
-            : null;
-        if (recommendedBtn) recommendedBtn.dataset.bkAction = 'restore-recommended';
-
-        const head = h('div', { class: 'wb-bk-head' },
-            h('div', { class: 'wb-title-with-help' },
-                h('h2', { class: 'wb-h2', text: i18n('Setup backups') }),
-                entries.length ? pillTag(String(entries.length), 'ok') : null,
-                helpButton(i18n('Setup backups'), () => [
-                    { label: i18n('Manual & auto snapshots:'), text: i18n('Back up anytime manually, or let Workbench automatically save a snapshot before switching presets or applying Q&A fixes.') },
-                    { label: i18n('Survives reloads:'), text: i18n('Stored persistently per account across page reloads. Restoring an older backup automatically saves an unsaved current state first.') },
-                    { label: i18n('Zero secrets stored:'), text: i18n('API keys and credentials are physically stripped and never written into backup files.') },
-                    { label: i18n('Back to recommended setup:'), text: i18n('Switches to "Long Story Memory" and turns the other features back to their clean defaults. Your current setup is backed up first, and the switch can be undone in Change history.') },
-                ])),
-            h('div', { class: 'wb-bk-toolbar' }, noteInput, createBtn, importBtn, recommendedBtn, fileInput));
-
-        const listNode = entries.length === 0
-            ? h('div', { class: 'wb-bk-empty' },
-                h('span', { text: i18n('No backups yet. Click "Backup current setup" or switch any preset to save a restore point automatically.') }))
-            : h('div', { class: 'wb-bk-list' }, entries.map((item) => {
-                const isConfirming = confirmDeleteId === item.id;
-                const isRestoring = restoringId === item.id;
-
-                const restoreBtn = button(
-                    item.isCurrent ? i18n('Re-apply') : i18n('Restore'),
-                    async () => {
-                        if (restoringId) return;
-                        clearDeleteConfirm();
-                        restoringId = item.id;
-                        paint();
-                        try {
-                            const runExclusive = typeof app.runExclusiveWrite === 'function'
-                                ? app.runExclusiveWrite
-                                : async (fn) => ({ busy: false, value: await fn() });
-                            const run = await runExclusive(() => app.backups.restore(item.id));
-                            if (run.busy) {
-                                app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
-                                return;
-                            }
-                            app.toast?.(i18nFormat('Restored backup "${0}"', item.title));
-                            app.reload?.();
-                        } catch (err) {
-                            app.toast?.(String(err?.message || err), { error: true });
-                        } finally {
-                            restoringId = '';
-                            safePaint();
-                        }
-                    },
-                    {
-                        iconName: 'undo',
-                        small: true,
-                        primary: !item.isCurrent,
-                        disabled: Boolean(restoringId),
-                        className: 'wb-bk-restore-btn',
-                    },
-                );
-                restoreBtn.dataset.bkRestore = item.id;
-
-                const exportBtn = iconButton(
-                    'download',
-                    i18n('Export .json'),
-                    async () => {
-                        try {
-                            const { filename, json } = typeof app.backups.exportJsonAsync === 'function'
-                                ? await app.backups.exportJsonAsync(item.id)
-                                : app.backups.exportJson(item.id);
-                            triggerJsonDownload(filename, json);
-                            app.toast?.(i18nFormat('Exported backup "${0}"', item.title));
-                        } catch (err) {
-                            app.toast?.(String(err?.message || err), { error: true });
-                        }
-                    },
-                    { size: 14, className: 'wb-bk-export-btn', disabled: isRestoring },
-                );
-                exportBtn.dataset.bkExport = item.id;
-
-                const delBtn = isConfirming
-                    ? button(
-                        i18n('Confirm delete'),
-                        () => {
-                            clearDeleteConfirm();
-                            subPainted = false;
-                            app.backups.remove(item.id);
-                            app.toast?.(i18n('Backup deleted'));
-                            if (!subPainted) safePaint();
-                        },
-                        { small: true, danger: true, className: 'wb-bk-del-confirm' },
-                    )
-                    : iconButton(
-                        'trash',
-                        i18n('Delete'),
-                        () => {
-                            clearDeleteConfirm();
-                            confirmDeleteId = item.id;
-                            paint();
-                            confirmDeleteTimer = setTimeout(() => {
-                                if (confirmDeleteId === item.id) {
-                                    confirmDeleteId = '';
-                                    if (el.isConnected) paint();
-                                }
-                            }, 3000);
-                        },
-                        { size: 14, className: 'wb-bk-del-btn', disabled: isRestoring },
-                    );
-                delBtn.dataset.bkDelete = item.id;
-
-                return h('div', {
-                    class: `wb-bk-item ${item.isCurrent ? 'is-current' : ''}`.trim(),
-                    dataset: { backupId: item.id, backupKind: item.kind },
-                },
-                h('div', { class: 'wb-bk-main' },
-                    h('div', { class: 'wb-bk-title-row' },
-                        h('span', { class: 'wb-bk-title', text: item.title }),
-                        pillTag(item.kind === 'auto' ? i18n('Auto') : i18n('Manual'), item.kind === 'auto' ? '' : 'ok'),
-                        item.isCurrent ? pillTag(i18n('Matches current'), 'ok') : null,
-                        h('span', { class: 'wb-bk-time', text: relativeTime(item.at) })),
-                    item.note ? h('div', { class: 'wb-bk-note', text: item.note }) : null,
-                    item.tags?.length
-                        ? h('div', { class: 'wb-bk-tags' }, item.tags.map(tag => h('span', { class: 'wb-sh-tag', text: tag })))
-                        : null),
-                h('div', { class: 'wb-bk-acts' }, restoreBtn, exportBtn, delBtn));
-            }));
-
-        return h('section', { class: 'wb-bk-sec', dataset: { historySection: 'backups' } }, head, listNode);
+                    : undefined,
+            );
+            app.reload?.();
+        } catch (err) {
+            app.toast?.(String(err?.message || err), { error: true });
+        } finally {
+            resettingRecommended = false;
+            safePaint();
+        }
     }
 
     function paint() {
@@ -332,17 +406,34 @@ export function createHistoryPage(app) {
         }
         const list = allRecords.filter(e => !filter || e.ws === filter);
         const storageErr = app.history.getStorageError?.();
+        const isSimple = (app.uiMode?.() || 'advanced') === 'simple';
+
+        const recommendedBtn = isSimple && typeof app.restoreRecommended === 'function'
+            ? button(
+                i18n('Restore recommended setup'),
+                () => { void handleRestoreRecommended(); },
+                {
+                    iconName: 'undo',
+                    small: true,
+                    ghost: true,
+                    disabled: resettingRecommended || Boolean(undoingId),
+                },
+            )
+            : null;
+        if (recommendedBtn) recommendedBtn.dataset.action = 'restore-recommended';
 
         put(
             el,
             renderBackupsSection(),
             h('section', { class: 'wb-hist-sec', dataset: { historySection: 'changes' } },
-                h('div', { class: 'wb-title-with-help' },
-                    h('h2', { class: 'wb-h2', text: i18n('Change history') }),
-                    helpButton(i18n('Change history'), () => [
-                        i18n('Everything applied from the workbench in this session (AI edits, Q&A fixes, or rule suggestions).'),
-                        i18n('Each entry can be undone independently until the page is reloaded.'),
-                    ])),
+                h('div', { class: 'wb-bk-head wb-hist-head' },
+                    h('div', { class: 'wb-title-with-help' },
+                        h('h2', { class: 'wb-h2', text: i18n('Change history') }),
+                        helpButton(i18n('Change history'), () => [
+                            i18n('Everything applied from the workbench (quick setups, AI edits, Q&A fixes, or rule suggestions).'),
+                            i18n('Supported entries can be undone even after reloading the page.'),
+                        ])),
+                    recommendedBtn ? h('div', { class: 'wb-bk-toolbar' }, recommendedBtn) : null),
                 storageErr ? h('p', { class: 'wb-msg-error', text: storageErr.message }) : null,
                 h('div', { class: 'wb-filters' },
                     [['', i18n('All')], ...filterEntries].map(([k, n]) => h('button', {
@@ -371,7 +462,7 @@ export function createHistoryPage(app) {
                                 e.undone
                                     ? h('span', { class: 'wb-note', text: i18n('Undone') })
                                     : (app.history.canUndo(e.id) || undoingId === e.id
-                                        ? button(i18n('Undo'), () => undo(e), {
+                                        ? button(translate('Undo', 'wb_undo'), () => undo(e), {
                                             iconName: 'undo',
                                             className: 'is-ghost is-sm',
                                             disabled: Boolean(undoingId),
@@ -410,57 +501,55 @@ export function createHistoryPage(app) {
         );
     }
 
-    async function undo(e) {
-        if (undoingId) return;
-        undoingId = e.id;
-        subPainted = false;
+    async function undoById(id) {
+        if (!id || undoingId) return;
+        undoingId = id;
+        safePaint();
         try {
             const runExclusive = typeof app.runExclusiveWrite === 'function'
-                ? app.runExclusiveWrite
+                ? app.runExclusiveWrite.bind(app)
                 : async (fn) => ({ busy: false, value: await fn() });
-            const run = await runExclusive(() => app.history.undo(e.id));
-            if (run.busy) {
+            const run = await runExclusive(() => app.history.undo(id));
+            if (run?.busy) {
                 app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
                 return;
             }
-            const res = run.value;
+            const res = run?.value;
             if (res === null) return;
-            app.toast(res?.skipped > 0
-                ? i18nFormat('Undone · ${0} item(s) changed again later were kept', res.skipped)
+            const skippedCount = Array.isArray(res?.skipped) ? res.skipped.length : Number(res?.skipped || 0);
+            app.toast?.(skippedCount > 0
+                ? i18nFormat('Undone · ${0} item(s) changed again later were kept', skippedCount)
                 : i18n('Undone'));
-            app.reload();
+            app.reload?.();
         } catch (err) {
-            app.toast(i18nFormat('Could not undo: ${0}', err?.message || err), { error: true });
+            app.toast?.(i18nFormat('Could not undo: ${0}', err?.message || err), { error: true });
         } finally {
             undoingId = '';
             safePaint();
         }
     }
 
+    function undo(e) {
+        return undoById(e?.id);
+    }
+
     const unsubHistory = app.history.subscribe(() => {
-        subPainted = true;
         safePaint();
     }) || (() => {});
     const unsubBackups = app.backups?.subscribe?.(() => {
-        subPainted = true;
-        safePaint();
+        if (el.isConnected && !backupBusy) void refreshBackups();
     }) || (() => {});
 
     return {
         el,
-        show: paint,
+        show() {
+            paint();
+            void refreshBackups();
+        },
         onRegistryUpdate: () => { if (el.isConnected) paint(); },
         onUiModeChange: () => { if (el.isConnected) paint(); },
-        onEscape: () => {
-            if (confirmDeleteId) {
-                clearDeleteConfirm();
-                paint();
-                return true;
-            }
-            return false;
-        },
+        onEscape: () => false,
         destroy() {
-            clearDeleteConfirm();
             unsubHistory();
             unsubBackups();
         },

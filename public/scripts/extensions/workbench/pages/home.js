@@ -3,7 +3,7 @@
 // Overview: prompt budget bar, to-do (suggestions + pending AI changes), and
 // core + registered workbench cards.
 
-import { i18n, i18nFormat, listSeparator } from '../i18n.js';
+import { i18n, i18nFormat, listSeparator, translate } from '../i18n.js';
 import { h, put, clear, formatTokens } from '../../../lens-shared/util.js';
 import { icon } from '../icons.js';
 import { button, link, dot, pillTag, checkRow, sectionTitle, loading } from '../ui/components.js';
@@ -39,8 +39,25 @@ export function createHomePage(app) {
         lastPaintSignature = sig;
         clear(el);
         const chat = snap?.chat;
+        const packsBtn = typeof app.openPresetPackModal === 'function'
+            ? (() => {
+                const btn = button(i18n('Preset packs'), () => { void app.openPresetPackModal({ kind: 'bundle' }); }, { ghost: true, small: true, iconName: 'download' });
+                btn.dataset.wbOpenPresetPacks = 'true';
+                return btn;
+            })()
+            : null;
         put(el, h('div', null,
-            h('h2', { class: 'wb-h2', text: i18n('Overview') }),
+            h('div', { class: 'wb-home-title-row' },
+                h('h2', { class: 'wb-h2', text: i18n('Overview') }),
+                h('div', { class: 'wb-header-actions' },
+                    typeof app.setUiMode === 'function'
+                        ? link(i18n('Switch to Simple mode'), () => {
+                            void Promise.resolve(app.setUiMode('simple')).catch((err) => {
+                                app.toast?.(String(err?.message || err), { error: true });
+                            });
+                        })
+                        : null,
+                    packsBtn)),
             h('p', { class: 'wb-sub', text: chat?.label ? i18nFormat('${0}. What takes up space and what needs attention are all here.', chat.label) : i18n('No chat open. Open one to see prompt usage and suggestions here.') })));
         if (!snap) {
             put(el, app.loadError() ? h('p', { class: 'wb-note', text: i18nFormat('Failed to read: ${0}', app.loadError()) }) : loading());
@@ -110,7 +127,7 @@ export function createHomePage(app) {
         app.saveSettings(next);
         paint();
         app.toast(i18n('Ignored. It will come back if the numbers change'), {
-            action: i18n('Undo'),
+            action: translate('Undo', 'wb_undo'),
             onAction: () => {
                 const back = JSON.parse(JSON.stringify(app.settings()));
                 delete back.dismissed[s.id];

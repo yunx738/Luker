@@ -3,10 +3,23 @@
  */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { jest, describe, test, expect, beforeEach } from '@jest/globals';
+import { CC_COMMANDS } from '../../public/scripts/extensions/connection-manager/profile-normalization.js';
 import { readFileSync } from 'node:fs';
 
 const settingsHtml = readFileSync(
     new URL('../../public/scripts/extensions/connection-manager/settings.html', import.meta.url),
+    'utf8',
+);
+const profileHtml = readFileSync(
+    new URL('../../public/scripts/extensions/connection-manager/profile.html', import.meta.url),
+    'utf8',
+);
+const editHtml = readFileSync(
+    new URL('../../public/scripts/extensions/connection-manager/edit.html', import.meta.url),
+    'utf8',
+);
+const viewHtml = readFileSync(
+    new URL('../../public/scripts/extensions/connection-manager/view.html', import.meta.url),
     'utf8',
 );
 
@@ -80,6 +93,7 @@ jest.unstable_mockModule('../../public/script.js', () => ({
             emittedEvents.push([evt, ...args]);
         }),
     },
+    getRequestHeaders: jest.fn(() => ({ 'Content-Type': 'application/json' })),
     main_api: 'openai',
     online_status: 'connected',
     saveSettings: jest.fn(async () => saveSettingsResult),
@@ -189,7 +203,7 @@ jest.unstable_mockModule('../../public/scripts/secrets.js', () => ({
 jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
     applyProxyProfileEntry: jest.fn(),
     chat_completion_sources: { OPENAI: 'openai', CUSTOM: 'custom', CLAUDE: 'claude', OPENROUTER: 'openrouter' },
-    getCurrentProxyProfileEntry: () => null,
+    getCurrentProxyProfileEntry: () => ({ name: '', url: '', password: '' }),
     oai_settings: { chat_completion_source: 'openai', reverse_proxy: '', base_url: '', proxy_password: '' },
     proxies: [],
     updateReverseProxyConflictWarning: jest.fn(),
@@ -270,6 +284,9 @@ globalThis.toastr = {
     warning: jest.fn(),
 };
 
+const { callGenericPopup, Popup } = await import('../../public/scripts/popup.js');
+const { renderExtensionTemplateAsync } = await import('../../public/scripts/extensions.js');
+const { saveSettings } = await import('../../public/script.js');
 const { init } = await import('../../public/scripts/extensions/connection-manager/index.js');
 
 describe('connection-manager extension API surface and rollback guards', () => {
@@ -284,15 +301,7 @@ describe('connection-manager extension API surface and rollback guards', () => {
         for (const key of Object.keys(slashCommands)) {
             delete slashCommands[key];
         }
-        for (const cmd of [
-            'api',
-            'api-url',
-            'custom-models',
-            'model',
-            'custom-include-body',
-            'custom-exclude-body',
-            'custom-include-headers',
-        ]) {
+        for (const cmd of new Set(CC_COMMANDS)) {
             slashCommands[cmd] = { callback: jest.fn(async () => '') };
         }
 
@@ -305,7 +314,6 @@ describe('connection-manager extension API surface and rollback guards', () => {
                     mode: 'cc',
                     api: 'openai',
                     model: 'gpt-5',
-                    exclude: [],
                 },
                 {
                     id: 'prof-aux',
@@ -313,7 +321,6 @@ describe('connection-manager extension API surface and rollback guards', () => {
                     mode: 'cc',
                     api: 'openai',
                     model: 'gpt-5-mini',
-                    exclude: [],
                 },
                 {
                     id: 'prof-third',
@@ -321,7 +328,6 @@ describe('connection-manager extension API surface and rollback guards', () => {
                     mode: 'cc',
                     api: 'openai',
                     model: 'gpt-4.1',
-                    exclude: [],
                 },
             ],
             selectedProfile: 'prof-aux',
@@ -332,13 +338,34 @@ describe('connection-manager extension API surface and rollback guards', () => {
         await init();
     });
 
-    test('registers getState and openPlugDrawer on connection-manager extension API', () => {
+    test('registers full workbench connection API surface on connection-manager extension API', () => {
         expect(registeredExtensionApi).toBeTruthy();
-        expect(Object.keys(registeredExtensionApi).sort()).toEqual(['getState', 'openPlugDrawer']);
+        expect(Object.keys(registeredExtensionApi).sort()).toEqual([
+            'createQuickProfile',
+            'deleteProfile',
+            'getQuickProviderCatalog',
+            'getState',
+            'listModelsForDraft',
+            'openPlugDrawer',
+            'selectMainProfile',
+            'setAuxiliaryConfig',
+            'updateQuickProfile',
+        ]);
         const state = registeredExtensionApi.getState();
         expect(state.selectedProfileId).toBe('prof-aux');
         expect(state.auxiliaryProfile).toBe('Aux Worker');
         expect(state.profiles.map((p) => p.name)).toEqual(['Aux Worker', 'Main Profile', 'Third Profile']);
+        expect(state.profiles[0]).toMatchObject({
+            plainTextFunctionCalling: false,
+            plainTextErrorRetry: false,
+            plainTextRetryMaxAttempts: 3,
+            rpmLimit: 0,
+            maxRequestRetries: 0,
+            requestTimeout: 0,
+            networkProxy: '',
+        });
+        expect(state.profiles[0]).not.toHaveProperty('secret-id');
+        expect(state.profiles[0]).not.toHaveProperty('proxy-password');
     });
 
     test('rolls back profile.name and auxiliaryProfile when saveSettings fails on rename', async () => {
@@ -462,5 +489,76 @@ describe('connection-manager extension API surface and rollback guards', () => {
 
         expect(extension_settings.connectionManager.selectedProfile).toBe('prof-main');
         consoleErrorSpy.mockRestore();
+    });
+
+    test('registered deleteProfile skips internal confirm and rolls back chat profile deletion on saveSettings failure', async () => {
+        Popup.show.confirm.mockClear();
+        saveSettingsResult = { ok: false };
+        emittedEvents.length = 0;
+
+        const failed = await registeredExtensionApi.deleteProfile({ mode: 'chat', id: 'prof-aux' });
+        expect(failed.ok).toBe(false);
+        expect(Popup.show.confirm).not.toHaveBeenCalled();
+        expect(extension_settings.connectionManager.profiles.some((p) => p.id === 'prof-aux')).toBe(true);
+        expect(extension_settings.connectionManager.selectedProfile).toBe('prof-aux');
+        expect(extension_settings.connectionManager.auxiliaryProfile).toBe('Aux Worker');
+        expect(emittedEvents.some(([evt]) => evt === 'connection_profile_deleted')).toBe(false);
+
+        saveSettingsResult = { ok: true };
+        const deleted = await registeredExtensionApi.deleteProfile({ mode: 'chat', id: 'prof-aux' });
+        expect(deleted).toEqual({ ok: true, deletedId: 'prof-aux', deletedName: 'Aux Worker' });
+        expect(Popup.show.confirm).not.toHaveBeenCalled();
+        expect(extension_settings.connectionManager.profiles.some((p) => p.id === 'prof-aux')).toBe(false);
+        expect(extension_settings.connectionManager.selectedProfile).toBeNull();
+        expect(extension_settings.connectionManager.auxiliaryProfile).toBe('');
+        expect(emittedEvents.some(([evt]) => evt === 'connection_profile_deleted')).toBe(true);
+        expect(emittedEvents.some(([evt]) => evt === 'connection_profile_loaded')).toBe(true);
+        expect(emittedEvents.some(([evt]) => evt === 'settings_updated')).toBe(true);
+    });
+
+    test('profile templates and toolbar tooltips contain no field-exclusion checkboxes or omitted-settings UI', () => {
+        expect(profileHtml).not.toMatch(/type=["']checkbox["']/i);
+        expect(profileHtml).not.toMatch(/name=["']exclude["']/i);
+        expect(editHtml).not.toMatch(/type=["']checkbox["']/i);
+        expect(editHtml).not.toMatch(/name=["']exclude["']/i);
+        expect(viewHtml).not.toMatch(/Omitted Settings/i);
+
+        expect(document.getElementById('update_connection_profile').title).toBe('Save current settings to this profile');
+        expect(document.getElementById('edit_connection_profile').title).toBe('Rename connection profile');
+        expect(document.getElementById('reload_connection_profile').title).toBe('Restore saved settings from this profile');
+    });
+
+    test('create dialog creates a full normalized cc profile without exclude property', async () => {
+        slashCommands.api.callback = jest.fn(async () => 'openai');
+        slashCommands.model.callback = jest.fn(async () => 'gpt-5-mini');
+        popupInputResult = 'Fresh Profile';
+        saveSettingsResult = { ok: true };
+        renderExtensionTemplateAsync.mockClear();
+
+        document.getElementById('create_connection_profile').click();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        const created = extension_settings.connectionManager.profiles.find((p) => p.name === 'Fresh Profile');
+        expect(created).toBeTruthy();
+        expect(Object.hasOwn(created, 'exclude')).toBe(false);
+        expect(created['function-calling-plain-text']).toBe('false');
+        expect(created['prompt-post-processing']).toBe('none');
+    });
+
+    test('rename dialog is pure rename with no Save and Update button and no-ops when name is unchanged', async () => {
+        callGenericPopup.mockClear();
+        saveSettings.mockClear();
+        emittedEvents.length = 0;
+        popupInputResult = 'Aux Worker';
+
+        document.getElementById('edit_connection_profile').click();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+
+        expect(callGenericPopup).toHaveBeenCalledTimes(1);
+        const [, , defaultVal, popupOpts] = callGenericPopup.mock.calls[0];
+        expect(defaultVal).toBe('Aux Worker');
+        expect(popupOpts?.customButtons).toBeUndefined();
+        expect(saveSettings).not.toHaveBeenCalled();
+        expect(emittedEvents).toEqual([]);
     });
 });

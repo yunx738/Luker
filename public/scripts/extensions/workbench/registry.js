@@ -5,10 +5,12 @@
 // declarations, and deferred/live open() routing. Safe to use before DOM ready
 // or APP_READY.
 
+import { accountLocalStorage } from '../../lens-shared/current-account.js';
 import { createSettingsRegistry } from './model/settings-registry.js';
 
 const SETTINGS_KEY = 'workbench';
 const LEGACY_SETTINGS_KEY = 'luker_workbench';
+const FIRST_RUN_SIMPLE_STORAGE_KEY = 'wb.firstRunSimple';
 const ENTRY_MODES = new Set(['topbar', 'pill', 'menu']);
 
 const defaultGetContext = () => globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
@@ -28,10 +30,37 @@ function normalizeEntryMode(mode) {
     return ENTRY_MODES.has(mode) ? mode : 'topbar';
 }
 
-function resolveUiMode(ctx = defaultGetContext(), fallback = 'advanced') {
+export function markFirstRunSimpleDefault(ctx = defaultGetContext()) {
+    const resolvedCtx = ctx || defaultGetContext();
+    if (resolvedCtx?.wasFirstRunAtBoot?.() !== true) return;
+    const raw = readRawWorkbenchSettings(resolvedCtx);
+    if (raw?.uiMode === 'simple' || raw?.uiMode === 'advanced') return;
+    accountLocalStorage(resolvedCtx)?.setItem?.(FIRST_RUN_SIMPLE_STORAGE_KEY, '1');
+}
+
+export function clearFirstRunSimpleDefault(ctx = defaultGetContext()) {
+    const resolvedCtx = ctx || defaultGetContext();
+    accountLocalStorage(resolvedCtx)?.removeItem?.(FIRST_RUN_SIMPLE_STORAGE_KEY);
+}
+
+export function resolveUiMode(ctx = defaultGetContext(), fallback = null) {
     const raw = readRawWorkbenchSettings(ctx);
     if (raw?.uiMode === 'simple' || raw?.uiMode === 'advanced') return raw.uiMode;
-    return normalizeUiMode(fallback);
+    if (ctx?.wasFirstRunAtBoot?.() === true) return 'simple';
+    if (accountLocalStorage(ctx)?.getItem?.(FIRST_RUN_SIMPLE_STORAGE_KEY) === '1') return 'simple';
+    return fallback === 'simple' || fallback === 'advanced' ? fallback : 'advanced';
+}
+
+async function persistWorkbenchSettings(ctx) {
+    if (typeof ctx?.saveSettings === 'function') {
+        const outcome = await ctx.saveSettings();
+        if (outcome && typeof outcome === 'object' && outcome.ok === false && outcome.status !== 'deferred') {
+            throw new Error(String(outcome.error || outcome.message || outcome.status || 'Failed to save the settings'));
+        }
+        return outcome;
+    }
+    ctx?.saveSettingsDebounced?.();
+    return undefined;
 }
 
 function resolveEntryMode(ctx = defaultGetContext(), fallback = 'topbar') {
@@ -63,7 +92,7 @@ function sortEntries(entries) {
 
 /**
  * 统一判断已注册条目（工作区、迭代目标、问问数据提供方、建议规则提供方）当前是否启用。
- * 支持 `isEnabled(ctx)` / `isEnabled: boolean`，以及奶人模式下的 `advancedOnly: true` 门控。
+ * 支持 `isEnabled(ctx)` / `isEnabled: boolean`，以及简易版下的 `advancedOnly: true` 门控。
  */
 export function isEntryEnabled(entry, { ctx = null, uiMode = null } = {}) {
     if (!entry) return false;
@@ -83,7 +112,7 @@ export function isEntryEnabled(entry, { ctx = null, uiMode = null } = {}) {
         ? uiMode
         : resolveUiMode(resolvedCtx);
     if (mode === 'simple' && entry.advancedOnly === true) {
-        // 奶人模式下，仅在条目通过 isEnabled(ctx) 显式启用时展示 advancedOnly 条目
+        // 简易版下，仅在条目通过 isEnabled(ctx) 显式启用时展示 advancedOnly 条目
         return hasPredicate;
     }
     return true;
@@ -103,8 +132,10 @@ export function createWorkbenchRegistry() {
     let seq = 0;
     let openHandler = null;
     let collapseHandler = null;
+    let presetPackModalHandler = null;
     let pendingOpen = null;
-    let fallbackUiMode = 'advanced';
+    let pendingPresetPackModal = null;
+    let fallbackUiMode = null;
     let fallbackEntryMode = 'topbar';
     const settings = createSettingsRegistry({
         onChange: () => notify(),
@@ -135,24 +166,49 @@ export function createWorkbenchRegistry() {
         return resolveUiMode(ctx || defaultGetContext(), fallbackUiMode);
     }
 
-    function setUiMode(mode, ctx = null) {
+    async function setUiMode(mode, ctx = null) {
         const resolvedCtx = ctx || defaultGetContext();
         const prev = getUiMode(resolvedCtx);
         const next = normalizeUiMode(mode);
+        const prevFallback = fallbackUiMode;
         fallbackUiMode = next;
-        if (resolvedCtx?.extensionSettings && typeof resolvedCtx.extensionSettings === 'object') {
-            const existing = readRawWorkbenchSettings(resolvedCtx);
-            resolvedCtx.extensionSettings[SETTINGS_KEY] = {
+        const ext = resolvedCtx?.extensionSettings && typeof resolvedCtx.extensionSettings === 'object'
+            ? resolvedCtx.extensionSettings
+            : null;
+        const hadWbKey = ext ? Object.hasOwn(ext, SETTINGS_KEY) : false;
+        const existing = ext ? readRawWorkbenchSettings(resolvedCtx) : null;
+        const prevExisting = existing ? { ...existing } : null;
+        if (ext) {
+            ext[SETTINGS_KEY] = {
                 ...(existing || {}),
                 uiMode: next,
             };
-            resolvedCtx.saveSettingsDebounced?.();
         }
         if (next !== prev) {
             notifyUiMode(next, prev);
             notify();
         }
-        return next;
+        try {
+            if (resolvedCtx) {
+                await persistWorkbenchSettings(resolvedCtx);
+                clearFirstRunSimpleDefault(resolvedCtx);
+            }
+            return next;
+        } catch (err) {
+            fallbackUiMode = prevFallback;
+            if (ext) {
+                if (!hadWbKey) {
+                    delete ext[SETTINGS_KEY];
+                } else if (prevExisting) {
+                    ext[SETTINGS_KEY] = prevExisting;
+                }
+            }
+            if (next !== prev) {
+                notifyUiMode(prev, next);
+                notify();
+            }
+            throw err;
+        }
     }
 
     function onUiModeChange(fn) {
@@ -309,6 +365,38 @@ export function createWorkbenchRegistry() {
         collapseHandler = typeof fn === 'function' ? fn : null;
     }
 
+    function openPresetPackModal(opts = {}) {
+        const normalized = opts && typeof opts === 'object' ? { ...opts } : {};
+        if (typeof presetPackModalHandler === 'function') {
+            pendingPresetPackModal = null;
+            return Promise.resolve(presetPackModalHandler(normalized));
+        }
+        return new Promise((resolve, reject) => {
+            if (!pendingPresetPackModal) {
+                pendingPresetPackModal = { opts: normalized, waiters: [] };
+            } else {
+                pendingPresetPackModal.opts = normalized;
+            }
+            pendingPresetPackModal.waiters.push({ resolve, reject });
+        });
+    }
+
+    function setPresetPackModalHandler(fn) {
+        presetPackModalHandler = typeof fn === 'function' ? fn : null;
+        if (presetPackModalHandler && pendingPresetPackModal) {
+            const queued = pendingPresetPackModal;
+            pendingPresetPackModal = null;
+            Promise.resolve(presetPackModalHandler(queued.opts)).then(
+                (result) => {
+                    for (const w of queued.waiters) w.resolve(result);
+                },
+                (err) => {
+                    for (const w of queued.waiters) w.reject(err);
+                },
+            );
+        }
+    }
+
     function reset() {
         workspaces.clear();
         iterateTargets.clear();
@@ -319,8 +407,10 @@ export function createWorkbenchRegistry() {
         settings.reset();
         openHandler = null;
         collapseHandler = null;
+        presetPackModalHandler = null;
         pendingOpen = null;
-        fallbackUiMode = 'advanced';
+        pendingPresetPackModal = null;
+        fallbackUiMode = null;
         fallbackEntryMode = 'topbar';
     }
 
@@ -336,6 +426,8 @@ export function createWorkbenchRegistry() {
         setOpenHandler,
         collapse,
         setCollapseHandler,
+        openPresetPackModal,
+        setPresetPackModalHandler,
         getWorkspaces,
         getIterateTargets,
         getAskProviders,
@@ -364,6 +456,8 @@ export const open = (...args) => defaultRegistry.open(...args);
 export const setOpenHandler = (...args) => defaultRegistry.setOpenHandler(...args);
 export const collapse = (...args) => defaultRegistry.collapse(...args);
 export const setCollapseHandler = (...args) => defaultRegistry.setCollapseHandler(...args);
+export const openPresetPackModal = (...args) => defaultRegistry.openPresetPackModal(...args);
+export const setPresetPackModalHandler = (...args) => defaultRegistry.setPresetPackModalHandler(...args);
 export const getWorkspaces = (...args) => defaultRegistry.getWorkspaces(...args);
 export const getIterateTargets = (...args) => defaultRegistry.getIterateTargets(...args);
 export const getAskProviders = (...args) => defaultRegistry.getAskProviders(...args);

@@ -16,6 +16,7 @@ import { createBehaviorSummary, createExternalFieldFocuser, summaryModelToLines 
 import { button as lensButton } from '../../../lens-shared/ui.js';
 import { createEmitter } from '../../../lens-shared/settings-schema/core.js';
 import { mountExtensionSettings } from '../../../lens-shared/settings-schema/index.js';
+import { onActivate } from '../../../lens-shared/settings-schema/native.js';
 import { openWorkspaceInPopup } from '../../../lens-shared/workspace-popup.js';
 import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
 import { saveSettingsChecked } from '../../../lens-shared/model/patch.js';
@@ -34,6 +35,8 @@ import {
 } from './settings.js';
 import { getDefaultPromptValues } from './presets.js';
 import { openLegacyCharacterDesignMigrationDialog } from './legacy-migration-dialog.js';
+import { createIllustrationQuickTiers, wasSdConfiguredAtStartup } from './quick-tiers.js';
+import { createIllustrationWorkbenchHooks } from './workbench-hooks.js';
 import { DEFAULT_EXPLORATION_PROMPT } from '../exploration/prompts.js';
 
 const CONTAINER_ID = 'sd_illustration_container';
@@ -128,6 +131,7 @@ async function choosePromptStyle() {
  *   saveSettings: () => void,
  *   context: object,
  *   onEnabledChange?: (enabled: boolean) => void,
+ *   onFunctionToolChanged?: ((enabled: boolean) => void) | null,
  *   getCapabilitiesSnapshot?: (() => object) | null,
  * }} options
  */
@@ -136,6 +140,7 @@ export async function initSettingsUi({
     saveSettings,
     context,
     onEnabledChange,
+    onFunctionToolChanged = null,
     getCapabilitiesSnapshot = null,
 }) {
     const emitter = createEmitter();
@@ -167,7 +172,14 @@ export async function initSettingsUi({
 
     function writePath(path, raw) {
         if (path.startsWith('sd.')) {
-            sdSettings()[path.slice(3)] = Boolean(raw);
+            const sd = sdSettings();
+            const key = path.slice(3);
+            const next = Boolean(raw);
+            const prev = Boolean(sd[key]);
+            sd[key] = next;
+            if (key === 'function_tool' && next !== prev) {
+                onFunctionToolChanged?.(next);
+            }
             saveSettings();
             return;
         }
@@ -211,6 +223,7 @@ export async function initSettingsUi({
                 types.PRESET_CHANGED,
                 types.PRESET_RENAMED,
                 types.PRESET_DELETED,
+                types.PRESET_GROUPS_CHANGED,
                 types.OAI_PRESET_CHANGED_AFTER,
                 types.CONNECTION_PROFILE_CREATED,
                 types.CONNECTION_PROFILE_UPDATED,
@@ -346,7 +359,7 @@ export async function initSettingsUi({
                         node.setAttribute('role', 'button');
                         node.tabIndex = 0;
                         node.textContent = translate(fallback, key);
-                        node.addEventListener('click', () => {
+                        onActivate(node, () => {
                             if (!node.classList.contains('disabled')) void run();
                         });
                     }
@@ -358,6 +371,10 @@ export async function initSettingsUi({
                     for (const { node, isDisabled } of buttons) {
                         const disabled = busy || isDisabled();
                         node.classList.toggle('disabled', disabled);
+                        if (node.getAttribute('role') === 'button') {
+                            node.setAttribute('aria-disabled', String(disabled));
+                            node.tabIndex = disabled ? -1 : 0;
+                        }
                         if ('disabled' in node) node.disabled = disabled;
                     }
                 };
@@ -628,39 +645,73 @@ export async function initSettingsUi({
                 label: () => translate('Image Studio', 'sd_illustration_open_studio'),
                 icon: 'wand-magic-sparkles',
                 workspace: 'sd',
-                open: { subview: 'studio' },
+                open: { subview: 'studio', chrome: 'focused' },
                 run: openStudio,
             },
-        ],
-        hooks: {
-            runPanelProducer: () => Boolean(settings.enabled),
-            aiSlots: [
-                {
-                    id: 'sdIllustration',
-                    label: () => translate('Image Generation · Prompt writer'),
-                    note: () => translate('Turns story scenes into drawing prompts — a cheap fast model is enough'),
-                    connection: { key: 'preset.llm.apiPresetName', kind: 'chat' },
-                    preset: { key: 'preset.llm.llmPresetName' },
+            {
+                id: 'sd-preset-pack',
+                label: () => translate('Preset pack', 'sd_pack_link_label'),
+                icon: 'box-archive',
+                run: () => {
+                    const wb = getWorkbenchApi(context);
+                    if (typeof wb?.openPresetPackModal === 'function') {
+                        return wb.openPresetPackModal({ kind: 'image' });
+                    }
+                    globalThis.toastr?.info?.(translate('Workbench is required to open the Preset Pack manager.', 'sd_pack_workbench_required'));
+                    return null;
                 },
-                {
-                    id: 'sdProfileAgent',
-                    label: () => translate('Image Generation · Character profile agent'),
-                    note: () => translate('Researches character looks and reference images — empty follows the prompt writer'),
-                    connection: { key: 'preset.explorationLlm.apiPresetName', kind: 'chat' },
-                    preset: { key: 'preset.explorationLlm.llmPresetName' },
-                },
-            ],
-            askSnapshot: () => {
-                const sd = sdSettings();
-                return {
-                    illustrationEnabled: Boolean(settings.enabled),
-                    autoGenerate: Boolean(settings.autoGenerate),
-                    interactiveMode: Boolean(sd.interactive_mode),
-                    functionTool: Boolean(sd.function_tool),
-                    source: String(sd.source || ''),
-                };
             },
-        },
+        ],
+        quickTiers: createIllustrationQuickTiers({
+            context,
+            settings,
+            saveSettings,
+            onEnabledChange,
+            onFunctionToolChanged,
+            onChanged: () => emitter.emit(),
+            currentPreset,
+        }),
+        hooks: (() => {
+            const wbHooks = createIllustrationWorkbenchHooks({
+                context,
+                settings,
+                onEnabledChange,
+                onFunctionToolChanged,
+                onChanged: () => emitter.emit(),
+            });
+            return {
+                runPanelProducer: () => Boolean(settings.enabled),
+                wasConfiguredAtStartup: () => wasSdConfiguredAtStartup({ context, settings }),
+                backup: wbHooks.backup,
+                presetPack: wbHooks.presetPack,
+                aiSlots: [
+                    {
+                        id: 'sdIllustration',
+                        label: () => translate('Image Generation · Prompt writer'),
+                        note: () => translate('Turns story scenes into drawing prompts — a cheap fast model is enough'),
+                        connection: { key: 'preset.llm.apiPresetName', kind: 'chat' },
+                        preset: { key: 'preset.llm.llmPresetName' },
+                    },
+                    {
+                        id: 'sdProfileAgent',
+                        label: () => translate('Image Generation · Character profile agent'),
+                        note: () => translate('Researches character looks and reference images — empty follows the prompt writer'),
+                        connection: { key: 'preset.explorationLlm.apiPresetName', kind: 'chat' },
+                        preset: { key: 'preset.explorationLlm.llmPresetName' },
+                    },
+                ],
+                askSnapshot: () => {
+                    const sd = sdSettings();
+                    return {
+                        illustrationEnabled: Boolean(settings.enabled),
+                        autoGenerate: Boolean(settings.autoGenerate),
+                        interactiveMode: Boolean(sd.interactive_mode),
+                        functionTool: Boolean(sd.function_tool),
+                        source: String(sd.source || ''),
+                    };
+                },
+            };
+        })(),
     };
 
     const mounted = mountExtensionSettings(def, { host: '#sd_container', id: CONTAINER_ID });
