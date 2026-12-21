@@ -414,7 +414,69 @@ export function createSettingsSaveCoordinator({
     let settingsSaveInFlight = null;
     let settingsSectionCache = null;
     let pendingSectionCache = null;
+    let deferredDuringImport = null;
     const activeAttempts = new Set();
+
+    function recordDeferredForImport(loopCounter, options) {
+        const numericLoop = Number.isInteger(loopCounter) && loopCounter > 0 ? loopCounter : 0;
+        const prev = deferredDuringImport;
+        const callbacks = prev ? prev.onSavedCallbacks.slice() : [];
+        if (typeof options?.onSaved === 'function' && !callbacks.includes(options.onSaved)) {
+            callbacks.push(options.onSaved);
+        }
+        deferredDuringImport = {
+            loopCounter: prev ? Math.max(prev.loopCounter, numericLoop) : numericLoop,
+            directSave: Boolean(prev?.directSave) || options?.directSave === true,
+            syncDiff: Boolean(prev?.syncDiff) || options?.asyncDiff === false || options?.diffMode === 'sync',
+            cardPresetOwner: options?.cardPresetOwner !== undefined
+                ? options.cardPresetOwner
+                : prev?.cardPresetOwner,
+            onSavedCallbacks: callbacks,
+        };
+    }
+
+    function mergeOnSavedCallbacks(callbacks) {
+        if (callbacks.length === 0) return undefined;
+        if (callbacks.length === 1) return callbacks[0];
+        return () => {
+            let firstError;
+            let hasError = false;
+            for (const cb of callbacks) {
+                try {
+                    cb();
+                } catch (error) {
+                    if (!hasError) {
+                        hasError = true;
+                        firstError = error;
+                    }
+                }
+            }
+            if (hasError) {
+                throw firstError;
+            }
+        };
+    }
+
+    function clearDeferredForImport() {
+        deferredDuringImport = null;
+    }
+
+    function flushDeferredForImport() {
+        if (!deferredDuringImport) {
+            return false;
+        }
+        const pending = deferredDuringImport;
+        deferredDuringImport = null;
+        const mergedOptions = {};
+        if (pending.directSave) mergedOptions.directSave = true;
+        if (pending.syncDiff) mergedOptions.asyncDiff = false;
+        if (pending.cardPresetOwner !== undefined) mergedOptions.cardPresetOwner = pending.cardPresetOwner;
+        const onSaved = mergeOnSavedCallbacks(pending.onSavedCallbacks);
+        if (onSaved) mergedOptions.onSaved = onSaved;
+        const hasOptions = Object.keys(mergedOptions).length > 0;
+        scheduleDebouncedSave(pending.loopCounter, hasOptions ? mergedOptions : undefined);
+        return true;
+    }
     const canIncrementalDiff = enableIncrementalDiff !== false
         && typeof buildObjectPatchOperations === 'function'
         && buildObjectPatchOperations !== defaultBuildObjectPatchOperations;
@@ -568,7 +630,14 @@ export function createSettingsSaveCoordinator({
                     if (usePatchKeepalive) {
                         patchInit.keepalive = true;
                     }
-                    const patchResult = await fetch('/api/settings/patch', patchInit);
+                    let patchRequest = patchInit;
+                    if (!usePatchKeepalive && typeof compressRequest === 'function') {
+                        const maybeCompressed = compressRequest(patchInit);
+                        patchRequest = maybeCompressed && typeof maybeCompressed.then === 'function'
+                            ? await maybeCompressed
+                            : maybeCompressed;
+                    }
+                    const patchResult = await fetch('/api/settings/patch', patchRequest);
                     saved = patchResult.ok;
                     if (patchResult.status === 409) await rejectDeletedWorldReference(patchResult);
                     if (saved) {
@@ -647,11 +716,16 @@ export function createSettingsSaveCoordinator({
 
     async function saveSettings(loopCounter = 0, options = null) {
         if (isBlockedForImport()) {
+            recordDeferredForImport(loopCounter, options);
             return { ok: false, status: 'deferred', reason: 'data_import' };
         }
+        clearDeferredForImport();
         const normalizedOptions = normalizeOptions(options);
         if (options?.keepalive === true && normalizedOptions && typeof normalizedOptions === 'object') {
             normalizedOptions.keepalive = true;
+        }
+        if (options?.cardPresetOwner !== undefined && normalizedOptions && typeof normalizedOptions === 'object') {
+            normalizedOptions.cardPresetOwner = options.cardPresetOwner;
         }
         if (!isSettingsReady()) {
             console.warn('Settings not ready, scheduling another save');
@@ -767,6 +841,8 @@ export function createSettingsSaveCoordinator({
         saveSettingsInternal,
         getInFlightPromise: () => settingsSaveInFlight,
         isNonKeepaliveInFlight,
+        flushDeferredForImport,
+        clearDeferredForImport,
     };
 }
 

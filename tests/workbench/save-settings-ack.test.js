@@ -237,6 +237,85 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         expect(fetchMock).toHaveBeenCalledTimes(1);
     });
 
+    test('preserves cardPresetOwner across deferred retries and flushes deferred data_import saves cleanly', async () => {
+        const h = createStatefulHarness();
+        const onSaved = jest.fn();
+
+        h.setBlocked(true);
+        await expect(h.coord.saveSettings(1, { directSave: true, cardPresetOwner: 'heroine.png', onSaved }))
+            .resolves.toEqual({ ok: false, status: 'deferred', reason: 'data_import' });
+        expect(h.scheduled).toHaveLength(0);
+
+        // Successful import clears deferred save without scheduling stale state.
+        expect(h.coord.clearDeferredForImport()).toBeUndefined();
+        expect(h.coord.flushDeferredForImport()).toBe(false);
+        expect(h.scheduled).toHaveLength(0);
+
+        // Failed import flushes coalesced deferred save once unblocked.
+        h.setBlocked(true);
+        await h.coord.saveSettings(2, { directSave: true, cardPresetOwner: 'alice.png', onSaved });
+        await h.coord.saveSettings(0, { asyncDiff: false });
+        h.setBlocked(false);
+        expect(h.coord.flushDeferredForImport()).toBe(true);
+        expect(h.scheduled).toHaveLength(1);
+        expect(h.scheduled[0].lc).toBe(2);
+        expect(h.scheduled[0].options).toMatchObject({
+            directSave: true,
+            asyncDiff: false,
+            cardPresetOwner: 'alice.png',
+        });
+        expect(h.scheduled[0].options.onSaved).toBe(onSaved);
+
+        // not_ready / temporary_response_length retain cardPresetOwner across reschedules.
+        h.setReady(false);
+        await h.coord.saveSettings(0, { cardPresetOwner: 'bob.png', onSaved });
+        expect(h.scheduled[1].options.cardPresetOwner).toBe('bob.png');
+        h.setReady(true);
+
+        h.setTempOverridden(true);
+        await h.coord.saveSettings(1, { cardPresetOwner: 'carol.png', onSaved });
+        expect(h.scheduled[2].lc).toBe(2);
+        expect(h.scheduled[2].options.cardPresetOwner).toBe('carol.png');
+    });
+
+    test('compresses non-keepalive /api/settings/patch requests and skips compression for keepalive patches', async () => {
+        const live = { power_user: { theme: 'dark' } };
+        let snapshot = JSON.parse(JSON.stringify(live));
+        const requests = [];
+        const compressCalls = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            requests.push({ url, init });
+            return { ok: true, status: 200, statusText: 'OK' };
+        });
+
+        const coord = createSettingsSaveCoordinator({
+            buildSettingsPayload: () => live,
+            getSettingsSnapshot: () => snapshot,
+            rememberSettingsSnapshot: (next) => { snapshot = next; },
+            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            applyCommittedSnapshotOperations,
+            shouldUseSettingsPatch: (ops) => ops.length > 0 && ops.length <= 256,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+            compressRequest: async (req) => {
+                compressCalls.push(req);
+                return { ...req, headers: { ...req.headers, 'Content-Encoding': 'gzip' } };
+            },
+        });
+
+        live.power_user.theme = 'light';
+        await expect(coord.saveSettings(0, { asyncDiff: false })).resolves.toMatchObject({ ok: true });
+        expect(compressCalls).toHaveLength(1);
+        expect(requests[0].url).toBe('/api/settings/patch');
+        expect(requests[0].init.headers['Content-Encoding']).toBe('gzip');
+
+        live.power_user.theme = 'sepia';
+        await expect(coord.saveSettings(0, { asyncDiff: false, keepalive: true })).resolves.toMatchObject({ ok: true });
+        expect(compressCalls).toHaveLength(1);
+        expect(requests[1].url).toBe('/api/settings/patch');
+        expect(requests[1].init.keepalive).toBe(true);
+        expect(requests[1].init.headers['Content-Encoding']).toBeUndefined();
+    });
+
     test('preserves repeated/shared object references and isolates returned payloads from stored snapshot', async () => {
         const h = createStatefulHarness();
         const requests = [];

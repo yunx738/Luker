@@ -14,6 +14,8 @@
  * @param {(loopCounter: number, options?: object) => any} deps.saveSettings
  * @param {() => boolean} [deps.shouldDeferForStartup]
  * @param {number} [deps.timeoutMs]
+ * @param {number} [deps.maxWaitMs]
+ * @param {() => number} [deps.now]
  * @param {(fn: () => void, ms: number) => any} [deps.setTimer]
  * @param {(id: any) => void} [deps.clearTimer]
  */
@@ -21,11 +23,14 @@ export function createSettingsDebouncedScheduler({
     saveSettings,
     shouldDeferForStartup = () => false,
     timeoutMs = 1000,
+    maxWaitMs = 4000,
+    now = () => Date.now(),
     setTimer = (fn, ms) => setTimeout(fn, ms),
     clearTimer = (id) => clearTimeout(id),
 }) {
     let timer = null;
     let pending = false;
+    let firstPendingAt = null;
     let pendingLoopCounter = 0;
     let pendingDirectSave = false;
     let pendingSyncDiff = false;
@@ -35,6 +40,7 @@ export function createSettingsDebouncedScheduler({
 
     function resetPendingState() {
         pending = false;
+        firstPendingAt = null;
         pendingLoopCounter = 0;
         pendingDirectSave = false;
         pendingSyncDiff = false;
@@ -106,6 +112,10 @@ export function createSettingsDebouncedScheduler({
     }
 
     function schedule(loopCounter = 0, options = undefined) {
+        const currentTime = now();
+        if (!pending) {
+            firstPendingAt = currentTime;
+        }
         const numericLoop = Number.isInteger(loopCounter) && loopCounter > 0 ? loopCounter : 0;
         pendingLoopCounter = pending ? Math.max(pendingLoopCounter, numericLoop) : numericLoop;
         pendingDirectSave = (pending ? pendingDirectSave : false) || options?.directSave === true;
@@ -120,10 +130,18 @@ export function createSettingsDebouncedScheduler({
         }
         pending = true;
 
+        let delay = timeoutMs;
+        if (Number.isFinite(maxWaitMs) && maxWaitMs > 0 && firstPendingAt !== null) {
+            const remaining = maxWaitMs - (currentTime - firstPendingAt);
+            if (remaining < timeoutMs && !shouldDeferForStartup()) {
+                delay = Math.max(0, remaining);
+            }
+        }
+
         if (timer !== null) {
             clearTimer(timer);
         }
-        timer = setTimer(fireFromTimer, timeoutMs);
+        timer = setTimer(fireFromTimer, delay);
     }
 
     schedule.flush = function flush({ unload = false } = {}) {

@@ -45,7 +45,8 @@ export class SettingsRepo {
         return withWorldReferenceWrite(this._engine, handle, assertReferences => this._engine.withTransaction(handle, async (tx) => {
             const existing = await tx.getResource(this._key(handle));
             if (existing == null) throw new NotFoundError('settings', { handle });
-            const next = applyJsonPatch(existing, ops);
+            // All storage engines return a fresh decoded object from tx.getResource('settings').
+            const next = applyJsonPatch(existing, ops, { mutate: true });
             await assertReferences(getAuxiliaryWorldReferences(next));
             await tx.putResource(this._key(handle), { doc: next });
             return next;

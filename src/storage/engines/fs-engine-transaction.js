@@ -489,6 +489,8 @@ function registerChatHandler(tx) {
     });
 }
 
+const SETTINGS_PRETTY_PRINT_MAX_CHARS = 256 * 1024;
+
 function registerSettingsHandler(tx) {
     const filePath = (key) => path.join(tx._directoriesByHandle(key.handle).root, 'settings.json');
     tx._handlers.set('settings', {
@@ -539,7 +541,11 @@ function registerSettingsHandler(tx) {
         put(key, record) {
             const fp = filePath(key);
             fs.mkdirSync(path.dirname(fp), { recursive: true });
-            writeFileAtomic(fp, JSON.stringify(record.doc, null, 4));
+            const compact = JSON.stringify(record.doc);
+            const serialized = compact.length >= SETTINGS_PRETTY_PRINT_MAX_CHARS
+                ? compact
+                : JSON.stringify(record.doc, null, 4);
+            writeFileAtomic(fp, serialized);
             invalidateCurrentJsonFile(fp);
         },
         delete(key) {

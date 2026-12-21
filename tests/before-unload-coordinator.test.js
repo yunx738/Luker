@@ -135,6 +135,57 @@ describe('createSettingsDebouncedScheduler option coalescing and startup deferra
         jest.advanceTimersByTime(500);
         expect(saveSettings).toHaveBeenCalledWith(0, undefined);
     });
+
+    test('caps continuous debounce resets at maxWaitMs and resets firstPendingAt after dispatch, flush, and cancel', () => {
+        const saveSettings = jest.fn();
+        const debounced = createSettingsDebouncedScheduler({
+            saveSettings,
+            timeoutMs: 1000,
+            maxWaitMs: 4000,
+        });
+
+        // Fire every 800ms: without maxWaitMs, this would starve indefinitely.
+        debounced();
+        for (let i = 0; i < 4; i++) {
+            jest.advanceTimersByTime(800);
+            debounced();
+        }
+        // Elapsed = 3200ms, remaining maxWait = 800ms -> should NOT have fired yet.
+        expect(saveSettings).not.toHaveBeenCalled();
+
+        // Advancing 799ms still leaves 1ms before maxWaitMs.
+        jest.advanceTimersByTime(799);
+        expect(saveSettings).not.toHaveBeenCalled();
+        jest.advanceTimersByTime(1);
+        expect(saveSettings).toHaveBeenCalledTimes(1);
+        expect(debounced.isPending()).toBe(false);
+
+        // After dispatch, a new burst gets a fresh full 4000ms maxWait window.
+        debounced();
+        jest.advanceTimersByTime(800);
+        debounced();
+        jest.advanceTimersByTime(800);
+        debounced();
+        expect(saveSettings).toHaveBeenCalledTimes(1);
+
+        // flush() clears firstPendingAt so the next burst starts clean too.
+        debounced.flush();
+        expect(saveSettings).toHaveBeenCalledTimes(2);
+        debounced();
+        jest.advanceTimersByTime(800);
+        debounced();
+        jest.advanceTimersByTime(800);
+        debounced();
+        expect(saveSettings).toHaveBeenCalledTimes(2);
+
+        // cancel() clears firstPendingAt cleanly.
+        debounced.cancel();
+        debounced();
+        jest.advanceTimersByTime(999);
+        expect(saveSettings).toHaveBeenCalledTimes(2);
+        jest.advanceTimersByTime(1);
+        expect(saveSettings).toHaveBeenCalledTimes(3);
+    });
 });
 
 describe('before-unload-coordinator + settings-save-coordinator refresh/unload flush integration', () => {

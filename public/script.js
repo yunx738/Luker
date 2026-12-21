@@ -16468,6 +16468,7 @@ function bindOnboardingImportActions(template, importState) {
             });
             if (importsData) {
                 importState.dataImported = true;
+                settingsSaveCoordinator.clearDeferredForImport?.();
             }
             const message = typeof successTextFactory === 'function' ? successTextFactory(result) : t`Import completed`;
             setStatus(message);
@@ -16479,6 +16480,7 @@ function bindOnboardingImportActions(template, importState) {
         } finally {
             if (importsData && !importState.dataImported) {
                 settingsSaveBlockedForImport = false;
+                settingsSaveCoordinator.flushDeferredForImport?.();
             }
             if (input[0] instanceof HTMLInputElement) {
                 input[0].value = '';
