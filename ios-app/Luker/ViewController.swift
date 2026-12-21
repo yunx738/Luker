@@ -30,6 +30,7 @@ final class ViewController: UIViewController {
     private let bridge = LukerBridge()
     private let runtimeQueue = DispatchQueue(label: "com.luker.app.runtime-lifecycle")
     private var webView: WKWebView?
+    private var webViewBottomConstraint: NSLayoutConstraint?
     private var statusBarStyle: UIStatusBarStyle = .default
     private let bottomSafeAreaBackdrop: UIView = {
         let view = UIView()
@@ -223,6 +224,7 @@ final class ViewController: UIViewController {
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self else { return }
             self.reanchorPresentedPopover(for: size)
+            self.updateWebViewBottomInset()
             self.view.layoutIfNeeded()
         }, completion: { [weak self] _ in
             guard let self else { return }
@@ -233,14 +235,23 @@ final class ViewController: UIViewController {
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        updateWebViewBottomInset()
         guard !isViewTransitioning else { return }
         scheduleViewportGeometrySync(force: false)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateWebViewBottomInset()
         guard !isViewTransitioning else { return }
         scheduleViewportGeometrySync(force: false)
+    }
+
+    private func updateWebViewBottomInset() {
+        let effectiveInset = LukerSafeAreaLayout.effectiveBottomInset(for: view.safeAreaInsets.bottom)
+        if webViewBottomConstraint?.constant != -effectiveInset {
+            webViewBottomConstraint?.constant = -effectiveInset
+        }
     }
 
     private func scheduleViewportGeometrySync(force: Bool) {
@@ -443,16 +454,57 @@ final class ViewController: UIViewController {
             return
         }
 
-        if armWatchdog {
-            let watchdog = LukerBootWatchdog.shared.detectAndArm(dataRoot: runtime.dataRootURL)
-            safeModeTripped = watchdog.tripped
-            LukerDebugTrail.shared.append(
-                category: "native",
-                text: "boot watchdog armed tripped=\(watchdog.tripped) streak=\(watchdog.failedStreak)"
-            )
-        }
+        guard !LukerBuildFlavor.isLite else { return }
 
-        startLocalRuntimeAndWait(generation: generation)
+        // Migrate pre-Files `Application Support/luker-data` into `Documents/`
+        // before arming the boot watchdog or starting Node so `.luker-safe-mode.json`
+        // never prematurely populates an empty `Documents/` directory.
+        UIApplication.shared.isIdleTimerDisabled = true
+        beginRuntimePrepareTask()
+        runtimeQueue.async { [weak self] in
+            guard let self else { return }
+            let hadLegacyData = self.runtime.hasLegacyApplicationSupportData
+            if hadLegacyData {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, generation == self.bootGeneration else { return }
+                    guard case .startingRuntime = self.currentBootState else { return }
+                    self.statusLabel.text = NSLocalizedString("migrating_data_directory", comment: "")
+                }
+            }
+
+            do {
+                _ = try self.runtime.migrateLegacyDataIfNeeded()
+            } catch {
+                let reason = error.localizedDescription.isEmpty
+                    ? String(describing: error)
+                    : error.localizedDescription
+                LukerDebugTrail.shared.append(
+                    category: "native",
+                    text: "pre-watchdog legacy data migration failed: \(error)"
+                )
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, generation == self.bootGeneration else { return }
+                    self.setBootState(.failed(reason: reason))
+                }
+                return
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self, generation == self.bootGeneration else { return }
+                if hadLegacyData, case .startingRuntime = self.currentBootState {
+                    self.statusLabel.text = NSLocalizedString("loading_runtime", comment: "")
+                }
+                if armWatchdog {
+                    let watchdog = LukerBootWatchdog.shared.detectAndArm(dataRoot: self.runtime.dataRootURL)
+                    self.safeModeTripped = watchdog.tripped
+                    LukerDebugTrail.shared.append(
+                        category: "native",
+                        text: "boot watchdog armed tripped=\(watchdog.tripped) streak=\(watchdog.failedStreak)"
+                    )
+                }
+                self.startLocalRuntimeAndWait(generation: generation)
+            }
+        }
     }
 
     private func startLocalRuntimeAndWait(generation: Int) {
@@ -476,9 +528,9 @@ final class ViewController: UIViewController {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                guard generation == self.bootGeneration else { return }
                 self.endRuntimePrepareTask()
                 guard let result else { return }
-                guard generation == self.bootGeneration else { return }
                 if result.ok {
                     LukerDebugTrail.shared.append(category: "native", text: "runtime start ok; waiting for server")
                     self.setBootState(.waitingForServer)
@@ -704,25 +756,31 @@ final class ViewController: UIViewController {
         webView.navigationDelegate = self
         webView.uiDelegate = self
         webView.translatesAutoresizingMaskIntoConstraints = false
-        // Keep the web layer inside the safe area (matching Android's layout
-        // model) so custom CSS themes and third-party overlays never overlap
-        // the Dynamic Island or home indicator. Top/bottom safe areas are
-        // painted to match the page's top and bottom bars.
+        // Keep the web layer clear of the top cutout/status bar and Home
+        // Indicator so custom CSS themes and third-party overlays never overlap
+        // system chrome, while trimming excess portrait bottom safe area above
+        // the Home Indicator so web theme padding does not double-stack.
         webView.underPageBackgroundColor = Self.defaultWebCanvasColor
         view.backgroundColor = Self.defaultWebCanvasColor
         bottomSafeAreaBackdrop.backgroundColor = Self.defaultWebCanvasColor
         view.addSubview(bottomSafeAreaBackdrop)
         view.addSubview(webView)
+        let initialBottomInset = LukerSafeAreaLayout.effectiveBottomInset(for: view.safeAreaInsets.bottom)
+        let webViewBottom = webView.bottomAnchor.constraint(
+            equalTo: view.bottomAnchor,
+            constant: -initialBottomInset
+        )
+        self.webViewBottomConstraint = webViewBottom
         NSLayoutConstraint.activate([
             bottomSafeAreaBackdrop.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             bottomSafeAreaBackdrop.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomSafeAreaBackdrop.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            bottomSafeAreaBackdrop.topAnchor.constraint(equalTo: webView.bottomAnchor),
             bottomSafeAreaBackdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             webView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             webView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            webViewBottom,
         ])
         self.webView = webView
         LukerKeepAliveManager.shared.attachWebView(webView)

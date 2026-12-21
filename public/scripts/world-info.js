@@ -36,7 +36,11 @@ import { initActionableSingleSelect, refreshOpenDropdown } from './select2-actio
 import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
 import { downloadTextFilesAsZip } from './zip-export.js';
 import { showUndoToast } from './undo-toast.js';
-import { createWorldInfoPersistenceCoordinator } from './lib/world-info-cache-coordinator.js';
+import {
+    createWorldInfoPersistenceCoordinator,
+    normalizeEmbeddedWorldBookName,
+    readWorldInfoErrorDetail,
+} from './lib/world-info-cache-coordinator.js';
 import {
     parseRegexFromString,
     WorldInfoBufferCore,
@@ -8624,6 +8628,20 @@ export function getFreeWorldName(worldName = null, { stripIndex = true } = {}) {
     return undefined;
 }
 
+async function getSanitizedWorldInfoName(worldName) {
+    const trimmed = String(worldName || '').trim();
+    if (!trimmed) {
+        return '';
+    }
+    const sanitizedFilename = await getSanitizedFilename(`${trimmed}.json`);
+    if (!sanitizedFilename) {
+        return '';
+    }
+    return sanitizedFilename.toLowerCase().endsWith('.json')
+        ? sanitizedFilename.slice(0, -'.json'.length)
+        : sanitizedFilename;
+}
+
 /**
  * Creates a new world info/lorebook with the given name.
  * Checks if a world with the same name already exists, providing a warning or optionally a user confirmation dialog.
@@ -8640,7 +8658,7 @@ export async function createNewWorldInfo(worldName, { interactive = false } = {}
         return false;
     }
 
-    const sanitizedWorldName = await getSanitizedFilename(worldName);
+    const sanitizedWorldName = await getSanitizedWorldInfoName(worldName);
 
     const allowed = await checkOverwriteExistingData('World Info', world_names, sanitizedWorldName, { interactive: interactive, actionName: 'Create', deleteAction: (existingName) => deleteWorldInfo(existingName) });
     if (!allowed) {
@@ -10463,7 +10481,7 @@ export async function importEmbeddedWorldInfo(skipPopup = false, character = cha
     const worldSource = JSON.stringify(character.data?.extensions?.world);
     const previousOperation = primaryWorldOperations.get(character);
     const ownsBook = () => character.data?.character_book === book && JSON.stringify(book) === bookSource;
-    const bookName = String(book.name || '').trim() || `${getCharacterName(character)}'s Lorebook`;
+    const bookName = normalizeEmbeddedWorldBookName(book.name, `${getCharacterName(character)}'s Lorebook`);
     result.bookName = bookName;
     const existingBookName = resolveWorldInfoName(bookName);
     let worldVersion;
@@ -10653,7 +10671,7 @@ export async function importWorldInfo(file) {
     }
 
     const worldName = file.name.substr(0, file.name.lastIndexOf('.'));
-    const sanitizedWorldName = await getSanitizedFilename(worldName);
+    const sanitizedWorldName = await getSanitizedWorldInfoName(worldName);
     const allowed = await checkOverwriteExistingData('World Info', world_names, sanitizedWorldName, { interactive: true, actionName: 'Import', deleteAction: (existingName) => deleteWorldInfo(existingName) });
     if (!allowed) {
         return false;
@@ -10668,7 +10686,10 @@ export async function importWorldInfo(file) {
         });
 
         if (!result.ok) {
-            throw new Error(`Failed to import world info: ${result.statusText}`);
+            const detail = await readWorldInfoErrorDetail(result);
+            throw new Error(detail
+                ? `Failed to import world info: ${result.status} - ${detail}`
+                : `Failed to import world info: ${result.statusText || result.status}`);
         }
 
         const data = await result.json();
@@ -10685,7 +10706,7 @@ export async function importWorldInfo(file) {
         }
     } catch (error) {
         console.error('Error importing world info:', error);
-        toastr.error(t`Failed to import World Info`);
+        toastr.error(String(error?.message || error), t`Failed to import World Info`);
     }
 }
 
@@ -11421,7 +11442,12 @@ export function initWorldInfo() {
         if (worldName && world_names.includes(worldName) && !event.shiftKey && !event.altKey) {
             openWorldInfoEditor(worldName);
         } else if (hasEmbed && !event.shiftKey && !event.altKey) {
-            await importEmbeddedWorldInfo();
+            try {
+                await importEmbeddedWorldInfo();
+            } catch (error) {
+                console.error('Failed to import embedded World/Lorebook', error);
+                toastr.error(String(error?.message || error), t`Failed to import World Info`);
+            }
         } else {
             openSetWorldMenu();
         }

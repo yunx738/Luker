@@ -2,6 +2,41 @@
 
 This changelog covers every Luker release, from v1.0.0 to the current development version.
 
+## Unreleased
+
+### Documentation
+
+- Added the [Impersonate](/improvements/impersonate) guide covering isolated settings, tool-based reply submission, and multi-draft selection.
+
+### Image Generation
+
+- Added NovelAI Diffusion V5 support, covering V5 Full, V5 Curated, V5 Full Medium Effort, and multi-image Precise Reference with character, style, and outfit references.
+- Fixed opening Image Generation in Workbench freezing the application or sending repeated ComfyUI workflow requests.
+
+### Platform
+
+- Reorganized the User Settings drawer into task-based category panels with responsive sidebar and tab navigation, persistent setting descriptions, collapsible more-options sections, environment-aware control filtering, and cross-category search.
+- Updated Impersonate to submit replies through tool calls and open a draft picker modal with optional labels, fill, and fill-and-send actions when multiple candidates are returned.
+- Added a "Scroll to start of new messages" option under User Settings to align new replies and swipes to the start of the message instead of the bottom.
+
+### World Info
+
+- Fixed importing and saving World Info and presets whose names end with periods, normalized unsupported filename characters in embedded character card lorebooks, and surfaced server error details when saving or importing World Info fails.
+
+### Storage & Sync
+
+- Added cancellation support for in-flight LAN pairing requests.
+- Fixed LAN sync pairing and outbound sync failing when VPN or virtual tunnel interfaces override local routing or outrank broadcast LAN interfaces, and prevented scheduled sync runs from marking unaccepted pending pairings as failed.
+- Fixed severe startup stalls and high server memory usage on Android when loading large settings files.
+
+### Client Apps
+
+- Added custom data directory selection on first launch and in-app migration under User Settings → Account → Storage for the Android Full edition, with automatic gallery exclusion, startup recovery prompts, and data preservation across uninstall.
+- Exposed the iOS Full edition local data directory in the Files app under On My iPhone/iPad → Luker and over USB file sharing in Finder and Apple Devices, with automatic data migration on upgrade and an Open in Files action under User Settings → Account → Storage.
+- Reduced the bottom safe-area inset in the iOS app on portrait phones to prevent excessive empty space below themed input bars.
+- Fixed Android, iOS, and HarmonyOS system bar colors falling out of sync on custom CSS stylesheet imports, color scheme switches, dynamic styles, and floating input bars.
+- Added independent status bar and bottom area color syncing with stylesheet load tracking in the HarmonyOS app.
+
 ## v2.11.0-beta.1 (2026-12-15)
 
 ### Documentation

@@ -10,6 +10,7 @@ import { initSchema, CURRENT_SCHEMA_VERSION } from './sqlite-schema.js';
 import { RestoreDumpInvalidError } from '../errors.js';
 import { TransactionOutcomeUnknownError } from '../transaction-outcome.js';
 import { HAS_WASM } from '../../runtime-capabilities.js';
+import { createTrackedDerivedMap } from '../../util/byte-budget.js';
 
 const IS_TIGHT_MEMORY_RUNTIME = process.platform === 'android' || !HAS_WASM;
 const SQLITE_SETTINGS_IDLE_TTL_MS = 15_000;
@@ -300,7 +301,7 @@ export class SqliteEngine {
             mutationSeq: this._settingsMutationSeq,
             dataVersion,
             value,
-            cacheEntry: { derived: new Map() },
+            cacheEntry: { derived: createTrackedDerivedMap() },
             timer: null,
         };
         this._settingsCache.set(handle, created);
