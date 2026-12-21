@@ -7231,8 +7231,14 @@ export async function setSlashCommandAutoComplete(textarea, isFloating = false) 
 export async function initSlashCommandAutoComplete() {
     const sendTextarea = /** @type {HTMLTextAreaElement} */ (document.querySelector('#send_textarea'));
     setSlashCommandAutoComplete(sendTextarea);
+    let isSlashMono = false;
     sendTextarea.addEventListener('input', () => {
-        if (sendTextarea.value && sendTextarea.value[0] == '/') {
+        const shouldBeMono = Boolean(sendTextarea.value && sendTextarea.value[0] == '/');
+        if (shouldBeMono === isSlashMono) {
+            return;
+        }
+        isSlashMono = shouldBeMono;
+        if (shouldBeMono) {
             sendTextarea.style.fontFamily = 'var(--monoFontFamily, monospace)';
         } else {
             sendTextarea.style.fontFamily = null;

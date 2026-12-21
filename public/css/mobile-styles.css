@@ -385,10 +385,15 @@
         overflow-y: auto;
     }
 
-    #character_popup,
-    #send_form {
+    #character_popup {
         border: 1px solid var(--SmartThemeBorderColor);
         backdrop-filter: var(--SmartThemeBackdropFilter2x);
+        max-width: 100dvw;
+    }
+
+    #send_form {
+        border: 1px solid var(--SmartThemeBorderColor);
+        backdrop-filter: var(--SmartThemeBackdropFilter);
         max-width: 100dvw;
     }
 

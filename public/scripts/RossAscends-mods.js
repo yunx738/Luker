@@ -614,6 +614,22 @@ export function initNavPanelPins() {
 }
 
 const getUserInputKey = () => getCurrentUserHandle() + '_userInput';
+let lastSavedUserInput = null;
+let pendingUserInputIdleId = null;
+
+function flushUserInputSave() {
+    if (pendingUserInputIdleId !== null && typeof cancelIdleCallback === 'function') {
+        cancelIdleCallback(pendingUserInputIdleId);
+    }
+    pendingUserInputIdleId = null;
+    const userInput = String($('#send_textarea').val() ?? '');
+    if (userInput === lastSavedUserInput) {
+        return;
+    }
+    lastSavedUserInput = userInput;
+    localStorage.setItem(getUserInputKey(), userInput);
+    console.debug('User Input -- ', userInput);
+}
 
 function restoreUserInput() {
     if (userInputRestored) {
@@ -627,6 +643,7 @@ function restoreUserInput() {
     }
 
     const userInput = localStorage.getItem(getUserInputKey());
+    lastSavedUserInput = userInput;
     if (userInput) {
         $('#send_textarea').val(userInput)[0].dispatchEvent(new Event('input', { bubbles: true }));
     }
@@ -635,9 +652,17 @@ function restoreUserInput() {
 }
 
 function saveUserInput() {
-    const userInput = String($('#send_textarea').val());
-    localStorage.setItem(getUserInputKey(), userInput);
-    console.debug('User Input -- ', userInput);
+    if (typeof requestIdleCallback === 'function') {
+        if (pendingUserInputIdleId !== null) {
+            cancelIdleCallback(pendingUserInputIdleId);
+        }
+        pendingUserInputIdleId = requestIdleCallback(() => {
+            pendingUserInputIdleId = null;
+            flushUserInputSave();
+        }, { timeout: 1000 });
+        return;
+    }
+    flushUserInputSave();
 }
 const saveUserInputDebounced = debounce(saveUserInput);
 
@@ -855,25 +880,40 @@ if (sendTextArea instanceof HTMLTextAreaElement) {
 /**
  * this makes the chat input text area resize vertically to match the text size (limited by CSS at 50% window height)
  */
+let autoFitRafId = 0;
 function autoFitSendTextArea() {
+    autoFitRafId = 0;
+    const prevOffsetHeight = sendTextArea.offsetHeight;
     const originalScrollBottom = chatBlock.scrollHeight - (chatBlock.scrollTop + chatBlock.offsetHeight);
 
     sendTextArea.style.height = '1px'; // Reset height to 1px to force recalculation of scrollHeight
     const newHeight = sendTextArea.scrollHeight;
     sendTextArea.style.height = `${newHeight}px`;
 
-    if (!isFirefox) {
+    if (!isFirefox && newHeight !== prevOffsetHeight) {
         chatBlock.scrollTop = chatBlock.scrollHeight - (chatBlock.offsetHeight + originalScrollBottom);
     }
 }
-export const autoFitSendTextAreaDebounced = debounce(autoFitSendTextArea, debounce_timeout.short);
+function scheduleAutoFitSendTextArea() {
+    if (autoFitRafId) {
+        return;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+        autoFitRafId = requestAnimationFrame(autoFitSendTextArea);
+        return;
+    }
+    autoFitSendTextArea();
+}
+export const autoFitSendTextAreaDebounced = scheduleAutoFitSendTextArea;
 
 function onSendTextareaInput() {
     saveUserInputDebounced();
 
     if (sendTextareaCssAutofit) {
-        // Unset modifications made with a manual resize
-        sendTextArea.style.height = 'auto';
+        // Only clear manual resize overrides; writing 'auto' on every keystroke invalidates layout.
+        if (sendTextArea.style.height && sendTextArea.style.height !== 'auto') {
+            sendTextArea.style.height = 'auto';
+        }
         return;
     }
 
@@ -881,9 +921,9 @@ function onSendTextareaInput() {
     const fitsCurrentSize = sendTextArea.scrollHeight <= sendTextArea.offsetHeight;
     const isScrollbarShown = sendTextArea.clientWidth < sendTextArea.offsetWidth;
     const isHalfScreenHeight = sendTextArea.offsetHeight >= window.innerHeight / 2;
-    const needsDebounce = hasContent && (fitsCurrentSize || (isScrollbarShown && isHalfScreenHeight));
-    if (needsDebounce) {
-        autoFitSendTextAreaDebounced();
+    const needsCoalesce = hasContent && (fitsCurrentSize || (isScrollbarShown && isHalfScreenHeight));
+    if (needsCoalesce) {
+        scheduleAutoFitSendTextArea();
     } else {
         autoFitSendTextArea();
     }
@@ -892,6 +932,7 @@ function onSendTextareaInput() {
 export function initSendTextareaState() {
     if (!sendTextareaStateInitialized) {
         sendTextArea.addEventListener('input', onSendTextareaInput);
+        window.addEventListener('pagehide', flushUserInputSave);
         sendTextareaStateInitialized = true;
     }
 
@@ -993,11 +1034,17 @@ export async function initRossMods() {
                 }
 
                 const threshold = 1;
-                const newHeight = chatBlock.offsetHeight;
+                const borderBox = entry.borderBoxSize;
+                const newHeight = (borderBox && borderBox.length > 0 && Number.isFinite(borderBox[0].blockSize))
+                    ? borderBox[0].blockSize
+                    : chatBlock.offsetHeight;
                 const deltaHeight = newHeight - lastHeight;
-                const isScrollAtBottom = Math.abs(chatBlock.scrollHeight - chatBlock.scrollTop - newHeight) <= threshold;
+                if (Math.abs(deltaHeight) <= threshold) {
+                    continue;
+                }
 
-                if (!isScrollAtBottom && Math.abs(deltaHeight) > threshold) {
+                const isScrollAtBottom = Math.abs(chatBlock.scrollHeight - chatBlock.scrollTop - newHeight) <= threshold;
+                if (!isScrollAtBottom) {
                     chatBlock.scrollTop -= deltaHeight;
                 }
                 lastHeight = newHeight;

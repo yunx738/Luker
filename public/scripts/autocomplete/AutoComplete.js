@@ -479,8 +479,8 @@ export class AutoComplete {
      * Hide autocomplete.
      */
     hide() {
-        this.domWrap?.remove();
-        this.detailsWrap?.remove();
+        if (this.domWrap?.isConnected) this.domWrap.remove();
+        if (this.detailsWrap?.isConnected) this.detailsWrap.remove();
         this.isActive = false;
         this.isShowingDetails = false;
         this.wasForced = false;

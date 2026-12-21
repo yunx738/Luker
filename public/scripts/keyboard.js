@@ -62,6 +62,38 @@ const observer = new MutationObserver(mutations => {
     });
 });
 
+const scrollResetContainers = new WeakSet();
+
+function hasClassToken(classValue, token) {
+    if (!classValue) return false;
+    let index = classValue.indexOf(token);
+    while (index !== -1) {
+        const beforeOk = index === 0 || classValue.charCodeAt(index - 1) <= 32;
+        const afterIndex = index + token.length;
+        const afterOk = afterIndex === classValue.length || classValue.charCodeAt(afterIndex) <= 32;
+        if (beforeOk && afterOk) {
+            return true;
+        }
+        index = classValue.indexOf(token, index + 1);
+    }
+    return false;
+}
+
+/**
+ * Check if the element or any parent element has 'disabled' or 'not_focusable' class
+ * @param {Element} el
+ * @returns {boolean}
+ */
+function hasDisabledOrNotFocusableAncestor(el) {
+    while (el) {
+        if (el.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS) || el.classList.contains(DISABLED_CONTROL_CLASS)) {
+            return true;
+        }
+        el = el.parentElement;
+    }
+    return false;
+}
+
 /**
  * Reacts to a `class` attribute change on `target`. Only reinitializes descendants when the change
  * toggles `disabled` or `not_focusable`, since those flags are the only ones whose value on `target`
@@ -71,9 +103,8 @@ const observer = new MutationObserver(mutations => {
  * @param {string} oldClassValue
  */
 function handleClassChange(target, oldClassValue) {
-    const oldTokens = oldClassValue.split(/\s+/);
-    const oldHadDisabled = oldTokens.includes(DISABLED_CONTROL_CLASS);
-    const oldHadNotFocusable = oldTokens.includes(NOT_FOCUSABLE_CONTROL_CLASS);
+    const oldHadDisabled = hasClassToken(oldClassValue, DISABLED_CONTROL_CLASS);
+    const oldHadNotFocusable = hasClassToken(oldClassValue, NOT_FOCUSABLE_CONTROL_CLASS);
     const nowHasDisabled = target.classList.contains(DISABLED_CONTROL_CLASS);
     const nowHasNotFocusable = target.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS);
     const descendantTabindexAffected =
@@ -84,8 +115,13 @@ function handleClassChange(target, oldClassValue) {
         return;
     }
 
-    if (isKeyboardInteractable(target)) {
-        makeKeyboardInteractable(target);
+    if (
+        !(target.classList.contains(INTERACTABLE_CONTROL_CLASS)
+            && target.hasAttribute('tabindex')
+            && !hasDisabledOrNotFocusableAncestor(target))
+        && isKeyboardInteractable(target)
+    ) {
+        applyKeyboardInteractable(target, true);
     }
     if (target.classList.contains('scroll-reset-container')) {
         applyScrollResetBehavior(target);
@@ -100,15 +136,19 @@ function handleNodeChange(node) {
     if (node.nodeType === Node.ELEMENT_NODE && node instanceof Element) {
         // Handle keyboard interactables
         if (isKeyboardInteractable(node)) {
-            makeKeyboardInteractable(node);
+            applyKeyboardInteractable(node, true);
         }
-        initializeInteractables(node);
+        if (node.childElementCount > 0) {
+            initializeInteractables(node);
+        }
 
         // Handle scroll reset containers
         if (node.classList.contains('scroll-reset-container')) {
             applyScrollResetBehavior(node);
         }
-        initializeScrollResetBehaviors(node);
+        if (node.childElementCount > 0) {
+            initializeScrollResetBehaviors(node);
+        }
     }
 }
 
@@ -134,7 +174,9 @@ export function registerInteractableType(interactableSelector, { disabledByDefau
         });
     }
 
-    makeKeyboardInteractable(...interactables);
+    for (const interactable of interactables) {
+        applyKeyboardInteractable(interactable, true);
+    }
 }
 
 /**
@@ -144,8 +186,41 @@ export function registerInteractableType(interactableSelector, { disabledByDefau
  * @returns {boolean} Returns true if the control is a keyboard interactable, false otherwise
  */
 export function isKeyboardInteractable(control) {
-    // Check if this control matches any of the selectors
-    return interactableSelectors.some(selector => control.matches(selector));
+    // Single composite selector match avoids testing every selector (including :has()) one by one.
+    return compositeInteractableSelector ? control.matches(compositeInteractableSelector) : false;
+}
+
+/**
+ * Applies interactable classes and tabindex state to a single element.
+ * @param {Element} interactable
+ * @param {boolean} knownInteractable
+ */
+function applyKeyboardInteractable(interactable, knownInteractable) {
+    // If this control doesn't have any of the classes, lets say the caller knows this and wants this to be a custom-enabled keyboard control.
+    if (!knownInteractable && !isKeyboardInteractable(interactable)) {
+        interactable.classList.add(CUSTOM_INTERACTABLE_CONTROL_CLASS);
+    }
+
+    // Just for CSS styling and future reference, every keyboard interactable control should have a common class
+    if (!interactable.classList.contains(INTERACTABLE_CONTROL_CLASS)) {
+        interactable.classList.add(INTERACTABLE_CONTROL_CLASS);
+    }
+
+    // Set/remove the tabindex accordingly to the classes. Remembering if it had a custom value.
+    if (!hasDisabledOrNotFocusableAncestor(interactable)) {
+        if (!interactable.hasAttribute('tabindex')) {
+            const tabIndex = interactable.getAttribute('data-original-tabindex') ?? '0';
+            interactable.setAttribute('tabindex', tabIndex);
+        }
+    } else {
+        const currentTabIndex = interactable.getAttribute('tabindex');
+        if (interactable.hasAttribute('tabindex') || interactable.getAttribute('data-original-tabindex') !== String(currentTabIndex)) {
+            interactable.setAttribute('data-original-tabindex', currentTabIndex);
+        }
+        if (interactable.hasAttribute('tabindex')) {
+            interactable.removeAttribute('tabindex');
+        }
+    }
 }
 
 /**
@@ -155,43 +230,9 @@ export function isKeyboardInteractable(control) {
  * @param {Element[]} interactables - The controls to make interactable and set their state
  */
 export function makeKeyboardInteractable(...interactables) {
-    interactables.forEach(interactable => {
-        // If this control doesn't have any of the classes, lets say the caller knows this and wants this to be a custom-enabled keyboard control.
-        if (!isKeyboardInteractable(interactable)) {
-            interactable.classList.add(CUSTOM_INTERACTABLE_CONTROL_CLASS);
-        }
-
-        // Just for CSS styling and future reference, every keyboard interactable control should have a common class
-        if (!interactable.classList.contains(INTERACTABLE_CONTROL_CLASS)) {
-            interactable.classList.add(INTERACTABLE_CONTROL_CLASS);
-        }
-
-        /**
-         * Check if the element or any parent element has 'disabled' or 'not_focusable' class
-         * @param {Element} el
-         * @returns {boolean}
-         */
-        const hasDisabledOrNotFocusableAncestor = (el) => {
-            while (el) {
-                if (el.classList.contains(NOT_FOCUSABLE_CONTROL_CLASS) || el.classList.contains(DISABLED_CONTROL_CLASS)) {
-                    return true;
-                }
-                el = el.parentElement;
-            }
-            return false;
-        };
-
-        // Set/remove the tabindex accordingly to the classes. Remembering if it had a custom value.
-        if (!hasDisabledOrNotFocusableAncestor(interactable)) {
-            if (!interactable.hasAttribute('tabindex')) {
-                const tabIndex = interactable.getAttribute('data-original-tabindex') ?? '0';
-                interactable.setAttribute('tabindex', tabIndex);
-            }
-        } else {
-            interactable.setAttribute('data-original-tabindex', interactable.getAttribute('tabindex'));
-            interactable.removeAttribute('tabindex');
-        }
-    });
+    for (const interactable of interactables) {
+        applyKeyboardInteractable(interactable, false);
+    }
 }
 
 /**
@@ -201,7 +242,9 @@ export function makeKeyboardInteractable(...interactables) {
  */
 function initializeInteractables(element = document) {
     const interactables = getAllInteractables(element);
-    makeKeyboardInteractable(...interactables);
+    for (const interactable of interactables) {
+        applyKeyboardInteractable(interactable, true);
+    }
 }
 
 /**
@@ -221,6 +264,10 @@ function getAllInteractables(element) {
  * @param {Element} container - The container
  */
 const applyScrollResetBehavior = (container) => {
+    if (scrollResetContainers.has(container)) {
+        return;
+    }
+    scrollResetContainers.add(container);
     container.addEventListener('focusout', (e) => {
         setTimeout(() => {
             const focusedElement = document.activeElement;

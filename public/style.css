@@ -1106,7 +1106,7 @@ body .panelControlBar {
     padding-right: 2px;
     place-self: center;
     cursor: pointer;
-    transition: var(--animation-duration-2x);
+    transition: opacity var(--animation-duration-2x);
     opacity: 0.7;
 }
 

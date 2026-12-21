@@ -18,6 +18,11 @@ function prefersReducedMotion() {
     return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 }
 
+function shouldSkipLayoutAnimation() {
+    return prefersReducedMotion()
+        || Boolean(window.matchMedia?.('(max-width: 1000px), (hover: none) and (pointer: coarse)')?.matches);
+}
+
 function getHorizontalInset(inputStyle) {
     if (inputStyle.boxSizing !== 'border-box') {
         return 0;
@@ -112,17 +117,48 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
     let activeTargetInputHeight = null;
     let hasMeasured = false;
     let animateNextUpdate = false;
+    let needsLayoutCheck = true;
+    let cachedCompactLayout = null;
+    let cachedInputMetrics = null;
     let lastObservedWidths = null;
+    let observedElementWidths = new Map();
     let lastSettledSnapshot = null;
 
     function measureObservedWidths() {
         let controlsWidth = 0;
+        const rowWidth = row.getBoundingClientRect().width;
+        observedElementWidths.set(row, rowWidth);
         for (const control of observedControls) {
-            controlsWidth += control.getBoundingClientRect().width;
+            const width = control.getBoundingClientRect().width;
+            observedElementWidths.set(control, width);
+            controlsWidth += width;
         }
         return {
-            rowWidth: row.getBoundingClientRect().width,
+            rowWidth,
             controlsWidth,
+        };
+    }
+
+    function readEntryWidth(entry) {
+        const borderBox = entry.borderBoxSize;
+        if (borderBox && borderBox.length > 0 && Number.isFinite(borderBox[0].inlineSize)) {
+            return borderBox[0].inlineSize;
+        }
+        if (entry.contentRect && Number.isFinite(entry.contentRect.width)) {
+            return entry.contentRect.width;
+        }
+        return null;
+    }
+
+    function readInputMetrics(inputStyle) {
+        const tabSize = Number.parseInt(inputStyle.tabSize, 10) || 8;
+        return {
+            insetX: getHorizontalInset(inputStyle),
+            font: `${inputStyle.fontStyle} ${inputStyle.fontWeight} ${inputStyle.fontSize} ${inputStyle.fontFamily}`,
+            letterSpacing: inputStyle.letterSpacing === 'normal' ? '0px' : inputStyle.letterSpacing,
+            wordSpacing: inputStyle.wordSpacing === 'normal' ? '0px' : inputStyle.wordSpacing,
+            tabSize,
+            tabSpaces: ' '.repeat(tabSize),
         };
     }
 
@@ -160,6 +196,7 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
             inputRect: input.getBoundingClientRect(),
             inputInsetLeft: parsePx(inputStyle.paddingLeft) + parsePx(inputStyle.borderLeftWidth),
             inputInsetTop: parsePx(inputStyle.paddingTop) + parsePx(inputStyle.borderTopWidth),
+            inputLineHeight: parsePx(inputStyle.lineHeight) || parsePx(inputStyle.fontSize) * 1.2 || 16,
             formBorderRadius: formStyle.borderRadius,
             controls,
         };
@@ -170,7 +207,7 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
         const rowDeltaH = after.rowRect.height - before.rowRect.height;
         const inputDeltaH = after.inputRect.height - before.inputRect.height;
         const hasText = Boolean(input.value);
-        const lineHeight = parsePx(getComputedStyle(input).lineHeight) || parsePx(getComputedStyle(input).fontSize) * 1.2 || 16;
+        const lineHeight = after.inputLineHeight;
         // Only lock textarea height when growing by roughly half a line or more
         // into multi-line expanded text, or collapsing with visible text; avoid
         // locking height on 1-line padding deltas so continued typing onto line 2 never clips.
@@ -310,10 +347,11 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
         const wasWrapped = form.hasAttribute(WRAPPED_ATTRIBUTE);
         const wasFlex = form.getAttribute(LAYOUT_ATTRIBUTE) === 'flex';
         const isFlex = wrapped && mode === 'flex';
+        const skipAnimation = shouldSkipLayoutAnimation();
         const shouldAnimate = animate
             && wasWrapped !== wrapped
             && hasMeasured
-            && !prefersReducedMotion()
+            && !skipAnimation
             && typeof row.animate === 'function'
             && (wasFlex || isFlex);
 
@@ -340,10 +378,17 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
             cancelAnimations();
         }
 
-        form.toggleAttribute(WRAPPED_ATTRIBUTE, wrapped);
+        if (wasWrapped !== wrapped) {
+            form.toggleAttribute(WRAPPED_ATTRIBUTE, wrapped);
+            cachedCompactLayout = null;
+            cachedInputMetrics = null;
+            lastSettledSnapshot = null;
+        }
         if (isFlex) {
-            form.setAttribute(LAYOUT_ATTRIBUTE, 'flex');
-        } else {
+            if (form.getAttribute(LAYOUT_ATTRIBUTE) !== 'flex') {
+                form.setAttribute(LAYOUT_ATTRIBUTE, 'flex');
+            }
+        } else if (form.hasAttribute(LAYOUT_ATTRIBUTE)) {
             form.removeAttribute(LAYOUT_ATTRIBUTE);
         }
         if (wasWrapped !== wrapped) {
@@ -352,7 +397,7 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
                 playTransition(before, wrapped);
             }
         }
-        if (activeAnimations.length === 0) {
+        if (!skipAnimation && activeAnimations.length === 0 && (wasWrapped !== wrapped || !lastSettledSnapshot)) {
             lastSettledSnapshot = captureSnapshot();
         }
     }
@@ -361,53 +406,91 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
         frame = 0;
         const shouldAnimate = animateNextUpdate;
         animateNextUpdate = false;
+        const forceLayoutCheck = needsLayoutCheck;
+        needsLayoutCheck = false;
+        const wasWrapped = form.hasAttribute(WRAPPED_ATTRIBUTE);
         const text = input.value;
+
         if (!text) {
+            if (!wasWrapped && !forceLayoutCheck && collapsedInsetX !== null) {
+                return;
+            }
             setWrapped(false, null, shouldAnimate);
             collapsedInsetX = getHorizontalInset(getComputedStyle(input));
+            cachedInputMetrics = null;
+            cachedCompactLayout = null;
             hasMeasured = true;
-            lastObservedWidths = measureObservedWidths();
+            if (forceLayoutCheck || !lastObservedWidths) {
+                lastObservedWidths = measureObservedWidths();
+            }
             return;
         }
 
-        const inputStyle = getComputedStyle(input);
-        if (!form.hasAttribute(WRAPPED_ATTRIBUTE)) {
-            collapsedInsetX = getHorizontalInset(inputStyle);
+        // Fast path: once wrapped, staying wrapped while non-empty needs no
+        // style/layout reads on subsequent keystrokes unless layout invalidated
+        // or an expand height animation is still in flight.
+        if (wasWrapped && !forceLayoutCheck) {
+            if (
+                activeAnimations.length > 0
+                && activeTargetInputHeight !== null
+                && Math.max(input.scrollHeight, input.getBoundingClientRect().height) > activeTargetInputHeight + 2
+            ) {
+                cancelAnimations();
+            }
+            return;
         }
-        const insetX = collapsedInsetX ?? getHorizontalInset(inputStyle);
-        const layout = getCompactLayout(row, input, insetX);
+
+        let inputMetrics = !forceLayoutCheck ? cachedInputMetrics : null;
+        let layout = !forceLayoutCheck ? cachedCompactLayout : null;
+        if (!inputMetrics || !layout) {
+            const inputStyle = getComputedStyle(input);
+            inputMetrics = readInputMetrics(inputStyle);
+            if (!wasWrapped) {
+                collapsedInsetX = inputMetrics.insetX;
+            }
+            const insetX = collapsedInsetX ?? inputMetrics.insetX;
+            layout = getCompactLayout(row, input, insetX);
+            cachedInputMetrics = inputMetrics;
+            cachedCompactLayout = layout;
+        }
         if (!layout) {
             setWrapped(false, null, shouldAnimate);
             hasMeasured = true;
-            lastObservedWidths = measureObservedWidths();
+            if (forceLayoutCheck || !lastObservedWidths) {
+                lastObservedWidths = measureObservedWidths();
+            }
             return;
         }
-        if (form.hasAttribute(WRAPPED_ATTRIBUTE) || text.includes('\n')) {
+        if (wasWrapped || text.includes('\n')) {
             // Once expanded, stay expanded while non-empty so editing or IME
             // commits near the threshold never bounce the layout back and forth.
             setWrapped(true, layout.mode, shouldAnimate);
             hasMeasured = true;
-            lastObservedWidths = measureObservedWidths();
+            if (forceLayoutCheck || !lastObservedWidths) {
+                lastObservedWidths = measureObservedWidths();
+            }
             return;
         }
 
         if (measure) {
-            const { fontStyle, fontWeight, fontSize, fontFamily, letterSpacing, wordSpacing } = inputStyle;
-            measure.font = `${fontStyle} ${fontWeight} ${fontSize} ${fontFamily}`;
+            measure.font = inputMetrics.font;
             if ('letterSpacing' in measure) {
-                measure.letterSpacing = letterSpacing === 'normal' ? '0px' : letterSpacing;
+                measure.letterSpacing = inputMetrics.letterSpacing;
             }
             if ('wordSpacing' in measure) {
-                measure.wordSpacing = wordSpacing === 'normal' ? '0px' : wordSpacing;
+                measure.wordSpacing = inputMetrics.wordSpacing;
             }
         }
-        const tabSize = Number.parseInt(inputStyle.tabSize, 10) || 8;
-        const measuredText = text.includes('\t') ? text.replace(/\t/g, ' '.repeat(tabSize)) : text;
+        const measuredText = text.includes('\t') ? text.replace(/\t/g, inputMetrics.tabSpaces) : text;
         const wrapThreshold = Math.max(0, layout.width - CARET_SAFETY_PX);
         const shouldWrap = Boolean(measure && measure.measureText(measuredText).width > wrapThreshold);
-        setWrapped(shouldWrap, shouldWrap ? layout.mode : null, shouldAnimate);
+        if (shouldWrap !== wasWrapped || forceLayoutCheck || !hasMeasured) {
+            setWrapped(shouldWrap, shouldWrap ? layout.mode : null, shouldAnimate);
+        }
         hasMeasured = true;
-        lastObservedWidths = measureObservedWidths();
+        if (forceLayoutCheck || !lastObservedWidths) {
+            lastObservedWidths = measureObservedWidths();
+        }
     }
 
     function schedule() {
@@ -421,25 +504,79 @@ export function applyComposerDraftLayout(enabled, { onWrapChange = null } = {}) 
 
     function refresh() {
         animateNextUpdate = false;
+        needsLayoutCheck = true;
+        cachedCompactLayout = null;
+        cachedInputMetrics = null;
         cancelAnimations();
         collapsedInsetX = null;
         lastSettledSnapshot = null;
         schedule();
     }
 
-    const observer = new ResizeObserver(() => {
-        const nextWidths = measureObservedWidths();
-        if (activeAnimations.length > 0) {
-            if (
-                lastObservedWidths
-                && Math.abs(nextWidths.rowWidth - lastObservedWidths.rowWidth) <= 0.5
-                && Math.abs(nextWidths.controlsWidth - lastObservedWidths.controlsWidth) <= 0.5
-            ) {
-                return;
+    const observer = new ResizeObserver((entries) => {
+        let canSkipFromEntries = Array.isArray(entries) && entries.length > 0 && observedElementWidths.size > 0;
+        let widthChanged = false;
+        const pendingWidths = [];
+        if (Array.isArray(entries) && entries.length > 0) {
+            for (const entry of entries) {
+                const width = readEntryWidth(entry);
+                if (width === null) {
+                    canSkipFromEntries = false;
+                    break;
+                }
+                pendingWidths.push([entry.target, width]);
+                const prev = observedElementWidths.get(entry.target);
+                if (prev === undefined || Math.abs(width - prev) > 0.5) {
+                    widthChanged = true;
+                }
             }
-            cancelAnimations();
+        } else {
+            canSkipFromEntries = false;
         }
-        lastObservedWidths = nextWidths;
+
+        if (canSkipFromEntries && !widthChanged) {
+            return;
+        }
+
+        if (canSkipFromEntries) {
+            for (const [target, width] of pendingWidths) {
+                observedElementWidths.set(target, width);
+            }
+            const nextRowWidth = observedElementWidths.get(row) ?? 0;
+            let nextControlsWidth = 0;
+            for (const control of observedControls) {
+                nextControlsWidth += observedElementWidths.get(control) ?? 0;
+            }
+            if (activeAnimations.length > 0) {
+                if (
+                    lastObservedWidths
+                    && Math.abs(nextRowWidth - lastObservedWidths.rowWidth) <= 0.5
+                    && Math.abs(nextControlsWidth - lastObservedWidths.controlsWidth) <= 0.5
+                ) {
+                    return;
+                }
+                cancelAnimations();
+            }
+            lastObservedWidths = { rowWidth: nextRowWidth, controlsWidth: nextControlsWidth };
+        } else {
+            const nextWidths = measureObservedWidths();
+            if (activeAnimations.length > 0) {
+                if (
+                    lastObservedWidths
+                    && Math.abs(nextWidths.rowWidth - lastObservedWidths.rowWidth) <= 0.5
+                    && Math.abs(nextWidths.controlsWidth - lastObservedWidths.controlsWidth) <= 0.5
+                ) {
+                    return;
+                }
+                cancelAnimations();
+            }
+            lastObservedWidths = nextWidths;
+        }
+
+        needsLayoutCheck = true;
+        cachedCompactLayout = null;
+        cachedInputMetrics = null;
+        lastSettledSnapshot = null;
         schedule();
     });
     observer.observe(row);
