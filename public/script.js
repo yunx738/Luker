@@ -21230,7 +21230,9 @@ jQuery(async function () {
     }
 
     const chatElementScroll = document.getElementById('chat');
-    const chatScrollHandler = function () {
+    let chatScrollRafId = null;
+    const updateChatScrollState = function () {
+        chatScrollRafId = null;
         const scrollToMessageTop = Boolean(power_user.auto_scroll_to_new_message_top);
         const lastMessageTop = scrollToMessageTop ? getLastMessageScrollTop(chatElementScroll) : null;
         const next = resolveChatScrollLock({
@@ -21247,6 +21249,12 @@ jQuery(async function () {
         if (next.clearLastAutoScrollTop) {
             lastAutoScrollTop = null;
         }
+    };
+    const chatScrollHandler = function () {
+        if (chatScrollRafId !== null) {
+            return;
+        }
+        chatScrollRafId = requestAnimationFrame(updateChatScrollState);
     };
     chatElementScroll.addEventListener('scroll', chatScrollHandler, { passive: true });
 

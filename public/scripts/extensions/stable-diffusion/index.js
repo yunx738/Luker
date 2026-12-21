@@ -707,6 +707,32 @@ function setSdControlChecked(selector, value, { preserveFocused = false } = {}) 
     return el;
 }
 
+const sdVisibilityCache = new WeakMap();
+let lastSdConnectionProfileState = null;
+let lastSyncedSdState = null;
+
+function setSdElementVisibility(el, visible) {
+    if (!el) {
+        return;
+    }
+    const nextVisible = Boolean(visible);
+    const currentDisplay = el.style?.display ?? '';
+    const cached = sdVisibilityCache.get(el);
+    if (cached && cached.visible === nextVisible && cached.display === currentDisplay) {
+        return;
+    }
+    $(el).toggle(nextVisible);
+    sdVisibilityCache.set(el, { visible: nextVisible, display: el.style?.display ?? '' });
+}
+
+function getSdSettingsSyncKey(sd) {
+    try {
+        return JSON.stringify(sd ?? {});
+    } catch {
+        return null;
+    }
+}
+
 function refreshSdConnectionProfileUi({ preserveFocused = false } = {}) {
     const source = String(extension_settings.sd.source || '');
     if (!CONNECTION_PROFILE_CAPABLE_SOURCES.has(source)) {
@@ -716,38 +742,46 @@ function refreshSdConnectionProfileUi({ preserveFocused = false } = {}) {
     if (select.length === 0) {
         return;
     }
+    const selectEl = select[0];
     const selected = String(extension_settings.sd.connection_profile || '').trim();
-    if (!shouldSkipFocusedSdControl(select[0], preserveFocused)) {
+    if (!shouldSkipFocusedSdControl(selectEl, preserveFocused)) {
         const allProfiles = getContext()?.connectionProfiles?.list?.() || [];
         const compatible = listCompatibleConnectionProfiles(source, allProfiles);
         const names = compatible.map(profile => profile.name);
+        const stateKey = JSON.stringify([source, selected, names]);
 
-        select.empty();
-        const directOpt = document.createElement('option');
-        directOpt.value = '';
-        directOpt.text = t`Direct API Key`;
-        select.append(directOpt);
-        for (const name of names) {
-            const opt = document.createElement('option');
-            opt.value = name;
-            opt.text = name;
-            select.append(opt);
+        if (!lastSdConnectionProfileState || lastSdConnectionProfileState.el !== selectEl || lastSdConnectionProfileState.key !== stateKey) {
+            select.empty();
+            const directOpt = document.createElement('option');
+            directOpt.value = '';
+            directOpt.text = t`Direct API Key`;
+            select.append(directOpt);
+            for (const name of names) {
+                const opt = document.createElement('option');
+                opt.value = name;
+                opt.text = name;
+                select.append(opt);
+            }
+            if (selected && !names.includes(selected)) {
+                const missingOpt = document.createElement('option');
+                missingOpt.value = selected;
+                missingOpt.text = `${selected} ${t`(missing)`}`;
+                select.append(missingOpt);
+            }
+            select.val(selected);
+            lastSdConnectionProfileState = { el: selectEl, key: stateKey };
         }
-        if (selected && !names.includes(selected)) {
-            const missingOpt = document.createElement('option');
-            missingOpt.value = selected;
-            missingOpt.text = `${selected} ${t`(missing)`}`;
-            select.append(missingOpt);
-        }
-        select.val(selected);
     }
 
     const isDirect = !selected;
-    $('#sd_direct_api_key_row').toggle(isDirect);
-    $('#sd_chat_image_url_row').toggle(source === sources.chat_image && isDirect);
+    setSdElementVisibility(document.getElementById('sd_direct_api_key_row'), isDirect);
+    setSdElementVisibility(document.getElementById('sd_chat_image_url_row'), source === sources.chat_image && isDirect);
     const secretKey = DIRECT_SECRET_KEY_BY_SOURCE(source, extension_settings.sd);
     if (secretKey) {
-        $('#sd_direct_api_key_btn').attr('data-key', secretKey);
+        const btn = document.getElementById('sd_direct_api_key_btn');
+        if (btn && btn.getAttribute('data-key') !== secretKey) {
+            btn.setAttribute('data-key', secretKey);
+        }
     }
 }
 
@@ -883,16 +917,20 @@ function renderStyleReferencesList({ preserveFocused = false } = {}) {
     });
 }
 
-function toggleSourceControls({ preserveFocused = false } = {}) {
-    $('.sd_settings [data-sd-source]').each(function () {
-        const source = $(this).data('sd-source').split(',');
-        $(this).toggle(source.includes(extension_settings.sd.source));
+function toggleSourceControls({ preserveFocused = false, skipConnectionProfileRefresh = false } = {}) {
+    const currentSource = extension_settings.sd.source;
+    const currentComfyType = extension_settings.sd.comfy_type;
+    document.querySelectorAll('.sd_settings [data-sd-source]').forEach((el) => {
+        const sourceList = String(el.getAttribute('data-sd-source') || '').split(',');
+        setSdElementVisibility(el, sourceList.includes(currentSource));
     });
-    $('.sd_settings [data-sd-comfy-type]').each(function () {
-        const source = $(this).data('sd-comfy-type').split(',');
-        $(this).toggle(source.includes(extension_settings.sd.comfy_type));
+    document.querySelectorAll('.sd_settings [data-sd-comfy-type]').forEach((el) => {
+        const typeList = String(el.getAttribute('data-sd-comfy-type') || '').split(',');
+        setSdElementVisibility(el, typeList.includes(currentComfyType));
     });
-    refreshSdConnectionProfileUi({ preserveFocused });
+    if (!skipConnectionProfileRefresh) {
+        refreshSdConnectionProfileUi({ preserveFocused });
+    }
 }
 
 const generationPresetState = { bucket: null, suppressSync: 0 };
@@ -7409,6 +7447,11 @@ export async function init() {
         eventSource.on(event, () => {
             if (event === event_types.SETTINGS_UPDATED) {
                 const sd = extension_settings.sd || {};
+                const sdRootEl = document.querySelector('.sd_settings');
+                const nextKey = getSdSettingsSyncKey(sd);
+                if (nextKey !== null && lastSyncedSdState && lastSyncedSdState.rootEl === sdRootEl && lastSyncedSdState.key === nextKey) {
+                    return;
+                }
                 const rawBucket = sd.generationPresets;
                 generationPresetState.bucket = rawBucket && typeof rawBucket === 'object'
                     ? normalizeGenerationPresets(rawBucket, {
@@ -7418,8 +7461,10 @@ export async function init() {
                     })
                     : null;
                 applySettingsToUi({ preserveFocused: true });
-                toggleSourceControls({ preserveFocused: true });
+                toggleSourceControls({ preserveFocused: true, skipConnectionProfileRefresh: true });
                 refreshGenerationPresetOptions({ preserveFocused: true });
+                const syncedKey = getSdSettingsSyncKey(extension_settings.sd || {});
+                lastSyncedSdState = syncedKey !== null ? { rootEl: sdRootEl, key: syncedKey } : null;
                 return;
             }
             sdModeSummary?.refresh();

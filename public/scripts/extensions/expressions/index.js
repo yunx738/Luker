@@ -548,27 +548,61 @@ async function setImage(img, path) {
     });
 }
 
+let expressionUiCleared = false;
+let lastNoChatOpenEl = null;
+let lastAppliedVnMode = null;
+let lastVnWrapperEl = null;
+let lastVnWrapperDisplay = null;
+let lastOfflineModeEl = null;
+let lastOfflineModeDisplay = null;
+let lastExpressionsEmptyUi = null;
+
+function resetExpressionUiCaches() {
+    expressionUiCleared = false;
+    lastNoChatOpenEl = null;
+    lastAppliedVnMode = null;
+    lastVnWrapperEl = null;
+    lastVnWrapperDisplay = null;
+    lastOfflineModeEl = null;
+    lastOfflineModeDisplay = null;
+    lastExpressionsEmptyUi = null;
+}
+
 async function moduleWorker({ newChat = false } = {}) {
     const context = getContext();
 
     // non-characters not supported
     if (!context.groupId && context.characterId === undefined) {
-        removeExpression();
+        const openEl = document.getElementById('open_chat_expressions');
+        if (!expressionUiCleared || lastNoChatOpenEl !== openEl) {
+            removeExpression();
+            lastNoChatOpenEl = openEl;
+        }
         return;
     }
+    expressionUiCleared = false;
 
     const vnMode = isVisualNovelMode();
-    const vnWrapperVisible = $('#visual-novel-wrapper').is(':visible');
-
-    if (vnMode) {
-        $('#expression-wrapper').hide();
-        $('#visual-novel-wrapper').show();
-    } else {
-        $('#expression-wrapper').show();
-        $('#visual-novel-wrapper').hide();
-    }
-
+    const vnWrapperEl = document.getElementById('visual-novel-wrapper');
+    const vnCacheValid = vnWrapperEl !== null
+        && lastVnWrapperEl === vnWrapperEl
+        && lastAppliedVnMode !== null
+        && vnWrapperEl.style.display === lastVnWrapperDisplay;
+    const vnWrapperVisible = vnCacheValid ? lastAppliedVnMode : $('#visual-novel-wrapper').is(':visible');
     const vnStateChanged = vnMode !== vnWrapperVisible;
+
+    if (!vnCacheValid || vnStateChanged) {
+        if (vnMode) {
+            $('#expression-wrapper').hide();
+            $('#visual-novel-wrapper').show();
+        } else {
+            $('#expression-wrapper').show();
+            $('#visual-novel-wrapper').hide();
+        }
+        lastAppliedVnMode = vnMode;
+        lastVnWrapperEl = vnWrapperEl;
+        lastVnWrapperDisplay = vnWrapperEl ? vnWrapperEl.style.display : null;
+    }
 
     if (vnStateChanged) {
         lastMessage = null;
@@ -585,11 +619,24 @@ async function moduleWorker({ newChat = false } = {}) {
         lastCharacter = context.groupId || context.characterId;
     }
 
-    const offlineMode = $('.expression_settings .offline_mode');
+    const offlineModeEl = document.querySelector('.expression_settings .offline_mode');
+    const offlineCacheValid = offlineModeEl !== null
+        && lastOfflineModeEl === offlineModeEl
+        && lastOfflineModeDisplay !== null
+        && offlineModeEl.style.display === lastOfflineModeDisplay;
     if (extension_settings.expressions.api === EXPRESSION_API.none) {
-        $('#open_chat_expressions').show();
-        $('#no_chat_expressions').hide();
-        offlineMode.css('display', 'block');
+        if (lastExpressionsEmptyUi !== 'open') {
+            $('#open_chat_expressions').show();
+            $('#no_chat_expressions').hide();
+            lastExpressionsEmptyUi = 'open';
+        }
+        if (!offlineCacheValid || lastOfflineModeDisplay !== 'block') {
+            if (offlineModeEl instanceof HTMLElement) {
+                offlineModeEl.style.display = 'block';
+                lastOfflineModeEl = offlineModeEl;
+                lastOfflineModeDisplay = 'block';
+            }
+        }
         lastCharacter = context.groupId || context.characterId;
 
         if (context.groupId) {
@@ -600,7 +647,10 @@ async function moduleWorker({ newChat = false } = {}) {
         return;
     } else {
         // force reload expressions list on connect to API
-        if (offlineMode.is(':visible')) {
+        const offlineWasVisible = offlineCacheValid
+            ? lastOfflineModeDisplay !== 'none'
+            : (offlineModeEl ? $(offlineModeEl).is(':visible') : false);
+        if (offlineWasVisible) {
             expressionsList = null;
             spriteCache = {};
             expressionsList = await getExpressionsList();
@@ -613,7 +663,13 @@ async function moduleWorker({ newChat = false } = {}) {
             await forceUpdateVisualNovelMode();
         }
 
-        offlineMode.css('display', 'none');
+        if (!offlineCacheValid || lastOfflineModeDisplay !== 'none') {
+            if (offlineModeEl instanceof HTMLElement) {
+                offlineModeEl.style.display = 'none';
+                lastOfflineModeEl = offlineModeEl;
+                lastOfflineModeDisplay = 'none';
+            }
+        }
     }
 
     if (context.groupId && vnMode && newChat) {
@@ -1267,11 +1323,27 @@ function getLastCharacterMessage({ characterName = '' } = {}) {
 
 function removeExpression() {
     lastMessage = null;
-    $('img.expression').off('error');
-    $('img.expression').prop('src', '');
-    $('img.expression').removeClass('default');
-    $('#open_chat_expressions').hide();
-    $('#no_chat_expressions').show();
+    const imgs = document.querySelectorAll('img.expression');
+    for (const img of imgs) {
+        $(img).off('error');
+        if (img instanceof HTMLImageElement && img.getAttribute('src')) {
+            img.src = '';
+        }
+        if (img.classList.contains('default')) {
+            img.classList.remove('default');
+        }
+    }
+    const openEl = document.getElementById('open_chat_expressions');
+    if (openEl && openEl.style.display !== 'none') {
+        $(openEl).hide();
+    }
+    const noEl = document.getElementById('no_chat_expressions');
+    if (noEl && (noEl.style.display === 'none' || lastExpressionsEmptyUi !== 'empty')) {
+        $(noEl).show();
+    }
+    lastNoChatOpenEl = openEl;
+    lastExpressionsEmptyUi = 'empty';
+    expressionUiCleared = true;
 }
 
 /**
@@ -1331,6 +1403,7 @@ async function drawSpritesList(spriteFolderName, labels, sprites) {
 
     $('#no_chat_expressions').hide();
     $('#open_chat_expressions').show();
+    lastExpressionsEmptyUi = 'open';
     $('#image_list').empty();
     $('#image_list').data('name', spriteFolderName);
     $('#image_list_header_name').text(spriteFolderName);
@@ -2379,6 +2452,7 @@ export async function init() {
     dragElement($('#expression-holder'));
     eventSource.on(event_types.CHAT_CHANGED, () => {
         // character changed
+        resetExpressionUiCaches();
         removeExpression();
         spriteCache = {};
         lastExpression = {};
