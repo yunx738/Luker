@@ -2,21 +2,65 @@ import { Buffer } from 'node:buffer';
 import fetch from 'node-fetch';
 import express from 'express';
 import { speak, languages } from 'google-translate-api-x';
-import crypto from 'node:crypto';
 import util from 'node:util';
 import urlJoin from 'url-join';
 import lodash from 'lodash';
 
-import { getRequestedSecretId, readSecret, SECRET_KEYS, readProviderSecret } from './secrets.js';
-import { getVertexApiHost } from './vertex-host.js';
-import { GEMINI_SAFETY, VERTEX_SAFETY } from '../constants.js';
-import { delay, getConfigValue, trimTrailingSlash } from '../util.js';
-import { normalizeProviderBaseUrl } from '../util/base-url.js';
+import {
+    getVertexAIAuth,
+    generateJWTToken,
+    getAccessToken,
+    getProjectIdFromServiceAccount,
+    getGoogleApiConfig,
+} from '../google/api-config.js';
+import { isValidHostLabel } from '../util.js';
+
+const DEFAULT_GEMINI_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+const LEGACY_GEMINI_TTS_MODEL = 'gemini-3.1-flash-tts-preview';
+
+// These preview IDs retire on December 18, 2026 on the Gemini Developer API.
+const GEMINI_TTS_REPLACEMENTS = new Map([
+    ['gemini-2.5-flash-preview-tts', DEFAULT_GEMINI_TTS_MODEL],
+    ['gemini-2.5-pro-preview-tts', 'gemini-3.8-flash-tts'],
+    [LEGACY_GEMINI_TTS_MODEL, DEFAULT_GEMINI_TTS_MODEL],
+]);
+
+/**
+ * @param {string | undefined} api The configured Google API type.
+ * @param {string | undefined} customRoute The configured reverse proxy or custom base URL, if used.
+ * @returns {boolean} Whether the request goes directly to the Gemini Developer API.
+ */
+function isGeminiDeveloperTts(api, customRoute) {
+    return api !== 'vertexai' && !customRoute;
+}
+
+/**
+ * Selects a Google TTS model without rewriting a custom endpoint's model IDs.
+ * @param {string | null | undefined} model The configured model, if set.
+ * @param {string | undefined} api The configured Google API type.
+ * @param {string | undefined} customRoute The configured reverse proxy or custom base URL, if used.
+ * @returns {string} The model to send to the speech API.
+ */
+function resolveGoogleTtsModel(model, api, customRoute) {
+    if (!isGeminiDeveloperTts(api, customRoute)) {
+        return model || LEGACY_GEMINI_TTS_MODEL;
+    }
+
+    return model ? GEMINI_TTS_REPLACEMENTS.get(model) ?? model : DEFAULT_GEMINI_TTS_MODEL;
+}
+import { abortableDelay, isAbortError } from './backends/model-list-probe-utils.js';
+import { createProxyBoundFetch, createRequestProxyAgent } from '../request-proxy.js';
 import { runLukerDispatch } from '../luker-dispatch/runner.js';
+import { fetchGeneratedMediaResponse } from '../luker-dispatch/providers/sd/download-image.js';
 import { dispatchSdGoogleImage } from '../luker-dispatch/providers/sd/google-image.js';
 
-const API_MAKERSUITE = 'https://generativelanguage.googleapis.com';
-const API_VERTEX_AI = 'https://us-central1-aiplatform.googleapis.com';
+export {
+    getVertexAIAuth,
+    generateJWTToken,
+    getAccessToken,
+    getProjectIdFromServiceAccount,
+    getGoogleApiConfig,
+};
 
 function createWavHeader(dataSize, sampleRate, numChannels = 1, bitsPerSample = 16) {
     const header = Buffer.alloc(44);
@@ -41,216 +85,26 @@ function createCompleteWavFile(pcmData, sampleRate) {
     return Buffer.concat([header, pcmData]);
 }
 
-// Vertex AI authentication helper functions
-export async function getVertexAIAuth(request) {
-    const authMode = request.body.vertexai_auth_mode || 'express';
-
-    if (request.body.reverse_proxy) {
-        return {
-            authHeader: `Bearer ${request.body.proxy_password}`,
-            authType: 'proxy',
-        };
+function normalizeGoogleMediaRequest(request) {
+    const reverseProxy = String(request.body?.reverse_proxy || '').trim();
+    const apiUrl = String(request.body?.api_url || '').trim();
+    const baseUrl = String(request.body?.base_url || '').trim();
+    const effectiveBaseUrl = apiUrl || baseUrl;
+    if (!reverseProxy && effectiveBaseUrl && request.body?.base_url !== effectiveBaseUrl) {
+        return Object.assign(Object.create(request), {
+            body: { ...request.body, base_url: effectiveBaseUrl },
+        });
     }
-
-    if (authMode === 'express') {
-        const apiKey = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI);
-        if (apiKey) {
-            return {
-                authHeader: `Bearer ${apiKey}`,
-                authType: 'express',
-            };
-        }
-        throw new Error('API key is required for Vertex AI Express mode');
-    } else if (authMode === 'full') {
-        // Get service account JSON from backend storage
-        const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
-
-        if (serviceAccountJson) {
-            try {
-                const serviceAccount = JSON.parse(serviceAccountJson);
-                const jwtToken = await generateJWTToken(serviceAccount);
-                const accessToken = await getAccessToken(jwtToken);
-                return {
-                    authHeader: `Bearer ${accessToken}`,
-                    authType: 'full',
-                };
-            } catch (error) {
-                console.error('Failed to authenticate with service account:', error);
-                throw new Error(`Service account authentication failed: ${error.message}`);
-            }
-        }
-        throw new Error('Service Account JSON is required for Vertex AI Full mode');
-    }
-
-    throw new Error(`Unsupported Vertex AI authentication mode: ${authMode}`);
+    return request;
 }
 
-/**
- * Generates a JWT token for Google Cloud authentication using service account credentials.
- * @param {object} serviceAccount Service account JSON object
- * @returns {Promise<string>} JWT token
- */
-export async function generateJWTToken(serviceAccount) {
-    const now = Math.floor(Date.now() / 1000);
-    const expiry = now + 3600; // 1 hour
-
-    const header = {
-        alg: 'RS256',
-        typ: 'JWT',
-    };
-
-    const payload = {
-        iss: serviceAccount.client_email,
-        scope: 'https://www.googleapis.com/auth/cloud-platform',
-        aud: 'https://oauth2.googleapis.com/token',
-        iat: now,
-        exp: expiry,
-    };
-
-    const headerBase64 = Buffer.from(JSON.stringify(header)).toString('base64url');
-    const payloadBase64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
-    const signatureInput = `${headerBase64}.${payloadBase64}`;
-
-    // Create signature using private key
-    const sign = crypto.createSign('RSA-SHA256');
-    sign.update(signatureInput);
-    const signature = sign.sign(serviceAccount.private_key, 'base64url');
-
-    return `${signatureInput}.${signature}`;
-}
-
-export async function getAccessToken(jwtToken) {
-    const response = await fetch('https://oauth2.googleapis.com/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({
-            grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-            assertion: jwtToken,
-        }),
-    });
-
-    if (!response.ok) {
-        const error = await response.text();
-        throw new Error(`Failed to get access token: ${error}`);
-    }
-
-    /** @type {any} */
-    const data = await response.json();
-    return data.access_token;
-}
-
-/**
- * Extracts the project ID from a Service Account JSON object.
- * @param {object} serviceAccount Service account JSON object
- * @returns {string} Project ID
- * @throws {Error} If project ID is not found in the service account
- */
-export function getProjectIdFromServiceAccount(serviceAccount) {
-    if (!serviceAccount || typeof serviceAccount !== 'object') {
-        throw new Error('Invalid service account object');
-    }
-
-    const projectId = serviceAccount.project_id;
-    if (!projectId || typeof projectId !== 'string') {
-        throw new Error('Project ID not found in service account JSON');
-    }
-
-    return projectId;
-}
-
-/**
- * Generates Google API URL and headers based on request configuration
- * @param {express.Request} request Express request object
- * @param {string} model Model name to use
- * @param {string} endpoint API endpoint (default: 'generateContent')
- * @returns {Promise<{url: string, headers: object, apiName: string, baseUrl: string, safetySettings: object[]}>} URL, headers, and API name
- */
-export async function getGoogleApiConfig(request, model, endpoint = 'generateContent') {
-    const useVertexAi = request.body.api === 'vertexai';
-    const region = request.body.vertexai_region || 'us-central1';
-    const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
-    const safetySettings = [...GEMINI_SAFETY, ...(useVertexAi ? VERTEX_SAFETY : [])];
-
-    let url;
-    let baseUrl;
-    let headers = {
-        'Content-Type': 'application/json',
-    };
-
-    if (useVertexAi) {
-        // Get authentication for Vertex AI
-        const { authHeader, authType } = await getVertexAIAuth(request);
-
-        if (authType === 'express') {
-            // Express mode: use API key parameter
-            const keyParam = authHeader.replace('Bearer ', '');
-            const projectId = request.body.vertexai_express_project_id;
-            baseUrl = `${getVertexApiHost(region)}/v1`;
-            url = projectId
-                ? `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`
-                : `${baseUrl}/publishers/google/models/${model}:${endpoint}`;
-            headers['x-goog-api-key'] = keyParam;
-        } else if (authType === 'full') {
-            // Full mode: use project-specific URL with Authorization header
-            // Get project ID from Service Account JSON
-            const serviceAccountJson = readSecret(request.user.directories, SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
-            if (!serviceAccountJson) {
-                throw new Error('Vertex AI Service Account JSON is missing.');
-            }
-
-            let projectId;
-            try {
-                const serviceAccount = JSON.parse(serviceAccountJson);
-                projectId = getProjectIdFromServiceAccount(serviceAccount);
-            } catch (error) {
-                throw new Error('Failed to extract project ID from Service Account JSON.');
-            }
-            baseUrl = `${getVertexApiHost(region)}/v1`;
-            url = `${baseUrl}/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${endpoint}`;
-            headers['Authorization'] = authHeader;
-        } else {
-            // Proxy mode: use Authorization header
-            const apiUrl = trimTrailingSlash(request.body.reverse_proxy || API_VERTEX_AI);
-            baseUrl = `${apiUrl}/v1`;
-            url = `${baseUrl}/publishers/google/models/${model}:${endpoint}`;
-            headers['Authorization'] = authHeader;
+function assertValidGoogleRegion(request) {
+    if (request.body?.api === 'vertexai') {
+        const region = request.body.vertexai_region || 'us-central1';
+        if (!isValidHostLabel(region)) {
+            throw Object.assign(new Error('Vertex AI region is not valid.'), { status: 400 });
         }
-    } else {
-        // Google AI Studio
-        const strictSecretId = Boolean(request.body.strict_secret_id);
-        let apiKey = '';
-        if (request.body.proxy_password) {
-            apiKey = request.body.proxy_password;
-        } else if (strictSecretId) {
-            const requestedSecretId = getRequestedSecretId(request);
-            if (requestedSecretId) {
-                apiKey = readSecret(request.user.directories, SECRET_KEYS.MAKERSUITE, requestedSecretId);
-                if (!apiKey) {
-                    const error = /** @type {Error & { status?: number }} */ (
-                        new Error(`API key for connection profile secret_id "${requestedSecretId}" was not found.`)
-                    );
-                    error.status = 400;
-                    throw error;
-                }
-            } else if (!request.body.reverse_proxy && !request.body.base_url) {
-                const error = /** @type {Error & { status?: number }} */ (
-                    new Error('API key for the selected connection profile is missing.')
-                );
-                error.status = 400;
-                throw error;
-            }
-        } else {
-            apiKey = readProviderSecret(request, SECRET_KEYS.MAKERSUITE) || '';
-        }
-        const rawApiUrl = request.body.reverse_proxy || request.body.base_url || API_MAKERSUITE;
-        const apiUrl = trimTrailingSlash(normalizeProviderBaseUrl('makersuite', rawApiUrl));
-        const apiVersion = getConfigValue('gemini.apiVersion', 'v1beta');
-        baseUrl = `${apiUrl}/${apiVersion}`;
-        url = `${baseUrl}/models/${model}:${endpoint}`;
-        headers['x-goog-api-key'] = apiKey;
     }
-
-    return { url, headers, apiName, baseUrl, safetySettings };
 }
 
 export const router = express.Router();
@@ -260,6 +114,7 @@ router.post('/caption-image', async (request, response) => {
         const mimeType = request.body.image.split(';')[0].split(':')[1];
         const base64Data = request.body.image.split(',')[1];
         const model = request.body.model || 'gemini-2.0-flash';
+        assertValidGoogleRegion(request);
         const { url, headers, apiName, safetySettings } = await getGoogleApiConfig(request, model);
 
         const body = {
@@ -308,7 +163,10 @@ router.post('/caption-image', async (request, response) => {
         return response.json({ caption });
     } catch (error) {
         console.error(error);
-        response.status(500).send('Internal server error');
+        if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {
+            return response.status(error.status).json({ error: error.message });
+        }
+        return response.status(500).send('Internal server error');
     }
 });
 
@@ -379,7 +237,10 @@ router.post('/list-native-voices', async (_, response) => {
 
 router.post('/generate-native-tts', async (request, response) => {
     try {
-        const { text, voice, model } = request.body;
+        const { text, voice, model: configuredModel, api, reverse_proxy: reverseProxy, base_url: baseUrl } = request.body;
+        const customRoute = reverseProxy || baseUrl;
+        const model = resolveGoogleTtsModel(configuredModel, api, customRoute);
+        assertValidGoogleRegion(request);
         const { url, headers, apiName, safetySettings } = await getGoogleApiConfig(request, model);
 
         console.debug(`${apiName} TTS request`, { model, text, voice });
@@ -399,7 +260,8 @@ router.post('/generate-native-tts', async (request, response) => {
                     },
                 },
             },
-            safetySettings: safetySettings,
+            // Use Google's defaults for direct speech requests; leave custom routes unchanged.
+            ...(!isGeminiDeveloperTts(api, customRoute) ? { safetySettings } : {}),
         };
 
         const result = await fetch(url, {
@@ -464,21 +326,49 @@ router.post('/generate-native-tts', async (request, response) => {
     }
 });
 
-router.post('/generate-image', (req, res) => runLukerDispatch(req, res, {
-    endpoint: 'sd/google',
-    select: () => dispatchSdGoogleImage,
-}));
+router.post('/generate-image', (req, res) => {
+    const imageRequest = normalizeGoogleMediaRequest(req);
+    try {
+        assertValidGoogleRegion(imageRequest);
+    } catch (error) {
+        if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {
+            return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
+        console.error('Google image generation guard failed:', error);
+        return res.sendStatus(500);
+    }
+    return runLukerDispatch(imageRequest, res, {
+        endpoint: 'sd/google',
+        select: () => dispatchSdGoogleImage,
+    });
+});
 
 router.post('/generate-video', async (request, response) => {
-    try {
-        const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+    const controller = new AbortController();
+    const onResponseClose = () => {
+        if (!response.writableEnded) {
             controller.abort();
-        });
+        }
+    };
+    response.on('close', onResponseClose);
 
+    try {
+        const videoRequest = normalizeGoogleMediaRequest(request);
+        let proxyAgent;
+        try {
+            proxyAgent = createRequestProxyAgent(videoRequest.body?.network_proxy);
+        } catch (proxyErr) {
+            throw Object.assign(new Error(proxyErr?.message || 'Invalid network proxy URL.'), { status: 400 });
+        }
+        const proxyFetch = createProxyBoundFetch(fetch, proxyAgent);
         const model = request.body.model || 'veo-3.1-generate-preview';
-        const { url, headers, apiName, baseUrl } = await getGoogleApiConfig(request, model, 'predictLongRunning');
+        assertValidGoogleRegion(videoRequest);
+        const { url, headers, apiName, baseUrl } = await getGoogleApiConfig(
+            videoRequest,
+            model,
+            'predictLongRunning',
+            { signal: controller.signal, fetchFn: proxyFetch },
+        );
         const useVertexAi = request.body.api === 'vertexai';
 
         const isVeo3 = /veo-3/.test(model);
@@ -499,10 +389,11 @@ router.post('/generate-video', async (request, response) => {
         };
 
         console.debug(`${apiName} video generation request:`, model, requestBody);
-        const videoJobResponse = await fetch(url, {
+        const videoJobResponse = await proxyFetch(url, {
             method: 'POST',
             headers: headers,
             body: JSON.stringify(requestBody),
+            signal: controller.signal,
         });
 
         if (!videoJobResponse.ok) {
@@ -522,21 +413,24 @@ router.post('/generate-video', async (request, response) => {
 
         console.debug(`${apiName} video job name:`, videoJobName);
 
-        for (let attempt = 0; attempt < 30; attempt++) {
-            if (controller.signal.aborted) {
-                console.info(`${apiName} video generation aborted by client`);
-                return response.status(500).send('Video generation aborted by client');
-            }
-
-            await delay(5000 + attempt * 1000);
+        let attempt = 0;
+        while (true) {
+            await abortableDelay(5000, controller.signal);
+            attempt += 1;
 
             if (useVertexAi) {
-                const { url: pollUrl, headers: pollHeaders } = await getGoogleApiConfig(request, model, 'fetchPredictOperation');
+                const { url: pollUrl, headers: pollHeaders } = await getGoogleApiConfig(
+                    videoRequest,
+                    model,
+                    'fetchPredictOperation',
+                    { signal: controller.signal, fetchFn: proxyFetch },
+                );
 
-                const pollResponse = await fetch(pollUrl, {
+                const pollResponse = await proxyFetch(pollUrl, {
                     method: 'POST',
                     headers: pollHeaders,
                     body: JSON.stringify({ operationName: videoJobName }),
+                    signal: controller.signal,
                 });
 
                 if (!pollResponse.ok) {
@@ -548,7 +442,12 @@ router.post('/generate-video', async (request, response) => {
                 /** @type {any} */
                 const pollData = await pollResponse.json();
                 const jobDone = pollData?.done;
-                console.debug(`${apiName} video job status attempt ${attempt + 1}: ${jobDone ? 'done' : 'running'}`);
+                console.debug(`${apiName} video job status attempt ${attempt}: ${jobDone ? 'done' : 'running'}`);
+
+                if (pollData?.error) {
+                    console.warn(`${apiName} video generation error:`, pollData.error);
+                    return response.status(500).send(pollData.error?.message || 'Video generation failed');
+                }
 
                 if (jobDone) {
                     const videoData = pollData?.response?.videos?.[0]?.bytesBase64Encoded;
@@ -562,9 +461,10 @@ router.post('/generate-video', async (request, response) => {
                 }
             } else {
                 const pollUrl = urlJoin(baseUrl, videoJobName);
-                const pollResponse = await fetch(pollUrl, {
+                const pollResponse = await proxyFetch(pollUrl, {
                     method: 'GET',
                     headers: headers,
+                    signal: controller.signal,
                 });
 
                 if (!pollResponse.ok) {
@@ -576,7 +476,12 @@ router.post('/generate-video', async (request, response) => {
                 /** @type {any} */
                 const pollData = await pollResponse.json();
                 const jobDone = pollData?.done;
-                console.debug(`${apiName} video job status attempt ${attempt + 1}: ${jobDone ? 'done' : 'running'}`);
+                console.debug(`${apiName} video job status attempt ${attempt}: ${jobDone ? 'done' : 'running'}`);
+
+                if (pollData?.error) {
+                    console.warn(`${apiName} video generation error:`, pollData.error);
+                    return response.status(500).send(pollData.error?.message || 'Video generation failed');
+                }
 
                 if (jobDone) {
                     const videoUri = pollData?.response?.generateVideoResponse?.generatedSamples?.[0]?.video?.uri;
@@ -588,9 +493,11 @@ router.post('/generate-video', async (request, response) => {
                         return response.status(500).send('No video URI found in response');
                     }
 
-                    const videoResponse = await fetch(videoUri, {
-                        method: 'GET',
-                        headers: headers,
+                    const videoResponse = await fetchGeneratedMediaResponse(videoUri, url, null, {
+                        fetchFn: proxyFetch,
+                        sameHostHeaders: headers,
+                        signal: controller.signal,
+                        networkProxy: videoRequest.body?.network_proxy,
                     });
 
                     if (!videoResponse.ok) {
@@ -605,11 +512,19 @@ router.post('/generate-video', async (request, response) => {
                 }
             }
         }
-
-        console.warn(`${apiName} video generation error: Job timed out after multiple attempts`);
-        return response.status(500).send('Video generation timed out');
     } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) {
+            if (!response.writableEnded && !response.destroyed) {
+                response.status(499).end();
+            }
+            return;
+        }
         console.error('Google Video generation failed:', error);
+        if (Number.isInteger(error?.status) && error.status >= 400 && error.status < 600) {
+            return response.status(error.status).json({ error: error.message });
+        }
         return response.sendStatus(500);
+    } finally {
+        response.off('close', onResponseClose);
     }
 });

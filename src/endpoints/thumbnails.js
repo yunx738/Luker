@@ -9,7 +9,10 @@ import { imageSize as sizeOf } from 'image-size';
 import { getConfigValue, invalidateFirefoxCache, resolvePathWithinParent } from '../util.js';
 import { stripCharacterMetadata } from '../character-card-parser.js';
 import { getThumbnailResolution, isAnimatedWebP, isAnimatedApng, thumbnailDimensions as dimensions } from './image-metadata.js';
+import { getThumbnailFolder, invalidateThumbnail } from '../media/thumbnails.js';
 import { ResizeStrategy } from '@jimp/plugin-resize';
+
+export { invalidateThumbnail };
 
 export const publicRouter = express.Router();
 export const apiRouter = express.Router();
@@ -17,38 +20,23 @@ export const apiRouter = express.Router();
 export const SKIPPED_EXTENSIONS = new Set(['.apng', '.mp4', '.webm', '.avi', '.mkv', '.flv', '.gif']);
 export const ALLOWED_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.apng']);
 
-const thumbnailsEnabled = !!getConfigValue('thumbnails.enabled', true, 'boolean');
-const quality = Math.min(100, Math.max(1, parseInt(getConfigValue('thumbnails.quality', 95, 'number'))));
-const pngFormat = String(getConfigValue('thumbnails.format', 'jpg')).toLowerCase().trim() === 'png';
+function isThumbnailsEnabled() {
+    return !!getConfigValue('thumbnails.enabled', true, 'boolean');
+}
+
+function getThumbnailQuality() {
+    // downstream-limit(protocol): JPEG encoder quality specification defines valid range as integer 1..100
+    return Math.min(100, Math.max(1, parseInt(getConfigValue('thumbnails.quality', 95, 'number'))));
+}
+
+function isPngThumbnailFormat() {
+    return String(getConfigValue('thumbnails.format', 'jpg')).toLowerCase().trim() === 'png';
+}
 
 /**
  * @typedef {'bg' | 'avatar' | 'persona'} ThumbnailType
  */
 
-
-/**
- * Gets a path to thumbnail folder based on the type.
- * @param {import('../users.js').UserDirectoryList} directories User directories
- * @param {ThumbnailType} type Thumbnail type
- * @returns {string} Path to the thumbnails folder
- */
-function getThumbnailFolder(directories, type) {
-    let thumbnailFolder;
-
-    switch (type) {
-        case 'bg':
-            thumbnailFolder = directories.thumbnailsBg;
-            break;
-        case 'avatar':
-            thumbnailFolder = directories.thumbnailsAvatar;
-            break;
-        case 'persona':
-            thumbnailFolder = directories.thumbnailsPersona;
-            break;
-    }
-
-    return thumbnailFolder;
-}
 
 /**
  * Gets a path to the original images folder based on the type.
@@ -72,24 +60,6 @@ function getOriginalFolder(directories, type) {
     }
 
     return originalFolder;
-}
-
-/**
- * Removes the generated thumbnail from the disk.
- * @param {import('../users.js').UserDirectoryList} directories User directories
- * @param {ThumbnailType} type Type of the thumbnail
- * @param {string} file Name of the file
- */
-export function invalidateThumbnail(directories, type, file) {
-    const folder = getThumbnailFolder(directories, type);
-    if (folder === undefined) throw new Error('Invalid thumbnail type');
-
-    const pathToThumbnail = resolvePathWithinParent(folder, file);
-    if (!pathToThumbnail) throw new Error('Invalid thumbnail path');
-
-    if (fs.existsSync(pathToThumbnail)) {
-        fs.unlinkSync(pathToThumbnail);
-    }
 }
 
 /**
@@ -229,9 +199,9 @@ async function processSingleImage(file, originalFolder, thumbnailFolder, type) {
             thumbImage.cover({ w: configWidth, h: configHeight });
         }
 
-        const buffer = pngFormat
+        const buffer = isPngThumbnailFormat()
             ? await thumbImage.getBuffer(JimpMime.png)
-            : await thumbImage.getBuffer(JimpMime.jpeg, { quality: quality, jpegColorSpace: 'ycbcr' });
+            : await thumbImage.getBuffer(JimpMime.jpeg, { quality: getThumbnailQuality(), jpegColorSpace: 'ycbcr' });
 
         fs.mkdirSync(path.dirname(pathToCachedFile), { recursive: true });
         writeFileAtomicSync(pathToCachedFile, buffer);
@@ -273,7 +243,7 @@ publicRouter.get('/', async function (request, response) {
             return response.sendFile(pathToOriginalFile);
         };
 
-        if (!thumbnailsEnabled) {
+        if (!isThumbnailsEnabled()) {
             return serveOriginal();
         }
 

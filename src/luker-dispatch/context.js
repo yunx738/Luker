@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { dispatchLog as console } from './logging.js';
-import fetch from 'node-fetch';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
 import { createProxyBoundFetch, createRequestProxyAgent } from '../request-proxy.js';
-import { readSecret, getRequestedSecretId } from '../endpoints/secrets.js';
+import { resolveRequestSecret } from '../secrets/manager.js';
 import { redactText } from '../util/redact.js';
 import {
     startInspection,
@@ -84,7 +85,48 @@ function pickWhitelistedHeaders(headers) {
     return out;
 }
 
-export function createDispatchContext({ request, abortController, onEmit, onCloseHandlers, onStreamMode, streamingToolReply = null }) {
+/**
+ * Construct an Error tagged with an explicit HTTP status (default 400) so
+ * preflight validation errors translate to non-retryable 4xx responses in
+ * `runner.js` instead of collapsing into HTTP 502.
+ *
+ * @param {string} message
+ * @param {number} [status=400]
+ * @param {string} [code='']
+ * @returns {Error & { status: number, code?: string }}
+ */
+export function createDispatchHttpError(message, status = 400, code = '') {
+    const err = new Error(message);
+    err.status = status;
+    if (code) {
+        err.code = code;
+    }
+    return err;
+}
+
+/**
+ * Ensure an existing error value carries an HTTP status code when none is set.
+ * Preserves any explicit integer `err.status` already attached by lower layers.
+ *
+ * @param {unknown} err
+ * @param {number} [status=400]
+ * @param {string} [code='']
+ * @returns {Error & { status: number, code?: string }}
+ */
+export function attachDispatchHttpStatus(err, status = 400, code = '') {
+    if (err && typeof err === 'object') {
+        if (!Number.isInteger(err.status)) {
+            err.status = status;
+        }
+        if (code && !err.code) {
+            err.code = code;
+        }
+        return err;
+    }
+    return createDispatchHttpError(String(err || 'Dispatch error'), status, code);
+}
+
+export function createDispatchContext({ request, abortController, onEmit, onStreamMode, streamingToolReply = null }) {
     let terminal = false;
 
     function setStreamMode(isStream) {
@@ -123,55 +165,19 @@ export function createDispatchContext({ request, abortController, onEmit, onClos
             try { abortController.abort(); } catch { /* ignore */ }
         },
         setStreamMode,
-        fetch: createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy)),
-
-        // Register a callback that fires when the underlying HTTP request
-        // socket closes (client disconnected — tab close, network drop,
-        // explicit browser cancel, or an abort routed through the runner).
-        //
-        // The runner does NOT default-bind close→abort so that the
-        // generation-job survives disconnect and can be reclaimed by
-        // GET /api/generation/active. Dispatches that hold external
-        // resources whose only stop channel is the client connection
-        // (ComfyUI's /interrupt, etc.) opt in here to preserve legacy
-        // shutdown semantics.
-        //
-        // Returns a disposer so the dispatch can drop the handler after a
-        // successful settle (avoids firing side effects on a normal close
-        // that races the response tail).
-        onRequestClose(callback) {
-            if (typeof callback !== 'function') return () => {};
-            if (!onCloseHandlers) return () => {};
-            onCloseHandlers.add(callback);
-            return () => { onCloseHandlers.delete(callback); };
-        },
+        fetch: createProxyBoundFetch(guardAbortedFetch(rawFetch), createRequestProxyAgent(request.body?.network_proxy)),
 
         secrets: {
-            // Mirror legacy readProviderSecret(request, key) semantics:
-            //   - if body.secret_id is set AND resolves to a stored secret,
-            //     use it (connection profile / preset picked a specific
-            //     credential slot)
-            //   - otherwise fall back to the active secret for the key
-            // Callers passing an explicit `secretId` opt into a raw lookup
-            // (no fallback to active), matching legacy
-            // readSecret(dirs, key, id) callers (MINIMAX, POLLINATIONS,
-            // WORKERS_AI in chat-completions.js).
-            //
-            // BEFORE this fix, ctx.secrets.read(KEY) called readSecret
-            // without an id and always returned the active secret —
-            // ignoring body.secret_id — so users who selected a non-active
-            // connection profile got authenticated against the wrong key.
+            // Strictly resolve via resolveRequestSecret: explicit `body.secret_id`
+            // (or `opts.secretId`) throws SecretResolutionError(400) when invalid
+            // or not found, never silently falling back to the active secret.
             read(key, opts) {
-                const directories = request.user?.directories;
-                if (opts && Object.prototype.hasOwnProperty.call(opts, 'secretId')) {
-                    return readSecret(directories, key, opts.secretId);
-                }
-                const secretId = getRequestedSecretId(request);
-                if (secretId) {
-                    const requested = readSecret(directories, key, secretId);
-                    if (requested) return requested;
-                }
-                return readSecret(directories, key);
+                return resolveRequestSecret(request, key, {
+                    fallbackKeys: opts?.fallbackKeys,
+                    required: opts?.required,
+                    ...(opts && Object.hasOwn(opts, 'secretId') ? { secretId: opts.secretId } : {}),
+                    ...(opts && Object.hasOwn(opts, 'strictSecretId') ? { strictSecretId: opts.strictSecretId } : {}),
+                });
             },
         },
 
@@ -235,7 +241,7 @@ export function createDispatchContext({ request, abortController, onEmit, onClos
             // users see a useless generic error and lose the actionable
             // validation detail. Cause is appended after `: ` so the same
             // channel keeps working — no new frame shape required.
-            error(err) {
+            error(err, options = null) {
                 const message = String(err?.message || err);
                 const cause = err?.cause;
                 let full = message;
@@ -247,7 +253,20 @@ export function createDispatchContext({ request, abortController, onEmit, onClos
                         })());
                     if (causeStr) full = `${message}: ${causeStr}`;
                 }
-                safeEmit({ kind: 'error', data: { message: redactText(full) } });
+                const resolvedStatus = Number.isInteger(options?.status)
+                    ? options.status
+                    : (Number.isInteger(err?.status) ? err.status : undefined);
+                const resolvedCode = typeof options?.code === 'string' && options.code
+                    ? options.code
+                    : (typeof err?.code === 'string' && err.code ? err.code : undefined);
+                safeEmit({
+                    kind: 'error',
+                    data: {
+                        message: redactText(full),
+                        ...(resolvedStatus !== undefined ? { status: resolvedStatus } : {}),
+                        ...(resolvedCode ? { code: resolvedCode } : {}),
+                    },
+                });
             },
             // Emit out-of-band Luker metadata (generation_id, persisted, status,
             // plain-text function-call results) over the dedicated WS `meta`

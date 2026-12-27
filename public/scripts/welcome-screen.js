@@ -29,9 +29,11 @@ import {
     this_chid,
     unshallowCharacter,
     updateRemoteChatName,
+    watchChatOpens,
     getCharacterFirstMessage,
     getCharacterName,
 } from '../script.js';
+import { CharacterWriteError, createCharacterRequest } from './character/api-client.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { deleteGroupChatByName, getGroupAvatar, groups, is_group_generating, openGroupById, openGroupChat, selected_group } from './group-chats.js';
 import { t } from './i18n.js';
@@ -557,13 +559,15 @@ async function openRecentCharacterChat(avatarId, fileName) {
     }
 
     const inTempChat = !selected_group && this_chid === undefined && name2 === neutralCharacterName;
-    if (selected_group || this_chid !== undefined || inTempChat) {
-        if (!await confirmChatSwitchGuard()) {
-            return;
-        }
-    }
-
+    let guardPromise = null;
     try {
+        if (selected_group || this_chid !== undefined || inTempChat) {
+            guardPromise = confirmChatSwitchGuard();
+            if (!await guardPromise) {
+                return;
+            }
+        }
+
         // Pin the target chat onto the character record BEFORE the
         // selection runs. selectCharacterById internally awaits
         // getChat(), which fetches by `characters[i].chat` — if we
@@ -615,6 +619,8 @@ async function openRecentCharacterChat(avatarId, fileName) {
     } catch (error) {
         console.error('Error opening recent chat:', error);
         toastr.error(t`Failed to open recent chat. See console for details.`);
+    } finally {
+        guardPromise?.releaseBumpedEpoch?.();
     }
 }
 
@@ -631,13 +637,15 @@ async function openRecentGroupChat(groupId, fileName) {
     }
 
     const inTempChat = !selected_group && this_chid === undefined && name2 === neutralCharacterName;
-    if (selected_group || this_chid !== undefined || inTempChat) {
-        if (!await confirmChatSwitchGuard()) {
-            return;
-        }
-    }
-
+    let guardPromise = null;
     try {
+        if (selected_group || this_chid !== undefined || inTempChat) {
+            guardPromise = confirmChatSwitchGuard();
+            if (!await guardPromise) {
+                return;
+            }
+        }
+
         if (!await openGroupById(groupId, { skipSwitchGuard: true })) {
             return;
         }
@@ -652,6 +660,8 @@ async function openRecentGroupChat(groupId, fileName) {
     } catch (error) {
         console.error('Error opening recent group chat:', error);
         toastr.error(t`Failed to open recent group chat. See console for details.`);
+    } finally {
+        guardPromise?.releaseBumpedEpoch?.();
     }
 }
 
@@ -895,6 +905,7 @@ async function openRecentChatsSettingsPopup() {
  * @property {string} chat_name Name of the chat (without extension)
  * @property {string} file_size Size of the chat file
  * @property {number} chat_items Number of items in the chat
+ * @property {boolean} is_empty Whether the chat has no messages
  * @property {string} mes Last message content
  * @property {string} last_mes Timestamp of the last message
  * @property {string} avatar Avatar URL
@@ -972,44 +983,57 @@ export async function fetchRecentChatsSnapshot() {
 
 export async function openPermanentAssistantChat({ tryCreate = true, created = false, skipSwitchGuard = false } = {}) {
     const inTempChat = !selected_group && this_chid === undefined && name2 === neutralCharacterName;
-    if (selected_group || this_chid !== undefined || inTempChat) {
-        if (!await confirmChatSwitchGuard({ skipConfirmation: skipSwitchGuard })) {
-            return false;
+    const wasSuperseded = watchChatOpens();
+    let guardPromise = null;
+    try {
+        if (selected_group || this_chid !== undefined || inTempChat) {
+            guardPromise = confirmChatSwitchGuard({ skipConfirmation: skipSwitchGuard });
+            const confirmed = await guardPromise;
+            if (!confirmed || wasSuperseded()) {
+                return false;
+            }
         }
-    }
 
-    const avatar = getPermanentAssistantAvatar();
-    const characterId = characters.findIndex(x => x.avatar === avatar);
-    if (characterId === -1) {
-        if (!tryCreate) {
-            console.error(`Character not found for avatar ID: ${avatar}. Cannot create.`);
-            return false;
+        const avatar = getPermanentAssistantAvatar();
+        const characterId = characters.findIndex(x => x.avatar === avatar);
+        if (characterId === -1) {
+            if (!tryCreate) {
+                console.error(`Character not found for avatar ID: ${avatar}. Cannot create.`);
+                return false;
+            }
+
+            try {
+                console.log(`Character not found for avatar ID: ${avatar}. Creating new assistant.`);
+                await createPermanentAssistant();
+                if (wasSuperseded()) {
+                    return false;
+                }
+                return await openPermanentAssistantChat({ tryCreate: false, created: true, skipSwitchGuard: true });
+            } catch (error) {
+                console.error('Error creating permanent assistant:', error);
+                toastr.error(t`Failed to create ${neutralCharacterName}. See console for details.`);
+                return false;
+            }
         }
 
         try {
-            console.log(`Character not found for avatar ID: ${avatar}. Creating new assistant.`);
-            await createPermanentAssistant();
-            return await openPermanentAssistantChat({ tryCreate: false, created: true, skipSwitchGuard: true });
+            if (!await selectCharacterById(characterId, { skipSwitchGuard: true })) {
+                return false;
+            }
+            if (!created) {
+                if (!await doNewChat({ deleteCurrentChat: false, skipSwitchGuard: true })) {
+                    return false;
+                }
+            }
+            console.log(`Opened permanent assistant chat for ${neutralCharacterName}.`, getCurrentChatId());
+            return true;
         } catch (error) {
-            console.error('Error creating permanent assistant:', error);
-            toastr.error(t`Failed to create ${neutralCharacterName}. See console for details.`);
+            console.error('Error opening permanent assistant chat:', error);
+            toastr.error(t`Failed to open permanent assistant chat. See console for details.`);
             return false;
         }
-    }
-
-    try {
-        if (!await selectCharacterById(characterId, { skipSwitchGuard: true })) {
-            return false;
-        }
-        if (!created) {
-            await doNewChat({ deleteCurrentChat: false, skipSwitchGuard: true });
-        }
-        console.log(`Opened permanent assistant chat for ${neutralCharacterName}.`, getCurrentChatId());
-        return true;
-    } catch (error) {
-        console.error('Error opening permanent assistant chat:', error);
-        toastr.error(t`Failed to open permanent assistant chat. See console for details.`);
-        return false;
+    } finally {
+        guardPromise?.releaseBumpedEpoch?.();
     }
 }
 
@@ -1031,15 +1055,17 @@ async function createPermanentAssistant() {
         console.warn('Error fetching system avatar. Fallback image will be used.', error);
     }
 
-    const fetchResult = await fetch('/api/characters/create', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-        body: formData,
-        cache: 'no-cache',
-    });
-
-    if (!fetchResult.ok) {
-        throw new Error(t`Creation request did not succeed.`);
+    try {
+        await createCharacterRequest({
+            body: formData,
+            isFormData: true,
+            getHeaders: getRequestHeaders,
+        });
+    } catch (error) {
+        if (error instanceof CharacterWriteError) {
+            throw new Error(t`Creation request did not succeed.`);
+        }
+        throw error;
     }
 
     await getCharacters();

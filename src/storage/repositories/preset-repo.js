@@ -1,4 +1,4 @@
-import { ConflictError, NotFoundError } from '../errors.js';
+import { ConflictError, NotFoundError, UnreadableResourceError } from '../errors.js';
 import { assertWritable } from '../read-only-mode.js';
 import { applyJsonPatch } from './json-patch.js';
 
@@ -56,9 +56,8 @@ export class PresetRepo {
     async exists(handle, apiId, name) {
         const key = this._key(handle, apiId, name);
         return this._engine.withTransaction(handle, async (tx) => {
-            const entries = await tx.listResources({ ...key, apiId });
-            if (!entries.some(entry => entry.key.name === name)) return false;
-            return (await tx.getResource(key)) != null;
+            const envelope = await tx.readResource(key);
+            return envelope.exists === true;
         });
     }
 
@@ -83,6 +82,22 @@ export class PresetRepo {
         assertWritable();
         await this._engine.withTransaction(handle, (tx) =>
             tx.putPresetState(this._key(handle, apiId, name), namespace, doc));
+    }
+
+    async patchState(handle, apiId, name, namespace, patchOps) {
+        assertWritable();
+        return this._engine.withTransaction(handle, async (tx) => {
+            const key = this._key(handle, apiId, name);
+            const existing = await tx.getPresetState(key, namespace);
+            const seed = existing ?? {};
+            const next = applyJsonPatch(seed, patchOps);
+            await tx.putPresetState(key, namespace, next);
+            return {
+                state: next,
+                created: existing == null,
+                applied: patchOps.length,
+            };
+        });
     }
 
     async deleteState(handle, apiId, name, namespace) {
@@ -133,9 +148,11 @@ export class PresetRepo {
         const dirKey = PRESET_FOLDER_BY_API_ID[apiId];
         if (!dirKey) throw new Error(`PresetRepo.list: invalid apiId ${apiId}`);
         // FS handler reads `apiId`; SQLite handler reads `dirKey`. Pass both so
-        // each engine picks the one it needs.
-        return this._engine.withTransaction(handle, (tx) =>
+        // each engine picks the one it needs, then sort deterministically at
+        // the repo boundary so FS and SQL engines always return identical order.
+        const entries = await this._engine.withTransaction(handle, (tx) =>
             tx.listResources({ kind: 'preset', handle, apiId, dirKey }));
+        return entries.sort((a, b) => (a.key.name < b.key.name ? -1 : (a.key.name > b.key.name ? 1 : 0)));
     }
 
     // Like list(), but also fetches each preset's full doc in the same
@@ -153,8 +170,16 @@ export class PresetRepo {
             for (const entry of entries) {
                 const name = entry?.key?.name;
                 if (!name) continue;
-                const doc = await tx.getResource({ kind: 'preset', handle, dirKey, name });
-                if (doc != null) out.push({ name, doc });
+                try {
+                    const doc = await tx.getResource({ kind: 'preset', handle, dirKey, name });
+                    if (doc != null) out.push({ name, doc });
+                } catch (err) {
+                    if (err?.code === 'PRESET_DOCUMENT_INVALID' || err instanceof UnreadableResourceError) {
+                        console.warn(`[PresetRepo.listWithDocs] skipping unreadable preset ${dirKey}/${name}:`, err.message);
+                        continue;
+                    }
+                    throw err;
+                }
             }
             out.sort((a, b) => a.name.localeCompare(b.name));
             return out;
@@ -164,5 +189,12 @@ export class PresetRepo {
     async listStateNamespaces(handle, apiId, name) {
         return this._engine.withTransaction(handle, (tx) =>
             tx.listPresetStateNamespaces(this._key(handle, apiId, name)));
+    }
+
+    async listStateRecords(handle, apiId) {
+        const dirKey = PRESET_FOLDER_BY_API_ID[apiId];
+        if (!dirKey) throw new Error(`PresetRepo.listStateRecords: invalid apiId ${apiId}`);
+        return this._engine.withTransaction(handle, (tx) =>
+            tx.listPresetStateRecords({ handle, dirKey }));
     }
 }

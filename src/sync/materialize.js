@@ -27,7 +27,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { PRESET_FOLDER_BY_API_ID } from '../storage/repositories/preset-repo.js';
 import { BUCKET_TO_DIR } from '../storage/repositories/named-doc-repo.js';
-import { withReadOnlyBypass } from '../storage/read-only-mode.js';
+import { assertWritable } from '../storage/read-only-mode.js';
 import { assertConfinedPath } from '../storage/path-confinement.js';
 import { readPresetInventory, readPresetEntry } from '../storage/preset-inventory.js';
 import { encodePresetRecordPath, decodePresetRecordPath, buildPresetIdentityView } from './preset-projection.js';
@@ -195,21 +195,29 @@ function writeChatJsonl(reuse, absPath, header, body) {
 
 function readChatJsonl(absPath) {
     const raw = fs.readFileSync(absPath, 'utf-8');
-    const lines = raw.split('\n').filter(l => l.length > 0);
-    if (lines.length === 0) return null;
+    const lines = raw.split(/\r?\n/).filter(l => l.trim().length > 0);
+    if (lines.length === 0) {
+        console.warn(`[sync] skipping empty chat file ${absPath}`);
+        return null;
+    }
     let header;
     try {
         header = JSON.parse(lines[0]);
-    } catch {
-        console.warn(`[sync] skipping malformed chat header at ${absPath}`);
+    } catch (error) {
+        console.warn(`[sync] skipping unreadable chat file ${absPath} (line 1): ${error.message}`);
+        return null;
+    }
+    if (!header || typeof header !== 'object' || Array.isArray(header)) {
+        console.warn(`[sync] skipping unreadable chat file ${absPath} (line 1): expected an object header`);
         return null;
     }
     const body = [];
     for (let i = 1; i < lines.length; i++) {
         try {
             body.push(JSON.parse(lines[i]));
-        } catch {
-            console.warn(`[sync] skipping malformed chat message line ${i + 1} at ${absPath}`);
+        } catch (error) {
+            console.warn(`[sync] skipping unreadable chat file ${absPath} (line ${i + 1}): ${error.message}`);
+            return null;
         }
     }
     return { header, body };
@@ -477,13 +485,10 @@ function listSidecarsForBase(dir, base) {
 function readJsonFile(absPath) {
     if (!fs.existsSync(absPath)) return null;
     const raw = fs.readFileSync(absPath, 'utf-8');
-    if (!raw) return null;
-    try {
-        return JSON.parse(raw);
-    } catch {
-        console.warn(`[sync] skipping malformed JSON at ${absPath}`);
-        return null;
+    if (!raw) {
+        throw new SyntaxError(`Empty JSON file at ${absPath}`);
     }
+    return JSON.parse(raw);
 }
 
 async function dematerializeSettings({ tx, handle, directories, workdir, stats }) {
@@ -619,14 +624,13 @@ async function dematerializeChats({ tx, handle, directories, workdir, stats }) {
             const parsed = readChatJsonl(abs);
             if (parsed == null) continue;
             const integrity = parsed.header?.chat_metadata?.integrity ?? '';
-            const now = Math.floor(Date.now() / 1000);
+            const now = Date.now();
             const key = { kind: 'chat', handle, charDir, name, isGroup: false };
             await tx.putResource(key, {
                 header: parsed.header,
                 body: parsed.body,
                 integrity,
                 updatedAt: now,
-                createdAt: now,
             });
             stats.recordsWritten++;
             const sidecars = listSidecarsForBase(charPath, name);
@@ -651,7 +655,7 @@ async function dematerializeChats({ tx, handle, directories, workdir, stats }) {
         const parsed = readChatJsonl(abs);
         if (parsed == null) continue;
         const integrity = parsed.header?.chat_metadata?.integrity ?? '';
-        const now = Math.floor(Date.now() / 1000);
+        const now = Date.now();
         // Group rows must already exist for putChatState to attach sidecars.
         // putResource on a chat row with isGroup=true creates the parent.
         const key = {
@@ -663,7 +667,6 @@ async function dematerializeChats({ tx, handle, directories, workdir, stats }) {
             body: parsed.body,
             integrity,
             updatedAt: now,
-            createdAt: now,
         });
         stats.recordsWritten++;
         const sidecars = listSidecarsForBase(groupChatsAbs, chatId);
@@ -902,13 +905,12 @@ export async function writeSqlRecordValue(tx, handle, record, value) {
             await tx.deleteResource(key);
             return;
         }
-        const now = Math.floor(Date.now() / 1000);
+        const now = Date.now();
         await tx.putResource(key, {
             header: value.header,
             body: value.body,
             integrity: value.header?.chat_metadata?.integrity ?? '',
             updatedAt: now,
-            createdAt: now,
         });
         return;
     }
@@ -1208,36 +1210,35 @@ export async function dematerializeWorkdirIntoUserData({
     }
     if (engine.kind === 'fs') return { recordsWritten: 0, recordsDeleted: 0 };
 
+    assertWritable();
     const enabled = new Set(categories || []);
     const stats = { recordsWritten: 0, recordsDeleted: 0 };
 
-    return withReadOnlyBypass(async () => {
-        if (enabled.has('settings')) {
-            await engine.withTransaction(handle, (tx) =>
-                dematerializeSettings({ tx, handle, directories, workdir, stats }));
-        }
-        if (enabled.has('stats')) {
-            await engine.withTransaction(handle, (tx) =>
-                dematerializeStats({ tx, handle, directories, workdir, stats }));
-        }
-        if (enabled.has('worlds')) {
-            await engine.withTransaction(handle, (tx) =>
-                dematerializeWorlds({ tx, handle, directories, workdir, stats }));
-        }
-        if (enabled.has('chats')) {
-            await engine.withTransaction(handle, (tx) =>
-                dematerializeChats({ tx, handle, directories, workdir, stats }));
-        }
-        for (const [catId, dirKey] of Object.entries(PRESET_DIR_KEY_BY_CATEGORY)) {
-            if (!enabled.has(catId)) continue;
-            await engine.withTransaction(handle, (tx) =>
-                dematerializePreset({ tx, handle, directories, workdir, stats, dirKey }));
-        }
-        for (const [catId, bucket] of Object.entries(NAMED_DOC_BUCKET_BY_CATEGORY)) {
-            if (!enabled.has(catId)) continue;
-            await engine.withTransaction(handle, (tx) =>
-                dematerializeNamedDoc({ tx, handle, directories, workdir, stats, bucket }));
-        }
-        return stats;
-    });
+    if (enabled.has('settings')) {
+        await engine.withTransaction(handle, (tx) =>
+            dematerializeSettings({ tx, handle, directories, workdir, stats }));
+    }
+    if (enabled.has('stats')) {
+        await engine.withTransaction(handle, (tx) =>
+            dematerializeStats({ tx, handle, directories, workdir, stats }));
+    }
+    if (enabled.has('worlds')) {
+        await engine.withTransaction(handle, (tx) =>
+            dematerializeWorlds({ tx, handle, directories, workdir, stats }));
+    }
+    if (enabled.has('chats')) {
+        await engine.withTransaction(handle, (tx) =>
+            dematerializeChats({ tx, handle, directories, workdir, stats }));
+    }
+    for (const [catId, dirKey] of Object.entries(PRESET_DIR_KEY_BY_CATEGORY)) {
+        if (!enabled.has(catId)) continue;
+        await engine.withTransaction(handle, (tx) =>
+            dematerializePreset({ tx, handle, directories, workdir, stats, dirKey }));
+    }
+    for (const [catId, bucket] of Object.entries(NAMED_DOC_BUCKET_BY_CATEGORY)) {
+        if (!enabled.has(catId)) continue;
+        await engine.withTransaction(handle, (tx) =>
+            dematerializeNamedDoc({ tx, handle, directories, workdir, stats, bucket }));
+    }
+    return stats;
 }

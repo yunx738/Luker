@@ -55,12 +55,13 @@ describe('buildRequestBodyFromEmbedProfile — minimal profiles', () => {
 });
 
 describe('buildRequestBodyFromEmbedProfile — credential triplet', () => {
-    test('api-url alone becomes reverse_proxy (no proxy_password without password)', () => {
+    test('cloud api-url without proxy-password becomes base_url even with default active secret (empty secret-id)', () => {
         const body = buildRequestBodyFromEmbedProfile({
             source: 'openai',
             'api-url': 'https://proxy.local',
         });
-        expect(body.reverse_proxy).toBe('https://proxy.local');
+        expect(body.base_url).toBe('https://proxy.local');
+        expect(body).not.toHaveProperty('reverse_proxy');
         expect(body).not.toHaveProperty('proxy_password');
     });
 
@@ -83,13 +84,27 @@ describe('buildRequestBodyFromEmbedProfile — credential triplet', () => {
         expect(body).not.toHaveProperty('proxy_password');
     });
 
-    test('secret-id propagates regardless of api-url', () => {
+    test('secret-id propagates and switches keyless api-url to base_url instead of reverse_proxy', () => {
         expect(buildRequestBodyFromEmbedProfile({ source: 'openai', 'secret-id': 'sec-1' }).secret_id).toBe('sec-1');
-        expect(buildRequestBodyFromEmbedProfile({
+        const baseUrlWithSecret = buildRequestBodyFromEmbedProfile({
             source: 'openai',
             'api-url': 'https://proxy',
             'secret-id': 'sec-2',
-        }).secret_id).toBe('sec-2');
+        });
+        expect(baseUrlWithSecret.base_url).toBe('https://proxy');
+        expect(baseUrlWithSecret.secret_id).toBe('sec-2');
+        expect(baseUrlWithSecret).not.toHaveProperty('reverse_proxy');
+
+        for (const source of ['cohere', 'jina', 'siliconflow', 'togetherai', 'electronhub', 'openrouter']) {
+            const body = buildRequestBodyFromEmbedProfile({
+                source,
+                'api-url': 'https://gw.example/v1',
+                'secret-id': `sec-${source}`,
+            });
+            expect(body.base_url).toBe('https://gw.example/v1');
+            expect(body.secret_id).toBe(`sec-${source}`);
+            expect(body).not.toHaveProperty('reverse_proxy');
+        }
     });
 
     test('whitespace-only triplet fields are dropped', () => {
@@ -104,13 +119,14 @@ describe('buildRequestBodyFromEmbedProfile — credential triplet', () => {
         expect(body).not.toHaveProperty('proxy_password');
     });
 
-    test('empty-string proxy-password is treated as missing (no auth via proxy)', () => {
+    test('empty-string proxy-password on cloud source uses base_url without proxy_password', () => {
         const body = buildRequestBodyFromEmbedProfile({
             source: 'openai',
             'api-url': 'https://proxy',
             'proxy-password': '',
         });
-        expect(body.reverse_proxy).toBe('https://proxy');
+        expect(body.base_url).toBe('https://proxy');
+        expect(body).not.toHaveProperty('reverse_proxy');
         expect(body).not.toHaveProperty('proxy_password');
     });
 });
@@ -289,6 +305,62 @@ describe('buildRequestBodyFromEmbedProfile — google sources', () => {
     test('non-google sources do not get the api field', () => {
         expect(buildRequestBodyFromEmbedProfile({ source: 'openai' })).not.toHaveProperty('api');
     });
+
+    test('palm with api-url and secret-id (no proxy-password) emits base_url without reverse_proxy', () => {
+        expect(buildRequestBodyFromEmbedProfile({
+            source: 'palm',
+            'api-url': 'https://proxy.example/v1beta',
+            'secret-id': 'sec-1',
+        })).toEqual({
+            source: 'palm',
+            api: 'makersuite',
+            base_url: 'https://proxy.example/v1beta',
+            secret_id: 'sec-1',
+        });
+    });
+
+    test('vertexai with api-url and secret-id (no proxy-password) emits base_url without reverse_proxy', () => {
+        const body = buildRequestBodyFromEmbedProfile({
+            source: 'vertexai',
+            'api-url': 'https://v.example/v1',
+            'secret-id': 'sec-v',
+        });
+        expect(body).toEqual({
+            source: 'vertexai',
+            api: 'vertexai',
+            base_url: 'https://v.example/v1',
+            secret_id: 'sec-v',
+        });
+        expect(body).not.toHaveProperty('reverse_proxy');
+    });
+
+    test('palm and vertexai with api-url and proxy-password emit reverse_proxy and proxy_password without base_url', () => {
+        const palmBody = buildRequestBodyFromEmbedProfile({
+            source: 'palm',
+            'api-url': 'https://proxy.example/v1beta',
+            'proxy-password': 'pw',
+        });
+        expect(palmBody).toEqual({
+            source: 'palm',
+            api: 'makersuite',
+            reverse_proxy: 'https://proxy.example/v1beta',
+            proxy_password: 'pw',
+        });
+        expect(palmBody).not.toHaveProperty('base_url');
+
+        const vertexBody = buildRequestBodyFromEmbedProfile({
+            source: 'vertexai',
+            'api-url': 'https://v.example/v1',
+            'proxy-password': 'pw-v',
+        });
+        expect(vertexBody).toEqual({
+            source: 'vertexai',
+            api: 'vertexai',
+            reverse_proxy: 'https://v.example/v1',
+            proxy_password: 'pw-v',
+        });
+        expect(vertexBody).not.toHaveProperty('base_url');
+    });
 });
 
 describe('buildRequestBodyFromEmbedProfile — full integration', () => {
@@ -424,7 +496,68 @@ describe('buildRequestBodyFromRerankProfile', () => {
         expect(body).not.toHaveProperty('apiKey');
     });
 
+    test('cohere and jina with api-url + secret-id (no proxy-password) emit base_url + secret_id without reverse_proxy', () => {
+        for (const source of ['cohere', 'jina']) {
+            const body = buildRequestBodyFromRerankProfile({
+                source,
+                model: 'rerank-model',
+                'api-url': 'https://rerank-gw.example/v1',
+                'secret-id': `sec-${source}`,
+            });
+            expect(body).toEqual({
+                source,
+                model: 'rerank-model',
+                base_url: 'https://rerank-gw.example/v1',
+                secret_id: `sec-${source}`,
+            });
+            expect(body).not.toHaveProperty('reverse_proxy');
+        }
+    });
+
+    test('cohere and jina with api-url and default active secret (no proxy-password, no secret-id) emit base_url without reverse_proxy', () => {
+        for (const source of ['cohere', 'jina']) {
+            const body = buildRequestBodyFromRerankProfile({
+                source,
+                model: 'rerank-model',
+                'api-url': 'https://rerank-gw.example/v1',
+            });
+            expect(body).toEqual({
+                source,
+                model: 'rerank-model',
+                base_url: 'https://rerank-gw.example/v1',
+            });
+            expect(body).not.toHaveProperty('reverse_proxy');
+            expect(body).not.toHaveProperty('secret_id');
+        }
+    });
+
     test('blank model is dropped', () => {
         expect(buildRequestBodyFromRerankProfile({ source: 'cohere', model: '' })).toEqual({ source: 'cohere' });
+    });
+
+    test('strict-secret-id keyless custom URL profiles emit strict_secret_id: true across embed and rerank', () => {
+        expect(buildRequestBodyFromEmbedProfile({
+            source: 'openai',
+            model: 'local-embed',
+            'api-url': 'http://127.0.0.1:8080/v1',
+            'strict-secret-id': true,
+        })).toEqual({
+            source: 'openai',
+            model: 'local-embed',
+            base_url: 'http://127.0.0.1:8080/v1',
+            strict_secret_id: true,
+        });
+
+        expect(buildRequestBodyFromRerankProfile({
+            source: 'jina',
+            model: 'local-rerank',
+            'api-url': 'http://127.0.0.1:8080/v1',
+            'strict-secret-id': true,
+        })).toEqual({
+            source: 'jina',
+            model: 'local-rerank',
+            base_url: 'http://127.0.0.1:8080/v1',
+            strict_secret_id: true,
+        });
     });
 });

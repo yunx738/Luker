@@ -7,7 +7,7 @@ import { S3Client, CreateBucketCommand } from '@aws-sdk/client-s3';
 import { startRustfsContainer } from './s3-container.js';
 import { settleCleanup } from './container-lifecycle.js';
 import { startS3Proxy } from './s3-proxy.js';
-import { startServer } from '../../harness/server.js';
+import { resolveWarmupBundlesDir, startServer } from '../../harness/server.js';
 import { backendCard, openLanSyncPanel, setSyncSchedule, userRootOf } from './sync.js';
 import { createWorldBook, selectWorldBook } from './ui-worldinfo.js';
 
@@ -42,6 +42,34 @@ export async function onboardS3Page(page, baseURL) {
     await welcome.locator('.popup-button-ok').click();
     await expect(welcome).toHaveCount(0);
     expect((await saved).ok()).toBe(true);
+
+    // Dismiss follow-up startup onboarding dialogs (core settings-onboarding prompts + Workbench quick-setup)
+    // so subsequent clicks in the main UI are not blocked by native onboarding dialogs.
+    const followUpModal = page.locator('dialog.popup.so-dialog, dialog.popup.lw-onb-dialog').first();
+    const shown = await followUpModal.waitFor({ state: 'visible', timeout: 5_000 }).then(() => true, () => false);
+    if (shown) {
+        for (let i = 0; i < 4; i += 1) {
+            const coreDialog = page.locator('dialog.popup.so-dialog').first();
+            if (!(await coreDialog.isVisible().catch(() => false))) break;
+            const laterBtn = coreDialog.locator('button.popup-btn.is-ghost').first();
+            await laterBtn.click();
+            await coreDialog.waitFor({ state: 'detached', timeout: 10_000 });
+        }
+        const quickSetup = page.locator('dialog.popup.lw-onb-dialog').first();
+        if (await quickSetup.isVisible().catch(() => false)) {
+            const onbSaved = page.waitForResponse(
+                response => {
+                    const p = new URL(response.url()).pathname;
+                    return (p === '/api/settings/patch' || p === '/api/settings/save')
+                        && response.request().method() === 'POST';
+                },
+                { timeout: 10_000 },
+            );
+            await quickSetup.locator('.lw-onb-foot button.popup-btn.is-ghost').click();
+            await expect(page.locator('dialog.popup.lw-onb-dialog')).toHaveCount(0, { timeout: 10_000 });
+            expect((await onbSaved).ok()).toBe(true);
+        }
+    }
 }
 
 export async function createReadyWorldBook(page, name) {
@@ -112,8 +140,7 @@ export function s3Fixture(test) {
             if (!scope) throw new Error('S3 fixture device requires a managed test scope');
             const server = await startServer({ scope, batchKey: 'sync', scenarioId: `s3-${name}-${randomBytes(4).toString('hex')}`, extraEnv: { TZ: 'UTC', ...extraEnv }, extraConfig, onboarding });
             if (jitless || process.env.LUKER_TASK12_ACTUAL_JITLESS === '1' || process.env.LUKER_TASK13_ACTUAL_JITLESS === '1' || process.env.LUKER_TASK14_ACTUAL_JITLESS === '1') {
-                const cache = path.join(server.dataRoot, '_webpack');
-                const bundles = fs.readdirSync(cache).map(dir => path.join(cache, dir, 'output')).find(dir => fs.existsSync(path.join(dir, 'lib.core.bundle.js')));
+                const bundles = resolveWarmupBundlesDir(server.dataRoot);
                 expect(bundles).toBeTruthy();
                 await server.restart({ jitless: true, extraEnv: { LUKER_FORCE_JITLESS: '1', LUKER_PREBUILT_BUNDLES_DIR: bundles } });
                 expect(server.execArgv).toContain('--jitless');

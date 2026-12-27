@@ -36,9 +36,9 @@ globalThis.Luker = {
 };
 
 const { ADVANCED_SETTING_DEFAULTS, normalizeAdvancedSettings } =
-    await import('../../public/scripts/extensions/memory-graph/config-iteration/advanced-settings.js');
+    await import('../../public/scripts/extensions/memory-graph/advanced-settings.js');
 const { CONFIG_FIELDS } =
-    await import('../../public/scripts/extensions/memory-graph/config-iteration/fields.js');
+    await import('../../public/scripts/extensions/memory-graph/settings-fields.js');
 const {
     configure,
     getCharacterAdvancedOverrideByAvatar,
@@ -94,9 +94,10 @@ describe('getCharacterAdvancedOverrideByAvatar', () => {
         expect(override).not.toBe(ctx.characters[0].data.extensions.memory_graph.advancedOverride);
     });
 
-    test('returns null when the blob slot is missing or empty', () => {
+    test('returns null when the blob slot is missing, empty, or only holds promptDefaultsInitialized', () => {
         expect(getCharacterAdvancedOverrideByAvatar(makeContext(), 'a.png')).toBeNull();
         expect(getCharacterAdvancedOverrideByAvatar(makeContext({}), 'a.png')).toBeNull();
+        expect(getCharacterAdvancedOverrideByAvatar(makeContext({ promptDefaultsInitialized: true }), 'a.png')).toBeNull();
         expect(getCharacterAdvancedOverrideByAvatar(makeContext(undefined, { schemaOverride: undefined }), 'a.png')).toBeNull();
     });
 
@@ -276,8 +277,8 @@ describe('persistCharacterAdvancedOverride', () => {
         const defaults = {
             extractTemplate: CONFIG_FIELDS['settings.extractTemplate'].defaultValue,
             extractEdgeRules: CONFIG_FIELDS['settings.extractEdgeRules'].defaultValue,
-            graphIterSystemPrompt: CONFIG_FIELDS['settings.graphIterSystemPrompt'].defaultValue,
-            configIterSystemPrompt: CONFIG_FIELDS['settings.configIterSystemPrompt'].defaultValue,
+            recallRouteSystemPrompt: CONFIG_FIELDS['settings.recallRouteSystemPrompt'].defaultValue,
+            recallFinalizeSystemPrompt: CONFIG_FIELDS['settings.recallFinalizeSystemPrompt'].defaultValue,
         };
         const normalized = normalizeAdvancedSettings(defaults, {});
         for (const [key, value] of Object.entries(defaults)) {

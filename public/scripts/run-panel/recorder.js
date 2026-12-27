@@ -13,11 +13,11 @@ import { accountLocalStorage } from '../lens-shared/current-account.js';
 import { i18n } from './dock-i18n.js';
 
 export const HISTORY_KEY = 'orchestraLens.history.v1';
-const TERMINAL = new Set(['done', 'failed']);
+const TERMINAL = new Set(['done', 'failed', 'aborted']);
 const UNINITIALIZED = Symbol('uninitialized');
 
 export function runKeyOf(source, runId) {
-    return `${String(source || 'orchestrator')}:${String(runId ?? '')}`;
+    return `${String(source || 'run')}:${String(runId ?? '')}`;
 }
 
 export function parseRunKey(target) {
@@ -314,9 +314,9 @@ export function createRecorder({
         .filter(Boolean);
 
     return {
-        attach(store, source = 'orchestrator') {
+        attach(store, source = 'run') {
             if (!store?.subscribe || attached.has(store)) return;
-            const entry = { store, source: String(source || 'orchestrator'), current: null, unsubscribe: null };
+            const entry = { store, source: String(source || 'run'), current: null, unsubscribe: null };
             attached.set(store, entry);
             entry.unsubscribe = store.subscribe(event => onEvent(entry, event));
             const run = store.getCurrentRun?.();

@@ -6,9 +6,13 @@ import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 
 import validateAvatarUrlMiddleware from '../middleware/validateFileName.js';
-import { acknowledgeGenerationJobsForPersistTarget, acknowledgeGenerationJobsForRequest } from './backends/luker-generation.js';
+import {
+    acknowledgePersistedTasksById,
+} from '../luker-dispatch/chat-persistence.js';
 import { isPathUnderParent } from '../util.js';
-import { ConflictError, InvalidArgumentError, NotFoundError, StorageReadOnlyError } from '../storage/errors.js';
+import { createDownloadTicketStore } from '../download-tickets.js';
+import { ConflictError, InvalidArgumentError, NotFoundError, StorageReadOnlyError, UnreadableResourceError } from '../storage/errors.js';
+import { TrashConflictError, TrashValidationError } from '../trash/errors.js';
 import { assertSafeRepoName, stripJsonlExt } from '../storage/name-validation.js';
 import { sendJsonResource, sendResourceReadError } from '../http-resource-cache.js';
 import {
@@ -18,6 +22,7 @@ import {
     ChatValidationError,
 } from '../chats/errors.js';
 import { isChatIntegrityCheckEnabled } from '../chats/backups.js';
+import { removeInjectFilters } from '../chats/importers.js';
 import {
     isChatMessageLike,
     normalizeChatStateNamespace,
@@ -27,7 +32,10 @@ import {
 } from '../chats/transforms.js';
 import {
     appendMessages,
+    branchChatAtomic,
+    convertSoloChatToGroup,
     deleteChat,
+    deleteChatAtomic,
     deleteChatState,
     exportChat,
     getChat,
@@ -37,19 +45,24 @@ import {
     getRecentChats,
     importCharacterChats,
     importGroupChat,
+    listChatStateNamespaces,
+    listGroupChats,
     mergeChats,
     patchChatState,
     patchMessages,
     patchMetadata,
     renameCharacterChats,
     renameChat,
+    renameChatAtomic,
     saveChat,
     searchChats,
     splitChat,
     updateMetadata,
 } from '../chats/service.js';
-import { mergeCharacterAttributes } from '../characters/service.js';
+import { GroupNotFoundError, GroupValidationError } from '../groups/errors.js';
+import { saveGroupChatAndRegister } from '../groups/service.js';
 
+export { removeInjectFilters };
 export const router = express.Router();
 
 // Reasons the rename route reports to the client. The frontend turns them into
@@ -163,30 +176,41 @@ function isRfc6902TestOperation(value) {
         && (value.path === undefined || value.path === null || typeof value.path === 'string');
 }
 
-function collectLukerGenerationIds(value, generationIds = new Set(), depth = 0) {
-    if (depth > 8 || value === null || value === undefined || isRfc6902TestOperation(value)) {
-        return generationIds;
-    }
-
-    const generationId = String(value?.extra?.luker_generation_id || '').trim();
-    if (generationId) {
-        generationIds.add(generationId);
-    }
-
-    if (Array.isArray(value)) {
-        for (const item of value) {
-            collectLukerGenerationIds(item, generationIds, depth + 1);
+function collectLukerGenerationIds(rootValue, generationIds = new Set()) {
+    const seen = new WeakSet();
+    const stack = [rootValue];
+    while (stack.length > 0) {
+        const value = stack.pop();
+        if (value === null || value === undefined || typeof value !== 'object' || isRfc6902TestOperation(value)) {
+            continue;
         }
-        return generationIds;
-    }
+        if (seen.has(value)) {
+            continue;
+        }
+        seen.add(value);
 
-    if (!_.isObjectLike(value) || isChatMessageLike(value)) {
-        return generationIds;
-    }
+        const generationId = String(value?.extra?.luker_generation_id || '').trim();
+        if (generationId) {
+            generationIds.add(generationId);
+        }
 
-    for (const nestedValue of Object.values(value)) {
-        if (nestedValue && typeof nestedValue === 'object') {
-            collectLukerGenerationIds(nestedValue, generationIds, depth + 1);
+        if (Array.isArray(value)) {
+            for (const item of value) {
+                if (item && typeof item === 'object') {
+                    stack.push(item);
+                }
+            }
+            continue;
+        }
+
+        if (!_.isObjectLike(value) || isChatMessageLike(value)) {
+            continue;
+        }
+
+        for (const nestedValue of Object.values(value)) {
+            if (nestedValue && typeof nestedValue === 'object') {
+                stack.push(nestedValue);
+            }
         }
     }
 
@@ -202,50 +226,20 @@ function acknowledgeGenerationIdsFromValue(request, value, { includeBodyGenerati
         if (bodyGenerationId) {
             generationIds.add(bodyGenerationId);
         }
+        if (Array.isArray(request?.body?.luker_generation_ids)) {
+            for (const rawId of request.body.luker_generation_ids) {
+                const normalized = typeof rawId === 'string' ? rawId.trim() : '';
+                if (normalized) {
+                    generationIds.add(normalized);
+                }
+            }
+        }
     }
     const ids = Array.from(generationIds);
     if (ids.length === 0) {
         return [];
     }
-    return acknowledgeGenerationJobsForRequest(request, ids);
-}
-
-function acknowledgeGenerationFromValueOrPersistTarget(request, value, persistTarget) {
-    const explicitAcknowledged = acknowledgeGenerationIdsFromValue(request, value);
-    if (explicitAcknowledged.length > 0 || !persistTarget || typeof persistTarget !== 'object') {
-        return explicitAcknowledged;
-    }
-
-    return acknowledgeGenerationJobsForPersistTarget(request, persistTarget, {
-        statuses: ['awaiting_ack'],
-        maxJobs: 1,
-    });
-}
-
-function buildCharacterPersistTargetHint(request) {
-    const avatarUrl = String(request?.body?.avatar_url || '').trim();
-    const fileName = String(request?.body?.file_name || '').trim();
-    if (!avatarUrl || !fileName) {
-        return null;
-    }
-
-    return {
-        kind: 'character',
-        avatar_url: avatarUrl,
-        file_name: fileName,
-    };
-}
-
-function buildGroupPersistTargetHint(request) {
-    const groupId = String(request?.body?.id || '').trim();
-    if (!groupId) {
-        return null;
-    }
-
-    return {
-        kind: 'group',
-        id: groupId,
-    };
+    return acknowledgePersistedTasksById(request, ids);
 }
 
 function sendIntegrityConflict(response, error) {
@@ -274,6 +268,9 @@ function handleChatWriteError(response, error, {
         if (notFoundMessage && error.code === 'chat_not_found') {
             return response.status(error.status).send({ error: notFoundMessage });
         }
+        return response.status(error.status).send({ error: error.code });
+    }
+    if (error instanceof GroupNotFoundError || error instanceof GroupValidationError) {
         return response.status(error.status).send({ error: error.code });
     }
     if (error instanceof InvalidArgumentError) {
@@ -339,11 +336,80 @@ function handleStateError(response, error, logLabel, {
     if (error instanceof ChatPatchValidationError) {
         return response.status(400).send({ error: patchValidationMessage });
     }
+    if (error instanceof NotFoundError) {
+        return response.status(404).send({ error: 'chat_not_found' });
+    }
+    if (error instanceof UnreadableResourceError) {
+        return response.status(422).send({ code: 'invalid_resource', error: error.message || 'Chat state document is not valid JSON.' });
+    }
     if (error instanceof StorageReadOnlyError) {
         return response.status(503).send({ error: 'storage_read_only', message: error.message });
     }
     console.error(logLabel, error);
     return response.status(500).send({ error: true });
+}
+
+function handleAtomicLifecycleError(response, error, logLabel) {
+    if (error instanceof StorageReadOnlyError) {
+        return response.status(503).send({ error: 'storage_read_only', message: error.message });
+    }
+    if (error instanceof ChatIntegrityConflictError) {
+        return sendIntegrityConflict(response, error);
+    }
+    if (error instanceof ConflictError) {
+        return response.status(409).send({
+            code: error.code,
+            details: error.details,
+            error: error.code || error.message,
+        });
+    }
+    if (error instanceof TrashConflictError) {
+        return response.status(409).send({
+            code: error.code || 'restore_collision',
+            conflicts: error.details?.conflicts,
+            error: error.message,
+        });
+    }
+    if (error instanceof ChatValidationError) {
+        return response.status(error.status).send({ code: error.code, error: error.code });
+    }
+    if (error instanceof TrashValidationError || error instanceof InvalidArgumentError) {
+        return response.status(400).send({ error: error.message });
+    }
+    console.error(logLabel, error);
+    return response.status(500).send({ error: String(error?.message || error || 'internal_error') });
+}
+
+function parseDeleteAtomicCommonFields(body) {
+    const mediaPaths = body.mediaPaths ?? body.media_paths ?? [];
+    const deleteLorebook = body.deleteLorebook ?? body.delete_lorebook ?? '';
+    const deleteLorebooks = body.deleteLorebooks ?? body.delete_lorebooks;
+    const selectFallbackChat = body.selectFallbackChat ?? body.select_fallback_chat ?? false;
+    const undoable = body.undoable ?? true;
+
+    if (!Array.isArray(mediaPaths) || mediaPaths.some((p) => typeof p !== 'string')) {
+        return { error: 'mediaPaths must be an array of strings.' };
+    }
+    if (deleteLorebook !== null && deleteLorebook !== undefined && typeof deleteLorebook !== 'string') {
+        return { error: 'deleteLorebook must be a string.' };
+    }
+    if (deleteLorebooks !== null && deleteLorebooks !== undefined
+        && (!Array.isArray(deleteLorebooks) || deleteLorebooks.some((n) => typeof n !== 'string'))) {
+        return { error: 'deleteLorebooks must be an array of strings.' };
+    }
+    if (typeof selectFallbackChat !== 'boolean') {
+        return { error: 'selectFallbackChat must be a boolean.' };
+    }
+    if (typeof undoable !== 'boolean') {
+        return { error: 'undoable must be a boolean.' };
+    }
+    return {
+        mediaPaths,
+        deleteLorebook: deleteLorebook ?? '',
+        deleteLorebooks: deleteLorebooks ?? [],
+        selectFallbackChat,
+        undoable,
+    };
 }
 
 function chatStateTargetFromQuery(query) {
@@ -380,13 +446,15 @@ router.post('/save', validateAvatarUrlMiddleware, async function (request, respo
             {
                 chatData,
                 force: Boolean(request.body?.force),
+                isNewChat: Boolean(request.body?.new_chat),
                 checkIntegrity: isChatIntegrityCheckEnabled(),
                 allowHeaderless: false,
+                incomingGenerationId: typeof request.body?.luker_generation_id === 'string' ? request.body.luker_generation_id : '',
                 syncGate: false,
             },
         );
 
-        acknowledgeGenerationFromValueOrPersistTarget(request, chatData, buildCharacterPersistTargetHint(request));
+        acknowledgeGenerationIdsFromValue(request, chatData);
         return response.send({ ok: true, integrity });
     } catch (error) {
         return handleChatWriteError(response, error);
@@ -462,7 +530,7 @@ router.post('/append', validateAvatarUrlMiddleware, async function (request, res
             },
         );
 
-        acknowledgeGenerationFromValueOrPersistTarget(request, messages, buildCharacterPersistTargetHint(request));
+        acknowledgeGenerationIdsFromValue(request, messages);
         return response.send({ ok: true, ...result });
     } catch (error) {
         return handleChatWriteError(response, error);
@@ -495,11 +563,7 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
             },
         );
 
-        if (touchesMessageContent) {
-            acknowledgeGenerationFromValueOrPersistTarget(request, operations, buildCharacterPersistTargetHint(request));
-        } else {
-            acknowledgeGenerationIdsFromValue(request, operations, { includeBodyGenerationId: false });
-        }
+        acknowledgeGenerationIdsFromValue(request, operations, { includeBodyGenerationId: touchesMessageContent });
         return response.send({ ok: true, ...result });
     } catch (error) {
         return handleChatWriteError(response, error);
@@ -586,7 +650,21 @@ router.post('/get', validateAvatarUrlMiddleware, async function (request, respon
 
 router.get('/state/get', async function (request, response) {
     const target = chatStateTargetFromQuery(request.query);
-    const namespace = normalizeChatStateNamespace(request.query?.namespace);
+    let namespace;
+    try {
+        namespace = normalizeChatStateNamespace(request.query?.namespace);
+    } catch (error) {
+        if (error instanceof ChatValidationError) {
+            const badResource = `chat-state:${target?.is_group ? 'group' : 'chat'}:${target?.is_group ? target?.id : `${target?.avatar_url}:${target?.file_name}`}:`;
+            return sendResourceReadError(response, {
+                code: 'invalid_args',
+                resource: badResource,
+                detail: error.message,
+                status: 400,
+            });
+        }
+        throw error;
+    }
     const resource = `chat-state:${target?.is_group ? 'group' : 'chat'}:${target?.is_group ? target?.id : `${target?.avatar_url}:${target?.file_name}`}:${namespace}`;
     if (!target) {
         return sendResourceReadError(response, {
@@ -616,6 +694,14 @@ router.get('/state/get', async function (request, response) {
             value: { ok: true, data },
         });
     } catch (error) {
+        if (error instanceof UnreadableResourceError) {
+            return sendResourceReadError(response, {
+                code: 'invalid_resource',
+                resource,
+                detail: error.message || 'Chat state document is not valid JSON.',
+                status: 422,
+            });
+        }
         if (error instanceof ChatValidationError) {
             return sendResourceReadError(response, {
                 code: 'invalid_args',
@@ -647,6 +733,19 @@ router.post('/state/get', async function (request, response) {
         return response.send({ ok: true, data });
     } catch (error) {
         return handleStateError(response, error, 'Error reading chat state sidecar:');
+    }
+});
+
+router.post('/state/list', async function (request, response) {
+    try {
+        const target = request.body || {};
+        const namespaces = await listChatStateNamespaces(
+            ownerFromRequest(request),
+            stateTargetFromBody(target),
+        );
+        return response.send({ ok: true, namespaces });
+    } catch (error) {
+        return handleStateError(response, error, 'Error listing chat state sidecars:');
     }
 });
 
@@ -765,15 +864,9 @@ router.post('/rename-character', validateAvatarUrlMiddleware, async function (re
                 : '',
             renameChatFiles: Boolean(request.body?.rename_chat_files),
             activeChat: typeof request.body?.active_chat === 'string' ? request.body.active_chat : '',
+            syncCharacterPointer: true,
             syncGate: false,
         });
-
-        if (result.renamedActiveChat) {
-            await mergeCharacterAttributes(owner, {
-                update: { avatar: avatarUrl, chat: result.renamedActiveChat },
-                syncGate: false,
-            });
-        }
 
         return response.send({ ok: true, ...result });
     } catch (error) {
@@ -821,33 +914,281 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
     }
 });
 
-router.post('/export', validateAvatarUrlMiddleware, async function (request, response) {
-    if (!request.body?.file || (!request.body.avatar_url && request.body.is_group === false)) {
-        return response.sendStatus(400);
+const chatExportTickets = createDownloadTicketStore();
+
+function parseChatExportRequest(request, response) {
+    const rawFile = request.body?.file;
+    const isGroup = Boolean(request.body?.is_group);
+    if (
+        typeof rawFile !== 'string'
+        || !rawFile.trim()
+        || (!isGroup && (typeof request.body?.avatar_url !== 'string' || !request.body.avatar_url.trim()))
+    ) {
+        response.sendStatus(400);
+        return null;
     }
 
-    const isGroup = Boolean(request.body.is_group);
-    const exportfilename = request.body.exportfilename;
+    const file = rawFile.trim();
+    const target = isGroup
+        ? { isGroup: true, id: file }
+        : { isGroup: false, avatarUrl: request.body.avatar_url, file };
+    const format = request.body.format;
+    const fallbackExt = format === 'jsonl' ? 'jsonl' : 'txt';
+    const fallbackBase = path.basename(stripJsonlExt(file));
+    const fallbackName = `${(!fallbackBase || fallbackBase === '.' || fallbackBase === '..') ? 'chat' : fallbackBase}.${fallbackExt}`;
+    const rawName = typeof request.body.exportfilename === 'string' ? request.body.exportfilename.trim() : '';
+    const candidateName = rawName ? path.basename(rawName) : '';
+    const exportfilename = (!candidateName || candidateName === '.' || candidateName === '..')
+        ? fallbackName
+        : candidateName;
+
+    return {
+        isGroup,
+        target,
+        format,
+        exportfilename,
+        avatarUrl: request.body.avatar_url,
+        file,
+    };
+}
+
+function buildMissingChatExportError(parsed) {
+    const targetLabel = parsed.isGroup ? 'group' : (resolveAvatarDirectoryName(parsed.avatarUrl) || 'character');
+    return `Could not find chat to export. Source chat: ${targetLabel}/${stripJsonlExt(parsed.file)}.`;
+}
+
+function classifyChatExportError(error) {
+    if (error instanceof ChatValidationError) {
+        return {
+            status: Number.isInteger(error.status) ? error.status : 400,
+            error: error.code || error.message || 'invalid_target',
+        };
+    }
+    if (error instanceof InvalidArgumentError) {
+        return {
+            status: 400,
+            error: error.message || 'invalid_argument',
+        };
+    }
+    return {
+        status: 500,
+        error: String(error?.message || 'Chat export failed.'),
+    };
+}
+
+router.post('/export', validateAvatarUrlMiddleware, async function (request, response) {
+    const parsed = parseChatExportRequest(request, response);
+    if (!parsed) {
+        return;
+    }
 
     try {
-        const target = isGroup
-            ? { isGroup: true, id: request.body.file }
-            : { isGroup: false, avatarUrl: request.body.avatar_url, file: request.body.file };
-        const exported = await exportChat(ownerFromRequest(request), target, request.body.format);
+        const exported = await exportChat(ownerFromRequest(request), parsed.target, parsed.format);
         if (exported == null) {
-            const targetLabel = isGroup ? 'group' : (resolveAvatarDirectoryName(request.body.avatar_url) || 'character');
-            const errorMessage = `Could not find chat to export. Source chat: ${targetLabel}/${stripJsonlExt(request.body.file)}.`;
+            const errorMessage = buildMissingChatExportError(parsed);
             console.error(errorMessage);
             return response.status(404).json({ error: errorMessage });
         }
 
-        console.info(`Chat exported as ${exportfilename}`);
+        console.info(`Chat exported as ${parsed.exportfilename}`);
         response.setHeader('Content-Type', exported.contentType);
-        response.setHeader('Content-Disposition', `attachment; filename="${encodeURI(path.basename(exportfilename))}"`);
+        response.setHeader('Content-Disposition', `attachment; filename="${encodeURI(parsed.exportfilename)}"`);
         return response.status(200).send(exported.content);
     } catch (error) {
+        const classified = classifyChatExportError(error);
         console.error('chat export failed.', error);
-        return response.sendStatus(400);
+        return response.status(classified.status).json({ error: classified.error });
+    }
+});
+
+router.post('/export/ticket', validateAvatarUrlMiddleware, async function (request, response) {
+    const parsed = parseChatExportRequest(request, response);
+    if (!parsed) {
+        return;
+    }
+
+    try {
+        const summary = await getChatSummary(ownerFromRequest(request), parsed.target);
+        if (summary == null) {
+            const errorMessage = buildMissingChatExportError(parsed);
+            console.error(errorMessage);
+            return response.status(404).json({ error: errorMessage });
+        }
+
+        const { ticket } = chatExportTickets.create({
+            ownerHandle: request.user.profile.handle,
+            fileName: parsed.exportfilename,
+            payload: parsed,
+        });
+
+        response.setHeader('Cache-Control', 'no-store');
+        return response.json({
+            ticket,
+            downloadUrl: `/api/chats/export/download/${ticket}`,
+            statusUrl: `/api/chats/export/ticket/${ticket}`,
+            cancelUrl: `/api/chats/export/ticket/${ticket}/cancel`,
+            fileName: parsed.exportfilename,
+        });
+    } catch (error) {
+        const classified = classifyChatExportError(error);
+        console.error('chat export ticket creation failed.', error);
+        return response.status(classified.status).json({ error: classified.error });
+    }
+});
+
+router.get('/export/ticket/:ticket', function (request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    const lookup = chatExportTickets.getStatus(request.params.ticket, request.user.profile.handle);
+    if (!lookup.ok) {
+        return response.status(lookup.status).json({ error: lookup.error });
+    }
+    return response.json(lookup.status);
+});
+
+router.post('/export/ticket/:ticket/cancel', function (request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    const result = chatExportTickets.cancel(request.params.ticket, request.user.profile.handle);
+    if (!result.ok) {
+        return response.status(result.status).json({ error: result.error });
+    }
+    return response.json(result.status);
+});
+
+router.head('/export/download/:ticket', async function (request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    const peeked = chatExportTickets.peek(request.params.ticket, request.user.profile.handle);
+    if (!peeked.ok) {
+        return response.status(peeked.status).end();
+    }
+
+    const { entry } = peeked;
+    const parsed = entry.payload;
+    try {
+        const summary = await getChatSummary(ownerFromRequest(request), parsed.target);
+        if (summary == null) {
+            return response.status(404).end();
+        }
+        const contentType = parsed.format === 'jsonl'
+            ? 'application/x-ndjson; charset=utf-8'
+            : 'text/plain; charset=utf-8';
+        response.attachment(entry.fileName);
+        response.setHeader('Content-Type', contentType);
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+        return response.status(200).end();
+    } catch (error) {
+        const classified = classifyChatExportError(error);
+        console.error('chat export HEAD probe failed.', error);
+        return response.status(classified.status).end();
+    }
+});
+
+router.get('/export/download/:ticket', async function (request, response) {
+    response.setHeader('Cache-Control', 'no-store');
+    const claimed = chatExportTickets.claim(request.params.ticket, request.user.profile.handle);
+    if (!claimed.ok) {
+        return response.status(claimed.status).json({ error: claimed.error });
+    }
+
+    const { entry } = claimed;
+    if (response.destroyed || response.closed || response.writableEnded) {
+        chatExportTickets.markAborted(entry.ticket, 0);
+        return;
+    }
+    const parsed = entry.payload;
+    let cancelledByClient = false;
+    let detachResponse = () => {};
+    const destroyExportResponse = (error) => {
+        if (response.destroyed || response.writableEnded) {
+            return;
+        }
+        if (typeof response.listenerCount === 'function' && response.listenerCount('error') === 0) {
+            response.once?.('error', () => {});
+        }
+        response.destroy(error instanceof Error ? error : new Error(String(error)));
+    };
+    const registered = chatExportTickets.setAbortHandler(entry.ticket, () => {
+        cancelledByClient = true;
+        detachResponse();
+        destroyExportResponse(new Error('Chat export download cancelled by client.'));
+    });
+    if (!registered || cancelledByClient) {
+        return;
+    }
+
+    try {
+        const exported = await exportChat(ownerFromRequest(request), parsed.target, parsed.format);
+        if (cancelledByClient || response.destroyed || response.closed || response.writableEnded) {
+            chatExportTickets.markAborted(entry.ticket, 0);
+            return;
+        }
+        if (exported == null) {
+            const errorMessage = buildMissingChatExportError(parsed);
+            console.error(errorMessage);
+            chatExportTickets.markError(entry.ticket, errorMessage);
+            return response.status(404).json({ error: errorMessage });
+        }
+
+        const payloadBuffer = Buffer.isBuffer(exported.content)
+            ? exported.content
+            : Buffer.from(String(exported.content), 'utf8');
+        let settled = false;
+
+        const detach = () => {
+            response.off?.('finish', onFinish);
+            response.off?.('close', onClose);
+            response.off?.('error', onError);
+        };
+        detachResponse = detach;
+        const onFinish = () => {
+            detach();
+            if (!settled) {
+                settled = true;
+                chatExportTickets.markDone(entry.ticket, payloadBuffer.byteLength);
+            }
+        };
+        const onClose = () => {
+            detach();
+            if (!response.writableFinished && !settled) {
+                settled = true;
+                chatExportTickets.markAborted(entry.ticket, 0);
+            }
+        };
+        const onError = (err) => {
+            detach();
+            if (!settled) {
+                settled = true;
+                chatExportTickets.markError(entry.ticket, err?.message || 'Chat export failed');
+            }
+        };
+        response.once?.('finish', onFinish);
+        response.once?.('close', onClose);
+        response.once?.('error', onError);
+
+        if (cancelledByClient) {
+            detach();
+            return;
+        }
+
+        console.info(`Chat exported as ${entry.fileName}`);
+        response.attachment(entry.fileName);
+        response.setHeader('Content-Type', exported.contentType);
+        response.setHeader('X-Content-Type-Options', 'nosniff');
+        chatExportTickets.updateProgress(entry.ticket, payloadBuffer.byteLength);
+        return response.status(200).send(payloadBuffer);
+    } catch (error) {
+        if (cancelledByClient) {
+            chatExportTickets.markAborted(entry.ticket, 0);
+            return;
+        }
+        const classified = classifyChatExportError(error);
+        console.error('chat export download failed.', error);
+        chatExportTickets.markError(entry.ticket, classified.error);
+        if (!response.headersSent) {
+            response.removeHeader?.('Content-Disposition');
+            response.removeHeader?.('Content-Type');
+            return response.status(classified.status).json({ error: classified.error });
+        }
+        destroyExportResponse(error);
     }
 });
 
@@ -859,14 +1200,22 @@ router.post('/group/import', async function (request, response) {
         }
 
         const data = readUploadedTempFile(filedata);
-        const { chatName } = await importGroupChat(ownerFromRequest(request), {
+        const groupId = request.body?.group_id ?? request.body?.groupId ?? null;
+        const { chatName, group } = await importGroupChat(ownerFromRequest(request), {
             rawData: data,
+            groupId,
             syncGate: false,
         });
-        return response.send({ res: chatName });
+        return response.send(group ? { res: chatName, group } : { res: chatName });
     } catch (error) {
+        if (error instanceof ChatValidationError) {
+            return response.status(error.status).send({ error: error.code });
+        }
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
         console.error(error);
-        return response.send({ error: true });
+        return response.status(500).send({ error: true });
     }
 });
 
@@ -893,8 +1242,14 @@ router.post('/import', validateAvatarUrlMiddleware, async function (request, res
         });
         return response.send({ res: true, fileNames });
     } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof ChatValidationError) {
+            return response.status(error.status).send({ error: error.code });
+        }
         console.error(error);
-        return response.send({ error: true });
+        return response.status(500).send({ error: true });
     }
 });
 
@@ -965,19 +1320,41 @@ router.post('/group/save', async function (request, response) {
             return response.status(400).send({ error: 'The request\'s body.chat is not an array.' });
         }
 
+        const registerGroupId = request.body.register_group_id ?? request.body.registerGroupId;
+        if (registerGroupId !== undefined && registerGroupId !== null && registerGroupId !== '') {
+            const { integrity, group } = await saveGroupChatAndRegister(
+                ownerFromRequest(request),
+                {
+                    id: request.body.id,
+                    chatData,
+                    registerGroupId,
+                    force: Boolean(request.body.force),
+                    isNewChat: Boolean(request.body.new_chat),
+                    checkIntegrity: isChatIntegrityCheckEnabled(),
+                    allowHeaderless: true,
+                    syncGate: false,
+                },
+            );
+
+            acknowledgeGenerationIdsFromValue(request, chatData);
+            return response.send({ ok: true, integrity, group });
+        }
+
         const { integrity } = await saveChat(
             ownerFromRequest(request),
             groupTarget(request.body),
             {
                 chatData,
                 force: Boolean(request.body.force),
+                isNewChat: Boolean(request.body.new_chat),
                 checkIntegrity: isChatIntegrityCheckEnabled(),
                 allowHeaderless: true,
+                incomingGenerationId: typeof request.body?.luker_generation_id === 'string' ? request.body.luker_generation_id : '',
                 syncGate: false,
             },
         );
 
-        acknowledgeGenerationFromValueOrPersistTarget(request, chatData, buildGroupPersistTargetHint(request));
+        acknowledgeGenerationIdsFromValue(request, chatData);
         return response.send({ ok: true, integrity });
     } catch (error) {
         return handleChatWriteError(response, error);
@@ -1055,7 +1432,7 @@ router.post('/group/append', async function (request, response) {
             },
         );
 
-        acknowledgeGenerationFromValueOrPersistTarget(request, messages, buildGroupPersistTargetHint(request));
+        acknowledgeGenerationIdsFromValue(request, messages);
         return response.send({ ok: true, ...result });
     } catch (error) {
         return handleChatWriteError(response, error);
@@ -1092,11 +1469,7 @@ router.post('/group/patch', async function (request, response) {
             },
         );
 
-        if (touchesMessageContent) {
-            acknowledgeGenerationFromValueOrPersistTarget(request, operations, buildGroupPersistTargetHint(request));
-        } else {
-            acknowledgeGenerationIdsFromValue(request, operations, { includeBodyGenerationId: false });
-        }
+        acknowledgeGenerationIdsFromValue(request, operations, { includeBodyGenerationId: touchesMessageContent });
         return response.send({ ok: true, ...result });
     } catch (error) {
         return handleChatWriteError(response, error, { notFoundMessage: 'Chat not found.' });
@@ -1161,11 +1534,14 @@ router.post('/group/meta/patch', async function (request, response) {
 
 router.post('/search', validateAvatarUrlMiddleware, async function (request, response) {
     try {
-        const { query, avatar_url, group_id } = request.body || {};
+        const { query, avatar_url, group_id, all, max } = request.body || {};
+        const searchAll = Boolean(all);
         const results = await searchChats(ownerFromRequest(request), {
             query,
-            groupId: group_id,
-            charDir: group_id ? '' : resolveAvatarDirectoryName(avatar_url),
+            all: searchAll,
+            max,
+            groupId: searchAll ? undefined : group_id,
+            charDir: (searchAll || group_id) ? '' : resolveAvatarDirectoryName(avatar_url),
         });
         return response.send(results);
     } catch (error) {
@@ -1187,5 +1563,214 @@ router.post('/recent', async function (request, response) {
     } catch (error) {
         console.error(error);
         return response.sendStatus(500);
+    }
+});
+
+router.post('/delete-atomic', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+    const common = parseDeleteAtomicCommonFields(body);
+    if (common.error) {
+        return response.status(400).send({ error: common.error });
+    }
+    const avatarUrl = body.avatarUrl ?? body.avatar_url ?? '';
+    const charDir = body.charDir ?? body.char_dir ?? '';
+    const chatFile = body.chatFile ?? body.chat_file ?? body.fileName ?? body.file_name ?? body.chatfile;
+    if ((!avatarUrl && !charDir) || typeof chatFile !== 'string' || !chatFile.trim()) {
+        return response.status(400).send({ error: 'avatarUrl (or charDir) and chatFile are required.' });
+    }
+
+    try {
+        const result = await deleteChatAtomic(ownerFromRequest(request), {
+            isGroup: false,
+            avatarUrl: typeof avatarUrl === 'string' ? avatarUrl : '',
+            charDir: typeof charDir === 'string' ? charDir : '',
+            chatFile,
+            mediaPaths: common.mediaPaths,
+            deleteLorebook: common.deleteLorebook,
+            deleteLorebooks: common.deleteLorebooks,
+            selectFallbackChat: common.selectFallbackChat,
+            undoable: common.undoable,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/delete-atomic failed:');
+    }
+});
+
+router.post('/group/delete-atomic', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+    const common = parseDeleteAtomicCommonFields(body);
+    if (common.error) {
+        return response.status(400).send({ error: common.error });
+    }
+    const groupId = body.groupId ?? body.group_id;
+    const chatFile = body.chatFile ?? body.chat_file ?? body.chatId ?? body.chat_id ?? body.id ?? body.fileName ?? body.file_name;
+    if (typeof groupId !== 'string' || !groupId.trim() || typeof chatFile !== 'string' || !chatFile.trim()) {
+        return response.status(400).send({ error: 'groupId and chatFile are required.' });
+    }
+
+    try {
+        const result = await deleteChatAtomic(ownerFromRequest(request), {
+            isGroup: true,
+            groupId,
+            chatFile,
+            mediaPaths: common.mediaPaths,
+            deleteLorebook: common.deleteLorebook,
+            deleteLorebooks: common.deleteLorebooks,
+            selectFallbackChat: common.selectFallbackChat,
+            undoable: common.undoable,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/group/delete-atomic failed:');
+    }
+});
+
+router.post('/rename-atomic', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+    const isGroup = body.isGroup ?? body.is_group ?? false;
+    if (typeof isGroup !== 'boolean') {
+        return response.status(400).send({ error: 'isGroup must be a boolean.' });
+    }
+    const avatarUrl = body.avatarUrl ?? body.avatar_url ?? '';
+    const charDir = body.charDir ?? body.char_dir ?? '';
+    const groupId = body.groupId ?? body.group_id ?? '';
+    const oldFileName = body.oldFileName ?? body.old_file_name ?? body.original_file;
+    const newFileName = body.newFileName ?? body.new_file_name ?? body.renamed_file;
+
+    if (typeof oldFileName !== 'string' || !oldFileName.trim() || typeof newFileName !== 'string' || !newFileName.trim()) {
+        return response.status(400).send({ error: 'oldFileName and newFileName are required.' });
+    }
+    if (isGroup && (typeof groupId !== 'string' || !groupId.trim())) {
+        return response.status(400).send({ error: 'groupId is required for group chat rename.' });
+    }
+    if (!isGroup && !avatarUrl && !charDir) {
+        return response.status(400).send({ error: 'avatarUrl (or charDir) is required for character chat rename.' });
+    }
+
+    try {
+        const result = await renameChatAtomic(ownerFromRequest(request), {
+            isGroup,
+            avatarUrl: typeof avatarUrl === 'string' ? avatarUrl : '',
+            charDir: typeof charDir === 'string' ? charDir : '',
+            groupId: typeof groupId === 'string' ? groupId : '',
+            oldFileName,
+            newFileName,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/rename-atomic failed:');
+    }
+});
+
+router.post('/group/list', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+    const groupId = body.groupId ?? body.group_id ?? body.id;
+    if (typeof groupId !== 'string' || !groupId.trim()) {
+        return response.status(400).send({ error: 'groupId is required.' });
+    }
+
+    try {
+        const chats = await listGroupChats(ownerFromRequest(request), { groupId });
+        return response.send(chats);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/group/list failed:');
+    }
+});
+
+router.post('/branch', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+
+    const isGroup = body.isGroup ?? body.is_group ?? false;
+    if (typeof isGroup !== 'boolean') {
+        return response.status(400).send({ error: 'isGroup must be a boolean.' });
+    }
+
+    const avatarUrl = body.avatarUrl ?? body.avatar_url ?? '';
+    const charDir = body.charDir ?? body.char_dir ?? '';
+    const groupId = body.groupId ?? body.group_id ?? '';
+    const sourceChatFile = body.sourceChatFile ?? body.source_chat_file ?? body.chatFile ?? body.chat_file ?? body.fileName ?? body.file_name;
+    const mesId = body.mesId ?? body.mes_id;
+    const swipeId = body.swipeId ?? body.swipe_id ?? null;
+    const targetChatFile = body.targetChatFile ?? body.target_chat_file ?? body.targetName ?? body.target_name;
+    const mode = body.mode ?? 'branch';
+    const bookmarkName = body.bookmarkName ?? body.bookmark_name ?? '';
+    const copySidecars = body.copySidecars ?? body.copy_sidecars;
+
+    if (typeof sourceChatFile !== 'string' || !sourceChatFile.trim()) {
+        return response.status(400).send({ error: 'sourceChatFile is required.' });
+    }
+    if (isGroup && (typeof groupId !== 'string' || !groupId.trim())) {
+        return response.status(400).send({ error: 'groupId is required for group chat branch.' });
+    }
+    if (!isGroup && !avatarUrl && !charDir) {
+        return response.status(400).send({ error: 'avatarUrl (or charDir) is required for character chat branch.' });
+    }
+
+    try {
+        const result = await branchChatAtomic(ownerFromRequest(request), {
+            isGroup,
+            avatarUrl: typeof avatarUrl === 'string' ? avatarUrl : '',
+            charDir: typeof charDir === 'string' ? charDir : '',
+            groupId: typeof groupId === 'string' ? groupId : '',
+            sourceChatFile,
+            mesId,
+            swipeId,
+            targetChatFile,
+            mode,
+            bookmarkName,
+            copySidecars,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/branch failed:');
+    }
+});
+
+router.post('/convert-to-group', async function (request, response) {
+    const body = request.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return response.status(400).send({ error: 'Request body must be a JSON object.' });
+    }
+
+    const avatarUrl = body.avatarUrl ?? body.avatar_url;
+    const chatFile = body.chatFile ?? body.chat_file ?? body.fileName ?? body.file_name;
+    const groupName = body.groupName ?? body.group_name;
+    const members = body.members;
+
+    if (typeof avatarUrl !== 'string' || !avatarUrl.trim() || typeof chatFile !== 'string' || !chatFile.trim()) {
+        return response.status(400).send({ error: 'avatarUrl and chatFile are required.' });
+    }
+
+    try {
+        const result = await convertSoloChatToGroup(ownerFromRequest(request), {
+            avatarUrl,
+            chatFile,
+            groupName,
+            members,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (error) {
+        return handleAtomicLifecycleError(response, error, 'POST /api/chats/convert-to-group failed:');
     }
 });

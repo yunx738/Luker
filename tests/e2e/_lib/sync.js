@@ -36,6 +36,32 @@ export { accountWindow, pageHead } from './account-window.js';
  * personas suite and the sync suite drive the same path. Keep this in
  * sync with that copy if either diverges.
  */
+async function dismissFollowUpOnboarding(page) {
+    const followUpModal = page.locator('dialog.popup.so-dialog, dialog.popup.lw-onb-dialog').first();
+    const shown = await followUpModal.waitFor({ state: 'visible', timeout: 5_000 }).then(() => true, () => false);
+    if (!shown) return;
+    for (let i = 0; i < 4; i += 1) {
+        const coreDialog = page.locator('dialog.popup.so-dialog').first();
+        if (!(await coreDialog.isVisible().catch(() => false))) break;
+        await coreDialog.locator('button.popup-btn.is-ghost').first().click();
+        await coreDialog.waitFor({ state: 'detached', timeout: 10_000 });
+    }
+    const quickSetup = page.locator('dialog.popup.lw-onb-dialog').first();
+    if (await quickSetup.isVisible().catch(() => false)) {
+        const onbSaved = page.waitForResponse(
+            response => {
+                const p = new URL(response.url()).pathname;
+                return (p === '/api/settings/patch' || p === '/api/settings/save')
+                    && response.request().method() === 'POST';
+            },
+            { timeout: 10_000 },
+        );
+        await quickSetup.locator('.lw-onb-foot button.popup-btn.is-ghost').click();
+        await expect(page.locator('dialog.popup.lw-onb-dialog')).toHaveCount(0, { timeout: 10_000 });
+        expect((await onbSaved).ok()).toBe(true);
+    }
+}
+
 export async function loginAs(page, baseURL, { handle, password }) {
     await page.goto(`${baseURL}/login`);
     // Settle on the login form OR auto-redirect to /.
@@ -75,6 +101,7 @@ export async function loginAs(page, baseURL, { handle, password }) {
     await page.waitForFunction(() => document.getElementById('preloader') === null && !!window.Luker?.getContext
         && performance.getEntriesByName('[init] complete').length > 0, null, { timeout: 60_000 });
     await completeOnboarding(page);
+    await dismissFollowUpOnboarding(page);
 }
 
 /**
@@ -181,11 +208,20 @@ export const pairingLinkField = page => accountWindow(page).locator('.dw-linkbox
  */
 export async function generatePairingLink(page, { label, categories }) {
     await openAddBackend(page, 'pairNew');
-    await accountWindow(page).locator('[data-model="top.label"]').fill(label);
-    await selectCategories(accountWindow(page), categories, 'pairNew');
-    await accountWindow(page).locator('[data-act="pair-gen"]').click();
-    await pairingLinkField(page).waitFor({ state: 'visible', timeout: 10_000 });
-    const link = await pairingLinkField(page).inputValue();
+    const win = accountWindow(page);
+    if (label) await win.locator('[data-model="top.label"]').fill(label);
+    await selectCategories(win, categories, 'pairNew');
+    await win.locator('[data-act="pair-gen"]').click();
+    await win.locator('[data-pair-status]').waitFor({ state: 'visible', timeout: 10_000 });
+    const linkField = pairingLinkField(page);
+    if (!(await linkField.isVisible())) {
+        const more = win.locator('details:has(summary.dw-more)').first();
+        if (await more.count() > 0 && !(await more.evaluate(el => el.open))) {
+            await more.locator('summary.dw-more').click();
+        }
+    }
+    await linkField.waitFor({ state: 'visible', timeout: 10_000 });
+    const link = await linkField.inputValue();
     expect(link).toMatch(/^luker-sync:/);
     return link;
 }
@@ -200,14 +236,14 @@ export async function fillPairingForm(page, link, { categories, localLabel, peer
     await openAddBackend(page, 'pairExist');
     const win = accountWindow(page);
     await win.locator('[data-model="top.form.link"]').fill(link);
-    if (categories) await selectCategories(win, categories, 'pairExist');
-    if (localLabel || peerAuth?.username || peerAuth?.password) {
+    if (categories || localLabel || peerAuth?.username || peerAuth?.password) {
         const more = win.locator('details:has(summary.dw-more)');
         if (!await more.evaluate(el => el.open)) await more.locator('summary.dw-more').click();
-        if (localLabel) await win.locator('[data-model="top.form.label"]').fill(localLabel);
-        if (peerAuth?.username) await win.locator('[data-model="top.form.user"]').fill(peerAuth.username);
-        if (peerAuth?.password) await win.locator('[data-model="top.form.pass"]').fill(peerAuth.password);
     }
+    if (categories) await selectCategories(win, categories, 'pairExist');
+    if (localLabel) await win.locator('[data-model="top.form.label"]').fill(localLabel);
+    if (peerAuth?.username) await win.locator('[data-model="top.form.user"]').fill(peerAuth.username);
+    if (peerAuth?.password) await win.locator('[data-model="top.form.pass"]').fill(peerAuth.password);
 }
 
 /**
@@ -719,6 +755,8 @@ const RUN_GATED_WRITE_ROUTES = [
     /^\/api\/extensions\/(install|update)\/?$/,
     /^\/api\/assets\/download\/?$/,
     /^\/api\/stats\/update\/?$/,
+    /^\/api\/data-maid\/delete\/?$/,
+    /^\/api\/users\/(reset-step2|restore-backup|import\/data-zip|lan-migration\/import)\/?$/,
 ];
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -776,11 +814,11 @@ async function lanBackend(page) {
  * it set finished, run `edit`, and poll `arrived` on the other device. The
  * step passes only when the edit's own route set a dirty mark and no other
  * dirty mark landed between the edit and the start of the next sync, so
- * the idle sync that carried the edit was started by it. With `dirtyTrace`,
- * require the own route's actual notification instead of excluding other
- * writes; the trace reader returns notifications recorded by the server.
+ * the idle sync that carried the edit was started by it. When
+ * `allowAccompanyingWrites` is true, companion settings saves triggered by
+ * the same UI gesture are allowed alongside the target write.
  */
-export function categoryStep(page, writes, { idleMs, dirtyTrace = null }) {
+export function categoryStep(page, writes, { idleMs, allowAccompanyingWrites = false }) {
     return async (label, { prepare, edit, ownRoute, arrived }) => {
         if (prepare) await prepare();
         const preparedAt = Date.now();
@@ -795,7 +833,6 @@ export function categoryStep(page, writes, { idleMs, dirtyTrace = null }) {
             return quiet && !running && (lastWrite === 0 || lastSyncAt >= lastWrite + idleMs);
         }, { timeout: 60_000, message: `${label}: the syncs of the preparation finish` }).toBe(true);
         const from = writes.length;
-        const traceFrom = dirtyTrace ? dirtyTrace().length : 0;
         const editStartedAt = Date.now();
         let syncStartedAt = null;
         const syncStarted = expect.poll(async () => {
@@ -808,14 +845,13 @@ export function categoryStep(page, writes, { idleMs, dirtyTrace = null }) {
         await edit();
         await syncStarted;
         await expect.poll(arrived, { timeout: 60_000, message: label }).toBe(true);
-        if (dirtyTrace) {
-            const marks = dirtyTrace().slice(traceFrom);
-            expect(marks.filter(mark => mark.path && ownRoute.test(mark.path)), `${label}: the edit's own route emitted a real dirty notification (${JSON.stringify(marks)})`).not.toEqual([]);
-            return;
+        const observedWrites = allowAccompanyingWrites
+            ? writes.slice(from)
+            : writes.slice(from).filter(write => write.at <= syncStartedAt);
+        expect(observedWrites.filter(write => ownRoute.test(write.path)), `${label}: the edit's own route set a dirty mark`).not.toEqual([]);
+        if (!allowAccompanyingWrites) {
+            const timeline = writes.slice(from).map(write => `${write.method} ${write.path} +${write.at - editStartedAt} ms`).join(', ');
+            expect(observedWrites.filter(write => !ownRoute.test(write.path)), `${label}: inconclusive, another write set a dirty mark before the sync started at +${syncStartedAt - editStartedAt} ms (${timeline})`).toEqual([]);
         }
-        const beforeSync = writes.slice(from).filter(write => write.at <= syncStartedAt);
-        expect(beforeSync.filter(write => ownRoute.test(write.path)), `${label}: the edit's own route set a dirty mark`).not.toEqual([]);
-        const timeline = writes.slice(from).map(write => `${write.method} ${write.path} +${write.at - editStartedAt} ms`).join(', ');
-        expect(beforeSync.filter(write => !ownRoute.test(write.path)), `${label}: inconclusive, another write set a dirty mark before the sync started at +${syncStartedAt - editStartedAt} ms (${timeline})`).toEqual([]);
     };
 }

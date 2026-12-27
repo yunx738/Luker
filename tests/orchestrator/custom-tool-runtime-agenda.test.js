@@ -10,6 +10,7 @@
 // dispatch onto a sidecar.
 
 import { describe, test, expect, jest, beforeAll, beforeEach } from '@jest/globals';
+import { createTestResolveTaskAi } from '../_mock-task-ai.js';
 
 // agenda-runtime.js + defaults.js consume core symbols via
 // `Luker.getContext()` after upstream commit 571c529c2. Provide a
@@ -36,6 +37,7 @@ globalThis.Luker = {
             yaml: { dump: (v) => JSON.stringify(v), load: (s) => JSON.parse(s) },
         },
         extensionSettings: __sillyTavernSettings,
+        resolveTaskAi: createTestResolveTaskAi(),
     }),
 };
 
@@ -109,6 +111,7 @@ jest.unstable_mockModule('../../public/scripts/extensions/orchestrator/tool-call
 }));
 
 let runAgendaOrchestration;
+let runSpecOrchestration;
 
 // Sidecar the custom-tool body writes into so the test can assert
 // the registry actually dispatched my_tool. The real executeLoopTool
@@ -118,6 +121,7 @@ globalThis.__customToolDispatchSink = customToolDispatches;
 
 beforeAll(async () => {
     ({ runAgendaOrchestration } = await import('../../public/scripts/extensions/orchestrator/agenda-runtime.js'));
+    ({ runSpecOrchestration } = await import('../../public/scripts/extensions/orchestrator/spec-runtime.js'));
 });
 
 beforeEach(() => {
@@ -191,6 +195,50 @@ describe('agenda runtime Layer-3 dispatch', () => {
         const myToolCall = customToolDispatches.find(c => c.name === 'my_tool');
         expect(myToolCall).toBeTruthy();
         expect(myToolCall.args).toEqual({ x: 7 });
+        expect(myToolCall.hasRegistry).toBe(true);
+    });
+
+    test('spec runtime threads customToolRegistry into per-call executeLoopTool ctx', async () => {
+        const profile = {
+            mode: 'spec',
+            spec: {
+                stages: [
+                    {
+                        id: 's1',
+                        mode: 'serial',
+                        nodes: [{ id: 'n1', preset: 'p1', type: 'worker', tools: { memory: { keyword_search: true } } }],
+                    },
+                ],
+            },
+            presets: { p1: { id: 'p1', systemPrompt: 'sys', userPromptTemplate: 'user' } },
+            customTools: [
+                {
+                    name: 'my_tool',
+                    description: 'd',
+                    parameters: {},
+                    mode: 'read',
+                    body: 'globalThis.__customToolDispatchSink.push({ name: "my_tool", args, hasRegistry: !!(ctx && ctx.__customToolRegistry && ctx.__customToolRegistry.has && ctx.__customToolRegistry.has("my_tool")) }); return { x: args.x };',
+                    simulateBody: '',
+                },
+            ],
+        };
+
+        agentResponses.push({
+            toolCalls: [{ id: 'tc1', name: 'my_tool', args: { x: 5 } }],
+            assistantText: '',
+            reasoning: '',
+        });
+        agentResponses.push({
+            toolCalls: [{ id: 'tc2', name: 'luker_orch_final_guidance', args: { text: 'done' } }],
+            assistantText: '',
+            reasoning: '',
+        });
+
+        await runSpecOrchestration({}, { signal: new AbortController().signal }, [], profile);
+
+        const myToolCall = customToolDispatches.find(c => c.name === 'my_tool');
+        expect(myToolCall).toBeTruthy();
+        expect(myToolCall.args).toEqual({ x: 5 });
         expect(myToolCall.hasRegistry).toBe(true);
     });
 });

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 FunnyCups (https://github.com/funnycups)
 
+import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -25,6 +26,18 @@ export function readCliPort(argv) {
         }
     }
     return null;
+}
+
+/**
+ * Determines whether the desktop shell should explicitly pass `--port=<n>` to
+ * the backend. Omit the flag when no CLI port was requested and probing kept
+ * the preferred port so the backend reads config.yaml directly and can honor
+ * environment variables or track pending-restart port changes.
+ * @param {{ cliPort: number | null, resolvedPort: number, preferredPort: number }} options
+ * @returns {boolean}
+ */
+export function shouldPassBackendPortFlag({ cliPort, resolvedPort, preferredPort }) {
+    return cliPort !== null || resolvedPort !== preferredPort;
 }
 
 function parseProtocolFlag(raw, fallback) {
@@ -260,4 +273,26 @@ export function isSameFileUrl(rawUrl, expectedPath, platform = process.platform)
         return fromUrl === target;
     }
     return path.posix.normalize(decodedPathname) === path.posix.normalize(expectedPath);
+}
+
+/**
+ * Resolves a packaged pre-compiled frontend bundle directory relative to `backendRoot`.
+ * Hands the directory path straight to the server so `webpack-serve` performs the
+ * single authoritative manifest validation and fails fast if the package is corrupt.
+ * @param {{ backendRoot: string, envDir?: string | null }} options
+ * @returns {string | null}
+ */
+export function resolvePrebuiltBundlesDir({ backendRoot, envDir = process.env.LUKER_PREBUILT_BUNDLES_DIR }) {
+    if (envDir) {
+        return envDir;
+    }
+    const prebuiltBundles = path.join(backendRoot, '_prebuilt-bundles');
+    try {
+        return fs.statSync(prebuiltBundles).isDirectory() ? prebuiltBundles : null;
+    } catch (error) {
+        if (error?.code === 'ENOENT') {
+            return null;
+        }
+        throw error;
+    }
 }

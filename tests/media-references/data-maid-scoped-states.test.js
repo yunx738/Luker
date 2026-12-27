@@ -91,4 +91,62 @@ describe('Data Maid scoped state attachment reference scanning', () => {
         expect(report2.images).toContain(files.charRef);
         expect(report2.images).not.toContain(files.chatRef);
     });
+
+    testWithResources('protects images referenced inside v1 encoded preset state records and clears tokens by handle', async (scope) => {
+        const dir = await scope.directory('data-maid-v1-preset-state');
+        const dirs = makeUserDirs(dir.path);
+        const attDir = path.join(dirs.userImages, '_ai_attachments');
+        fs.mkdirSync(attDir, { recursive: true });
+        const protectedImg = path.join(attDir, 'v1-preset-ref.png');
+        const orphanImg = path.join(attDir, 'v1-orphan.png');
+        fs.writeFileSync(protectedImg, 'img');
+        fs.writeFileSync(orphanImg, 'img');
+
+        const { encodePresetRecordRelativePath } = await import('../../src/storage/preset-paths.js');
+        const relativePath = encodePresetRecordRelativePath({
+            kind: 'preset-state',
+            dirKey: 'openAI_Settings',
+            name: 'Preset/With/Slash',
+            namespace: 'ns',
+        });
+        expect(relativePath.startsWith('.luker-preset-records/v1/')).toBe(true);
+        const v1StatePath = path.join(dirs.openAI_Settings, ...relativePath.split('/'));
+        fs.mkdirSync(path.dirname(v1StatePath), { recursive: true });
+        fs.writeFileSync(v1StatePath, JSON.stringify({
+            attachments: [{ path: '/user/images/_ai_attachments/v1-preset-ref.png' }],
+        }));
+
+        const report = await new DataMaidService('user-a', dirs).generateReport();
+        expect(report.images).not.toContain(protectedImg);
+        expect(report.images).toContain(orphanImg);
+
+        DataMaidService.TOKENS.set('tok-a', { handle: 'user-a', entries: new Map() });
+        DataMaidService.TOKENS.set('tok-b', { handle: 'user-b', entries: new Map() });
+        DataMaidService.clearTokensForHandle('user-a');
+        expect(DataMaidService.TOKENS.has('tok-a')).toBe(false);
+        expect(DataMaidService.TOKENS.has('tok-b')).toBe(true);
+        DataMaidService.TOKENS.delete('tok-b');
+    });
+
+    testWithResources('keeps chat body-embedded images out of the loose orphan list', async (scope) => {
+        const dir = await scope.directory('data-maid-body-images');
+        const dirs = makeUserDirs(dir.path);
+        const chatDir = path.join(dirs.chats, 'Ash');
+        fs.mkdirSync(chatDir, { recursive: true });
+
+        const imageDir = path.join(dirs.userImages, 'Ash');
+        fs.mkdirSync(imageDir, { recursive: true });
+        const referenced = path.join(imageDir, 'referenced.png');
+        const orphan = path.join(imageDir, 'orphan.png');
+        fs.writeFileSync(referenced, 'ref');
+        fs.writeFileSync(orphan, 'orphan');
+
+        const header = { chat_metadata: {} };
+        const message = { name: 'Ash', mes: '<img src="/user/images/Ash/referenced.png" alt="x">' };
+        fs.writeFileSync(path.join(chatDir, 'main.jsonl'), `${JSON.stringify(header)}\n${JSON.stringify(message)}\n`);
+
+        const report = await new DataMaidService('default-user', dirs).generateReport();
+        expect(report.images).toContain(orphan);
+        expect(report.images).not.toContain(referenced);
+    });
 });

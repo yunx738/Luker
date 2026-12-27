@@ -241,72 +241,6 @@ describe('createRunPanel', () => {
         panel.destroy();
     });
 
-    describe('layout from the chat column gutter', () => {
-        const originalWidth = window.innerWidth;
-        function setViewport(width, sheldWidth) {
-            Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
-            if (sheldWidth) document.documentElement.style.setProperty('--sheldWidth', sheldWidth);
-            else document.documentElement.style.removeProperty('--sheldWidth');
-        }
-        afterEach(() => setViewport(originalWidth, null));
-
-        test('desktop with a gutter that fits the sidebar auto-opens the sidebar', () => {
-            setViewport(1280, '50vw');
-            const store = createRunStore();
-            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-wide' });
-            panel.init();
-            store.startRun({ mode: 'search' });
-            const root = document.getElementById('test-run-panel-wide');
-            expect(root.dataset.layout).toBe('sidebar');
-            expect(root.dataset.state).toBe('open');
-            expect(document.getElementById('test-run-panel-wide-pill').hidden).toBe(true);
-            panel.destroy();
-        });
-
-        test('desktop with a gutter narrower than the sidebar uses the drawer, stays closed and shows the pill', async () => {
-            setViewport(1280, '70vw');
-            const store = createRunStore();
-            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-narrow' });
-            panel.init();
-            store.startRun({ mode: 'search' });
-            const root = document.getElementById('test-run-panel-narrow');
-            expect(root.dataset.layout).toBe('drawer');
-            expect(root.dataset.state).toBe('closed');
-            const pill = document.getElementById('test-run-panel-narrow-pill');
-            expect(pill.hidden).toBe(false);
-            pill.click();
-            await Promise.resolve();
-            expect(root.dataset.state).toBe('open');
-            panel.destroy();
-        });
-
-        test('mobile viewports keep auto-opening the drawer', () => {
-            setViewport(800, '100vw');
-            const store = createRunStore();
-            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-mobile' });
-            panel.init();
-            store.startRun({ mode: 'search' });
-            const root = document.getElementById('test-run-panel-mobile');
-            expect(root.dataset.layout).toBe('drawer');
-            expect(root.dataset.state).toBe('open');
-            panel.destroy();
-        });
-
-        test('changing Chat Width while mounted recomputes the layout', async () => {
-            setViewport(1280, '50vw');
-            const store = createRunStore();
-            const panel = createRunPanel({ store, t, idPrefix: 'test-run-panel-recompute' });
-            panel.init();
-            store.startRun({ mode: 'search' });
-            const root = document.getElementById('test-run-panel-recompute');
-            expect(root.dataset.layout).toBe('sidebar');
-            document.documentElement.style.setProperty('--sheldWidth', '70vw');
-            await new Promise((resolve) => setTimeout(resolve, 0));
-            expect(root.dataset.layout).toBe('drawer');
-            panel.destroy();
-        });
-    });
-
     test('pillOnStart keeps a closed panel and exposes capsule state across run lifecycle', async () => {
         const store = createRunStore();
         const pillFormatter = (run) => {
@@ -443,6 +377,76 @@ describe('createRunPanel', () => {
             expect(roundDetails.open).toBe(true);
         } finally {
             panel.destroy();
+        }
+    });
+
+    test('clears pending rAF appends on new run, rejects unsafe image URLs, and handles aborted status', async () => {
+        const store = createRunStore();
+        const rafQueue = [];
+        const origRaf = globalThis.requestAnimationFrame;
+        globalThis.requestAnimationFrame = (cb) => { rafQueue.push(cb); return rafQueue.length; };
+        const panel = createRunPanel({
+            store,
+            t,
+            idPrefix: 'safety-panel',
+            autoOpen: true,
+        });
+        try {
+            panel.init();
+            const run1 = store.startRun({ mode: 'chat' });
+            store.appendRound({ runId: run1, round: { id: 'round-1', label: 'Round 1' } });
+            store.ensureSection({ runId: run1, roundId: 'round-1', section: { id: 's1', kind: 'text', title: 'Out' } });
+            store.appendToSection({ runId: run1, roundId: 'round-1', sectionId: 's1', delta: 'STALE-DELTA' });
+            // Clear and start a new run reusing identical round/section ids before rAF flushes
+            store.clearCurrentRun();
+            const run2 = store.startRun({ mode: 'chat' });
+            store.appendRound({ runId: run2, round: { id: 'round-1', label: 'Round 1' } });
+            store.ensureSection({ runId: run2, roundId: 'round-1', section: { id: 's1', kind: 'text', title: 'Out' } });
+            store.appendToSection({ runId: run2, roundId: 'round-1', sectionId: 's1', delta: 'FRESH' });
+            while (rafQueue.length) rafQueue.shift()();
+
+            const pre = document.querySelector('#safety-panel [data-section-id="s1"] pre');
+            expect(pre.textContent).toBe('FRESH');
+
+            // Unsafe javascript: image URL must not render an anchor
+            store.ensureSection({
+                runId: run2,
+                roundId: 'round-1',
+                section: { id: 'img', kind: 'image', title: 'Bad', meta: { imageUrl: 'javascript:alert(1)' } },
+            });
+            expect(document.querySelector('#safety-panel [data-section-id="img"] .section-image-link')).toBeNull();
+
+            // Aborted section auto-collapses like done/failed
+            store.setSectionStatus({ runId: run2, roundId: 'round-1', sectionId: 's1', status: 'aborted' });
+            expect(document.querySelector('#safety-panel [data-section-id="s1"] > details').open).toBe(false);
+        } finally {
+            globalThis.requestAnimationFrame = origRaf;
+            panel.destroy();
+        }
+    });
+
+    test('resolves default stylesheet URL with asset base and escapes translated title attributes', () => {
+        const prevBase = globalThis.__LUKER_ASSET_BASE__;
+        globalThis.__LUKER_ASSET_BASE__ = '/subpath';
+        const store = createRunStore();
+        const panel = createRunPanel({
+            store,
+            t: (s) => (s === 'Stop' ? 'Stop "now" <xss>' : s),
+            idPrefix: 'asset-escape-panel',
+            autoOpen: true,
+        });
+        try {
+            panel.init();
+            panel.open();
+            const link = document.getElementById('asset-escape-panel-css');
+            expect(link.getAttribute('href')).toBe('/subpath/scripts/run-panel/panel.css');
+            const stopBtn = document.querySelector('#asset-escape-panel [data-action="stop"]');
+            expect(stopBtn.getAttribute('title')).toBe('Stop "now" <xss>');
+            expect(stopBtn.parentElement.querySelector('xss')).toBeNull();
+        } finally {
+            panel.destroy();
+            if (prevBase === undefined) delete globalThis.__LUKER_ASSET_BASE__;
+            else globalThis.__LUKER_ASSET_BASE__ = prevBase;
         }
     });
 });

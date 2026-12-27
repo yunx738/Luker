@@ -9,6 +9,8 @@ import {
 import { importBundledSkills, buildBundledManifest } from '../skills/bundled.js';
 import { importFromUrl } from '../skills/url-import.js';
 import { SKILL_REFUSAL_CODES } from '../skills/repository.js';
+import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { assertWritable } from '../storage/read-only-mode.js';
 import { runGatedWrite } from '../sync/in-progress-gate.js';
 
 const REFUSAL_CODES = new Set(Object.values(SKILL_REFUSAL_CODES));
@@ -102,12 +104,18 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
         // ("SKILL.md must start with...", "must include name", "must include description").
         // `frontmatter` and `file is binary` cover the same parser + readFile
         // user-input failures that previously fell through to 500.
-        if (/illegal|invalid|path traversal|unknown scope|unsupported|missing|must (?:include|start|be)|required|frontmatter|file is binary|no sub-path|scope path|only https|did not return|no YAML|name mismatch|oldString not found|multiple matches|empty|not.*frontmatter|has no files|fetch failed|cannot (?:delete|rename|overwrite) SKILL\.md/i.test(msg)) return 400;
+        if (/illegal|invalid|path traversal|unknown scope|unsupported|missing|must (?:include|start|be)|required|frontmatter|file is binary|no sub-path|scope path|only https?|did not return|no YAML|name mismatch|oldString not found|multiple matches|empty|not.*frontmatter|has no files|fetch failed|cannot (?:delete|rename|overwrite) SKILL\.md/i.test(msg)) return 400;
 
         return 500;
     }
 
-    function handleError(err, res) {
+    function handleError(err, res, next) {
+        if (isForwardedStorageError(err)) {
+            if (typeof next === 'function') {
+                return next(err);
+            }
+            return res.status(503).json({ error: 'storage_read_only', message: err.message });
+        }
         const status = httpStatusForError(err);
         const code = REFUSAL_CODES.has(err?.code) ? { code: err.code } : {};
         res.status(status).json({ error: err.message, ...code });
@@ -167,8 +175,9 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
         } catch (e) { handleError(e, res); }
     });
 
-    router.post('/extract-embed/execute', async (req, res) => {
+    router.post('/extract-embed/execute', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const { payload, targetScope, conflictStrategies } = req.body || {};
             const result = await materializeFromEmbed({
@@ -176,22 +185,29 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/import-bundled', async (req, res) => {
+    router.post('/import-bundled', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const defaultRoot = req.app.get('lukerDefaultRoot');
             if (!defaultRoot) throw new Error('lukerDefaultRoot not configured');
-            const result = await importBundledSkills({ defaultRoot, repository: repo });
+            const { scope = null, name = null } = req.body || {};
+            const result = await importBundledSkills({
+                defaultRoot,
+                repository: repo,
+                scope,
+                name,
+            });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    // Manifest of what's available in default/skills/global/, including the
-    // install hash each skill would produce — read-only. The "Browse bundled"
+    // Manifest of what's available in default/skills/{global,workbench}/, including the
+    // install hash and target scope each skill would produce — read-only. The "Browse bundled"
     // tab uses this to mark each row installed_match / installed_differ /
     // not_installed by comparing against the live skill index.
     router.get('/bundled-manifest', async (req, res) => {
@@ -203,8 +219,9 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
         } catch (e) { handleError(e, res); }
     });
 
-    router.post('/import-from-url', async (req, res) => {
+    router.post('/import-from-url', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const { url, targetScope } = req.body || {};
             // The download holds no write-gate slot; only the install writes synced data.
@@ -216,17 +233,18 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             const result = await importFromUrl({ url, targetScope, repository });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/rename-scope', async (req, res) => {
+    router.post('/rename-scope', async (req, res, next) => {
         try {
+            assertWritable();
             const { scope, newName } = req.body || {};
             if (!scope || typeof scope !== 'object') {
                 return res.status(400).json({ error: 'scope required in body' });
             }
-            if (scope.kind === 'global') {
-                return res.status(400).json({ error: 'cannot rename global scope' });
+            if (scope.kind === 'global' || scope.kind === 'workbench') {
+                return res.status(400).json({ error: `cannot rename ${scope.kind} scope` });
             }
             // Round-trip through encode+decode to reject unknown kinds /
             // invalid orch-preset modes at the endpoint boundary before
@@ -236,11 +254,12 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             await repo.renameScope(scope, newName);
             await invalidateIndex(req);
             res.status(204).end();
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/copy-scope', async (req, res) => {
+    router.post('/copy-scope', async (req, res, next) => {
         try {
+            assertWritable();
             const { fromScope, toScope } = req.body || {};
             if (!fromScope || typeof fromScope !== 'object') {
                 return res.status(400).json({ error: 'fromScope required in body' });
@@ -248,8 +267,9 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             if (!toScope || typeof toScope !== 'object') {
                 return res.status(400).json({ error: 'toScope required in body' });
             }
-            if (fromScope.kind === 'global' || toScope.kind === 'global') {
-                return res.status(400).json({ error: 'cannot copy from/to global scope' });
+            if (fromScope.kind === 'global' || toScope.kind === 'global'
+                || fromScope.kind === 'workbench' || toScope.kind === 'workbench') {
+                return res.status(400).json({ error: 'cannot copy from/to global or workbench scope' });
             }
             parseScope(encodeScopePath(fromScope));
             parseScope(encodeScopePath(toScope));
@@ -257,7 +277,7 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             await repo.copyScope(fromScope, toScope);
             await invalidateIndex(req);
             res.status(204).end();
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
     // ────────────────────────────── list ──────────────────────────────
@@ -318,19 +338,21 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
     // Per-file delete used by the inline skill editor. SKILL.md cannot be
     // deleted (the repository enforces this); deleting the whole skill
     // goes through the existing DELETE /:scope/:name route.
-    router.delete('/:scope/:name/file', async (req, res) => {
+    router.delete('/:scope/:name/file', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const filePath = String(req.query.path || '');
             await repo.deleteFile({ scope, name: req.params.name, path: filePath });
             await invalidateIndex(req);
             res.status(204).end();
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/:scope/:name/file/rename', async (req, res) => {
+    router.post('/:scope/:name/file/rename', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const { fromPath, toPath } = req.body || {};
@@ -342,7 +364,7 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
     router.get('/:scope/:name/search', async (req, res) => {
@@ -361,8 +383,9 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
         } catch (e) { handleError(e, res); }
     });
 
-    router.post('/:scope/:name/rename', async (req, res) => {
+    router.post('/:scope/:name/rename', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             await repo.rename({
@@ -372,11 +395,12 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json({ ok: true });
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/:scope/:name/move-scope', async (req, res) => {
+    router.post('/:scope/:name/move-scope', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const fromScope = parseScope(req.params.scope);
             await repo.moveScope({
@@ -386,11 +410,12 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json({ ok: true });
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/:scope/:name/file/write', async (req, res) => {
+    router.post('/:scope/:name/file/write', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const { path, content, expectedSha256, expectAbsent } = req.body || {};
@@ -404,11 +429,12 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/:scope/:name/file/edit', async (req, res) => {
+    router.post('/:scope/:name/file/edit', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const { path, oldString, newString, replaceAll } = req.body || {};
@@ -422,22 +448,24 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.post('/:scope', async (req, res) => {
+    router.post('/:scope', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const { payload, conflictStrategy } = req.body || {};
             const result = await repo.install({ scope, payload, conflictStrategy });
             await invalidateIndex(req);
             res.json(result);
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.delete('/:scope/:name', async (req, res) => {
+    router.delete('/:scope/:name', async (req, res, next) => {
         try {
+            assertWritable();
             const repo = getRepository(req);
             const scope = parseScope(req.params.scope);
             const { expectedInstalledHash } = req.query;
@@ -446,20 +474,21 @@ export function createSkillsRouter({ getRepository, getMemoryIndex }) {
             });
             await invalidateIndex(req);
             res.status(204).end();
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
-    router.delete('/:scope', async (req, res) => {
+    router.delete('/:scope', async (req, res, next) => {
         try {
+            assertWritable();
             const scope = parseScope(req.params.scope);
-            if (scope.kind === 'global') {
-                return res.status(400).json({ error: 'cannot delete global scope' });
+            if (scope.kind === 'global' || scope.kind === 'workbench') {
+                return res.status(400).json({ error: `cannot delete ${scope.kind} scope` });
             }
             const repo = getRepository(req);
             await repo.deleteScope(scope);
             await invalidateIndex(req);
             res.status(204).end();
-        } catch (e) { handleError(e, res); }
+        } catch (e) { handleError(e, res, next); }
     });
 
     return router;

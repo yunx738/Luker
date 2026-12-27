@@ -2,14 +2,21 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import express from 'express';
-import fetch from 'node-fetch';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
+
+const fetch = guardAbortedFetch(rawFetch);
 import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import urlJoin from 'url-join';
 
-import { delay, getBasicAuthHeader, isValidUrl } from '../util.js';
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { delay, getBasicAuthHeader } from '../util.js';
+import { requireRequestSecret, SECRET_KEYS, SecretResolutionError } from './secrets.js';
+import { NANOGPT_HOST } from '../nanogpt-host.js';
 import { getFileNameValidationFunction } from '../middleware/validateFileName.js';
+import { assertWritable } from '../storage/read-only-mode.js';
+import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { abortableDelay, isAbortError } from './backends/model-list-probe-utils.js';
 import { runLukerDispatch } from '../luker-dispatch/runner.js';
 import { dispatchSdWebui } from '../luker-dispatch/providers/sd/webui.js';
 import { dispatchSdComfy, uploadComfyReferences } from '../luker-dispatch/providers/sd/comfy.js';
@@ -27,10 +34,13 @@ import { dispatchSdBfl } from '../luker-dispatch/providers/sd/bfl.js';
 import { dispatchSdFalai } from '../luker-dispatch/providers/sd/falai.js';
 import { dispatchSdXai } from '../luker-dispatch/providers/sd/xai.js';
 import { dispatchSdAimlapi } from '../luker-dispatch/providers/sd/aimlapi.js';
+import { dispatchSdCustomOpenai, isWebUrl } from '../luker-dispatch/providers/sd/custom-openai.js';
+import { fetchGeneratedMediaResponse } from '../luker-dispatch/providers/sd/download-image.js';
 import { dispatchSdZai } from '../luker-dispatch/providers/sd/zai.js';
 import { dispatchSdWorkersai } from '../luker-dispatch/providers/sd/workersai.js';
+import { dispatchSdMinimax } from '../luker-dispatch/providers/sd/minimax.js';
 import { dispatchSdChatImage } from '../luker-dispatch/providers/sd/chat-image.js';
-import { normalizeModelsUrl, resolveSdSecret } from '../luker-dispatch/providers/sd/sd-auth.js';
+import { buildSdAuthHeaders, normalizeModelsUrl, resolveSdApiUrl, resolveSdSecret } from '../luker-dispatch/providers/sd/sd-auth.js';
 import { createProxyBoundFetch, createRequestProxyAgent } from '../request-proxy.js';
 import { fetchComfyObjectInfo, inspectComfyNodes, searchComfyObjectInfo } from '../comfy-object-info.js';
 import { assertTransientMediaRead, trackTransientOperation } from '../transient-sessions.js';
@@ -565,9 +575,13 @@ comfy.post('/workflows', async (request, response) => {
 
 comfy.post('/workflow', async (request, response) => {
     try {
-        let filePath = path.join(request.user.directories.comfyWorkflows, sanitize(String(request.body.file_name)));
+        const fileName = sanitize(String(request.body.file_name || ''));
+        if (!fileName) {
+            return response.status(400).send('Workflow file name is required');
+        }
+        const filePath = path.join(request.user.directories.comfyWorkflows, fileName);
         if (!fs.existsSync(filePath)) {
-            filePath = path.join(request.user.directories.comfyWorkflows, 'Default_Comfy_Workflow.json');
+            return response.status(404).send('Workflow not found');
         }
         const data = fs.readFileSync(filePath, { encoding: 'utf-8' });
         return response.send(JSON.stringify(data));
@@ -577,33 +591,42 @@ comfy.post('/workflow', async (request, response) => {
     }
 });
 
-comfy.post('/save-workflow', async (request, response) => {
+comfy.post('/save-workflow', async (request, response, next) => {
     try {
+        assertWritable();
         const filePath = path.join(request.user.directories.comfyWorkflows, sanitize(String(request.body.file_name)));
         writeFileAtomicSync(filePath, request.body.workflow, 'utf8');
         const data = getComfyWorkflows(request.user.directories);
         return response.send(data);
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error(error);
         return response.sendStatus(500);
     }
 });
 
-comfy.post('/delete-workflow', async (request, response) => {
+comfy.post('/delete-workflow', async (request, response, next) => {
     try {
+        assertWritable();
         const filePath = path.join(request.user.directories.comfyWorkflows, sanitize(String(request.body.file_name)));
         if (fs.existsSync(filePath)) {
             fs.unlinkSync(filePath);
         }
         return response.sendStatus(200);
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error(error);
         return response.sendStatus(500);
     }
 });
 
-comfy.post('/rename-workflow', getFileNameValidationFunction('old_name'), getFileNameValidationFunction('new_name'), async (request, response) => {
+comfy.post('/rename-workflow', getFileNameValidationFunction('old_name'), getFileNameValidationFunction('new_name'), async (request, response, next) => {
     try {
+        assertWritable();
         const oldName = sanitize(String(request.body.old_name));
         const newName = sanitize(String(request.body.new_name));
 
@@ -625,6 +648,9 @@ comfy.post('/rename-workflow', getFileNameValidationFunction('old_name'), getFil
         fs.renameSync(oldPath, newPath);
         return response.sendStatus(204);
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('ComfyUI workflow rename failed', error);
         return response.sendStatus(500);
     }
@@ -665,16 +691,12 @@ comfy.post('/generate', (req, res) => runLukerDispatch(req, res, {
 
 const comfyRunPod = express.Router();
 
-comfyRunPod.post('/ping', async (request, response) => {
+comfyRunPod.post('/ping', requireRequestSecret(SECRET_KEYS.COMFY_RUNPOD), async (request, response) => {
     try {
-        const key = readSecret(request.user.directories, SECRET_KEYS.COMFY_RUNPOD);
+        const key = request.resolvedSecret;
+        const rawUrl = String(request.body?.url || '').trim();
 
-        if (!key) {
-            console.warn('RunPod key not found.');
-            return response.sendStatus(400);
-        }
-
-        const url = new URL(urlJoin(request.body.url, '/health'));
+        const url = new URL(urlJoin(rawUrl, '/health'));
 
         const result = await fetch(url, {
             method: 'GET',
@@ -691,6 +713,9 @@ comfyRunPod.post('/ping', async (request, response) => {
 
         return response.sendStatus(200);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -703,14 +728,9 @@ comfyRunPod.post('/generate', (req, res) => runLukerDispatch(req, res, {
 
 const together = express.Router();
 
-together.post('/models', async (request, response) => {
+together.post('/models', requireRequestSecret(SECRET_KEYS.TOGETHERAI), async (request, response) => {
     try {
-        const key = readSecret(request.user.directories, SECRET_KEYS.TOGETHERAI);
-
-        if (!key) {
-            console.warn('TogetherAI key not found.');
-            return response.sendStatus(400);
-        }
+        const key = request.resolvedSecret;
 
         const modelsResponse = await fetch('https://api.together.xyz/api/models', {
             method: 'GET',
@@ -856,9 +876,16 @@ const pollinations = express.Router();
 
 pollinations.post('/models', async (request, response) => {
     try {
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.POLLINATIONS], { allowEmpty: true });
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const modelsUrl = new URL('https://gen.pollinations.ai/image/models');
-        const result = await proxyFetch(modelsUrl);
+        const modelsUrl = customApiUrl
+            ? normalizeModelsUrl(customApiUrl)
+            : 'https://gen.pollinations.ai/image/models';
+        const result = await proxyFetch(modelsUrl, {
+            method: 'GET',
+            headers: buildSdAuthHeaders(request.body, key),
+        });
 
         if (!result.ok) {
             console.warn('Pollinations returned an error.', result.status, result.statusText);
@@ -866,15 +893,22 @@ pollinations.post('/models', async (request, response) => {
         }
 
         const data = await result.json();
+        const items = Array.isArray(data) ? data : (Array.isArray(data?.data) ? data.data : null);
 
-        if (!Array.isArray(data)) {
+        if (!items) {
             console.warn('Pollinations returned invalid data.');
             throw new Error('Pollinations request failed.');
         }
 
-        const models = data.map(x => ({ value: x.name, text: x.name }));
+        const models = items
+            .map(x => String(x?.name || x?.id || '').trim())
+            .filter(Boolean)
+            .map(name => ({ value: name, text: name }));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -903,14 +937,15 @@ const electronhub = express.Router();
 
 electronhub.post('/models', async (request, response) => {
     try {
-        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.ELECTRONHUB]);
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.ELECTRONHUB], { allowEmpty: Boolean(customApiUrl) });
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const modelsUrl = normalizeModelsUrl(request.body?.api_url || 'https://api.electronhub.ai/v1');
+        const modelsUrl = normalizeModelsUrl(customApiUrl || 'https://api.electronhub.ai/v1');
 
         const modelsResponse = await proxyFetch(modelsUrl, {
             method: 'GET',
             headers: {
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(request.body, key),
                 'Content-Type': 'application/json',
             },
         });
@@ -933,6 +968,9 @@ electronhub.post('/models', async (request, response) => {
             .map(x => ({ ...x, value: x.id, text: x.name }));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.status(400).send(String(error?.message || error));
     }
@@ -946,7 +984,7 @@ electronhub.post('/generate', (req, res) => runLukerDispatch(req, res, {
 electronhub.post('/sizes', async (request, response) => {
     try {
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const modelsUrl = normalizeModelsUrl(request.body?.api_url || 'https://api.electronhub.ai/v1');
+        const modelsUrl = normalizeModelsUrl(resolveSdApiUrl(request.body) || 'https://api.electronhub.ai/v1');
         const result = await proxyFetch(`${modelsUrl}/${request.body.model}`, {
             method: 'GET',
             headers: {
@@ -980,13 +1018,21 @@ const chutes = express.Router();
 
 chutes.post('/models', async (request, response) => {
     try {
-        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.CHUTES]);
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret(
+            { body: request.body, user: request.user },
+            [SECRET_KEYS.CHUTES],
+            { allowEmpty: Boolean(customApiUrl) },
+        );
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
+        const modelsUrl = customApiUrl
+            ? normalizeModelsUrl(customApiUrl)
+            : 'https://api.chutes.ai/chutes/?template=diffusion&include_public=true&limit=999';
 
-        const modelsResponse = await proxyFetch('https://api.chutes.ai/chutes/?template=diffusion&include_public=true&limit=999', {
+        const modelsResponse = await proxyFetch(modelsUrl, {
             method: 'GET',
             headers: {
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(request.body, key),
                 'Content-Type': 'application/json',
             },
         });
@@ -997,11 +1043,22 @@ chutes.post('/models', async (request, response) => {
         }
 
         const data = await modelsResponse.json();
-
-        const chutesData = /** @type {{items: Array<{name: string}>}} */ (data);
-        const models = chutesData.items.map(x => ({ value: x.name, text: x.name })).sort((a, b) => a?.text?.localeCompare(b?.text));
+        const items = Array.isArray(data?.items)
+            ? data.items
+            : (Array.isArray(data?.data) ? data.data : []);
+        const models = items
+            .map(x => {
+                const name = String(x?.name || x?.slug || x?.id || '').trim();
+                const id = String(x?.name || x?.id || x?.slug || '').trim();
+                return id ? { value: id, text: name || id } : null;
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.text.localeCompare(b.text));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.status(400).send(String(error?.message || error));
     }
@@ -1016,15 +1073,16 @@ const nanogpt = express.Router();
 
 nanogpt.post('/models', async (request, response) => {
     try {
-        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.NANOGPT]);
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.NANOGPT], { allowEmpty: Boolean(customApiUrl) });
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const rawBase = String(request.body?.api_url || '').trim().replace(/\/+$/, '').replace(/\/v1(?:\/chat\/completions)?$/i, '');
-        const modelsUrl = rawBase ? (rawBase.endsWith('/api') ? `${rawBase}/models` : `${rawBase}/api/models`) : 'https://nano-gpt.com/api/models';
+        const rawBase = customApiUrl.replace(/\/+$/, '').replace(/\/v1(?:\/chat\/completions)?$/i, '');
+        const modelsUrl = rawBase ? (rawBase.endsWith('/api') ? `${rawBase}/models` : `${rawBase}/api/models`) : `${NANOGPT_HOST}/api/models`;
 
         const modelsResponse = await proxyFetch(modelsUrl, {
             method: 'GET',
             headers: {
-                'x-api-key': key,
+                ...buildSdAuthHeaders(request.body, key, { mode: 'header', name: 'x-api-key' }),
                 'Content-Type': 'application/json',
             },
         });
@@ -1046,6 +1104,9 @@ nanogpt.post('/models', async (request, response) => {
         const models = Object.values(imageModels).map(x => ({ value: x.model, text: x.name }));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.status(400).send(String(error?.message || error));
     }
@@ -1129,15 +1190,14 @@ const aimlapi = express.Router();
 
 aimlapi.post('/models', async (request, response) => {
     try {
-        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.AIMLAPI]);
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.AIMLAPI], { allowEmpty: Boolean(customApiUrl) });
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const modelsUrl = normalizeModelsUrl(request.body?.api_url || 'https://api.aimlapi.com/v1');
+        const modelsUrl = normalizeModelsUrl(customApiUrl || 'https://api.aimlapi.com/v1');
 
         const modelsResponse = await proxyFetch(modelsUrl, {
             method: 'GET',
-            headers: {
-                Authorization: `Bearer ${key}`,
-            },
+            headers: buildSdAuthHeaders(request.body, key),
         });
 
         if (!modelsResponse.ok) {
@@ -1160,6 +1220,9 @@ aimlapi.post('/models', async (request, response) => {
 
         return response.send({ data: models });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.status(400).send(String(error?.message || error));
     }
@@ -1170,6 +1233,61 @@ aimlapi.post('/generate-image', (req, res) => runLukerDispatch(req, res, {
     select: () => dispatchSdAimlapi,
 }));
 
+const customOpenai = express.Router();
+
+customOpenai.post('/models', async (request, response) => {
+    try {
+        const url = resolveSdApiUrl(request.body) || String(request.body?.url || '').trim();
+
+        if (!isWebUrl(url)) {
+            console.warn('Custom OpenAI-compatible endpoint: invalid URL.');
+            return response.sendStatus(400);
+        }
+
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.CUSTOM_OPENAI_SD], {
+            allowEmpty: true,
+            includeAllChatKeys: true,
+        });
+        const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
+
+        const modelsResponse = await proxyFetch(urlJoin(url, '/models'), {
+            method: 'GET',
+            headers: buildSdAuthHeaders(request.body, key),
+        });
+
+        if (!modelsResponse.ok) {
+            console.warn('Custom OpenAI-compatible endpoint returned an error while listing models.');
+            return response.sendStatus(500);
+        }
+
+        /** @type {any} */
+        const data = await modelsResponse.json();
+        const models = (data.data || [])
+            .filter(model => !model.type || model.type === 'image')
+            .map(model => ({ value: model.id, text: model.name || model.id }));
+
+        return response.send({ data: models });
+    } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
+        console.error(error);
+        return response.sendStatus(500);
+    }
+});
+
+customOpenai.post('/generate', (req, res) => {
+    const url = resolveSdApiUrl(req.body) || String(req.body?.url || '').trim();
+    if (!isWebUrl(url)) {
+        console.warn('Custom OpenAI-compatible endpoint: invalid URL.');
+        return res.sendStatus(400);
+    }
+    return runLukerDispatch(req, res, {
+        endpoint: 'sd/custom_openai',
+        select: () => dispatchSdCustomOpenai,
+    });
+});
+
 const zai = express.Router();
 
 zai.post('/generate', (req, res) => runLukerDispatch(req, res, {
@@ -1177,28 +1295,42 @@ zai.post('/generate', (req, res) => runLukerDispatch(req, res, {
     select: () => dispatchSdZai,
 }));
 
+function resolveZaiVideoBaseUrl(rawApiUrl) {
+    const trimmed = String(rawApiUrl || '').trim().replace(/\/+$/, '');
+    if (!trimmed) {
+        return 'https://api.z.ai/api/paas/v4';
+    }
+    return trimmed
+        .replace(/\/videos\/generations$/i, '')
+        .replace(/\/images\/generations$/i, '')
+        .replace(/\/chat\/completions$/i, '');
+}
+
 zai.post('/generate-video', async (request, response) => {
-    try {
-        const controller = new AbortController();
-        request.socket.removeAllListeners('close');
-        request.socket.on('close', function () {
+    const controller = new AbortController();
+    const onResponseClose = () => {
+        if (!response.writableEnded) {
             controller.abort();
-        });
-
-        const key = readSecret(request.user.directories, SECRET_KEYS.ZAI);
-
-        if (!key) {
-            console.warn('Z.AI key not found.');
-            return response.sendStatus(400);
         }
+    };
+    response.on('close', onResponseClose);
+
+    try {
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret({ body: request.body, user: request.user }, [SECRET_KEYS.ZAI], {
+            allowEmpty: Boolean(customApiUrl),
+        });
+        const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
+        const videoBaseUrl = resolveZaiVideoBaseUrl(customApiUrl);
+        const generateUrl = `${videoBaseUrl}/videos/generations`;
 
         console.debug('Z.AI video request:', request.body);
 
-        const generateResponse = await fetch('https://api.z.ai/api/paas/v4/videos/generations', {
+        const generateResponse = await proxyFetch(generateUrl, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(request.body, key),
             },
             body: JSON.stringify({
                 prompt: request.body.prompt,
@@ -1220,21 +1352,17 @@ zai.post('/generate-video', async (request, response) => {
         const data = await generateResponse.json();
         console.debug('Z.AI video response:', data);
 
-        // Poll for video generation completion
-        for (let attempt = 0; attempt < 30; attempt++) {
-            if (controller.signal.aborted) {
-                console.info('Z.AI video generation aborted by client');
-                return response.status(500).send('Video generation aborted by client');
-            }
+        // Poll until upstream reaches a terminal state or the caller disconnects.
+        let attempt = 0;
+        while (true) {
+            await abortableDelay(5000, controller.signal);
+            attempt += 1;
+            console.debug(`Polling Z.AI video job ${data.id}, attempt ${attempt}`);
 
-            await delay(5000 + attempt * 1000);
-            console.debug(`Polling Z.AI video job ${data.id}, attempt ${attempt + 1}`);
-
-            const pollResponse = await fetch(`https://api.z.ai/api/paas/v4/async-result/${data.id}`, {
+            const pollResponse = await proxyFetch(`${videoBaseUrl}/async-result/${data.id}`, {
                 method: 'GET',
-                headers: {
-                    'Authorization': `Bearer ${key}`,
-                },
+                headers: buildSdAuthHeaders(request.body, key),
+                signal: controller.signal,
             });
 
             if (!pollResponse.ok) {
@@ -1256,12 +1384,16 @@ zai.post('/generate-video', async (request, response) => {
                 console.debug('Z.AI video generation succeeded', pollResult);
                 const url = pollResult?.video_result?.[0]?.url;
 
-                if (!url || !isValidUrl(url)) {
+                if (!url || !isWebUrl(url)) {
                     console.warn('Z.AI returned an invalid video URL.');
                     return response.sendStatus(500);
                 }
 
-                const contentResponse = await fetch(url);
+                const contentResponse = await fetchGeneratedMediaResponse(url, generateUrl, null, {
+                    fetchFn: proxyFetch,
+                    signal: controller.signal,
+                    networkProxy: request.body?.network_proxy,
+                });
                 if (!contentResponse.ok) {
                     const text = await contentResponse.text();
                     console.warn('Z.AI video content fetch failed', contentResponse.statusText, text);
@@ -1272,39 +1404,87 @@ zai.post('/generate-video', async (request, response) => {
                 return response.send({ format: 'mp4', video: Buffer.from(contentBuffer).toString('base64') });
             }
         }
-        console.warn('Z.AI video was not available after multiple attempts.');
-        return response.sendStatus(500);
     } catch (error) {
+        if (controller.signal.aborted || isAbortError(error)) {
+            console.info('Z.AI video generation aborted by client');
+            if (!response.writableEnded && !response.destroyed) {
+                response.status(499).end();
+            }
+            return;
+        }
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.sendStatus(500);
+    } finally {
+        response.off('close', onResponseClose);
     }
 });
 
 const workersai = express.Router();
 
+function resolveWorkersAiModelsUrl(customApiUrl, accountId) {
+    const trimmed = String(customApiUrl || '').trim().replace(/\/+$/, '');
+    if (!trimmed) {
+        const url = new URL(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/models/search`);
+        url.searchParams.set('task', 'Text-to-Image');
+        url.searchParams.set('per_page', '1000');
+        return url.toString();
+    }
+    const stripped = trimmed
+        .replace(/\/ai\/run(?:\/.*)?$/i, '/ai')
+        .replace(/\/ai\/v1(?:\/.*)?$/i, '/ai')
+        .replace(/\/v1\/chat\/completions$/i, '/v1')
+        .replace(/\/v1\/images\/generations$/i, '/v1');
+    if (/\/ai\/models\/search$/i.test(stripped)) {
+        const url = new URL(stripped);
+        url.searchParams.set('task', 'Text-to-Image');
+        url.searchParams.set('per_page', '1000');
+        return url.toString();
+    }
+    if (/\/accounts\/[^/]+\/ai$/i.test(stripped)) {
+        const url = new URL(`${stripped}/models/search`);
+        url.searchParams.set('task', 'Text-to-Image');
+        url.searchParams.set('per_page', '1000');
+        return url.toString();
+    }
+    if (/\/accounts\/[^/]+$/i.test(stripped)) {
+        const url = new URL(`${stripped}/ai/models/search`);
+        url.searchParams.set('task', 'Text-to-Image');
+        url.searchParams.set('per_page', '1000');
+        return url.toString();
+    }
+    if (accountId) {
+        const clientBase = /\/client\/v4$/i.test(stripped) ? stripped : `${stripped}/client/v4`;
+        const url = new URL(`${clientBase}/accounts/${encodeURIComponent(accountId)}/ai/models/search`);
+        url.searchParams.set('task', 'Text-to-Image');
+        url.searchParams.set('per_page', '1000');
+        return url.toString();
+    }
+    return normalizeModelsUrl(stripped);
+}
+
 workersai.post('/models', async (request, response) => {
     try {
-        const key = readSecret(request.user.directories, SECRET_KEYS.WORKERS_AI);
-
-        if (!key) {
-            console.warn('Cloudflare Workers AI API key not found.');
-            return response.sendStatus(400);
-        }
+        const customApiUrl = resolveSdApiUrl(request.body);
+        const key = resolveSdSecret(
+            { body: request.body, user: request.user },
+            [SECRET_KEYS.WORKERS_AI],
+            { allowEmpty: Boolean(customApiUrl) },
+        );
 
         const accountId = String(request.body.account_id || '').trim();
-        if (!accountId) {
+        if (!accountId && !customApiUrl) {
             console.warn('Cloudflare Workers AI Account ID not found.');
             return response.sendStatus(400);
         }
 
-        const apiUrl = new URL(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/models/search`);
-        apiUrl.searchParams.set('task', 'Text-to-Image');
-        apiUrl.searchParams.set('per_page', '1000');
-        const result = await fetch(apiUrl, {
+        const apiUrl = resolveWorkersAiModelsUrl(customApiUrl, accountId);
+        const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
+        const result = await proxyFetch(apiUrl, {
             method: 'GET',
-            headers: {
-                'Authorization': `Bearer ${key}`,
-            },
+            headers: key ? { 'Authorization': `Bearer ${key}` } : {},
         });
 
         if (!result.ok) {
@@ -1314,15 +1494,24 @@ workersai.post('/models', async (request, response) => {
 
         /** @type {any} */
         const data = await result.json();
+        const items = Array.isArray(data?.result)
+            ? data.result
+            : (Array.isArray(data?.data) ? data.data : null);
 
-        if (!data.success || !Array.isArray(data.result)) {
+        if ((data?.success === false) || !Array.isArray(items)) {
             console.warn('Cloudflare Workers AI returned invalid data.');
             return response.sendStatus(500);
         }
 
-        const models = data.result.map(x => ({ value: x.name, text: x.name }));
+        const models = items
+            .map(x => String(x?.name || x?.id || '').trim())
+            .filter(Boolean)
+            .map(name => ({ value: name, text: name }));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -1333,6 +1522,13 @@ workersai.post('/generate', (req, res) => runLukerDispatch(req, res, {
     select: () => dispatchSdWorkersai,
 }));
 
+const minimax = express.Router();
+
+minimax.post('/generate', (req, res) => runLukerDispatch(req, res, {
+    endpoint: 'sd/minimax',
+    select: () => dispatchSdMinimax,
+}));
+
 const chatImage = express.Router();
 
 chatImage.post('/models', async (request, response) => {
@@ -1341,12 +1537,9 @@ chatImage.post('/models', async (request, response) => {
             allowEmpty: true,
             includeAllChatKeys: true,
         });
-        const modelsUrl = normalizeModelsUrl(request.body?.api_url || 'https://api.openai.com/v1');
+        const modelsUrl = normalizeModelsUrl(resolveSdApiUrl(request.body) || 'https://api.openai.com/v1');
         const proxyFetch = createProxyBoundFetch(fetch, createRequestProxyAgent(request.body?.network_proxy));
-        const headers = {};
-        if (key) {
-            headers['Authorization'] = `Bearer ${key}`;
-        }
+        const headers = buildSdAuthHeaders(request.body, key);
         const result = await proxyFetch(modelsUrl, { method: 'GET', headers });
         if (!result.ok) {
             return response.status(result.status).send(await result.text());
@@ -1359,6 +1552,9 @@ chatImage.post('/models', async (request, response) => {
             .map(id => ({ value: id, text: id }));
         return response.send(models);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error('Chat image models fetch failed:', error);
         return response.status(400).send(String(error?.message || error));
     }
@@ -1384,6 +1580,8 @@ router.use('/bfl', bfl);
 router.use('/falai', falai);
 router.use('/xai', xai);
 router.use('/aimlapi', aimlapi);
+router.use('/custom-openai', customOpenai);
 router.use('/zai', zai);
 router.use('/workersai', workersai);
+router.use('/minimax', minimax);
 router.use('/chat-image', chatImage);

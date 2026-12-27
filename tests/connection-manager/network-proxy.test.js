@@ -14,18 +14,43 @@ test('getProfileNetworkProxy trims the profile field and treats missing values a
     expect(getProfileNetworkProxy(null)).toBe('');
 });
 
-test('getNetworkProxy resolves an exact profile name first, then the selected profile', () => {
+test('getNetworkProxy resolves an exact profile name without falling back to selectedProfile on miss or incompatible mode', () => {
     settings.connectionManager.profiles = [
-        { id: 'p1', name: 'Fast', 'network-proxy': 'http://127.0.0.1:7891' },
-        { id: 'p2', name: 'Slow', 'network-proxy': 'socks5://127.0.0.1:1080' },
+        { id: 'p1', mode: 'cc', name: 'Fast', 'network-proxy': 'http://127.0.0.1:7891' },
+        { id: 'p2', mode: 'cc', name: 'Slow', 'network-proxy': 'socks5://127.0.0.1:1080' },
+        { id: 'e1', mode: 'embed', name: 'EmbedOnly', 'network-proxy': 'http://127.0.0.1:9999' },
+        { id: 'r1', mode: 'rerank', name: 'RerankOnly', 'network-proxy': 'http://127.0.0.1:9998' },
     ];
     settings.connectionManager.selectedProfile = 'p1';
 
     expect(getNetworkProxy('Slow')).toBe('socks5://127.0.0.1:1080');
+    expect(getNetworkProxy('MissingProfile')).toBe('');
+    expect(getNetworkProxy('EmbedOnly')).toBe('');
+    expect(getNetworkProxy('RerankOnly')).toBe('');
+    expect(getNetworkProxy('EmbedOnly', { mode: 'embed' })).toBe('http://127.0.0.1:9999');
     expect(getNetworkProxy()).toBe('http://127.0.0.1:7891');
+    expect(getNetworkProxy('', { allowActiveFallback: false })).toBe('');
 
     settings.connectionManager.selectedProfile = null;
     expect(getNetworkProxy()).toBe('');
+});
+
+test('getNetworkProxy applies unsaved liveAdvanced only to active main-chat fallback and never to explicit named lookups', () => {
+    settings.connectionManager.profiles = [
+        { id: 'p1', mode: 'cc', name: 'Fast', 'network-proxy': 'http://127.0.0.1:7891' },
+        { id: 'p2', mode: 'cc', name: 'Slow', 'network-proxy': 'socks5://127.0.0.1:1080' },
+    ];
+    settings.connectionManager.selectedProfile = 'p1';
+    settings.connectionManager.liveAdvanced = {
+        profileId: 'p1',
+        values: { 'network-proxy': 'http://127.0.0.1:9000' },
+    };
+
+    expect(getNetworkProxy()).toBe('http://127.0.0.1:9000');
+    expect(getNetworkProxy('Fast')).toBe('http://127.0.0.1:7891');
+    expect(getNetworkProxy('Slow')).toBe('socks5://127.0.0.1:1080');
+    expect(getNetworkProxy('', { allowActiveFallback: false })).toBe('');
+    delete settings.connectionManager.liveAdvanced;
 });
 
 test('normalizeNetworkProxyUrl accepts supported proxy protocols', () => {

@@ -8,7 +8,7 @@ import {
 } from '../../../lib/iter-tool-calling.js';
 import { BACKGROUND_EXPLORATION_TOOL_INSTRUCTIONS } from './prompts.js';
 import { i18n } from '../lens/i18n.js';
-import { resolveSdPluginPresetRef } from '../preset-ref.js';
+import { resolveSdTaskAi } from '../preset-ref.js';
 import { createSourcePolicy } from './source-policy.js';
 import {
     EXPLORATION_TOOL_NAMES,
@@ -16,54 +16,35 @@ import {
     executeExplorationToolCall,
 } from './tools.js';
 
-const VISUAL_PREVIEW_MAX_EDGE_PX = 512; // cap-ok: downscales local reference preview sent to multimodal LLM inspection to keep vision token cost low
-
 /**
  * Resolves paired `{ apiPresetName, llmPresetName }` for the exploration agent.
  * Inherits `preset.llm` as a pair ONLY when `preset.explorationLlm` sets neither field,
  * preventing cross-provider completion preset mismatches (such as assistant prefill 400s).
- * Empty effective completion preset slots resolve to `luker:builtin:plugin-only`.
+ * Unset effective slots delegate to `resolveSdTaskAi` (`context.resolveTaskAi({ role: 'auxiliary' })`).
  */
 export function resolveExplorationLlm(preset = {}, context = null) {
     const expApi = String(preset?.explorationLlm?.apiPresetName || '').trim();
     const expLlm = String(preset?.explorationLlm?.llmPresetName || '').trim();
     if (expApi || expLlm) {
-        return {
-            apiPresetName: expApi,
-            llmPresetName: resolveSdPluginPresetRef(expLlm, context),
-        };
+        return resolveSdTaskAi(context, expApi, expLlm);
     }
-    return {
-        apiPresetName: String(preset?.llm?.apiPresetName || '').trim(),
-        llmPresetName: resolveSdPluginPresetRef(preset?.llm?.llmPresetName, context),
-    };
+    return resolveSdTaskAi(
+        context,
+        preset?.llm?.apiPresetName,
+        preset?.llm?.llmPresetName,
+    );
 }
 
-export async function defaultLoadVisualPreviewDataUrl(imagePath, context) {
+export async function defaultLoadVisualPreviewDataUrl(imagePath, context, { abortSignal } = {}) {
     const res = await fetch(imagePath, {
         method: 'GET',
         headers: context?.getRequestHeaders?.() || {},
+        ...(abortSignal ? { signal: abortSignal } : {}),
     });
     if (!res.ok) {
         throw new Error(`Failed to load preview image ${imagePath} (${res.status}).`);
     }
     const blob = await res.blob();
-
-    if (typeof document !== 'undefined' && typeof createImageBitmap === 'function') {
-        const bitmap = await createImageBitmap(blob);
-        try {
-            const scale = Math.min(1, VISUAL_PREVIEW_MAX_EDGE_PX / Math.max(bitmap.width || 1, bitmap.height || 1));
-            const canvas = document.createElement('canvas');
-            canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-            canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-            const ctx2d = canvas.getContext('2d');
-            ctx2d.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-            return canvas.toDataURL('image/jpeg', 0.82);
-        } finally {
-            bitmap.close?.();
-        }
-    }
-
     const arrayBuf = await blob.arrayBuffer();
     const bytes = new Uint8Array(arrayBuf);
     let binary = '';

@@ -15,9 +15,11 @@ import { emitMessageChanged } from './message-events.js';
 import { createStudioSessionStore } from '../lens/studio-store.js';
 import { getSdWorkspace, initSdLens } from '../lens/index.js';
 import { openWorkspaceInPopup } from '../../../lens-shared/workspace-popup.js';
+import { setElementVisible } from '../../../lens-shared/deferred-ui-refresh.js';
 import { attachImageActivityDock, getImageActivityStore } from '../activity.js';
 import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
 import { saveSettingsChecked } from '../../../lens-shared/model/patch.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../../lib/binding-lifecycle.js';
 
 let activeIllustrationErrorToast = null;
 let failedMarkupHookRegistered = false;
@@ -58,14 +60,15 @@ function notifyIllustrationError(message) {
 
 export async function initIllustration(bridge) {
     const context = getContext();
-    const sdSettings = extension_settings.sd;
+    const getLiveSdSettings = () => extension_settings.sd || {};
+    const sdSettings = getLiveSdSettings();
 
     const currentProfileId = String(context.getExtensionApi?.('connection-manager')?.getState?.()?.selectedProfileId || '');
     const currentProfile = (context.connectionProfiles?.list?.() || [])
         .find(profile => String(profile.id || '') === currentProfileId);
 
     const previousSettings = sdSettings.illustration;
-    const { settings, changed } = migrateIllustrationPromptSettings(previousSettings, {
+    const { settings: migratedSettings, changed } = migrateIllustrationPromptSettings(previousSettings, {
         llm: {
             apiPresetName: String(currentProfile?.name || ''),
             llmPresetName: '',
@@ -76,8 +79,8 @@ export async function initIllustration(bridge) {
             naturalStyle: t`Natural language style`,
         },
     });
-    sdSettings.illustration = settings;
-    if (changed && true) {
+    sdSettings.illustration = migratedSettings;
+    if (changed) {
         try {
             await saveSettingsChecked(context);
         } catch (error) {
@@ -86,6 +89,39 @@ export async function initIllustration(bridge) {
             notifyIllustrationError(String(error?.message || error));
         }
     }
+
+    const getLiveIllustrationSettings = () => {
+        const live = extension_settings.sd?.illustration;
+        return live && typeof live === 'object' ? live : migratedSettings;
+    };
+    const settings = new Proxy(migratedSettings, {
+        get(_target, prop) {
+            const current = getLiveIllustrationSettings();
+            return Reflect.get(current, prop, current);
+        },
+        set(_target, prop, value) {
+            const current = getLiveIllustrationSettings();
+            return Reflect.set(current, prop, value, current);
+        },
+        has(_target, prop) {
+            return Reflect.has(getLiveIllustrationSettings(), prop);
+        },
+        deleteProperty(_target, prop) {
+            return Reflect.deleteProperty(getLiveIllustrationSettings(), prop);
+        },
+        ownKeys() {
+            return Reflect.ownKeys(getLiveIllustrationSettings());
+        },
+        getOwnPropertyDescriptor(_target, prop) {
+            const current = getLiveIllustrationSettings();
+            const desc = Reflect.getOwnPropertyDescriptor(current, prop);
+            if (!desc) return undefined;
+            return { ...desc, configurable: true };
+        },
+        defineProperty(_target, prop, descriptor) {
+            return Reflect.defineProperty(getLiveIllustrationSettings(), prop, descriptor);
+        },
+    });
 
     if (typeof context.updateGlobalState === 'function') {
         try {
@@ -144,12 +180,6 @@ export async function initIllustration(bridge) {
         getContext: () => context,
         imageService,
         getRunStore: () => getImageActivityStore(),
-        comfyBridge: bridge?.comfyBridge || null,
-        onPresetsCommitted: () => {
-            settingsUi?.refreshPresetOptions?.();
-            settingsUi?.refreshConnectionOptions?.();
-            settingsUi?.refreshLlmPresetOptions?.();
-        },
     });
     let actions = null;
     const beginActivityJob = typeof bridge.beginActivityJob === 'function'
@@ -206,22 +236,33 @@ export async function initIllustration(bridge) {
         actions?.cancelAll();
     });
 
-    for (const event of [
-        event_types.PRESET_CHANGED,
-        event_types.PRESET_RENAMED,
-        event_types.PRESET_DELETED,
-        event_types.PRESET_GROUPS_CHANGED,
-        event_types.OAI_PRESET_CHANGED_AFTER,
-    ].filter(Boolean)) {
-        eventSource.on(event, () => {
-            settingsUi.refreshLlmPresetOptions();
-        });
-    }
-    for (const event of [event_types.CONNECTION_PROFILE_CREATED, event_types.CONNECTION_PROFILE_UPDATED, event_types.CONNECTION_PROFILE_DELETED]) {
-        eventSource.on(event, () => {
-            settingsUi.refreshConnectionOptions();
-        });
-    }
+    const syncIllustrationPresetBindings = (subKey, field, matcher, nextValue) => {
+        const presets = Array.isArray(settings?.presets) ? settings.presets : [];
+        let mutated = false;
+        for (const preset of presets) {
+            if (syncNamedBinding(preset?.[subKey], field, matcher, nextValue)) {
+                mutated = true;
+            }
+        }
+        return mutated;
+    };
+
+    subscribeBindingLifecycle(eventSource, event_types, {
+        onChatConnectionRenamed: ({ oldName, newName }) => {
+            const m1 = syncIllustrationPresetBindings('llm', 'apiPresetName', oldName, newName);
+            const m2 = syncIllustrationPresetBindings('explorationLlm', 'apiPresetName', oldName, newName);
+            if (!m1 && !m2) return;
+            saveSettingsDebounced();
+            settingsUi.refreshFields();
+        },
+        onPresetRenamed: ({ oldName, newName }) => {
+            const m1 = syncIllustrationPresetBindings('llm', 'llmPresetName', oldName, newName);
+            const m2 = syncIllustrationPresetBindings('explorationLlm', 'llmPresetName', oldName, newName);
+            if (!m1 && !m2) return;
+            saveSettingsDebounced();
+            settingsUi.refreshFields();
+        },
+    });
 
     const openWorkbenchStudio = () => {
         const liveCtx = getContext() || context;
@@ -242,7 +283,7 @@ export async function initIllustration(bridge) {
     studioButton.off('click.sdWorkbench').on('click.sdWorkbench', openWorkbenchStudio);
     if (!getWorkbenchApi(context)) {
         studioButton.find('span').text(translate('Image Studio', 'sd_illustration_open_studio'));
-        $('#sd_comfy_iterate_workflow').hide();
+        setElementVisible(document.getElementById('sd_comfy_iterate_workflow'), false);
     }
 
     await initMenus({

@@ -2,7 +2,7 @@
 
 `context.iterationLibrary` 為 AI 驅動的迭代式編輯介面提供共享基礎設施：LLM 工具呼叫 runner、訊息與 diff 渲染、全螢幕對比浮層、用於審閱修改提案的 ProposalBus，以及與具體外掛解耦的世界書、技能、預設和上下文檢索工具集。
 
-如需將可迭代編輯的目標直接接入 Luker 統一的**工作台 → AI 迭代**分頁，請透過 [`getExtensionApi('workbench').registerIterateTarget`](/zh-TW/development/extension-api/workbench#註冊-ai-迭代目標) 註冊 `IterateTarget`。外掛自行管理獨立彈窗或全螢幕開發環境如 CardApp Studio 時，直接呼叫 `context.iterationLibrary`。
+當外掛自行管理獨立彈窗或全螢幕工作室（如 **CardApp Studio**、**Image Studio**）時，直接呼叫 `context.iterationLibrary`。如需為 Luker 統一的**工作台 → AI 問問**擴充自訂工具，請透過 [`getExtensionApi('workbench').registerAgentTool`](/zh-TW/development/extension-api/workbench#註冊工作台-agent-工具) 註冊。
 
 ## 接入方式
 
@@ -29,7 +29,6 @@ const { runner, ui, proposalBus } = Luker.getContext().iterationLibrary;
 | `ui` | 命名空間 | 訊息卡片、diff 卡片、共用樣式表 |
 | `tools` | 命名空間 | 共用工具目錄與執行器 |
 | `proposalBus` | 命名空間 | ProposalBus 工廠與 kind 描述符 |
-| `bindIterWorkspaceResizer` | 函式 | 雙欄工作區的拖曳分隔條 |
 
 ESM 入口另外匯出 `createRenderScheduler`。匯入 `/scripts/iteration-library/index.js` 會載入全部命名空間；只需個別輔助函式的模組直接匯入該函式所在檔案，例如 `/scripts/iteration-library/text-diff.js`。
 
@@ -353,15 +352,14 @@ Layer 1 模組 `/scripts/iteration-library/proposal-bus/targets/lorebook-entry.j
 
 | 成員 | 行為 |
 | --- | --- |
-| `bindIterWorkspaceResizer(workspaceRoot)` | 允許拖曳 `workspaceRoot` 內的 `.luker-iter-workspace-resizer` 調整 `.luker-iter-workspace-grid` 的分欄，分欄比例不儲存。回傳解除綁定函式。 |
 | `createRenderScheduler({ handler, frameRequester, onError })` | 僅 Layer 1 提供。回傳 `{ schedule, flush, dispose }`：連續的 `schedule()` 合併為下一動畫影格內的 `handler()` 呼叫，`flush()` 立即執行已排定的呼叫，`dispose()` 取消待執行的工作。`onError(err)` 接收 `handler` 拋出的錯誤。 |
 
 ## 參考消費方
 
-- **工作台迭代目標** —— `public/scripts/extensions/workbench/targets/`、`orchestrator/lens/iterate-target.js` 與 `memory-graph/lens/iterate-targets.js` 重用 `proposalBus`、`tools` 與 `runner` 輔助能力，同時由工作台統一託管視窗、目標切換和改動記錄。
-- **CardApp Studio** —— `public/scripts/extensions/character-editor-assistant/studio/` 自行管理獨立全螢幕開發環境，並呼叫 `iterationLibrary` 處理工具重試、世界書與檢索工具、差異渲染及 `edits-lib` 套用與復原。
+- **CardApp Studio** —— `public/scripts/extensions/card-app/studio/` 自行管理獨立全螢幕開發環境，並呼叫 `iterationLibrary` 處理工具重試、世界書與檢索工具、差異渲染及 `edits-lib` 套用與復原。
+- **Image Studio** —— `public/scripts/extensions/stable-diffusion/lens/` 重用 `iterationLibrary` 能力支撐獨立畫室與角色建檔對話。
 
 ## 相關頁面
 
-- [工作台 API](/zh-TW/development/extension-api/workbench) —— 向工作台註冊 AI 迭代目標
+- [工作台 API](/zh-TW/development/extension-api/workbench) —— 向工作台註冊工作區、總覽資料來源與 agent 工具
 - [Edits 函式庫](/zh-TW/development/extension-api/edits-lib) —— 基於 op 的修補引擎與衝突解決

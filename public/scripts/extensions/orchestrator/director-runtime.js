@@ -49,6 +49,7 @@ import {
 } from './director-tools.js';
 import { buildPerRunCustomToolRegistry } from './per-run-custom-tools.js';
 import { canonicalStringifyArgs } from './canonical-stringify.js';
+import { isToolResult, normalizeToolResultContent, redactToolResultImagesForDisplay } from '../../lib/tool-result.js';
 import { resolveToolSource } from './loop-tools.js';
 import { resolveCardFirstPresetName, resolveModeAwarePromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
 import {
@@ -515,6 +516,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                 deps?.contextForNotes || null,
                 director.mainAgent || null,
                 { mode: 'director', name: String(director?.name || '').trim() },
+                { role: 'main', settings: deps?.settings },
             ),
         });
         availableSkillsBlock = skillRes.buildAvailableSkillsBlock(visibleSkillsForMain) || '';
@@ -848,7 +850,12 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                     // per-call notes adapter, chat slice, and custom-tool
                     // registry.
                     const toolCtx = Object.create(deps?.contextForNotes || null);
-                    toolCtx.chat = deps.chat;
+                    Object.defineProperty(toolCtx, 'chat', {
+                        value: deps.chat,
+                        configurable: true,
+                        enumerable: true,
+                        writable: true,
+                    });
                     toolCtx.__customToolRegistry = customToolRegistry;
                     // Thread the per-run lorebookFilter onto every tool
                     // call. Director runs in the takeover handler that
@@ -893,7 +900,7 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
                         deps.executeLoopTool(name, args, toolCtx),
                         eventData?.abortSignal,
                     );
-                    toolResult = { ok: true, result: raw };
+                    toolResult = isToolResult(raw) ? raw : { ok: true, result: raw };
                 } catch (err) {
                     // Don't swallow abort — let the outer wrapper handle
                     // it as a user-initiated cancel rather than reporting
@@ -907,19 +914,20 @@ export async function runMainAgentLoop({ handle, profile, eventData, deps }) {
             messages.push({
                 role: 'tool',
                 tool_call_id: callId,
-                content: JSON.stringify(toolResult),
+                content: normalizeToolResultContent(toolResult),
                 _round: round,
             });
+            const toolSucceeded = isToolResult(toolResult) || !!toolResult?.ok;
             if (panelRunId && panelRoundId) {
                 try {
                     const resultSectionId = ensureSection({
                         runId: panelRunId, roundId: panelRoundId,
-                        section: { id: `tool-result-${i}`, kind: 'tool_result', title: i18nFormat('Tool result: ${0}', name), meta: { ok: !!toolResult?.ok, err: toolResult?.error || null } },
+                        section: { id: `tool-result-${i}`, kind: 'tool_result', title: i18nFormat('Tool result: ${0}', name), meta: { ok: toolSucceeded, err: toolResult?.error || null } },
                     });
                     appendToSection({ runId: panelRunId, roundId: panelRoundId, sectionId: resultSectionId, delta: stringifyForSection(toolResult) });
-                    setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: resultSectionId, status: toolResult?.ok ? 'done' : 'failed' });
+                    setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: resultSectionId, status: toolSucceeded ? 'done' : 'failed' });
                     if (panelToolCallSectionId) {
-                        setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelToolCallSectionId, status: toolResult?.ok ? 'done' : 'failed' });
+                        setSectionStatus({ runId: panelRunId, roundId: panelRoundId, sectionId: panelToolCallSectionId, status: toolSucceeded ? 'done' : 'failed' });
                     }
                 } catch (_) { /* store may have been cleared */ }
             }
@@ -960,7 +968,8 @@ function safeStringifyArgs(value) {
 function stringifyForSection(value) {
     if (value == null) return '';
     if (typeof value === 'string') return value;
-    try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+    const display = redactToolResultImagesForDisplay(value);
+    try { return JSON.stringify(display, null, 2); } catch { return String(display); }
 }
 
 /**

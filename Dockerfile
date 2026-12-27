@@ -1,4 +1,4 @@
-FROM node:lts-alpine3.23
+FROM node:lts-alpine3.24
 
 # Arguments
 ARG APP_HOME=/home/node/app
@@ -13,12 +13,6 @@ RUN chown node:node ${APP_HOME}
 
 # Set NODE_ENV to production
 ENV NODE_ENV=production
-
-# Optional git metadata injected at container build time (since .git is excluded)
-ARG LUKER_GIT_REVISION=""
-ARG LUKER_GIT_BRANCH=""
-ENV LUKER_GIT_REVISION=${LUKER_GIT_REVISION} \
-    LUKER_GIT_BRANCH=${LUKER_GIT_BRANCH}
 
 # Bundle app source and set ownership
 COPY --chown=node:node . ./
@@ -41,10 +35,24 @@ RUN \
   chown -R node:node config data plugins public/scripts/extensions/third-party backups && \
   ln -s "./config/config.yaml" "config.yaml"
 
-# Pre-compile public libraries
+# Bake git build metadata into the image filesystem before bundling so container
+# upgrades that preserve prior Config.Env cannot pin stale git revisions.
+ARG LUKER_GIT_REVISION=""
+ARG LUKER_GIT_BRANCH=""
+RUN \
+  LUKER_GIT_REVISION="${LUKER_GIT_REVISION}" \
+  LUKER_GIT_BRANCH="${LUKER_GIT_BRANCH}" \
+  node --input-type=module -e "import { resolveGitBuildMeta, writeBuildMetaFile } from './scripts/build-meta.mjs'; writeBuildMetaFile('.', resolveGitBuildMeta(null, process.env));" && \
+  chown node:node .luker-build-meta.json
+
+# Pre-compile public libraries and stage prebuilt bundle directory
 RUN \
   echo "*** Run Webpack ***" && \
-  node "./docker/build-lib.js"
+  node "./docker/build-lib.js" && \
+  rm -rf ./dist/_webpack/*/cache && \
+  chown -R node:node ./dist
+
+ENV LUKER_PREBUILT_BUNDLES_DIR=${APP_HOME}/dist/_prebuilt-bundles
 
 # Set the entrypoint script and cleanup
 RUN \

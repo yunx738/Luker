@@ -270,8 +270,8 @@ describe('check-i18n-coverage', () => {
         expect(inv.sharedCalls.has('k.p')).toBe(false);
     });
 
-    test('simulation-review tables resolve default imports and own sim keys', () => {
-        const dir = 'public/scripts/iteration-library/simulation-review';
+    test('non-allowlisted core addLocaleData tables are flagged as core-table violations', () => {
+        const dir = 'public/scripts/iteration-library/legacy-helper';
         const root = makeTree({
             [`${dir}/i18n/index.js`]: [
                 'import { addLocaleData } from \'../../../i18n.js\';',
@@ -281,15 +281,12 @@ describe('check-i18n-coverage', () => {
                 'addLocaleData(\'zh-tw\', tw);',
                 '',
             ].join('\n'),
-            [`${dir}/i18n/zh-cn.js`]: 'export default { \'sim.a\': \'a\' };\n',
-            [`${dir}/i18n/zh-tw.js`]: 'export default { \'sim.a\': \'a\', \'k.bad\': \'b\' };\n',
-            [`${dir}/popup.js`]: 'translate(\'sim.a\');\ntranslate(\'sim.b\');\n',
+            [`${dir}/i18n/zh-cn.js`]: 'export default { \'k.bad\': \'a\' };\n',
+            [`${dir}/i18n/zh-tw.js`]: 'export default { \'k.bad\': \'b\' };\n',
         });
         const inv = collectInventory(root);
-        expect(inv.tables.map(t => t.owner)).toEqual(['core:iteration-library/simulation-review', 'core:iteration-library/simulation-review']);
         const checks = runChecks(inv).map(v => v.check);
-        expect(checks.filter(c => c === 'shared-sim-missing')).toHaveLength(2);
-        expect(checks.filter(c => c === 'core-table')).toHaveLength(1);
+        expect(checks.filter(c => c === 'core-table')).toHaveLength(2);
     });
 
     test('json duplicates and table duplicates are reported', () => {
@@ -362,11 +359,11 @@ describe('check-i18n-coverage', () => {
         expect(inv.unresolvedSharedCalls.map(u => u.site)).toEqual(['public/scripts/lib/a.js:3']);
     });
 
-    test('sim keys reached through a const lookup table are cross-checked', () => {
+    test('shared keys reached through a const lookup table are cross-checked', () => {
         const root = makeTree({
-            'public/scripts/iteration-library/simulation-review/popup.js': 'const TITLES = { a: \'sim.x\', b: \'sim.y\' };\nexport const f = kind => translate(TITLES[kind]);\n',
+            'public/scripts/lib/titles.js': 'const TITLES = { a: \'shared.x\', b: \'shared.y\' };\nexport const f = kind => translate(TITLES[kind]);\n',
         });
-        expect(checksOf(root).filter(c => c === 'shared-sim-missing')).toHaveLength(4);
+        expect(checksOf(root).filter(c => c === 'shared-missing')).toHaveLength(4);
     });
 
     test('an unparsable plugin file is a parse violation', () => {
@@ -405,11 +402,67 @@ describe('check-i18n-coverage', () => {
         expect(count(root, 'plugin-missing')).toBe(2);
     });
 
+    test('decodes HTML entities in data-i18n and collects dataset.i18n/setAttribute/attr and T() wrapper', () => {
+        const root = makeTree({
+            'public/locales/zh-cn.json': '{\n    "k.core": "c",\n    "Enable \\"Request model reasoning\\".": "启用",\n    "Key saved; press \\"Test\\".": "已保存"\n}\n',
+            'public/locales/zh-tw.json': '{\n    "k.core": "c",\n    "Enable \\"Request model reasoning\\".": "啟用",\n    "Key saved; press \\"Test\\".": "已儲存"\n}\n',
+            'public/scripts/templates/entities.html': '<p data-i18n="Enable &quot;Request model reasoning&quot;.">x</p>\n<p data-i18n="Key saved; press &quot;Test&quot;.">y</p>\n',
+            'public/scripts/lib/dom-i18n.js': [
+                'el.setAttribute(\'data-i18n\', \'k.attr.set\');',
+                '$(el).attr(\'data-i18n\', \'k.attr.jq\');',
+                'el.dataset.i18n = \'k.attr.ds\';',
+                '',
+            ].join('\n'),
+            ...scopedTable('search-tools', { 'k.wrap': 'w' }),
+            'public/scripts/extensions/search-tools/settings-ui.js': 'import { i18n } from \'./i18n.js\';\nconst T = s => () => i18n(s);\nexport const x = [T(\'k.wrap\'), T(\'k.wrap.missing\')];\n',
+        });
+        const inv = collectInventory(root);
+        expect(inv.sharedCalls.has('k.attr.set')).toBe(true);
+        expect(inv.sharedCalls.has('k.attr.jq')).toBe(true);
+        expect(inv.sharedCalls.has('k.attr.ds')).toBe(true);
+        expect([...inv.callsByOwner.get('search-tools').keys()].sort()).toEqual(['k.wrap', 'k.wrap.missing']);
+        const checks = runChecks(inv).map(v => v.check);
+        expect(checks.filter(c => c === 'data-i18n-semicolon')).toHaveLength(1);
+        expect(checks.filter(c => c === 'plugin-missing')).toHaveLength(2);
+    });
+
+    test('excludes tts/lib, quick-reply/lib, and vendor directories from scanning', () => {
+        const root = makeTree({
+            ...scopedTable('search-tools', { 'k.present': 'p' }),
+            'public/scripts/extensions/tts/lib/vendor.js': 'export const bad = t(\'not.a.key\');\n',
+            'public/scripts/extensions/quick-reply/lib/vendor.js': 'export const bad = t(\'not.a.key\');\n',
+            'public/scripts/vendor/vendor.js': 'export const bad = t(\'not.a.key\');\n',
+        });
+        expect(checksOf(root)).toEqual([]);
+    });
+
     test('zh-cn.json and zh-tw.json key parity is enforced', () => {
         const root = makeTree({
             'public/locales/zh-cn.json': '{\n    "k.core": "c",\n    "k.cn_only": "a"\n}\n',
             'public/locales/zh-tw.json': '{\n    "k.core": "c",\n    "k.tw_only": "b"\n}\n',
         });
         expect(count(root, 'json-parity')).toBe(2);
+    });
+
+    test('2-arg translate(defaultText, explicitKey) checks explicit key when present and falls back to 1st arg when null', () => {
+        const validRoot = makeTree({
+            'public/locales/zh-cn.json': '{\n    "codeEditor_replace": "替换",\n    "Plain label": "普通标签"\n}\n',
+            'public/locales/zh-tw.json': '{\n    "codeEditor_replace": "取代",\n    "Plain label": "普通標籤"\n}\n',
+            'public/scripts/lib/sample.js': [
+                'import { translate } from \'../i18n.js\';',
+                'export const a = translate(\'Replace\', \'codeEditor_replace\');',
+                'export const b = translate(\'Plain label\', null);',
+                '',
+            ].join('\n'),
+            'public/scripts/stats-sample.js': 'import { translate } from \'./i18n.js\';\nexport const label = (id) => translate(\'Fallback\', `stats_${id}`);\n',
+        });
+        expect(runChecks(collectInventory(validRoot))).toEqual([]);
+
+        const missingExplicitRoot = makeTree({
+            'public/locales/zh-cn.json': '{\n    "Replace": "覆盖恢复"\n}\n',
+            'public/locales/zh-tw.json': '{\n    "Replace": "覆蓋恢復"\n}\n',
+            'public/scripts/lib/sample.js': 'import { translate } from \'../i18n.js\';\nexport const label = translate(\'Replace\', \'codeEditor_replace\');\n',
+        });
+        expect(runChecks(collectInventory(missingExplicitRoot)).some(v => v.message.includes('codeEditor_replace'))).toBe(true);
     });
 });

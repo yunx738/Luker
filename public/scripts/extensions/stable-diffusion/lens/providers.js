@@ -1,65 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { formatDuration } from '../../../lens-shared/util.js';
-import { redact } from '../../../lib/request-attribution.js';
 import { computeImageCapabilities } from '../capabilities.js';
 import { createCharacterProfileStore } from '../character-archive/store.js';
-import { formatWorkflowTopology } from '../comfy-workflow-graph.js';
+import { resolveSdConnectionBinding } from '../connection-binding.js';
 import { getPresetById } from '../illustration/settings.js';
 import { inspectReferenceSlots } from '../reference/workflow.js';
+import { formatCompactSizingBadge } from '../size-policy.js';
 import { i18n, i18nFormat } from './i18n.js';
-import { fetchDiskWorkflows } from './iterate-target.js';
 import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
-
-const PRIVATE_SD_URL_KEYS = [
-    'auto_url',
-    'vlad_url',
-    'sdcpp_url',
-    'drawthings_url',
-    'comfy_url',
-    'comfy_runpod_url',
-    'novel_url',
-    'chat_image_url',
-];
-
-const PRIVATE_SD_SECRET_KEYS = [
-    'auto_auth',
-    'vlad_auth',
-    'drawthings_auth',
-    'comfy_auth',
-    'api_key',
-];
-
-function redactSdString(raw, sdSettings) {
-    let text = String(raw ?? '');
-    if (sdSettings && typeof sdSettings === 'object') {
-        for (const k of PRIVATE_SD_SECRET_KEYS) {
-            const secretVal = String(sdSettings[k] || '').trim();
-            if (secretVal && text.includes(secretVal)) {
-                text = text.split(secretVal).join('***');
-            }
-        }
-        for (const k of PRIVATE_SD_URL_KEYS) {
-            const rawUrl = String(sdSettings[k] || '').trim();
-            if (!rawUrl) continue;
-            const candidates = new Set([rawUrl, rawUrl.replace(/\/+$/, '')]);
-            try {
-                const parsed = new URL(rawUrl);
-                if (parsed.origin && parsed.origin !== 'null') candidates.add(parsed.origin);
-                if (parsed.host) candidates.add(parsed.host);
-                if (parsed.hostname) candidates.add(parsed.hostname);
-            } catch {
-                // Non-URL literal is still stripped via exact rawUrl match above.
-            }
-            for (const cand of [...candidates].sort((a, b) => b.length - a.length)) {
-                if (cand && text.includes(cand)) {
-                    text = text.split(cand).join('***');
-                }
-            }
-        }
-    }
-    return redact(text);
-}
 
 function resolveLatestSdRun(ctx) {
     const rec = ctx?.runPanel?.getRunRecorder?.();
@@ -110,12 +59,22 @@ function sanitizeRunForAsk(run) {
     };
 }
 
+function resolveEffectiveGoogleApi(ctx, sdSettings) {
+    try {
+        const binding = resolveSdConnectionBinding(sdSettings, ctx);
+        return binding.googleApi || sdSettings?.google_api || 'makersuite';
+    } catch {
+        return sdSettings?.google_api || 'makersuite';
+    }
+}
+
 async function resolveSanitizedCapabilities(ctx, sdSettings) {
+    const effectiveGoogleApi = resolveEffectiveGoogleApi(ctx, sdSettings);
     const sanitizedStyleRefs = Array.isArray(sdSettings?.style_references)
         ? sdSettings.style_references
             .filter(entry => String(entry?.imagePath || '').trim())
             .map(entry => ({
-                imagePath: redactSdString(entry.imagePath, sdSettings),
+                imagePath: String(entry.imagePath || ''),
                 strength: entry.strength,
             }))
         : [];
@@ -123,6 +82,7 @@ async function resolveSanitizedCapabilities(ctx, sdSettings) {
     const sanitizedSettings = {
         source: sdSettings?.source,
         model: sdSettings?.model,
+        google_api: effectiveGoogleApi,
         comfy_type: sdSettings?.comfy_type,
         character_reference_enabled: sdSettings?.character_reference_enabled,
         character_reference_mode: sdSettings?.character_reference_mode,
@@ -135,6 +95,7 @@ async function resolveSanitizedCapabilities(ctx, sdSettings) {
         comfyReferenceSlotCount: 0,
         comfyWorkflowError: '',
         availableLoras: undefined,
+        effectiveGoogleApi,
     };
 
     const imgApi = (
@@ -150,7 +111,7 @@ async function resolveSanitizedCapabilities(ctx, sdSettings) {
             if (liveCaps && typeof liveCaps === 'object') {
                 runtimeInfo.comfyReferenceSlotCount = Number(liveCaps.protocol?.comfyReferenceSlotCount || 0);
                 runtimeInfo.comfyWorkflowError = liveCaps.protocol?.comfyWorkflowError
-                    ? redactSdString(liveCaps.protocol.comfyWorkflowError, sdSettings)
+                    ? String(liveCaps.protocol.comfyWorkflowError)
                     : '';
                 if (liveCaps.availableLoras) {
                     runtimeInfo.availableLoras = liveCaps.availableLoras;
@@ -177,7 +138,7 @@ async function resolveSanitizedCapabilities(ctx, sdSettings) {
                 try {
                     runtimeInfo.comfyReferenceSlotCount = inspectReferenceSlots(rawWf).slotCount;
                 } catch (wfErr) {
-                    runtimeInfo.comfyWorkflowError = redactSdString(String(wfErr?.message || wfErr), sdSettings);
+                    runtimeInfo.comfyWorkflowError = String(wfErr?.message || wfErr);
                 }
             }
         } catch {
@@ -195,25 +156,33 @@ export async function buildSdSnapshot(ctx) {
     const ill = sdSettings.illustration || {};
     const activeIllPreset = getPresetById(ill, ill.currentPresetId) || ill.presets?.[0] || null;
     let characterCount = 0;
+    let characterArchiveError = null;
     if (typeof ctx?.getGlobalState === 'function') {
         try {
             const profiles = await createCharacterProfileStore(ctx).listProfiles();
             characterCount = profiles.length;
-        } catch {
-            characterCount = 0;
+        } catch (err) {
+            console.error('[sd/lens] Failed to read character profile archive:', err);
+            characterCount = null;
+            characterArchiveError = String(err?.message || err);
         }
     }
 
     const latestRun = resolveLatestSdRun(ctx);
     const sanitizedRun = sanitizeRunForAsk(latestRun);
     const brokenConnectionProfile = detectBrokenConnectionProfile(ctx, sdSettings);
+    const effectiveGoogleApi = resolveEffectiveGoogleApi(ctx, sdSettings);
     const caps = await resolveSanitizedCapabilities(ctx, sdSettings);
+    const sizingBadge = formatCompactSizingBadge(sdSettings, { translate: i18n, effectiveGoogleApi });
 
     return {
         installed: true,
         source: String(sdSettings.source || ''),
         model: String(sdSettings.model || ''),
+        ...(characterArchiveError ? { characterArchiveError } : {}),
         comfyWorkflow: sdSettings.source === 'comfy' ? String(sdSettings.comfy_workflow || '') : '',
+        sizingSummary: sizingBadge.sizingLabel,
+        sizingBadge: sizingBadge.text,
         illustrationEnabled: Boolean(ill.enabled),
         autoGenerate: Boolean(ill.autoGenerate),
         activePresetName: String(activeIllPreset?.name || ''),
@@ -242,6 +211,7 @@ export function createSdAskProvider(getContext = () => globalThis.Luker?.getCont
             if (!snap) return i18n('Not present');
             return {
                 [i18n('Backend')]: [snap.source, snap.model, snap.comfyWorkflow].filter(Boolean).join(' · ') || '—',
+                [i18n('Sizing')]: snap.sizingSummary || '—',
                 [i18n('Character Archive')]: snap.characterCount,
                 [i18n('AI Illustration')]: snap.illustrationEnabled ? i18n('Enabled') : i18n('Disabled'),
             };
@@ -272,99 +242,6 @@ export function createSdAskProvider(getContext = () => globalThis.Luker?.getCont
                 ],
             };
         },
-        tools: [{
-            type: 'function',
-            function: {
-                name: 'wb_read_sd',
-                description: 'Read redacted Image Generation & AI Illustration state (backend capabilities, prompt presets, archived character summaries, ComfyUI workflows, or latest run trace). Credentials and private endpoint URLs are never exposed.',
-                parameters: {
-                    type: 'object',
-                    properties: {
-                        part: {
-                            type: 'string',
-                            enum: ['summary', 'capabilities', 'presets', 'characters', 'workflows', 'last_run'],
-                            description: 'Section to inspect. Defaults to summary.',
-                        },
-                    },
-                    additionalProperties: false,
-                },
-            },
-        }],
-        readers: {
-            wb_read_sd: async ({ part = 'summary' } = {}, ctx) => {
-                const c = ctx || getContext();
-                const sdSettings = c?.extensionSettings?.sd;
-                if (!sdSettings || typeof sdSettings !== 'object') {
-                    return { error: 'Image Generation settings are unavailable.' };
-                }
-
-                if (part === 'capabilities') {
-                    return await resolveSanitizedCapabilities(c, sdSettings);
-                }
-
-                if (part === 'presets') {
-                    const presets = Array.isArray(sdSettings.illustration?.presets)
-                        ? sdSettings.illustration.presets
-                        : [];
-                    return presets.map(p => ({
-                        id: String(p.id || ''),
-                        name: String(p.name || ''),
-                        visualInspection: Boolean(p.visualInspection),
-                        illustrationPrompt: redactSdString(p.illustrationPrompt, sdSettings),
-                        studioPrompt: redactSdString(p.studioPrompt, sdSettings),
-                        explorationPrompt: redactSdString(p.explorationPrompt, sdSettings),
-                    }));
-                }
-
-                if (part === 'characters') {
-                    if (typeof c?.getGlobalState !== 'function') return [];
-                    const list = await createCharacterProfileStore(c).listProfiles();
-                    return list.map(ch => ({
-                        id: ch.id,
-                        name: ch.name,
-                        aliases: ch.aliases,
-                        sourceWork: ch.sourceWork,
-                        description: redactSdString(ch.description, sdSettings),
-                        referenceImageCount: (ch.referenceImages || []).length,
-                        referenceImages: (ch.referenceImages || []).map(r => ({
-                            path: r.path,
-                            label: redactSdString(r.label, sdSettings),
-                        })),
-                    }));
-                }
-
-                if (part === 'workflows') {
-                    const workflows = await fetchDiskWorkflows(c);
-                    const activeWorkflow = String(sdSettings.comfy_workflow || '');
-                    return {
-                        activeWorkflow,
-                        placeholders: Array.isArray(sdSettings.comfy_placeholders)
-                            ? sdSettings.comfy_placeholders.map(p => ({
-                                find: redactSdString(p?.find, sdSettings),
-                                replace: redactSdString(p?.replace, sdSettings),
-                            }))
-                            : [],
-                        workflows: workflows.map(wf => ({
-                            fileName: wf.fileName,
-                            isActive: wf.fileName === activeWorkflow,
-                            topology: redactSdString(
-                                formatWorkflowTopology(wf.fileName, wf.graph, {
-                                    isActive: wf.fileName === activeWorkflow,
-                                    rawError: wf.rawError,
-                                }),
-                                sdSettings,
-                            ),
-                        })),
-                    };
-                }
-
-                if (part === 'last_run') {
-                    return sanitizeRunForAsk(resolveLatestSdRun(c)) || { message: 'No sd runs recorded yet.' };
-                }
-
-                return await buildSdSnapshot(c);
-            },
-        },
     };
 }
 
@@ -390,7 +267,7 @@ export function createSdSuggestRuleProvider(getContext = () => globalThis.Luker?
                         actions: [{
                             kind: 'ask',
                             label: i18n('Diagnose with AI'),
-                            question: `Image generation is bound to deleted connection profile "${sd.brokenConnectionProfile}". Check wb_read_sd and explain which connection profile to select.`,
+                            question: `Image generation is bound to deleted connection profile "${sd.brokenConnectionProfile}". Inspect /settings/extensions/sd.json and /settings/connections.json and explain which connection profile to select.`,
                         }],
                     };
                 },
@@ -417,7 +294,7 @@ export function createSdSuggestRuleProvider(getContext = () => globalThis.Luker?
                         actions: [{
                             kind: 'ask',
                             label: i18n('Diagnose with AI'),
-                            question: `Active image generation reference settings report configuration conflict(s): ${warnings.map(w => w?.code || '').filter(Boolean).join(', ')}. Inspect wb_read_sd (part: "capabilities" and "workflows") and explain how to resolve them.`,
+                            question: `Active image generation reference settings report configuration conflict(s): ${warnings.map(w => w?.code || '').filter(Boolean).join(', ')}. Inspect /settings/extensions/sd.json and explain how to resolve them.`,
                         }],
                     };
                 },
@@ -452,10 +329,9 @@ export function createSdSuggestRuleProvider(getContext = () => globalThis.Luker?
                                 },
                             },
                             {
-                                kind: 'ai',
-                                ws: 'sd',
+                                kind: 'ask',
                                 label: i18n('Diagnose with AI'),
-                                prompt: `Diagnose failed image generation run ${run.runKey} (${run.error || run.status}) via sd_read_run and suggest fixes.`,
+                                question: `Diagnose failed image generation run ${run.runKey} (${run.error || run.status}) and suggest fixes.`,
                             },
                         ],
                     };

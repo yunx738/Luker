@@ -4,13 +4,15 @@
 // RunStore (orchestrator, search-tools, …) in one floating window across
 // desktop and mobile viewports, with configurable small/large default size.
 
+import { resolvePublicAssetUrl } from '../lib/asset-url.js';
+import { isAnyNativePopupOpen } from '../lib/popup-dialog.js';
 import { h, clear, put, copyText, debounce } from '../lens-shared/util.js';
 import { accountLocalStorage, currentAccountHandle } from '../lens-shared/current-account.js';
 import { loadPrefs as loadSharedPrefs } from '../lens-shared/prefs.js';
 import { button, iconButton } from '../lens-shared/ui.js';
 import { fitToViewport } from '../lens-shared/viewport.js';
 import { icon } from './dock-icons.js';
-import { i18n, i18nFormat, listSeparator, agentName, agentRole, statusLabel, modeInfo, toneOf, agentAvatar } from './dock-i18n.js';
+import { i18n, i18nFormat, listSeparator, agentName, agentRole, statusLabel, modeInfo, humanizeId, toneOf, agentAvatar } from './dock-i18n.js';
 import {
     buildRunView,
     formatDuration,
@@ -38,7 +40,7 @@ const MIN_HEIGHT = 160;
 const NARROW_WIDTH = 280;
 const DEFAULT_POS = { right: 20, bottom: 84 };
 const DEFAULT_MOBILE_POS = { right: 12, bottom: 150 };
-const MOBILE_COMPOSER_MAX_WIDTH = 1000; // cap-ok: viewport hardware breakpoint matching mobile-styles.css and lens.css full-width composer
+const MOBILE_COMPOSER_MAX_WIDTH = 1000; // viewport hardware breakpoint matching mobile-styles.css and lens.css full-width composer
 const MOBILE_DEFAULT_WIDTH = 356;
 const SHRINK_AFTER_MS = 4000;
 
@@ -127,14 +129,14 @@ export function ensureDockStyles(doc = globalThis.document) {
         const link = doc.createElement('link');
         link.id = TOKENS_CSS_ID;
         link.rel = 'stylesheet';
-        link.href = new URL('../lens-shared/tokens.css', import.meta.url).href;
+        link.href = resolvePublicAssetUrl('scripts/lens-shared/tokens.css');
         doc.head.appendChild(link);
     }
     if (!doc.getElementById(DOCK_CSS_ID) && !doc.querySelector('link[href*="run-panel/dock.css"]')) {
         const link = doc.createElement('link');
         link.id = DOCK_CSS_ID;
         link.rel = 'stylesheet';
-        link.href = new URL('./dock.css', import.meta.url).href;
+        link.href = resolvePublicAssetUrl('scripts/run-panel/dock.css');
         doc.head.appendChild(link);
     }
 }
@@ -146,20 +148,32 @@ function applyStylePatch(style, patch) {
 }
 
 function loadPrefs(prefStorage) {
+    const raw = prefStorage?.getItem?.(PREF_KEY);
+    if (raw == null || raw === '') return {};
     try {
-        const raw = prefStorage?.getItem?.(PREF_KEY);
-        return JSON.parse(raw || '{}') || {};
-    } catch {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch (err) {
+        console.error('[run-panel/dock] failed to parse dock preferences:', err);
         return {};
     }
 }
 
 function savePrefs(prefStorage, prefs) {
     if (!prefStorage?.getHandle?.()) return;
+    const existingRaw = prefStorage?.getItem?.(PREF_KEY);
+    if (existingRaw) {
+        try {
+            JSON.parse(existingRaw);
+        } catch {
+            // Preserve corrupted stored preferences rather than clobbering them.
+            return;
+        }
+    }
     try {
         prefStorage?.setItem?.(PREF_KEY, JSON.stringify(prefs));
-    } catch {
-        /* optional UI layout prefs */
+    } catch (err) {
+        console.error('[run-panel/dock] failed to save dock preferences:', err);
     }
 }
 
@@ -207,6 +221,7 @@ export function createDock({
     const vv = globalThis.visualViewport || null;
     let state = 'closed';
     let expanded = new Set();
+    let expandedTextBlocks = new Set();
     let pinnedBottom = true;
     let shownRunKey = '';
     let shownBlockId = '';
@@ -352,11 +367,11 @@ export function createDock({
         const st = root.style;
         if (size === 'large') {
             const marginX = compact ? 24 : 48;
-            const maxW = compact ? 560 : 820; // cap-ok: viewport hardware dimensions for centered modal readability
-            const maxH = compact ? 680 : 920; // cap-ok: viewport hardware height limit for centered modal
+            const maxW = compact ? 560 : 820; // viewport hardware dimensions for centered modal readability
+            const maxH = compact ? 680 : 920; // viewport hardware height limit for centered modal
             const ratioH = compact ? 0.78 : 0.86;
-            const width = Math.max(240, Math.min(maxW, vw - marginX)); // cap-ok: viewport hardware dimensions for centered modal readability
-            const height = Math.max(200, Math.min(Math.round(vh * ratioH), maxH)); // cap-ok: viewport hardware height limit for centered modal
+            const width = Math.max(240, Math.min(maxW, vw - marginX)); // viewport hardware dimensions for centered modal readability
+            const height = Math.max(200, Math.min(Math.round(vh * ratioH), maxH)); // viewport hardware height limit for centered modal
             applyStylePatch(st, {
                 left: `${ox + Math.round((vw - width) / 2)}px`,
                 top: `${oy + Math.round((vh - height) / 2)}px`,
@@ -370,7 +385,8 @@ export function createDock({
             return;
         }
         if (compact) {
-            const maxH = clampNum(Math.min(Math.round(vh * 0.46), 340), 140, Math.max(140, vh - mobileFloatPos.bottom - 12)); // cap-ok: viewport hardware height limit for mobile floating card
+            // downstream-limit(ui-layout): cap compact mobile floating dock height at 340px so underlying chat viewport remains readable
+            const maxH = clampNum(Math.min(Math.round(vh * 0.46), 340), 140, Math.max(140, vh - mobileFloatPos.bottom - 12));
             const vvRight = Math.max(0, Math.round((globalThis.innerWidth || vw) - (ox + vw)));
             const vvBottom = Math.max(0, Math.round((globalThis.innerHeight || vh) - (oy + vh)));
             applyStylePatch(st, {
@@ -607,7 +623,18 @@ export function createDock({
     const onOutside = (event) => {
         if (menuOpen && !menu.contains(event.target) && !event.target.closest?.('.rp-dock-more')) setMenu(false);
     };
+    const onDocumentKeydown = (event) => {
+        if (destroyed || event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+        if (state !== 'open' || (!menuOpen && size !== 'large')) return;
+        if (isAnyNativePopupOpen() || document.querySelector('dialog[open]:not([closing]), .lw-att-lightbox, .lw-dialog-backdrop, .lw-ws-popup')) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (menuOpen) setMenu(false);
+        else if (size === 'large' && normalizeDefaultDockSize(prefs.defaultSize) !== 'large') setSize('small');
+        else collapse();
+    };
     document.addEventListener('pointerdown', onOutside, true);
+    document.addEventListener('keydown', onDocumentKeydown, true);
 
     function rawForView(view) {
         if (!view) return null;
@@ -912,6 +939,9 @@ export function createDock({
             orientTimer = 0;
         }
         render();
+        if (state === 'open' && !root.contains(document.activeElement) && !isAnyNativePopupOpen() && !document.querySelector('dialog[open]:not([closing])')) {
+            root.focus?.({ preventScroll: true });
+        }
         if (!pill.hidden) placePill();
     }
 
@@ -924,7 +954,7 @@ export function createDock({
         const live = runs.find(run => run.status === 'running');
         const raw = live || runs[0];
         if (!raw) return null;
-        const flow = raw.source === 'orchestrator' ? getFlow(raw.source) : null;
+        const flow = getFlow(raw.source) || null;
         const view = buildRunView(raw, Object.keys(flow?.agents || {}));
         view.source = raw.source;
         view.runKey = `${raw.source}:${raw.runId}`;
@@ -938,21 +968,33 @@ export function createDock({
     }
 
     function sourceIconName(source) {
+        const customIcon = sourceConfigs.get(source)?.iconName;
+        if (customIcon) return customIcon;
         if (source === 'search') return 'search';
         if (source === 'sd') return 'image';
-        return 'conductor';
+        if (source === 'orchestrator') return 'conductor';
+        return 'play';
+    }
+
+    function sourceShortLabel(source) {
+        const customLabel = sourceConfigs.get(source)?.label;
+        if (customLabel) return typeof customLabel === 'function' ? String(customLabel()) : String(customLabel);
+        if (source === 'search') return i18n('Online search');
+        if (source === 'sd') return i18n('Image Generation');
+        if (source === 'orchestrator') return i18n('Orchestration');
+        if (!source || source === 'run') return i18n('Run panel');
+        return humanizeId(source);
     }
 
     function sourceTitle(view, separator = ' · ') {
         if (view.source === 'search') return i18n('Online search');
         if (view.source === 'sd') return i18n('Image Generation');
-        return `${i18n('Orchestration')}${separator}${modeLabel(view)}`;
-    }
-
-    function sourceShortLabel(source) {
-        if (source === 'search') return i18n('Online search');
-        if (source === 'sd') return i18n('Image Generation');
-        return i18n('Orchestration');
+        const base = sourceShortLabel(view.source);
+        const rawMode = String(view.displayMode || view.mode || '').trim();
+        if (!rawMode) return base;
+        const modeText = modeLabel(view);
+        if (!modeText || modeText === base) return base;
+        return `${base}${separator}${modeText}`;
     }
 
     function renderHead(view, counts) {
@@ -1043,7 +1085,7 @@ export function createDock({
             pending ? null : icon(seg.status === 'failed' ? 'alert' : open ? 'chevronUp' : 'chevronDown', { size: 13, className: 'rp-dock-agent-chev' })),
             !open && !pending ? h('ul', { class: 'rp-dock-lines' }, summaryLines(preview.lines, seg).map(line => h('li', { class: `rp-dock-line${line.muted ? ' is-muted' : ''}${line.quote ? ' is-quote' : ''}` },
                 icon(line.icon, { size: 12 }), h('span', { text: line.text })))) : null,
-            open ? h('div', { class: 'rp-dock-detail' }, renderSections(seg.sections, { app: dockApp(view), mode: view.mode, agentId: seg.agentId })) : null);
+            open ? h('div', { class: 'rp-dock-detail' }, renderSections(seg.sections, { app: dockApp(view), mode: view.mode, agentId: seg.agentId, sectionKeyPrefix: seg.key, expandedTextBlocks })) : null);
     }
 
     function blockEl(blk, view) {
@@ -1062,12 +1104,14 @@ export function createDock({
     function finalEl(view) {
         if (!view.finalText) return null;
         const bodyText = view.mode === 'director';
-        const isSearch = view.source === 'search';
+        const noteText = view.source === 'orchestrator'
+            ? (bodyText ? i18n('Reply text sent') : i18n('Injected for the main model'))
+            : '';
         return h('section', { class: 'rp-final rp-dock-final' },
             h('div', { class: 'rp-final-head' },
                 icon(bodyText ? 'pen' : 'capsule', { size: 14 }),
                 h('span', { class: 'rp-final-title', text: i18n('Final result') }),
-                h('span', { class: 'rp-final-note', text: isSearch ? '' : bodyText ? i18n('Reply text sent') : i18n('Injected for the main model') }),
+                h('span', { class: 'rp-final-note', text: noteText }),
                 h('span', { class: 'rp-spacer' }),
                 iconButton('copy', i18n('Copy'), async () => { if (await copyText(view.finalText)) toast(i18n('Copied')); }, { className: 'is-sm', renderIcon: icon, size: 14 })),
             h('div', { class: 'rp-final-text', text: view.finalText }));
@@ -1128,16 +1172,22 @@ export function createDock({
             shownRunKey = key;
             shownBlockId = '';
             expanded = new Set();
+            expandedTextBlocks = new Set();
             pinnedBottom = true;
         }
         if (state === 'pill') {
             const summary = liveSummary(view, flow);
-            const source = view.source === 'search' ? i18n('Search') : view.source === 'sd' ? i18n('Image Generation') : i18n('Orchestration');
-            const liveLabel = view.source === 'search'
-                ? i18n('Searching')
-                : view.source === 'sd'
-                    ? i18n('Generating image')
-                    : `${i18n('Orchestrating')}${summary ? ` · ${summary}` : ''}`;
+            const source = view.source === 'search' ? i18n('Search') : sourceShortLabel(view.source);
+            const customLive = sourceConfigs.get(view.source)?.liveLabel;
+            const liveLabel = customLive
+                ? `${typeof customLive === 'function' ? String(customLive()) : String(customLive)}${summary ? ` · ${summary}` : ''}`
+                : view.source === 'search'
+                    ? i18n('Searching')
+                    : view.source === 'sd'
+                        ? i18n('Generating image')
+                        : view.source === 'orchestrator'
+                            ? `${i18n('Orchestrating')}${summary ? ` · ${summary}` : ''}`
+                            : `${source}${summary ? ` · ${summary}` : ''}`;
             const pillText = liveRun
                 ? `${liveLabel} · ${formatDuration(view.duration)}`
                 : `${i18nFormat('${0} ${1}', source, statusLabel(view.status))} · ${formatDuration(view.duration)}`;
@@ -1156,6 +1206,24 @@ export function createDock({
         renderHead(view, runCounts(view));
         const blocks = buildBlocks(view, flow);
         const prevScroll = body.scrollTop;
+        const prevTextScrolls = new Map();
+        for (const el of body.querySelectorAll('[data-text-key]')) {
+            if (el.scrollTop > 0) prevTextScrolls.set(el.dataset.textKey, el.scrollTop);
+        }
+        const prevFinalScroll = body.querySelector('.rp-final-text')?.scrollTop || 0;
+        const restoreBodyScrolls = () => {
+            if (prevTextScrolls.size > 0) {
+                for (const el of body.querySelectorAll('[data-text-key]')) {
+                    const saved = prevTextScrolls.get(el.dataset.textKey);
+                    if (saved != null) el.scrollTop = saved;
+                }
+            }
+            if (prevFinalScroll > 0) {
+                const finalTextEl = body.querySelector('.rp-final-text');
+                if (finalTextEl) finalTextEl.scrollTop = prevFinalScroll;
+            }
+            body.scrollTop = pinnedBottom ? body.scrollHeight : prevScroll;
+        };
         const diagnoseFn = resolveDiagnose(view.source);
         const diag = diagnoseFn && view.status !== 'running'
             ? h('div', { class: 'rp-dock-diag' },
@@ -1174,7 +1242,7 @@ export function createDock({
                 cur ? roundEl(cur, view) : h('p', { class: 'rp-dock-empty', text: i18n('Getting ready…') }),
                 view.status !== 'running' ? finalEl(view) : null,
                 diag);
-            body.scrollTop = pinnedBottom ? body.scrollHeight : prevScroll;
+            restoreBodyScrolls();
             return;
         }
         put(clear(body),
@@ -1184,7 +1252,7 @@ export function createDock({
             blocks.length ? h('div', { class: 'rp-dock-blocks' }, blocks.map(blk => blockEl(blk, view))) : h('p', { class: 'rp-dock-empty', text: i18n('Getting ready…') }),
             finalEl(view),
             diag);
-        body.scrollTop = pinnedBottom ? body.scrollHeight : prevScroll;
+        restoreBodyScrolls();
     }
 
     function humanError(text) {
@@ -1296,6 +1364,7 @@ export function createDock({
             cancelResizeFrame();
             renderSoon.cancel?.();
             document.removeEventListener('pointerdown', onOutside, true);
+            document.removeEventListener('keydown', onDocumentKeydown, true);
             if (compactMql?.removeEventListener) {
                 compactMql.removeEventListener('change', onCompact);
             } else {
@@ -1488,7 +1557,12 @@ function ensureDock() {
         recorder: getRunRecorder(),
         getFlow: (source) => sourceConfigs.get(source)?.getFlow?.() ?? null,
         getInspectHandler: (source) => sourceConfigs.get(source)?.onInspect ?? null,
-        getDiagnoseHandler: (source) => sourceConfigs.get(source)?.onDiagnose ?? null,
+        getDiagnoseHandler: (source) => {
+            const cfg = sourceConfigs.get(source);
+            if (!cfg?.onDiagnose) return null;
+            if (cfg.canDiagnose) return cfg.canDiagnose() ? cfg.onDiagnose : null;
+            return getWorkbenchApi(globalThis.Luker?.getContext?.())?.open ? cfg.onDiagnose : null;
+        },
         container: document.body,
     });
     return singletonDock;
@@ -1498,13 +1572,17 @@ export function attachDock(store, opts = {}) {
     if (!store?.subscribe) {
         throw new Error('attachDock requires a RunStore');
     }
-    const source = String(opts.source || 'orchestrator');
+    const source = String(opts.source || 'run');
     sourceConfigs.set(source, {
+        label: opts.label ?? null,
+        liveLabel: opts.liveLabel ?? null,
+        iconName: typeof opts.iconName === 'string' && opts.iconName.trim() ? opts.iconName.trim() : null,
         autoOpen: typeof opts.autoOpen === 'boolean' ? opts.autoOpen : undefined,
         isEnabled: typeof opts.isEnabled === 'function' ? opts.isEnabled : null,
         getRunContext: typeof opts.getRunContext === 'function' ? opts.getRunContext : null,
         getFlow: typeof opts.getFlow === 'function' ? opts.getFlow : null,
         onInspect: typeof opts.onInspect === 'function' ? opts.onInspect : null,
+        canDiagnose: typeof opts.canDiagnose === 'function' ? opts.canDiagnose : null,
         onDiagnose: typeof opts.onDiagnose === 'function' ? opts.onDiagnose : null,
     });
     const recorder = getRunRecorder();

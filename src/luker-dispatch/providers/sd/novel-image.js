@@ -8,12 +8,13 @@ import sanitize from 'sanitize-filename';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import '../../../fetch-patch.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { createDispatchHttpError } from '../../context.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { Jimp, JimpMime } from '../../../jimp.js';
 import { loadInlineMediaInput, loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
 import { extractFileFromZipBuffer, trimTrailingSlash } from '../../../util.js';
-import { resolveSdSecret } from './sd-auth.js';
+import { handleSdDispatchError, resolveSdApiUrl, resolveSdSecret } from './sd-auth.js';
 
 const DEFAULT_API_NOVELAI = 'https://api.novelai.net';
 const DEFAULT_IMAGE_NOVELAI = 'https://image.novelai.net';
@@ -25,8 +26,10 @@ const SIGMA_MAGIC_NUMBER_V4_5 = 58;
 const V5_MEDIUM_STEPS = 14;
 const V5_MEDIUM_SAMPLER = 'k_euler_ancestral';
 
-const MAX_NOVEL_PRECISE_REFERENCES = 16; // cap-ok: NovelAI API rejects requests with more than 16 director_reference entries
-const MAX_NOVEL_VIBE_REFERENCES = 16; // cap-ok: NovelAI API accepts at most 16 reference_image_multiple entries
+// downstream-limit(protocol): NovelAI image API rejects requests with more than 16 director_reference entries
+const MAX_NOVEL_PRECISE_REFERENCES = 16;
+// downstream-limit(protocol): NovelAI image API accepts at most 16 reference_image_multiple entries
+const MAX_NOVEL_VIBE_REFERENCES = 16;
 
 const DIRECTOR_TARGET_SIZES = Object.freeze([
     { width: 1024, height: 1536 },
@@ -136,9 +139,9 @@ function assertPreciseReferenceSupported(model) {
         return;
     }
     if (isNovelV5MediumModel(model)) {
-        throw new Error(`NovelAI model "${model}" does not support Precise Reference. Switch to nai-diffusion-5-full or nai-diffusion-5-curated.`);
+        throw createDispatchHttpError(`NovelAI model "${model}" does not support Precise Reference. Switch to nai-diffusion-5-full or nai-diffusion-5-curated.`, 400);
     }
-    throw new Error(`NovelAI model "${model}" does not support character or precise references. Switch to a V4.5 or V5 Full/Curated model.`);
+    throw createDispatchHttpError(`NovelAI model "${model}" does not support character or precise references. Switch to a V4.5 or V5 Full/Curated model.`, 400);
 }
 
 function isPngBuffer(buf) {
@@ -433,10 +436,10 @@ function resolvePreciseCaption(ref, { isV5, model }) {
 
     if (!isV5) {
         if (V5_ONLY_CAPTIONS.has(kind)) {
-            throw new Error(`NovelAI model "${model}" does not support outfit or V5 outfit-preference references. Switch to a V5 Full or V5 Curated model.`);
+            throw createDispatchHttpError(`NovelAI model "${model}" does not support outfit or V5 outfit-preference references. Switch to a V5 Full or V5 Curated model.`, 400);
         }
         if (!V45_PRECISE_CAPTIONS.has(kind)) {
-            throw new Error(`Unsupported NovelAI Precise Reference type "${kind}" for model "${model}".`);
+            throw createDispatchHttpError(`Unsupported NovelAI Precise Reference type "${kind}" for model "${model}".`, 400);
         }
         return kind;
     }
@@ -453,7 +456,7 @@ function resolvePreciseCaption(ref, { isV5, model }) {
     if (V5_PRECISE_CAPTIONS.has(kind)) {
         return kind;
     }
-    throw new Error(`Unsupported NovelAI Precise Reference type "${kind}" for model "${model}".`);
+    throw createDispatchHttpError(`Unsupported NovelAI Precise Reference type "${kind}" for model "${model}".`, 400);
 }
 
 function normalizeRawPreciseCaption(rawDesc, { isV5, model, index }) {
@@ -464,17 +467,17 @@ function normalizeRawPreciseCaption(rawDesc, { isV5, model, index }) {
 
     if (!isV5) {
         if (V5_ONLY_CAPTIONS.has(normalized)) {
-            throw new Error(`NovelAI model "${model}" does not support outfit or V5 outfit-preference description "${normalized}" at director_reference_descriptions[${index}]. Switch to a V5 Full or V5 Curated model.`);
+            throw createDispatchHttpError(`NovelAI model "${model}" does not support outfit or V5 outfit-preference description "${normalized}" at director_reference_descriptions[${index}]. Switch to a V5 Full or V5 Curated model.`, 400);
         }
         if (!V45_PRECISE_CAPTIONS.has(normalized)) {
-            throw new Error(`Unsupported director_reference_descriptions[${index}] base_caption "${normalized}" for model "${model}".`);
+            throw createDispatchHttpError(`Unsupported director_reference_descriptions[${index}] base_caption "${normalized}" for model "${model}".`, 400);
         }
         return normalized;
     }
 
     const mapped = normalized === 'outfit' ? 'costume' : normalized;
     if (!V5_PRECISE_CAPTIONS.has(mapped)) {
-        throw new Error(`Unsupported director_reference_descriptions[${index}] base_caption "${normalized}" for model "${model}".`);
+        throw createDispatchHttpError(`Unsupported director_reference_descriptions[${index}] base_caption "${normalized}" for model "${model}".`, 400);
     }
     return mapped;
 }
@@ -482,11 +485,11 @@ function normalizeRawPreciseCaption(rawDesc, { isV5, model, index }) {
 async function normalizeRawDirectorReferences(rawParams, { isV5, model }) {
     const rawImages = rawParams.director_reference_images;
     if (!Array.isArray(rawImages)) {
-        throw new Error('parameters.director_reference_images must be an array.');
+        throw createDispatchHttpError('parameters.director_reference_images must be an array.', 400);
     }
     assertPreciseReferenceSupported(model);
     if (rawImages.length > MAX_NOVEL_PRECISE_REFERENCES) {
-        throw new Error(`NovelAI supports at most ${MAX_NOVEL_PRECISE_REFERENCES} precise references; received ${rawImages.length}.`);
+        throw createDispatchHttpError(`NovelAI supports at most ${MAX_NOVEL_PRECISE_REFERENCES} precise references; received ${rawImages.length}.`, 400);
     }
 
     const parallelFields = [
@@ -501,7 +504,7 @@ async function normalizeRawDirectorReferences(rawParams, { isV5, model }) {
             continue;
         }
         if (!Array.isArray(arr) || arr.length !== rawImages.length) {
-            throw new Error(`parameters.${field} length must match parameters.director_reference_images (${rawImages.length}).`);
+            throw createDispatchHttpError(`parameters.${field} length must match parameters.director_reference_images (${rawImages.length}).`, 400);
         }
     }
 
@@ -533,21 +536,21 @@ async function normalizeRawDirectorReferences(rawParams, { isV5, model }) {
         const rawInfo = rawParams.director_reference_information_extracted?.[i];
         const infoVal = rawInfo === undefined || rawInfo === null ? 1 : Number(rawInfo);
         if (!Number.isFinite(infoVal) || infoVal < 0 || infoVal > 1) {
-            throw new Error(`Invalid parameters.director_reference_information_extracted[${i}]: ${rawInfo}`);
+            throw createDispatchHttpError(`Invalid parameters.director_reference_information_extracted[${i}]: ${rawInfo}`, 400);
         }
         infoExtracted.push(infoVal);
 
         const rawStrength = rawParams.director_reference_strength_values?.[i];
         const strengthVal = rawStrength === undefined || rawStrength === null ? defaultStrength : Number(rawStrength);
         if (!Number.isFinite(strengthVal)) {
-            throw new Error(`Invalid parameters.director_reference_strength_values[${i}]: ${rawStrength}`);
+            throw createDispatchHttpError(`Invalid parameters.director_reference_strength_values[${i}]: ${rawStrength}`, 400);
         }
         strengths.push(Number(strengthVal.toFixed(4)));
 
         const rawSecondary = rawParams.director_reference_secondary_strength_values?.[i];
         const secondaryVal = rawSecondary === undefined || rawSecondary === null ? 0 : Number(rawSecondary);
         if (!Number.isFinite(secondaryVal)) {
-            throw new Error(`Invalid parameters.director_reference_secondary_strength_values[${i}]: ${rawSecondary}`);
+            throw createDispatchHttpError(`Invalid parameters.director_reference_secondary_strength_values[${i}]: ${rawSecondary}`, 400);
         }
         secondaryStrengths.push(Number(secondaryVal.toFixed(4)));
     }
@@ -671,7 +674,7 @@ async function resolveStyleVibeEncoding({ directories, ref, model, fetchFn, key,
         return ref.base64;
     }
     if (!supportsNovelVibeTransfer(model)) {
-        throw new Error(`NovelAI model "${model}" does not support style/vibe references.`);
+        throw createDispatchHttpError(`NovelAI model "${model}" does not support style/vibe references.`, 400);
     }
 
     const fileSha256 = ref.sha256 || crypto.createHash('sha256').update(ref.buffer).digest('hex');
@@ -844,16 +847,16 @@ export async function buildNovelGenerationPayload({
         && rawDirectorImagesField !== null
         && !(Array.isArray(rawDirectorImagesField) && rawDirectorImagesField.length === 0);
     if (preciseRefs.length > 0 && hasRawDirectorRefs) {
-        throw new Error('Cannot specify both references and parameters.director_reference_images in the same request.');
+        throw createDispatchHttpError('Cannot specify both references and parameters.director_reference_images in the same request.', 400);
     }
     if (isV5 && Array.isArray(rawParams?.reference_image_multiple) && rawParams.reference_image_multiple.length > 0) {
-        throw new Error(`NovelAI model "${model}" does not support Vibe Transfer (reference_image_multiple). Use Precise Reference instead.`);
+        throw createDispatchHttpError(`NovelAI model "${model}" does not support Vibe Transfer (reference_image_multiple). Use Precise Reference instead.`, 400);
     }
 
     if (preciseRefs.length > 0) {
         assertPreciseReferenceSupported(model);
         if (preciseRefs.length > MAX_NOVEL_PRECISE_REFERENCES) {
-            throw new Error(`NovelAI supports at most ${MAX_NOVEL_PRECISE_REFERENCES} character/precise references.`);
+            throw createDispatchHttpError(`NovelAI supports at most ${MAX_NOVEL_PRECISE_REFERENCES} character/precise references.`, 400);
         }
         // Validate captions before decoding/resizing any image.
         for (const ref of preciseRefs) {
@@ -861,10 +864,10 @@ export async function buildNovelGenerationPayload({
         }
     }
     if (styleVibeRefs.length > MAX_NOVEL_VIBE_REFERENCES) {
-        throw new Error(`NovelAI supports at most ${MAX_NOVEL_VIBE_REFERENCES} style references.`);
+        throw createDispatchHttpError(`NovelAI supports at most ${MAX_NOVEL_VIBE_REFERENCES} style references.`, 400);
     }
     if (sourceRefs.length > 1) {
-        throw new Error('NovelAI img2img supports at most 1 source image.');
+        throw createDispatchHttpError('NovelAI img2img supports at most 1 source image.', 400);
     }
 
     const rawCharPrompts = Array.isArray(body.characterPrompts)
@@ -907,7 +910,7 @@ export async function buildNovelGenerationPayload({
         if (rawSkip !== null && rawSkip !== undefined) {
             const parsedSkip = Number(rawSkip);
             if (!Number.isFinite(parsedSkip)) {
-                throw new Error(`Invalid parameters.skip_cfg_above_sigma: ${rawSkip}`);
+                throw createDispatchHttpError(`Invalid parameters.skip_cfg_above_sigma: ${rawSkip}`, 400);
             }
             skipCfgAboveSigma = parsedSkip;
         }
@@ -949,7 +952,7 @@ export async function buildNovelGenerationPayload({
     } else if (rawCfgRescale !== undefined && rawCfgRescale !== null) {
         const parsedRescale = Number(rawCfgRescale);
         if (!Number.isFinite(parsedRescale)) {
-            throw new Error(`Invalid cfg_rescale: ${rawCfgRescale}`);
+            throw createDispatchHttpError(`Invalid cfg_rescale: ${rawCfgRescale}`, 400);
         }
         cfgRescale = parsedRescale;
     } else if (isV5) {
@@ -1118,8 +1121,10 @@ export async function dispatchSdNovelImage(ctx) {
     ctx.inspection.startImage(extractImageMeta('novel', body));
 
     try {
-        const key = resolveSdSecret(ctx, [SECRET_KEYS.NOVEL]);
-        const imageBaseUrl = trimTrailingSlash(String(body.novel_url || body.api_url || DEFAULT_IMAGE_NOVELAI).trim()) || DEFAULT_IMAGE_NOVELAI;
+        const customApiUrl = resolveSdApiUrl(body);
+        const effectiveCustomUrl = String(body.novel_url || '').trim() || customApiUrl;
+        const key = resolveSdSecret(ctx, [SECRET_KEYS.NOVEL], { allowEmpty: Boolean(effectiveCustomUrl) });
+        const imageBaseUrl = trimTrailingSlash(effectiveCustomUrl || DEFAULT_IMAGE_NOVELAI) || DEFAULT_IMAGE_NOVELAI;
         const payload = await buildNovelGenerationPayload({
             directories: ctx.user?.directories,
             body,
@@ -1130,12 +1135,13 @@ export async function dispatchSdNovelImage(ctx) {
         });
 
         const generateUrl = `${imageBaseUrl}/ai/generate-image`;
+        const authHeaders = key ? { 'Authorization': `Bearer ${key}` } : {};
         ctx.inspection.attach(generateUrl, key);
         const encodedRequest = encodeNovelUpstreamRequest(payload);
         const generateResult = await ctx.fetch(generateUrl, {
             method: 'POST',
             headers: {
-                'Authorization': `Bearer ${key}`,
+                ...authHeaders,
                 ...encodedRequest.headers,
             },
             body: encodedRequest.body,
@@ -1163,12 +1169,12 @@ export async function dispatchSdNovelImage(ctx) {
         let finalBase64 = imageBuffer.toString('base64');
 
         if (!isNaN(Number(body.upscale_ratio)) && Number(body.upscale_ratio) > 1) {
-            const upscaleBase = trimTrailingSlash(String(body.novel_url || DEFAULT_API_NOVELAI).trim()) || DEFAULT_API_NOVELAI;
+            const upscaleBase = trimTrailingSlash(effectiveCustomUrl || DEFAULT_API_NOVELAI) || DEFAULT_API_NOVELAI;
             const upscaleUrl = `${upscaleBase}/ai/upscale`;
             const upscaleResult = await ctx.fetch(upscaleUrl, {
                 method: 'POST',
                 headers: {
-                    'Authorization': `Bearer ${key}`,
+                    ...authHeaders,
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify({
@@ -1179,20 +1185,22 @@ export async function dispatchSdNovelImage(ctx) {
                 }),
                 signal: ctx.signal,
             });
-            if (upscaleResult.ok) {
-                const upscaledArchive = await upscaleResult.arrayBuffer();
-                const upscaledImage = await extractGeneratedImageBuffer(upscaledArchive);
-                if (upscaledImage) {
-                    finalBase64 = upscaledImage.toString('base64');
-                }
+            if (!upscaleResult.ok) {
+                const errText = await upscaleResult.text().catch(() => '');
+                throw new Error(`NovelAI upscale failed (HTTP ${upscaleResult.status}): ${errText || upscaleResult.statusText}`);
             }
+            const upscaledArchive = await upscaleResult.arrayBuffer();
+            const upscaledImage = await extractGeneratedImageBuffer(upscaledArchive);
+            if (!upscaledImage) {
+                throw new Error('NovelAI upscale returned an archive without an image file.');
+            }
+            finalBase64 = upscaledImage.toString('base64');
         }
 
         ctx.inspection.completeImage({ format: 'png', data: finalBase64 });
         ctx.emit.chunk(new TextEncoder().encode(finalBase64));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 400);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error, 'NovelAI');
     }
 }

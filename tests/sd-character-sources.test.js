@@ -116,13 +116,15 @@ describe('POST /api/sd/character-sources/search', () => {
         expect(body.formattedLines).toContain('https://lain.bgm.tv/pic/crt/l/42/01/4201.jpg');
     });
 
-    test('validates MediaWiki host against SSRF and extracts original pageimages', async () => {
-        const badRes = await postJson('/api/sd/character-sources/search', {
-            source: 'mediawiki',
-            query: 'Test',
-            wikiHost: '127.0.0.1',
-        });
-        expect(badRes.status).toBe(400);
+    test('validates MediaWiki host syntax and extracts original pageimages via untrusted request agent', async () => {
+        for (const badHost of ['user:pass@wiki.example', 'https://wiki.example/path', 'not a host', 'localhost']) {
+            const badRes = await postJson('/api/sd/character-sources/search', {
+                source: 'mediawiki',
+                query: 'Test',
+                wikiHost: badHost,
+            });
+            expect(badRes.status).toBe(400);
+        }
         expect(fetchMock).not.toHaveBeenCalled();
 
         fetchMock.mockResolvedValueOnce({
@@ -154,6 +156,8 @@ describe('POST /api/sd/character-sources/search', () => {
             expect.stringContaining('https://lore.fandom.com/api.php?'),
             expect.objectContaining({ agent: getUntrustedRequestAgent() }),
         );
+        const mediaWikiUrl = new URL(String(fetchMock.mock.calls[0][0]));
+        expect(mediaWikiUrl.searchParams.get('gsrlimit')).toBe('50');
         const data = await okRes.json();
         expect(data.candidates[0]).toMatchObject({
             name: 'Celeste Vance',
@@ -162,7 +166,7 @@ describe('POST /api/sd/character-sources/search', () => {
         });
     });
 
-    test('normalizes Booru character query with solo filter, aggregates appearance tags without artist/meta noise, and fails fast on 403/challenge', async () => {
+    test('normalizes Booru character query with solo filter, returns all general tags with raw frequency counts without noise blacklists or minOccurrences filtering, and fails fast on 403/challenge', async () => {
         fetchMock.mockResolvedValueOnce({
             ok: true,
             status: 200,
@@ -202,13 +206,31 @@ describe('POST /api/sd/character-sources/search', () => {
         expect(data.candidates).toHaveLength(1);
         expect(data.candidates[0].work).toBe('sky_chronicles');
         expect(data.candidates[0].characterTag).toBe('celeste_vance');
-        expect(data.candidates[0].tags).toEqual(
-            expect.arrayContaining(['silver_hair', 'amber_eyes', 'navy_coat']),
-        );
+        expect(data.candidates[0].tags).toEqual([
+            '1girl',
+            'amber_eyes',
+            'navy_coat',
+            'silver_hair',
+            'solo',
+            'brass_goggles',
+            'looking_at_viewer',
+            'white_background',
+        ]);
+        expect(data.candidates[0].tagCounts).toEqual({
+            '1girl': 2,
+            amber_eyes: 2,
+            navy_coat: 2,
+            silver_hair: 2,
+            solo: 2,
+            brass_goggles: 1,
+            looking_at_viewer: 1,
+            white_background: 1,
+        });
         expect(data.candidates[0].tags).not.toContain('some_artist');
         expect(data.candidates[0].tags).not.toContain('highres');
-        expect(data.candidates[0].tags).not.toContain('looking_at_viewer');
         expect(data.formattedLines).toContain('character_tag=celeste_vance');
+        expect(data.formattedLines).toContain('silver_hair(2)');
+        expect(data.formattedLines).toContain('brass_goggles(1)');
 
         // Upstream 403 / anti-bot challenge returns structured error immediately without retry/bypass
         fetchMock.mockReset();
@@ -268,16 +290,16 @@ describe('POST /api/sd/character-sources/fetch-image and /promote-local-image', 
             arrayBuffer: async () => validPortraitPng,
         });
         const okRes = await postJson('/api/sd/character-sources/fetch-image', {
-            imageUrl: 'https://img.example.org/portrait.png',
-            refererUrl: 'https://wiki.example.org/Celeste',
+            imageUrl: 'https://img.example.org:8443/portrait.png',
+            refererUrl: 'https://wiki.example.org:8443/Celeste',
             profileId: 'char_celeste',
         });
         expect(okRes.status).toBe(200);
         expect(fetchMock).toHaveBeenLastCalledWith(
-            'https://img.example.org/portrait.png',
+            'https://img.example.org:8443/portrait.png',
             expect.objectContaining({
                 agent: getUntrustedRequestAgent(),
-                headers: expect.objectContaining({ Referer: 'https://wiki.example.org/Celeste' }),
+                headers: expect.objectContaining({ Referer: 'https://wiki.example.org:8443/Celeste' }),
             }),
         );
         const saved = await okRes.json();
@@ -286,6 +308,21 @@ describe('POST /api/sd/character-sources/fetch-image and /promote-local-image', 
         expect(saved.height).toBe(192);
         const diskFile = path.join(tempRoot, saved.imagePath.replace(/^\//, ''));
         expect(fs.existsSync(diskFile)).toBe(true);
+
+        // 4. Embedded URL credentials in imageUrl or refererUrl are rejected with 400 before fetch
+        fetchMock.mockClear();
+        const credImageRes = await postJson('/api/sd/character-sources/fetch-image', {
+            imageUrl: 'https://alice:secret@img.example.org/portrait.png',
+            profileId: 'char_celeste',
+        });
+        expect(credImageRes.status).toBe(400);
+        const credRefRes = await postJson('/api/sd/character-sources/fetch-image', {
+            imageUrl: 'https://img.example.org/portrait.png',
+            refererUrl: 'https://alice:secret@wiki.example.org/Celeste',
+            profileId: 'char_celeste',
+        });
+        expect(credRefRes.status).toBe(400);
+        expect(fetchMock).not.toHaveBeenCalled();
     });
 
     test('promote-local-image promotes managed studio draft to _references and rejects path traversal', async () => {

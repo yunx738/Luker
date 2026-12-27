@@ -7,10 +7,13 @@ import { dispatchLog as console } from '../../logging.js';
 // head/chunk/end/error events; never touches Express request/response.
 
 import { AZURE_OPENAI_KEYS } from '../../../constants.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { stripNonChatReplayFields } from '../../../prompt-converters.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import { embedOpenRouterMedia, serializeOutboundMessagesForSource } from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
 import {
     emitCapabilityConflict,
     handleProviderDispatchError,
@@ -34,11 +37,12 @@ import {
 export async function dispatchAzureOpenAI(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
-    const apiKey = ctx.secrets.read(SECRET_KEYS.AZURE_OPENAI) || '';
+    const hasSelfSuppliedAuth = shouldSuppressSavedSecretForCustomHeaders(body);
+    const apiKey = hasSelfSuppliedAuth ? '' : (ctx.secrets.read(SECRET_KEYS.AZURE_OPENAI) || '');
 
     const { azure_base_url, azure_deployment_name, azure_api_version } = body;
-    if (!azure_base_url || !azure_deployment_name || !azure_api_version || !apiKey) {
-        const err = new Error('Azure OpenAI configuration is incomplete. Please provide Base URL, Deployment Name, API Version, and API Key in the connection settings.');
+    if (!azure_base_url || !azure_deployment_name || !azure_api_version || (!apiKey && !hasSelfSuppliedAuth)) {
+        const err = createDispatchHttpError('Azure OpenAI configuration is incomplete. Please provide Base URL, Deployment Name, API Version, and API Key in the connection settings.', 400);
         ctx.inspection.fail(err, 400);
         ctx.emit.error(err);
         return;
@@ -47,7 +51,12 @@ export async function dispatchAzureOpenAI(ctx) {
     try {
         const hasTools = Array.isArray(body.tools) && body.tools.length > 0;
         if (hasTools) {
-            const capabilityConflict = validateChatRequest({ source: 'azure_openai', model: body.model, hasTools: true });
+            const capabilityConflict = validateChatRequest({
+                source: 'azure_openai',
+                model: body.model,
+                hasTools: true,
+                reasoningEffort: body.reasoning_effort,
+            });
             if (capabilityConflict) {
                 emitCapabilityConflict(ctx, capabilityConflict, 'Azure OpenAI');
                 return;
@@ -62,7 +71,12 @@ export async function dispatchAzureOpenAI(ctx) {
             }
         }
         if (Array.isArray(apiRequestBody.messages)) {
-            apiRequestBody.messages = stripNonChatReplayFields(apiRequestBody.messages);
+            const hoistedMessages = hoistToolMediaToUserMessages(apiRequestBody.messages);
+            embedOpenRouterMedia(hoistedMessages, { audio: true, video: true });
+            apiRequestBody.messages = serializeOutboundMessagesForSource(
+                hoistedMessages,
+                'azure_openai',
+            );
         }
 
         // Structured Output translation.
@@ -109,10 +123,10 @@ export async function dispatchAzureOpenAI(ctx) {
 
         const headers = {
             'Content-Type': 'application/json',
-            'api-key': apiKey,
+            ...(apiKey ? { 'api-key': apiKey } : {}),
         };
         applyAdditionalParameters(apiRequestBody, headers, body);
-        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(headers, apiKey, ['api-key']), apiRequestBody);
+        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(headers, apiKey, ['api-key', 'authorization', 'x-api-key']), apiRequestBody);
 
         const resp = await ctx.fetch(fetchUrl, {
             method: 'POST',

@@ -113,6 +113,55 @@ describe('dispatchMistralAI', () => {
         }
     });
 
+    test('keyless reverse_proxy preserves /custom/v2 verbatim and never falls back to stored secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'official-secret',
+            body: {
+                reverse_proxy: 'https://proxy.example/custom/v2',
+                proxy_password: '',
+            },
+        });
+        await dispatchMistralAI(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://proxy.example/custom/v2/chat/completions');
+        expect(ctx.secrets.read).not.toHaveBeenCalled();
+        expect(JSON.stringify(init.headers)).not.toContain('official-secret');
+    });
+
+    test('base_url normalizes /v1/chat/completions, ignores stale proxy_password, and uses saved secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'saved-key',
+            body: {
+                base_url: 'https://gw.example/v1/chat/completions',
+                proxy_password: 'stale-pw',
+            },
+        });
+        await dispatchMistralAI(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://gw.example/v1/chat/completions');
+        expect(init.headers['Authorization']).toBe('Bearer saved-key');
+    });
+
+    test('keyless base_url succeeds without 400 and omits Authorization header', async () => {
+        const ctx = fakeCtx({
+            secret: '',
+            body: {
+                base_url: 'https://local-gw.example',
+            },
+        });
+        await dispatchMistralAI(ctx);
+
+        expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://local-gw.example/v1/chat/completions');
+        expect('Authorization' in init.headers).toBe(false);
+    });
+
     test('streaming: forwards upstream SSE chunks verbatim then end', async () => {
         const sseBody =
             'data: {"choices":[{"delta":{"content":"he"}}]}\n\n' +
@@ -215,6 +264,84 @@ describe('dispatchMistralAI', () => {
             const ctx = fakeCtx({ body: { reasoning_effort: 'auto' } });
             await dispatchMistralAI(ctx);
             expect(wireBody(ctx).reasoning_effort).toBeUndefined();
+        });
+
+        test('keeps hoisted tool media strictly after the tool turn via an assistant bridge without tool->user ordering violation', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    tools: [{ type: 'function', function: { name: 'capture', parameters: { type: 'object' } } }],
+                    messages: [
+                        { role: 'user', content: 'Take screenshot now' },
+                        {
+                            role: 'assistant',
+                            content: '',
+                            tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'capture', arguments: '{}' } }],
+                        },
+                        {
+                            role: 'tool',
+                            tool_call_id: 'call_1',
+                            content: [
+                                { type: 'text', text: 'screenshot captured' },
+                                { type: 'image', data: 'CCCC', mimeType: 'image/png' },
+                            ],
+                        },
+                    ],
+                },
+            });
+            await dispatchMistralAI(ctx);
+
+            const sent = wireBody(ctx);
+            expect(sent.messages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+            expect(sent.messages[0].content).toBe('Take screenshot now');
+            expect(sent.messages[2].content).toBe('screenshot captured');
+            expect(typeof sent.messages[3].content).toBe('string');
+            expect(sent.messages[3].content.trim().length).toBeGreaterThan(0);
+            expect(sent.messages[4].content).toEqual([
+                { type: 'image_url', image_url: { url: 'data:image/png;base64,CCCC' } },
+            ]);
+        });
+
+        test('isCustomEndpoint forwards extension fields, cache_control, reasoning_details, and tool_calls[].extra_content while stripping internal replay fields', async () => {
+            const ctx = fakeCtx({
+                secret: 'proxy-key',
+                body: {
+                    base_url: 'https://mistral-proxy.example/v1',
+                    messages: [
+                        { role: 'user', content: 'hi', cache_control: { type: 'ephemeral' } },
+                        {
+                            role: 'assistant',
+                            content: 'ok',
+                            reasoning_content: 'mistral-cot',
+                            reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }],
+                            x_custom: 'keep-mistral-ext',
+                            signature: 'strip-sig',
+                            native_parts: [{ text: 'strip' }],
+                            tool_calls: [{
+                                id: 'call_m1',
+                                index: 0,
+                                type: 'function',
+                                function: { name: 'fn', arguments: '{}' },
+                                signature: 'strip-tc-sig',
+                                extra_content: { google: { thought_signature: 'g-sig' } },
+                            }],
+                        },
+                        { role: 'tool', tool_call_id: 'call_m1', content: 'res' },
+                    ],
+                },
+            });
+            await dispatchMistralAI(ctx);
+
+            const sent = wireBody(ctx);
+            expect(sent.messages[0].cache_control).toEqual({ type: 'ephemeral' });
+            const assistant = sent.messages[1];
+            expect(assistant.reasoning_content).toBe('mistral-cot');
+            expect(assistant.reasoning_details).toEqual([{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }]);
+            expect(assistant.x_custom).toBe('keep-mistral-ext');
+            expect(assistant.signature).toBeUndefined();
+            expect(assistant.native_parts).toBeUndefined();
+            expect(assistant.tool_calls[0].signature).toBeUndefined();
+            expect(assistant.tool_calls[0].index).toBe(0);
+            expect(assistant.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
         });
     });
 });

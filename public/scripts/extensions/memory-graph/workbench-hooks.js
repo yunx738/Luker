@@ -17,7 +17,7 @@ import {
     remapPresetRef,
     sanitizeFeaturePresetRef,
 } from '../../lens-shared/model/preset-refs.js';
-import { CONFIG_FIELDS } from './config-iteration/fields.js';
+import { CONFIG_FIELDS } from './settings-fields.js';
 import { defaultSettings } from './defaults.js';
 import { i18n, i18nFormat } from './i18n.js';
 import { FILTER_CHANGED_EVENT, readFilterSettings } from './lens/filter/filter-runtime.js';
@@ -48,15 +48,35 @@ const PROMPT_KEYS = Object.freeze([
     'recallRouteSystemPrompt',
     'recallFinalizeSystemPrompt',
     'ragRewriteSystemPrompt',
-    'graphIterSystemPrompt',
-    'configIterSystemPrompt',
 ]);
 const PRESET_BINDING_MAP = Object.freeze({
     extract: 'extractPresetName',
     recall: 'recallPresetName',
     ragRewrite: 'ragRewriteLlmPresetName',
-    request: 'requestLlmPresetName',
 });
+const LEGACY_ITERATION_AI_KEYS = Object.freeze([
+    'requestApiPresetName',
+    'requestLlmPresetName',
+    'schemaIterationApiPresetName',
+    'schemaIterationPresetName',
+]);
+
+function stripLegacyIterationAiKeys(target) {
+    if (!isPlainObject(target)) return target;
+    for (const key of LEGACY_ITERATION_AI_KEYS) {
+        if (Object.hasOwn(target, key)) delete target[key];
+    }
+    return target;
+}
+
+function writeWorkbenchTargetPreset(liveCtx, targetKey, presetValue) {
+    const ext = liveCtx?.extensionSettings;
+    if (!isPlainObject(ext)) return;
+    if (!isPlainObject(ext.workbench)) ext.workbench = {};
+    if (!isPlainObject(ext.workbench.ai)) ext.workbench.ai = {};
+    if (!isPlainObject(ext.workbench.ai[targetKey])) ext.workbench.ai[targetKey] = {};
+    ext.workbench.ai[targetKey].preset = sanitizeFeaturePresetRef(presetValue);
+}
 const TOP_LEVEL_NUMERIC_RULES = Object.freeze({
     recallInjectPosition: { min: 0 },
     recallInjectDepth: { min: 0 },
@@ -381,6 +401,9 @@ function validateMemoryPackPayload(raw, { path = 'payload', errors = [], warning
                     out.presetBindings[alias] = sanitizeFeaturePresetRef(safe.presetBindings[alias]);
                 }
             }
+            if (safe.presetBindings.request !== undefined) {
+                out.presetBindings.request = sanitizeFeaturePresetRef(safe.presetBindings.request);
+            }
         }
     }
 
@@ -492,6 +515,13 @@ async function applyMemoryPackPayload(_store, payload, { ctx: overrideCtx = null
                 mg[settingKey] = sanitizeFeaturePresetRef(payload.presetBindings[alias]);
             }
         }
+        if (payload.presetBindings.request !== undefined) {
+            const iterRef = sanitizeFeaturePresetRef(payload.presetBindings.request);
+            if (iterRef) {
+                writeWorkbenchTargetPreset(liveCtx, 'memory', iterRef);
+                writeWorkbenchTargetPreset(liveCtx, 'memory_graph', iterRef);
+            }
+        }
     }
     if (isPlainObject(payload.tagFilter)) {
         writeTagFilter(liveCtx, payload.tagFilter);
@@ -508,6 +538,7 @@ function collectMemoryPackPresetRefs(payload) {
         for (const alias of Object.keys(PRESET_BINDING_MAP)) {
             collector.add(payload.presetBindings[alias]);
         }
+        collector.add(payload.presetBindings.request);
     }
     return collector.list();
 }
@@ -520,6 +551,9 @@ function remapMemoryPackPresetRefs(payload, remap) {
             if (next.presetBindings[alias] !== undefined) {
                 next.presetBindings[alias] = remapPresetRef(next.presetBindings[alias], remap);
             }
+        }
+        if (next.presetBindings.request !== undefined) {
+            next.presetBindings.request = remapPresetRef(next.presetBindings.request, remap);
         }
     }
     return next;
@@ -564,7 +598,9 @@ function normalizeMemoryBackup(raw, { errors = [], stripped = [] } = {}) {
         return null;
     }
     const mgRaw = isPlainObject(raw[MODULE_NAME]) ? raw[MODULE_NAME] : raw;
-    const cleanMg = deepStripSecrets(mgRaw, MODULE_NAME, stripped, { stripLocalBindings: true, stripCustomTools: true });
+    const cleanMg = stripLegacyIterationAiKeys(
+        deepStripSecrets(mgRaw, MODULE_NAME, stripped, { stripLocalBindings: true, stripCustomTools: true }),
+    );
     if (Array.isArray(cleanMg.nodeTypeSchema)) {
         cleanMg.nodeTypeSchema = normalizeNodeTypeSchema(cleanMg.nodeTypeSchema);
     }
@@ -581,7 +617,9 @@ async function importMemoryBackup(_store, normalized, { ctx: overrideCtx = null 
     const mg = getSettings();
     const incomingMg = isPlainObject(normalized[MODULE_NAME]) ? normalized[MODULE_NAME] : null;
     if (incomingMg) {
-        restoreObjectInPlace(mg, incomingMg, { preserveSecrets: true, preserveLocalBindings: true });
+        const sanitizedMg = stripLegacyIterationAiKeys({ ...incomingMg });
+        restoreObjectInPlace(mg, sanitizedMg, { preserveSecrets: true, preserveLocalBindings: true });
+        stripLegacyIterationAiKeys(mg);
         if (Array.isArray(mg.nodeTypeSchema)) {
             mg.nodeTypeSchema = normalizeNodeTypeSchema(mg.nodeTypeSchema);
         }

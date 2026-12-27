@@ -19,6 +19,7 @@ import {
     remapPresetRef,
     sanitizeFeaturePresetRef,
 } from '../../lens-shared/model/preset-refs.js';
+import { registerSkillScopeProvider } from '../../skills/scope-picker.js';
 import { ORCH_EXECUTION_MODES, defaultSettings } from './defaults.js';
 import { i18n, i18nFormat } from './i18n.js';
 import { modeInfo } from './lens/i18n.js';
@@ -31,7 +32,31 @@ import { invalidateSkillInventory } from './skill-resolution.js';
 const MODULE_NAME = 'orchestrator';
 const VALID_MODES = new Set(ORCH_EXECUTION_MODES);
 const PRESET_MODES_SET = new Set(ORCH_PRESET_MODES);
-const PRESET_REF_KEYS = new Set(['promptPresetName', 'llmPresetName', 'llmNodePresetName', 'requestLlmPresetName']);
+const PRESET_REF_KEYS = new Set(['promptPresetName', 'llmPresetName', 'llmNodePresetName']);
+const LEGACY_ITERATION_AI_KEYS = Object.freeze([
+    'requestApiPresetName',
+    'requestLlmPresetName',
+    'aiSuggestApiPresetName',
+    'aiSuggestPresetName',
+    'aiSuggestPromptPresetName',
+]);
+
+function stripLegacyIterationAiKeys(target) {
+    if (!isPlainObject(target)) return target;
+    for (const key of LEGACY_ITERATION_AI_KEYS) {
+        if (Object.hasOwn(target, key)) delete target[key];
+    }
+    return target;
+}
+
+function writeWorkbenchTargetPreset(liveCtx, targetKey, presetValue) {
+    const ext = liveCtx?.extensionSettings;
+    if (!isPlainObject(ext)) return;
+    if (!isPlainObject(ext.workbench)) ext.workbench = {};
+    if (!isPlainObject(ext.workbench.ai)) ext.workbench.ai = {};
+    if (!isPlainObject(ext.workbench.ai[targetKey])) ext.workbench.ai[targetKey] = {};
+    ext.workbench.ai[targetKey].preset = sanitizeFeaturePresetRef(presetValue);
+}
 const RUNTIME_INT_RULES = Object.freeze({
     maxRecentMessages: { min: 1 },
     capsuleInjectPosition: { min: 0 },
@@ -46,7 +71,6 @@ const RUNTIME_STRING_KEYS = Object.freeze([
     'capsuleCustomInstruction',
     'singleAgentSystemPrompt',
     'singleAgentUserPromptTemplate',
-    'requestSystemPrompt',
 ]);
 
 const ctx = () => globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
@@ -229,9 +253,7 @@ function extractOrchestratorPackPayload(_store, { stripped = [] } = {}) {
     }
 
     const llmNode = sanitizeFeaturePresetRef(orch.llmNodePresetName);
-    const reqPreset = sanitizeFeaturePresetRef(orch.requestLlmPresetName);
     if (llmNode) out.presetBindings.llmNode = llmNode;
-    if (reqPreset) out.presetBindings.request = reqPreset;
     if (Object.keys(out.presetBindings).length === 0) delete out.presetBindings;
 
     if (PRESET_MODES_SET.has(mode)) {
@@ -276,7 +298,10 @@ async function applyOrchestratorPackPayload(_store, payload, { ctx: overrideCtx 
             orch.llmNodePresetName = sanitizeFeaturePresetRef(payload.presetBindings.llmNode);
         }
         if (payload.presetBindings.request !== undefined) {
-            orch.requestLlmPresetName = sanitizeFeaturePresetRef(payload.presetBindings.request);
+            const iterRef = sanitizeFeaturePresetRef(payload.presetBindings.request);
+            if (iterRef) {
+                writeWorkbenchTargetPreset(liveCtx, 'orch', iterRef);
+            }
         }
     }
 
@@ -389,7 +414,9 @@ function normalizeOrchestratorBackup(raw, { errors = [], warnings = [], stripped
         warnings.push(i18nFormat('Stripped executable customTools for safety: ${0}', customToolsStripped.join(', ')));
     }
     return {
-        [MODULE_NAME]: deepStripSecrets(noTools, MODULE_NAME, stripped, { stripLocalBindings: true, stripCustomTools: true }),
+        [MODULE_NAME]: stripLegacyIterationAiKeys(
+            deepStripSecrets(noTools, MODULE_NAME, stripped, { stripLocalBindings: true, stripCustomTools: true }),
+        ),
     };
 }
 
@@ -398,7 +425,9 @@ async function importOrchestratorBackup(_store, normalized, { ctx: overrideCtx =
     const liveCtx = overrideCtx || ctx();
     const orch = ensureOrchSettings(liveCtx);
     const incoming = isPlainObject(normalized[MODULE_NAME]) ? normalized[MODULE_NAME] : normalized;
-    restoreObjectInPlace(orch, incoming, { preserveSecrets: true, preserveLocalBindings: true });
+    const sanitizedIncoming = stripLegacyIterationAiKeys({ ...incoming });
+    restoreObjectInPlace(orch, sanitizedIncoming, { preserveSecrets: true, preserveLocalBindings: true });
+    stripLegacyIterationAiKeys(orch);
     orch.singleAgentModeEnabled = String(orch.executionMode || '') === 'single';
     invalidateSkillInventory();
     notifyOrchSettingsChanged();
@@ -458,4 +487,22 @@ export const ORCHESTRATOR_PRESET_PACK_HOOK = Object.freeze({
         store.set('enabled', Boolean(enabled));
         await syncOrchestratorMemoryHandoff(ctx());
     },
+});
+
+registerSkillScopeProvider('orch-preset', (liveContext) => {
+    const targetCtx = liveContext || ctx();
+    const libs = targetCtx?.extensionSettings?.[MODULE_NAME]?.presetLibraries;
+    if (!isPlainObject(libs)) return [];
+    const out = [];
+    for (const mode of ORCH_PRESET_MODES) {
+        const table = libs[mode];
+        if (!isPlainObject(table)) continue;
+        for (const id of Object.keys(table)) {
+            const entry = table[id];
+            const name = typeof entry?.name === 'string' ? entry.name.trim() : '';
+            if (!name) continue;
+            out.push({ mode, name });
+        }
+    }
+    return out;
 });

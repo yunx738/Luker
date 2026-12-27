@@ -117,7 +117,7 @@ function readRuntimeTreeVersion(sourceRoot) {
  * @param {string} [options.port='8000']
  * @param {Function} [options.log]
  */
-export function prepareHarmonyRuntime({
+export async function prepareHarmonyRuntime({
     sourceRoot,
     runtimeRoot,
     dataRoot,
@@ -167,6 +167,9 @@ export function prepareHarmonyRuntime({
             if (entry.name === 'whitelist.txt' && pathExistsOrSymlink(targetEntry)) {
                 continue;
             }
+            if (entry.name === '_prebuilt-bundles' && pathExistsOrSymlink(targetEntry)) {
+                fs.rmSync(targetEntry, { recursive: true, force: true });
+            }
             fs.cpSync(sourceEntry, targetEntry, {
                 recursive: true,
                 force: true,
@@ -199,7 +202,16 @@ export function prepareHarmonyRuntime({
     }
 
     const prebuiltCandidate = path.join(resolvedRuntime, '_prebuilt-bundles');
-    const prebuiltBundlesDir = fs.existsSync(prebuiltCandidate) ? prebuiltCandidate : null;
+    let prebuiltBundlesDir = null;
+    try {
+        if (fs.statSync(prebuiltCandidate).isDirectory()) {
+            prebuiltBundlesDir = prebuiltCandidate;
+        }
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            throw error;
+        }
+    }
 
     const cliArgs = [
         '--port', String(port),
@@ -249,7 +261,7 @@ async function runMain() {
     process.on('unhandledRejection', reason => appendLog('UNHANDLED_REJECTION', reason));
 
     const startedAt = Date.now();
-    const prepared = prepareHarmonyRuntime({
+    const prepared = await prepareHarmonyRuntime({
         sourceRoot,
         runtimeRoot,
         dataRoot,

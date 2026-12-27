@@ -3,12 +3,19 @@ import { WebSocketServer } from 'ws';
 import { getUserDirectories } from './users.js';
 import { closeTransientOwnerSessions, closeTransientSession, createTransientSession } from './transient-sessions.js';
 import {
+    acknowledgeDeliveredTask,
+    acknowledgeExternalTaskPersistence,
+    deferTaskPersistence,
     getTaskByRequestId,
-    subscribeToJob,
-} from './endpoints/backends/luker-generation.js';
+    getTaskSettlePromise,
+    releaseTaskPersistenceDeferral,
+    subscribeToTask,
+    TERMINAL_DELIVERY_STATUSES,
+    waitForTaskSettle,
+} from './ws-delivery/task-store.js';
 
 const TICKET_PROTOCOL_PREFIX = 'luker-ws-ticket.';
-const TERMINAL_JOB_STATUSES = new Set(['completed', 'failed', 'cancelled']);
+const TERMINAL_JOB_STATUSES = TERMINAL_DELIVERY_STATUSES;
 
 // App-level heartbeat cadence. We don't rely on TCP keepalive (Linux default
 // 2h) or WebSocket protocol ping (browser doesn't expose the pong to JS,
@@ -40,6 +47,14 @@ function sendJson(ws, obj) {
     }
 }
 
+function parseOptionalAttempt(value) {
+    if (value === undefined || value === null) {
+        return null;
+    }
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
+}
+
 function eventToFrame(requestId, entry, job = null) {
     const data = entry?.data;
     if (!data || typeof data !== 'object') {
@@ -50,8 +65,9 @@ function eventToFrame(requestId, entry, job = null) {
         console.warn('[ws-delivery] eventToFrame got malformed entry for', requestId, entry);
         return null;
     }
+    const attempt = Number(entry?.attempt || job?.attempt || 1);
     if (data.kind === 'head') {
-        return { type: 'head', request_id: requestId, seq: entry.seq, headers: data.data?.headers, status: data.data?.status };
+        return { type: 'head', request_id: requestId, seq: entry.seq, attempt, headers: data.data?.headers, status: data.data?.status };
     }
     if (data.kind === 'chunk') {
         let payload = data.data;
@@ -62,7 +78,7 @@ function eventToFrame(requestId, entry, job = null) {
         if (payload instanceof Uint8Array || Buffer.isBuffer(payload)) {
             payload = Buffer.from(payload).toString('base64');
         }
-        return { type: 'chunk', request_id: requestId, seq: entry.seq, data: payload };
+        return { type: 'chunk', request_id: requestId, seq: entry.seq, attempt, data: payload };
     }
     if (data.kind === 'meta') {
         const metaPayload = (data.data && typeof data.data === 'object') ? { ...data.data } : {};
@@ -78,14 +94,15 @@ function eventToFrame(requestId, entry, job = null) {
             type: 'meta',
             request_id: requestId,
             seq: entry.seq,
+            attempt,
             meta: metaPayload,
         };
     }
     if (data.kind === 'end') {
-        return { type: 'end', request_id: requestId, seq: entry.seq };
+        return { type: 'end', request_id: requestId, seq: entry.seq, attempt };
     }
     if (data.kind === 'error') {
-        return { type: 'error', request_id: requestId, seq: entry.seq, code: data.data?.code || 'internal', message: data.data?.message || '' };
+        return { type: 'error', request_id: requestId, seq: entry.seq, attempt, code: data.data?.code || 'internal', message: data.data?.message || '' };
     }
     console.warn('[ws-delivery] eventToFrame unknown kind for', requestId, data.kind);
     return null;
@@ -169,6 +186,9 @@ export function createDeliveryServer({
         wss.handleUpgrade(req, socket, head, (ws) => {
             ws.userHandle = userInfo.user_handle;
             ws.subscriptions = new Map();
+            ws.deferredPersistTasks = new Map();
+            ws.subscribeSeq = new Map();
+            ws.pendingSubscribeAttempt = new Map();
             ws.lastPongAt = Date.now();
             wss.emit('connection', ws, req);
         });
@@ -189,6 +209,255 @@ export function createDeliveryServer({
             console.warn('[ws-delivery] ws error for user', ws.userHandle, err?.code || err?.message || err);
             handleTransportError(err);
         });
+        async function handleSubscribeOrResume(msg) {
+            const requestId = String(msg.request_id || '');
+            if (!requestId) return;
+            const requestedAttempt = parseOptionalAttempt(msg.attempt);
+            if (Number.isNaN(requestedAttempt)) {
+                return;
+            }
+            const attemptEcho = requestedAttempt !== null ? { attempt: requestedAttempt } : {};
+            let job;
+            try { job = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id); } catch (err) {
+                console.warn(`[ws-delivery] subscribe forbidden user=${ws.userHandle} request_id=${requestId}`);
+                sendJson(ws, { type: 'error', request_id: requestId, ...attemptEcho, code: 'forbidden', message: 'access denied' });
+                return;
+            }
+            if (!job) {
+                console.warn(`[ws-delivery] subscribe not_found user=${ws.userHandle} request_id=${requestId}`);
+                sendJson(ws, { type: 'error', request_id: requestId, ...attemptEcho, code: 'not_found', message: 'task not found' });
+                return;
+            }
+            if (requestedAttempt !== null && requestedAttempt !== Number(job.attempt || 1)) {
+                console.info(`[ws-delivery] ignoring stale-attempt ${msg.type} user=${ws.userHandle} request_id=${requestId} got=${requestedAttempt} current=${job.attempt}`);
+                return;
+            }
+            const subToken = (ws.subscribeSeq.get(requestId) || 0) + 1;
+            ws.subscribeSeq.set(requestId, subToken);
+
+            // Wait for any in-flight server fallback persistence to settle before
+            // replaying frames so a reconnecting client never receives a stale
+            // `persisted: false, status: 'awaiting_ack'` frame while disk write
+            // is actively running.
+            if (String(job.status || '') === 'persisting' || getTaskSettlePromise(job)) {
+                ws.pendingSubscribeAttempt.set(requestId, Number(job.attempt || 1));
+                await waitForTaskSettle(job);
+                if (ws.subscribeSeq.get(requestId) === subToken) {
+                    ws.pendingSubscribeAttempt.delete(requestId);
+                }
+                if (ws.readyState !== ws.OPEN || ws.subscribeSeq.get(requestId) !== subToken) {
+                    return;
+                }
+                try { job = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id); } catch {
+                    sendJson(ws, { type: 'error', request_id: requestId, ...attemptEcho, code: 'forbidden', message: 'access denied' });
+                    return;
+                }
+                if (!job) {
+                    sendJson(ws, { type: 'error', request_id: requestId, ...attemptEcho, code: 'not_found', message: 'task not found' });
+                    return;
+                }
+                if (requestedAttempt !== null && requestedAttempt !== Number(job.attempt || 1)) {
+                    return;
+                }
+            }
+
+            const currentAttempt = Number(job.attempt || 1);
+            const key = activeSubsKey(ws.userHandle, requestId);
+            // Retire any existing subscription on this socket so recycled
+            // job_ids (retry loops) and explicit re-resumes never stall
+            // behind a stale entry in ws.subscriptions.
+            const existingOnSocket = ws.subscriptions.get(requestId);
+            if (existingOnSocket) {
+                try { existingOnSocket.unsub(); } catch { /* ignore */ }
+                ws.subscriptions.delete(requestId);
+                const current = activeSubscriptions.get(key);
+                if (current && current.ws === ws) activeSubscriptions.delete(key);
+            }
+            // Cross-socket dedup: if another socket owned by the SAME
+            // user already holds a live subscription for this request,
+            // retire it before registering ours. See activeSubscriptions
+            // comment above for the class of bug this prevents.
+            const prior = activeSubscriptions.get(key);
+            if (prior && prior.ws !== ws) {
+                console.info(`[ws-delivery] evicting older subscription user=${ws.userHandle} request_id=${requestId}`);
+                try { prior.unsub(); } catch { /* subscriber already gone */ }
+                prior.ws.subscriptions.delete(requestId);
+                activeSubscriptions.delete(key);
+            }
+            const fromSeq = msg.type === 'resume' ? Number(msg.from_seq || 0) : 0;
+            console.info(`[ws-delivery] ${msg.type} user=${ws.userHandle} request_id=${requestId} attempt=${currentAttempt} from_seq=${fromSeq}`);
+
+            // Detect released/evicted replay buffers before subscribing so
+            // neither `resume` nor `subscribe` on a released terminal job
+            // parks the client stream indefinitely or emits an empty `end`.
+            const events = Array.isArray(job.events) ? job.events : [];
+            const lastSeq = Number(job.lastSeq || 0);
+            const status = String(job.status || '');
+            const firstBufferedSeq = events.length > 0 ? Number(events[0].seq || 0) : null;
+            const hasReplayGap = fromSeq > 0
+                ? (lastSeq > 0
+                    && fromSeq <= lastSeq
+                    && (events.length === 0 || (firstBufferedSeq !== null && fromSeq < firstBufferedSeq)))
+                : (TERMINAL_JOB_STATUSES.has(status) && lastSeq > 0 && events.length === 0);
+            if (hasReplayGap) {
+                if (job.persisted) {
+                    sendJson(ws, {
+                        type: 'meta',
+                        request_id: requestId,
+                        attempt: currentAttempt,
+                        meta: {
+                            generation_id: job.id,
+                            persisted: true,
+                            status: status || 'completed',
+                        },
+                    });
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: lastSeq,
+                        attempt: currentAttempt,
+                        code: 'replay_persisted',
+                        message: 'Generation completed and persisted on server; reload chat to sync.',
+                    });
+                    return;
+                }
+                if (status === 'cancelled') {
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: lastSeq,
+                        attempt: currentAttempt,
+                        code: 'aborted',
+                        message: job.error || 'Cancelled',
+                    });
+                    return;
+                }
+                if (status === 'failed') {
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: lastSeq,
+                        attempt: currentAttempt,
+                        code: 'failed',
+                        message: job.error || 'Generation failed',
+                    });
+                    return;
+                }
+                sendJson(ws, {
+                    type: 'error',
+                    request_id: requestId,
+                    seq: lastSeq,
+                    attempt: currentAttempt,
+                    code: 'replay_unavailable',
+                    message: 'Generation replay buffer is no longer available.',
+                });
+                return;
+            }
+
+            let deliveredTerminal = false;
+            let sentPersistedMeta = false;
+            let rawUnsub = null;
+            let subRecord = null;
+            const cleanupSub = () => {
+                if (rawUnsub) {
+                    const fn = rawUnsub;
+                    rawUnsub = null;
+                    try { fn(); } catch { /* subscriber already gone */ }
+                }
+                if (ws.subscriptions.get(requestId) === subRecord) {
+                    ws.subscriptions.delete(requestId);
+                }
+                const current = activeSubscriptions.get(key);
+                if (current && current.ws === ws && current.unsub === cleanupSub) {
+                    activeSubscriptions.delete(key);
+                }
+            };
+            subRecord = { unsub: cleanupSub, attempt: currentAttempt };
+            rawUnsub = subscribeToTask(requestId, (payload) => {
+                if (deliveredTerminal) return;
+                if (payload.type !== 'event') return;
+                const frame = eventToFrame(requestId, payload.entry, job);
+                if (!frame) return;
+                if (frame.type === 'meta'
+                    && frame.meta?.persisted === true
+                    && (!frame.meta.generation_id || frame.meta.generation_id === job.id)) {
+                    sentPersistedMeta = true;
+                }
+                if (frame.type === 'end' && job.persisted && !sentPersistedMeta) {
+                    // A client resuming past the pre-persistence `meta` frame
+                    // (e.g. missed only `end`) still needs an un-sequenced
+                    // `meta.persisted: true` refresh before `end`.
+                    sendJson(ws, {
+                        type: 'meta',
+                        request_id: requestId,
+                        attempt: currentAttempt,
+                        meta: {
+                            generation_id: job.id,
+                            persisted: true,
+                            status: 'completed',
+                        },
+                    });
+                    sentPersistedMeta = true;
+                }
+                sendJson(ws, frame);
+                if (frame.type === 'end' || frame.type === 'error') {
+                    deliveredTerminal = true;
+                    cleanupSub();
+                }
+            }, { fromSeq, bindAttempt: true });
+
+            if (deliveredTerminal) {
+                cleanupSub();
+                return;
+            }
+
+            // If the job is already terminal and replay emitted no terminal
+            // frame (e.g. failed/cancelled without appending an error event,
+            // or `fromSeq > lastSeq`), terminate the client deterministically.
+            const postStatus = String(job.status || '');
+            if (TERMINAL_JOB_STATUSES.has(postStatus)) {
+                cleanupSub();
+                const postLastSeq = Number(job.lastSeq || 0);
+                if (postStatus === 'cancelled') {
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: postLastSeq,
+                        attempt: currentAttempt,
+                        code: 'aborted',
+                        message: job.error || 'Cancelled',
+                    });
+                } else if (postStatus === 'failed') {
+                    sendJson(ws, {
+                        type: 'error',
+                        request_id: requestId,
+                        seq: postLastSeq,
+                        attempt: currentAttempt,
+                        code: 'failed',
+                        message: job.error || 'Generation failed',
+                    });
+                } else {
+                    if (job.persisted && !sentPersistedMeta) {
+                        sendJson(ws, {
+                            type: 'meta',
+                            request_id: requestId,
+                            attempt: currentAttempt,
+                            meta: {
+                                generation_id: job.id,
+                                persisted: true,
+                                status: 'completed',
+                            },
+                        });
+                    }
+                    sendJson(ws, { type: 'end', request_id: requestId, seq: postLastSeq, attempt: currentAttempt });
+                }
+                return;
+            }
+
+            ws.subscriptions.set(requestId, subRecord);
+            activeSubscriptions.set(key, { ws, unsub: cleanupSub, attempt: currentAttempt });
+        }
+
         ws.on('message', (raw) => {
             let msg;
             try { msg = JSON.parse(String(raw)); } catch { return; }
@@ -213,207 +482,92 @@ export function createDeliveryServer({
             }
 
             if (msg.type === 'subscribe' || msg.type === 'resume') {
+                void handleSubscribeOrResume(msg);
+            } else if (msg.type === 'defer_persist') {
                 const requestId = String(msg.request_id || '');
                 if (!requestId) return;
-                let job;
-                try { job = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id); } catch (err) {
-                    console.warn(`[ws-delivery] subscribe forbidden user=${ws.userHandle} request_id=${requestId}`);
-                    sendJson(ws, { type: 'error', request_id: requestId, code: 'forbidden', message: 'access denied' });
+                let task;
+                try {
+                    task = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id);
+                } catch {
                     return;
                 }
-                if (!job) {
-                    console.warn(`[ws-delivery] subscribe not_found user=${ws.userHandle} request_id=${requestId}`);
-                    sendJson(ws, { type: 'error', request_id: requestId, code: 'not_found', message: 'task not found' });
-                    return;
-                }
-                const key = activeSubsKey(ws.userHandle, requestId);
-                // Retire any existing subscription on this socket so recycled
-                // job_ids (retry loops) and explicit re-resumes never stall
-                // behind a stale entry in ws.subscriptions.
-                const existingOnSocket = ws.subscriptions.get(requestId);
-                if (existingOnSocket) {
-                    try { existingOnSocket(); } catch { /* ignore */ }
-                    ws.subscriptions.delete(requestId);
-                    const current = activeSubscriptions.get(key);
-                    if (current && current.ws === ws) activeSubscriptions.delete(key);
-                }
-                // Cross-socket dedup: if another socket owned by the SAME
-                // user already holds a live subscription for this request,
-                // retire it before registering ours. See activeSubscriptions
-                // comment above for the class of bug this prevents.
-                const prior = activeSubscriptions.get(key);
-                if (prior && prior.ws !== ws) {
-                    console.info(`[ws-delivery] evicting older subscription user=${ws.userHandle} request_id=${requestId}`);
-                    try { prior.unsub(); } catch { /* subscriber already gone */ }
-                    prior.ws.subscriptions.delete(requestId);
-                    activeSubscriptions.delete(key);
-                }
-                const fromSeq = msg.type === 'resume' ? Number(msg.from_seq || 0) : 0;
-                console.info(`[ws-delivery] ${msg.type} user=${ws.userHandle} request_id=${requestId} from_seq=${fromSeq}`);
-
-                // Detect released/evicted replay buffers before subscribing so
-                // neither `resume` nor `subscribe` on a released terminal job
-                // parks the client stream indefinitely or emits an empty `end`.
-                const events = Array.isArray(job.events) ? job.events : [];
-                const lastSeq = Number(job.lastSeq || 0);
-                const status = String(job.status || '');
-                const firstBufferedSeq = events.length > 0 ? Number(events[0].seq || 0) : null;
-                const hasReplayGap = fromSeq > 0
-                    ? (lastSeq > 0
-                        && fromSeq <= lastSeq
-                        && (events.length === 0 || (firstBufferedSeq !== null && fromSeq < firstBufferedSeq)))
-                    : (TERMINAL_JOB_STATUSES.has(status) && lastSeq > 0 && events.length === 0);
-                if (hasReplayGap) {
-                    if (job.persisted) {
-                        sendJson(ws, {
-                            type: 'meta',
-                            request_id: requestId,
-                            meta: {
-                                generation_id: job.id,
-                                persisted: true,
-                                status: status || 'completed',
-                            },
-                        });
-                        sendJson(ws, {
-                            type: 'error',
-                            request_id: requestId,
-                            seq: lastSeq,
-                            code: 'replay_persisted',
-                            message: 'Generation completed and persisted on server; reload chat to sync.',
-                        });
+                if (!task) return;
+                if (msg.attempt !== undefined && msg.attempt !== null) {
+                    const attempt = Number(msg.attempt);
+                    if (!Number.isInteger(attempt) || attempt <= 0 || attempt !== Number(task.attempt || 1)) {
                         return;
                     }
-                    if (status === 'cancelled') {
-                        sendJson(ws, {
-                            type: 'error',
-                            request_id: requestId,
-                            seq: lastSeq,
-                            code: 'aborted',
-                            message: job.error || 'Cancelled',
-                        });
+                }
+                if (deferTaskPersistence(task, ws)) {
+                    ws.deferredPersistTasks.set(requestId, task);
+                }
+                return;
+            } else if (msg.type === 'resume_persist') {
+                const requestId = String(msg.request_id || '');
+                if (!requestId) return;
+                let task = ws.deferredPersistTasks.get(requestId) || null;
+                if (!task) {
+                    try {
+                        task = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id);
+                    } catch {
                         return;
                     }
-                    if (status === 'failed') {
-                        sendJson(ws, {
-                            type: 'error',
-                            request_id: requestId,
-                            seq: lastSeq,
-                            code: 'failed',
-                            message: job.error || 'Generation failed',
-                        });
+                }
+                if (!task) return;
+                if (msg.attempt !== undefined && msg.attempt !== null) {
+                    const attempt = Number(msg.attempt);
+                    if (!Number.isInteger(attempt) || attempt <= 0 || attempt !== Number(task.attempt || 1)) {
                         return;
                     }
-                    sendJson(ws, {
-                        type: 'error',
-                        request_id: requestId,
-                        seq: lastSeq,
-                        code: 'replay_unavailable',
-                        message: 'Generation replay buffer is no longer available.',
-                    });
+                }
+                ws.deferredPersistTasks.delete(requestId);
+                releaseTaskPersistenceDeferral(task, ws);
+                return;
+            } else if (msg.type === 'ack_persist') {
+                const requestId = String(msg.request_id || '');
+                const attempt = parseOptionalAttempt(msg.attempt);
+                if (!requestId || Number.isNaN(attempt)) return;
+                let task;
+                try {
+                    task = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id);
+                } catch {
                     return;
                 }
-
-                let deliveredTerminal = false;
-                let sentPersistedMeta = false;
-                let rawUnsub = null;
-                const cleanupSub = () => {
-                    if (rawUnsub) {
-                        const fn = rawUnsub;
-                        rawUnsub = null;
-                        try { fn(); } catch { /* subscriber already gone */ }
-                    }
-                    if (ws.subscriptions.get(requestId) === cleanupSub) {
-                        ws.subscriptions.delete(requestId);
-                    }
-                    const current = activeSubscriptions.get(key);
-                    if (current && current.ws === ws && current.unsub === cleanupSub) {
-                        activeSubscriptions.delete(key);
-                    }
-                };
-                rawUnsub = subscribeToJob(requestId, (payload) => {
-                    if (deliveredTerminal) return;
-                    if (payload.type !== 'event') return;
-                    const frame = eventToFrame(requestId, payload.entry, job);
-                    if (!frame) return;
-                    if (frame.type === 'meta'
-                        && frame.meta?.persisted === true
-                        && (!frame.meta.generation_id || frame.meta.generation_id === job.id)) {
-                        sentPersistedMeta = true;
-                    }
-                    if (frame.type === 'end' && job.persisted && !sentPersistedMeta) {
-                        // A client resuming past the pre-persistence `meta` frame
-                        // (e.g. missed only `end`) still needs an un-sequenced
-                        // `meta.persisted: true` refresh before `end`.
-                        sendJson(ws, {
-                            type: 'meta',
-                            request_id: requestId,
-                            meta: {
-                                generation_id: job.id,
-                                persisted: true,
-                                status: 'completed',
-                            },
-                        });
-                        sentPersistedMeta = true;
-                    }
-                    sendJson(ws, frame);
-                    if (frame.type === 'end' || frame.type === 'error') {
-                        deliveredTerminal = true;
-                        cleanupSub();
-                    }
-                }, { fromSeq, bindAttempt: true });
-
-                if (deliveredTerminal) {
-                    cleanupSub();
+                if (!task) return;
+                ws.deferredPersistTasks.delete(requestId);
+                acknowledgeExternalTaskPersistence(task, attempt);
+                return;
+            } else if (msg.type === 'ack') {
+                const requestId = String(msg.request_id || '');
+                const seq = Number(msg.seq || 0);
+                const attempt = parseOptionalAttempt(msg.attempt);
+                if (!requestId || !Number.isInteger(seq) || seq <= 0 || Number.isNaN(attempt)) return;
+                let task;
+                try {
+                    task = getTaskByRequestId(requestId, ws.userHandle, msg.transient_session_id);
+                } catch {
                     return;
                 }
-
-                // If the job is already terminal and replay emitted no terminal
-                // frame (e.g. failed/cancelled without appending an error event,
-                // or `fromSeq > lastSeq`), terminate the client deterministically.
-                const postStatus = String(job.status || '');
-                if (TERMINAL_JOB_STATUSES.has(postStatus)) {
-                    cleanupSub();
-                    const postLastSeq = Number(job.lastSeq || 0);
-                    if (postStatus === 'cancelled') {
-                        sendJson(ws, {
-                            type: 'error',
-                            request_id: requestId,
-                            seq: postLastSeq,
-                            code: 'aborted',
-                            message: job.error || 'Cancelled',
-                        });
-                    } else if (postStatus === 'failed') {
-                        sendJson(ws, {
-                            type: 'error',
-                            request_id: requestId,
-                            seq: postLastSeq,
-                            code: 'failed',
-                            message: job.error || 'Generation failed',
-                        });
-                    } else {
-                        if (job.persisted && !sentPersistedMeta) {
-                            sendJson(ws, {
-                                type: 'meta',
-                                request_id: requestId,
-                                meta: {
-                                    generation_id: job.id,
-                                    persisted: true,
-                                    status: 'completed',
-                                },
-                            });
-                        }
-                        sendJson(ws, { type: 'end', request_id: requestId, seq: postLastSeq });
-                    }
-                    return;
-                }
-
-                ws.subscriptions.set(requestId, cleanupSub);
-                activeSubscriptions.set(key, { ws, unsub: cleanupSub });
+                if (!task) return;
+                acknowledgeDeliveredTask(task, seq, attempt);
+                return;
             } else if (msg.type === 'unsubscribe') {
                 const requestId = String(msg.request_id || '');
-                const unsub = ws.subscriptions.get(requestId);
-                if (unsub) {
-                    unsub();
+                const requestedAttempt = parseOptionalAttempt(msg.attempt);
+                if (Number.isNaN(requestedAttempt)) return;
+                const pendingAttempt = ws.pendingSubscribeAttempt.get(requestId);
+                if (pendingAttempt !== undefined && (requestedAttempt === null || pendingAttempt === requestedAttempt)) {
+                    ws.subscribeSeq.set(requestId, (ws.subscribeSeq.get(requestId) || 0) + 1);
+                    ws.pendingSubscribeAttempt.delete(requestId);
+                }
+                const sub = ws.subscriptions.get(requestId);
+                if (sub) {
+                    if (requestedAttempt !== null && sub.attempt !== requestedAttempt) {
+                        return;
+                    }
+                    ws.subscribeSeq.set(requestId, (ws.subscribeSeq.get(requestId) || 0) + 1);
+                    sub.unsub();
                     ws.subscriptions.delete(requestId);
                     // Only clear activeSubscriptions if we're the current
                     // owner — a newer socket may have already replaced us.
@@ -426,8 +580,8 @@ export function createDeliveryServer({
 
         ws.on('close', (code, reason) => {
             console.info(`[ws-delivery] closed user=${ws.userHandle} code=${code} reason="${String(reason || '')}" subs=${ws.subscriptions.size}`);
-            for (const [requestId, unsub] of ws.subscriptions.entries()) {
-                try { unsub(); } catch { /* ignore */ }
+            for (const [requestId, sub] of ws.subscriptions.entries()) {
+                try { sub.unsub(); } catch { /* ignore */ }
                 // Only release the active-subscriptions slot if we still own
                 // it — a newer socket may have already evicted us above.
                 const key = activeSubsKey(ws.userHandle, requestId);
@@ -435,6 +589,12 @@ export function createDeliveryServer({
                 if (current && current.ws === ws) activeSubscriptions.delete(key);
             }
             ws.subscriptions.clear();
+            for (const task of ws.deferredPersistTasks.values()) {
+                try { releaseTaskPersistenceDeferral(task, ws); } catch { /* ignore */ }
+            }
+            ws.deferredPersistTasks.clear();
+            ws.subscribeSeq.clear();
+            ws.pendingSubscribeAttempt.clear();
             void closeTransientOwnerSessions(ws).catch(error => {
                 console.error('Temporary media cleanup after socket close failed:', error);
             });

@@ -245,8 +245,9 @@ export function createContainer() {
     const menuBtn = document.createElement('button');
     menuBtn.id = 'card-app-menu-btn';
     menuBtn.innerHTML = '☰';
-    menuBtn.title = 'Menu';
-    menuBtn.addEventListener('click', () => {
+    menuBtn.title = i18n('Menu');
+    menuBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
         ensureCardAppWorkbenchOption();
         const optionsBtn = document.getElementById('options_button');
         if (optionsBtn) optionsBtn.click();
@@ -316,12 +317,14 @@ export async function loadEntryModule(charId, entry) {
  */
 export function showError(container, error, onExit) {
     const errorMsg = error instanceof Error ? error.stack || error.message : String(error);
-    container.innerHTML = `
-        <div id="card-app-error">
-            <h3>CardApp Error</h3>
-            <div class="card-app-error-message">${escapeHtml(errorMsg)}</div>
-            <button class="card-app-exit-btn">Exit CardApp</button>
-        </div>
+    container.querySelector('#card-app-error')?.remove();
+    const errorEl = document.createElement('div');
+    errorEl.id = 'card-app-error';
+    errorEl.innerHTML = `
+        <h3>${escapeHtml(i18n('CardApp Error'))}</h3>
+        <div class="card-app-error-message">${escapeHtml(errorMsg)}</div>
+        <button class="card-app-exit-btn">${escapeHtml(i18n('Exit CardApp'))}</button>
     `;
-    container.querySelector('.card-app-exit-btn')?.addEventListener('click', onExit);
+    errorEl.querySelector('.card-app-exit-btn')?.addEventListener('click', onExit);
+    container.appendChild(errorEl);
 }

@@ -570,6 +570,71 @@ describe('lukerDelivery request inactivity timeout', () => {
         });
     });
 
+    test('sends ws ack carrying request_id, seq, attempt, and transient_session_id when end frame arrives', async () => {
+        const { delivery, ws } = await fixture.connect();
+        const { stream, headPromise } = delivery.subscribe('req-ack-1', {}, {
+            attempt: 2,
+            transientSessionId: 'sess-ack-1',
+        });
+        ws._receive({ type: 'head', request_id: 'req-ack-1', seq: 1, status: 200, headers: {} });
+        ws._receive({ type: 'chunk', request_id: 'req-ack-1', seq: 2, data: 'b2s=' });
+        ws._receive({ type: 'end', request_id: 'req-ack-1', seq: 3 });
+
+        await expect(headPromise).resolves.toEqual({ status: 200, headers: {} });
+        const { value } = await stream.getReader().read();
+        expect(new TextDecoder().decode(value)).toBe('ok');
+
+        const sentFrames = ws.sent.map(raw => JSON.parse(raw));
+        expect(sentFrames).toContainEqual({
+            type: 'ack',
+            request_id: 'req-ack-1',
+            seq: 3,
+            attempt: 2,
+            transient_session_id: 'sess-ack-1',
+        });
+    });
+
+    test('sends ws ack when terminal dispatch error or aborted error frame with seq is consumed', async () => {
+        const { delivery, ws } = await fixture.connect();
+
+        const subErr = delivery.subscribe('req-err-ack-1', {}, {
+            attempt: 1,
+            transientSessionId: 'sess-err-1',
+        });
+        ws._receive({ type: 'head', request_id: 'req-err-ack-1', seq: 1, status: 200, headers: {} });
+        await expect(subErr.headPromise).resolves.toEqual({ status: 200, headers: {} });
+        ws._receive({ type: 'error', request_id: 'req-err-ack-1', seq: 2, attempt: 1, code: 'internal', message: 'stream crashed' });
+        await expect(subErr.stream.getReader().read()).rejects.toThrow('stream crashed');
+
+        const subAbort = delivery.subscribe('req-abort-ack-1', {}, { attempt: 3 });
+        ws._receive({ type: 'error', request_id: 'req-abort-ack-1', seq: 4, attempt: 3, code: 'aborted', message: 'stopped' });
+        await expect(subAbort.headPromise).rejects.toMatchObject({ name: 'AbortError' });
+        await expect(subAbort.stream.getReader().read()).rejects.toMatchObject({ name: 'AbortError' });
+
+        // Un-sequenced control error (not_found) must NOT send an ack with invalid seq.
+        const subNotFound = delivery.subscribe('req-notfound-no-ack', {});
+        ws._receive({ type: 'error', request_id: 'req-notfound-no-ack', code: 'not_found', message: 'task not found' });
+        await expect(subNotFound.headPromise).rejects.toMatchObject({ code: 'not_found' });
+        await expect(subNotFound.stream.getReader().read()).rejects.toMatchObject({ code: 'not_found' });
+
+        const ackFrames = ws.sent.map(raw => JSON.parse(raw)).filter(f => f.type === 'ack');
+        expect(ackFrames).toEqual([
+            {
+                type: 'ack',
+                request_id: 'req-err-ack-1',
+                seq: 2,
+                attempt: 1,
+                transient_session_id: 'sess-err-1',
+            },
+            {
+                type: 'ack',
+                request_id: 'req-abort-ack-1',
+                seq: 4,
+                attempt: 3,
+            },
+        ]);
+    });
+
     test('visibilitychange:visible probes live socket and detaches half-open zombie stuck in CLOSING', async () => {
         const docListeners = new Map();
         const winListeners = new Map();
@@ -837,5 +902,214 @@ describe('lukerDelivery request inactivity timeout', () => {
         await sleep(30);
         expect(fixture.sockets).toHaveLength(2);
         expect(delivery.isConnected()).toBe(true);
+    });
+
+    test('deferPersist sends defer_persist, re-sends on reconnect, and releasePersistDeferral sends resume_persist', async () => {
+        const { delivery, ws: ws1 } = await fixture.connect({ reconnectBackoffMs: 5 });
+        delivery.deferPersist('req-defer-1', { attempt: 2 });
+        expect(ws1.sent).toContainEqual(JSON.stringify({
+            type: 'defer_persist',
+            request_id: 'req-defer-1',
+            attempt: 2,
+        }));
+
+        // After reconnect, active deferrals are re-established on the new socket.
+        ws1.close();
+        await waitFor(() => fixture.sockets.length >= 2 && fixture.sockets[1].readyState === 1);
+        const ws2 = fixture.sockets[1];
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'defer_persist',
+            request_id: 'req-defer-1',
+            attempt: 2,
+        }));
+
+        delivery.releasePersistDeferral('req-defer-1');
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'resume_persist',
+            request_id: 'req-defer-1',
+            attempt: 2,
+        }));
+    });
+
+    test('ackPersist sends ack_persist immediately when open, retires active deferral, and flushes queued ack_persist on reconnect', async () => {
+        const { delivery, ws: ws1 } = await fixture.connect({ reconnectBackoffMs: 5 });
+        delivery.deferPersist('req-ackp-open', { attempt: 2 });
+        delivery.ackPersist('req-ackp-open');
+        delivery.releasePersistDeferral('req-ackp-open');
+
+        expect(ws1.sent).toContainEqual(JSON.stringify({
+            type: 'ack_persist',
+            request_id: 'req-ackp-open',
+            attempt: 2,
+        }));
+        expect(ws1.sent).not.toContainEqual(JSON.stringify({
+            type: 'resume_persist',
+            request_id: 'req-ackp-open',
+            attempt: 2,
+        }));
+
+        // Queue ackPersist while disconnected -> flushed on reconnect without re-sending retired defer_persist.
+        delivery.deferPersist('req-ackp-offline', { attempt: 1 });
+        ws1.close();
+        delivery.ackPersist('req-ackp-offline');
+        delivery.releasePersistDeferral('req-ackp-offline');
+
+        await waitFor(() => fixture.sockets.length >= 2 && fixture.sockets[1].readyState === 1);
+        const ws2 = fixture.sockets[1];
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'ack_persist',
+            request_id: 'req-ackp-offline',
+            attempt: 1,
+        }));
+        expect(ws2.sent.some(raw => raw.includes('"defer_persist"'))).toBe(false);
+    });
+
+    test('client sends attempt on subscribe/resume/unsubscribe/ack and drops stale-attempt inbound frames', async () => {
+        const { delivery, ws: ws1 } = await fixture.connect({ reconnectBackoffMs: 5 });
+        const receivedMeta = [];
+        const { stream, headPromise, unsubscribe } = delivery.subscribe('req-attempt-fence', {}, {
+            attempt: 2,
+            onMeta: (m) => receivedMeta.push(m),
+        });
+
+        expect(ws1.sent).toContainEqual(JSON.stringify({
+            type: 'resume',
+            request_id: 'req-attempt-fence',
+            from_seq: 1,
+            attempt: 2,
+        }));
+
+        // Late frames from superseded attempt 1 must be ignored completely (head, chunk, meta, end, error).
+        ws1._receive({ type: 'head', request_id: 'req-attempt-fence', seq: 1, attempt: 1, status: 502, headers: {} });
+        ws1._receive({ type: 'chunk', request_id: 'req-attempt-fence', seq: 2, attempt: 1, data: 'b2xk' }); // 'old'
+        ws1._receive({ type: 'meta', request_id: 'req-attempt-fence', seq: 3, attempt: 1, meta: { persisted: true, status: 'failed' } });
+        ws1._receive({ type: 'error', request_id: 'req-attempt-fence', seq: 4, attempt: 1, code: 'failed', message: 'old error' });
+        ws1._receive({ type: 'end', request_id: 'req-attempt-fence', seq: 5, attempt: 1 });
+
+        expect(receivedMeta).toEqual([]);
+
+        // Reconnect must carry attempt: 2 and from_seq: 1 (stale attempt-1 frames must NOT have bumped lastSeq).
+        ws1.close();
+        await waitFor(() => fixture.sockets.length >= 2 && fixture.sockets[1].readyState === 1);
+        const ws2 = fixture.sockets[1];
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'resume',
+            request_id: 'req-attempt-fence',
+            from_seq: 1,
+            attempt: 2,
+        }));
+
+        // Real attempt-2 frames succeed cleanly.
+        ws2._receive({ type: 'head', request_id: 'req-attempt-fence', seq: 1, attempt: 2, status: 200, headers: {} });
+        ws2._receive({ type: 'chunk', request_id: 'req-attempt-fence', seq: 2, attempt: 2, data: 'bmV3' }); // 'new'
+        ws2._receive({ type: 'meta', request_id: 'req-attempt-fence', seq: 3, attempt: 2, meta: { status: 'completed' } });
+        ws2._receive({ type: 'end', request_id: 'req-attempt-fence', seq: 4, attempt: 2 });
+
+        await expect(headPromise).resolves.toEqual({ status: 200, headers: {} });
+        const reader = stream.getReader();
+        const first = await reader.read();
+        expect(new TextDecoder().decode(first.value)).toBe('new');
+        expect((await reader.read()).done).toBe(true);
+        expect(receivedMeta).toEqual([{ status: 'completed' }]);
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'ack',
+            request_id: 'req-attempt-fence',
+            seq: 4,
+            attempt: 2,
+        }));
+
+        // Separate subscription verifies unsubscribe also sends attempt.
+        const sub3 = delivery.subscribe('req-unsub-attempt', {}, { attempt: 4 });
+        sub3.unsubscribe();
+        await expect(sub3.headPromise).rejects.toThrow();
+        expect(ws2.sent).toContainEqual(JSON.stringify({
+            type: 'unsubscribe',
+            request_id: 'req-unsub-attempt',
+            attempt: 4,
+        }));
+        void unsubscribe;
+    });
+
+    test('not_found error rejects pre-head and post-head as nonRetryable error and never triggers withRetry', async () => {
+        const { withRetry } = await import('../public/scripts/request-retry.js');
+        const { delivery, ws } = await fixture.connect();
+
+        // Pre-head not_found must reject headPromise (never synthesize HTTP 502) and never retry.
+        const fetcher = jest.fn(async () => {
+            const { headPromise } = delivery.subscribe('req-not-found-pre', {}, { attempt: 1 });
+            ws._receive({
+                type: 'error',
+                request_id: 'req-not-found-pre',
+                attempt: 1,
+                code: 'not_found',
+                message: 'task not found',
+            });
+            await headPromise;
+            return new Response('unexpected', { status: 200 });
+        });
+
+        let preErr = null;
+        try {
+            await withRetry(fetcher, { maxRetries: 3 });
+        } catch (err) {
+            preErr = err;
+        }
+        expect(fetcher).toHaveBeenCalledTimes(1);
+        expect(preErr).toBeInstanceOf(Error);
+        expect(preErr?.code).toBe('not_found');
+        expect(preErr?.nonRetryable).toBe(true);
+
+        // Post-head not_found must error stream with code='not_found' and nonRetryable=true.
+        const { stream, headPromise: postHead } = delivery.subscribe('req-not-found-post', {}, { attempt: 1 });
+        ws._receive({ type: 'head', request_id: 'req-not-found-post', seq: 1, attempt: 1, status: 200, headers: {} });
+        await expect(postHead).resolves.toEqual({ status: 200, headers: {} });
+        ws._receive({
+            type: 'error',
+            request_id: 'req-not-found-post',
+            attempt: 1,
+            code: 'not_found',
+            message: 'task evicted',
+        });
+
+        let postErr = null;
+        try {
+            await stream.getReader().read();
+        } catch (err) {
+            postErr = err;
+        }
+        expect(postErr).toBeInstanceOf(Error);
+        expect(postErr?.code).toBe('not_found');
+        expect(postErr?.nonRetryable).toBe(true);
+    });
+
+    test('flushes queued subscribe and deferPersist requests once initial connect opens', async () => {
+        const delivery = fixture.createDelivery();
+        const { stream, headPromise } = delivery.subscribe('req-early-queued', {}, { attempt: 1 });
+        delivery.deferPersist('req-early-queued', { attempt: 1 });
+
+        await delivery.connect(async () => 'tik');
+        const ws = fixture.sockets.at(-1);
+
+        expect(ws.sent).toContainEqual(JSON.stringify({
+            type: 'resume',
+            request_id: 'req-early-queued',
+            from_seq: 1,
+            attempt: 1,
+        }));
+        expect(ws.sent).toContainEqual(JSON.stringify({
+            type: 'defer_persist',
+            request_id: 'req-early-queued',
+            attempt: 1,
+        }));
+
+        ws._receive({ type: 'head', request_id: 'req-early-queued', seq: 1, attempt: 1, status: 200, headers: {} });
+        ws._receive({ type: 'chunk', request_id: 'req-early-queued', seq: 2, attempt: 1, data: Buffer.from('ok').toString('base64') });
+        ws._receive({ type: 'end', request_id: 'req-early-queued', seq: 3, attempt: 1 });
+
+        await expect(headPromise).resolves.toEqual({ status: 200, headers: {} });
+        const reader = stream.getReader();
+        const first = await reader.read();
+        expect(new TextDecoder().decode(first.value)).toBe('ok');
+        expect((await reader.read()).done).toBe(true);
     });
 });

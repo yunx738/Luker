@@ -4,6 +4,7 @@
 package com.luker.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.os.Build
 import android.os.Process
 import android.util.Log
@@ -11,6 +12,7 @@ import android.webkit.WebView
 import androidx.annotation.VisibleForTesting
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONObject
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
@@ -25,9 +27,57 @@ class LukerApplication : Application() {
             return
         }
         installUncaughtExceptionHandler()
-        enableWebViewDebugging()
         initDebugRecording()
         warmUpWebViewProvider()
+    }
+
+    @Volatile
+    private var memoryPressureListener: ((JSONObject) -> Unit)? = null
+
+    fun setMemoryPressureListener(listener: (JSONObject) -> Unit) {
+        memoryPressureListener = listener
+    }
+
+    fun clearMemoryPressureListener(listener: (JSONObject) -> Unit) {
+        if (memoryPressureListener === listener) {
+            memoryPressureListener = null
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        LukerDebugTrail.append(
+            "native",
+            "trimMemory level=${trimMemoryLevelName(level)}($level) ${LukerDiagnosticsExporter.collectCompactMemoryLine(this)}",
+        )
+        if (level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        ) {
+            val event = LukerNativeHealthStore.shared.recordMemoryPressure(
+                reason = "TRIM_MEMORY_${trimMemoryLevelName(level)}",
+                severity = "critical",
+                processMemory = LukerNativeHealthStore.collectProcessMemoryJson(),
+                systemMemory = LukerNativeHealthStore.collectSystemMemoryJson(this),
+                shouldPrompt = true,
+            )
+            memoryPressureListener?.invoke(event)
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        LukerDebugTrail.append(
+            "native",
+            "lowMemory ${LukerDiagnosticsExporter.collectCompactMemoryLine(this)}",
+        )
+        val event = LukerNativeHealthStore.shared.recordMemoryPressure(
+            reason = "ON_LOW_MEMORY",
+            severity = "critical",
+            processMemory = LukerNativeHealthStore.collectProcessMemoryJson(),
+            systemMemory = LukerNativeHealthStore.collectSystemMemoryJson(this),
+            shouldPrompt = true,
+        )
+        memoryPressureListener?.invoke(event)
     }
 
     private fun installUncaughtExceptionHandler() {
@@ -78,10 +128,21 @@ class LukerApplication : Application() {
                 "native",
                 "process onCreate pid=${android.os.Process.myPid()} uid=${android.os.Process.myUid()}",
             )
+            val armed = enableWebViewDebugging()
             val enabled = LukerAndroidDebugConfig.isEnabled(this)
             if (enabled) {
                 LukerLogcatTail.setEnabled(this, true)
-                armWebViewCdp()
+            }
+            if (armed) {
+                LukerCdpCollector.markArmedBeforeWebView()
+                LukerCdpCollector.start(
+                    this,
+                    if (enabled) {
+                        LukerCdpCollector.Mode.FULL_RECORDING
+                    } else {
+                        LukerCdpCollector.Mode.METRICS_ONLY
+                    },
+                )
             }
         }.onFailure {
             Log.w(TAG, "Debug recording init failed", it)
@@ -115,14 +176,12 @@ class LukerApplication : Application() {
     }
 
     /**
-     * Idempotent. Starts the always-on CDP collector, which streams the
-     * renderer's console/runtime events into a rotating ring on disk. Gated
-     * by the "Android debug recording" pref — unlike the debug switch itself,
-     * the collector writes continuously and must stay opt-in.
+     * Idempotent. Starts the CDP collector in [initialMode] after ensuring
+     * Chromium's WebView remote debugging switch is enabled.
      */
-    fun armWebViewCdp() {
+    fun armWebViewCdp(initialMode: LukerCdpCollector.Mode = LukerCdpCollector.Mode.FULL_RECORDING) {
         if (enableWebViewDebugging()) {
-            LukerCdpCollector.start(this)
+            LukerCdpCollector.start(this, initialMode)
         }
     }
 
@@ -151,5 +210,17 @@ class LukerApplication : Application() {
 
         @VisibleForTesting
         internal var isRestartProcessOverride: Boolean? = null
+
+        @Suppress("DEPRECATION")
+        internal fun trimMemoryLevelName(level: Int): String = when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> "RUNNING_MODERATE"
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> "RUNNING_LOW"
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> "RUNNING_CRITICAL"
+            ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> "UI_HIDDEN"
+            ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> "BACKGROUND"
+            ComponentCallbacks2.TRIM_MEMORY_MODERATE -> "MODERATE"
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE -> "COMPLETE"
+            else -> "UNKNOWN"
+        }
     }
 }

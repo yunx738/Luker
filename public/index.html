@@ -32,7 +32,6 @@
     <link href="css/jquery-ui.min.css" rel="stylesheet">
     <link href="css/bright.min.css" rel="stylesheet">
     <link href="css/cropper.min.css" rel="stylesheet">
-    <link href="css/select2.min.css" rel="stylesheet">
     <link rel="apple-touch-icon" sizes="57x57" href="img/apple-icon-57x57.png" />
     <link rel="apple-touch-icon" sizes="72x72" href="img/apple-icon-72x72.png" />
     <link rel="apple-touch-icon" sizes="114x114" href="img/apple-icon-114x114.png" />
@@ -49,8 +48,10 @@
     <link rel="stylesheet" type="text/css" href="css/code-editor.css">
     <link rel="stylesheet" type="text/css" href="css/luker-tabs.css">
     <link rel="stylesheet" type="text/css" href="css/luker-manage-bound-presets.css">
+    <link rel="stylesheet" type="text/css" href="css/luker-lorebook-dialogs.css">
+    <link rel="stylesheet" type="text/css" href="scripts/lens-shared/select.css">
+    <link rel="stylesheet" type="text/css" href="scripts/lens-shared/tag-input.css">
     <link rel="stylesheet" type="text/css" href="scripts/lens-shared/grouped-preset-select.css">
-    <link rel="stylesheet" type="text/css" href="css/select2-overrides.css">
     <link rel="stylesheet" type="text/css" href="css/mobile-styles.css">
     <link rel="stylesheet" type="text/css" href="css/macros.css">
     <link rel="stylesheet" type="text/css" href="scripts/variable-op-log/panel.css">
@@ -59,6 +60,8 @@
     <link rel="stylesheet" type="text/css" href="css/storage-inspector.css">
     <link rel="stylesheet" type="text/css" href="css/sync-conflicts.css">
     <link rel="stylesheet" type="text/css" href="css/media-deletion-dialog.css">
+    <link rel="stylesheet" type="text/css" href="css/performance-watchdog.css">
+    <link rel="stylesheet" type="text/css" href="css/image-lightbox.css">
     <link id="theme-overrides-style" rel="stylesheet" type="text/css" href="css/theme-overrides.css">
     <link rel="mask-icon" href="favicon.svg" color="#000000">
     <link rel="alternate icon" class="js-site-favicon" type="image/png" href="favicon.png">
@@ -212,7 +215,7 @@
                                         </div>
                                     </div>
 
-                                    <div class="flex-container flexNoGap flexNoWrap preset_manager_select_row">
+                                    <div class="flex-container preset_manager_select_row">
                                         <input id="openai_preset_import_file" type="file" accept=".json,.settings" hidden />
                                         <select id="settings_preset_openai" class="flex1 text_pole" data-preset-manager-for="openai">
                                             <option value="gui" data-i18n="Default">Default</option>
@@ -221,7 +224,7 @@
                                             <i class="fa-solid fa-link fa-fw"></i>
                                             <span data-i18n="Character Card Bound">Character Card Bound</span>
                                         </div>
-                                        <div class="flex-container flexNoWrap marginLeft5 gap3px preset_manager_select_actions">
+                                        <div class="flex-container gap3px preset_manager_select_actions">
                                             <div id="update_oai_preset" class="menu_button menu_button_icon" title="Update current preset" data-i18n="[title]Update current preset">
                                                 <i class="fa-fw fa-solid fa-save"></i>
                                             </div>
@@ -674,7 +677,7 @@
                                         <input type="number" id="openai_max_tokens" name="openai_max_tokens" class="text_pole" min="1" max="128000" step="1">
                                     </div>
                                 </div>
-                                <div class="range-block" data-source="openai,custom,xai,aimlapi,azure_openai,mistralai,ai21,siliconflow,workers_ai">
+                                <div class="range-block" data-source="openai,custom,xai,aimlapi,azure_openai,mistralai,ai21,siliconflow,workers_ai,openrouter,fireworks,nanogpt,pollinations,groq">
                                     <div class="range-block-title" data-i18n="Multiple swipes per generation">
                                         Multiple swipes per generation
                                     </div>
@@ -725,7 +728,7 @@
                                                 </span>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,cometapi,azure_openai,zai,workers_ai">
+                                        <div class="range-block" data-source="openai,openai_responses,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,azure_openai,zai,workers_ai,moonshot">
                                             <div class="range-block-title" data-i18n="Temperature">
                                                 Temperature
                                             </div>
@@ -738,7 +741,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,cometapi,azure_openai,chutes,workers_ai">
+                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,azure_openai,chutes,workers_ai">
                                             <div class="range-block-title" data-i18n="Frequency Penalty">
                                                 Frequency Penalty
                                             </div>
@@ -751,7 +754,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,cometapi,azure_openai,chutes,workers_ai">
+                                        <div class="range-block" data-source="openai,aimlapi,openrouter,custom,cohere,siliconflow,mistralai,electronhub,nanogpt,xai,pollinations,fireworks,azure_openai,chutes,workers_ai">
                                             <div class="range-block-title" data-i18n="Presence Penalty">
                                                 Presence Penalty
                                             </div>
@@ -764,7 +767,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="claude,openrouter,makersuite,vertexai,cohere,electronhub,chutes,nanogpt,workers_ai,mistralai,siliconflow">
+                                        <div class="range-block" data-source="claude,openrouter,custom,makersuite,vertexai,cohere,electronhub,chutes,nanogpt,workers_ai,mistralai,siliconflow">
                                             <div class="range-block-title" data-i18n="Top K">
                                                 Top K
                                             </div>
@@ -777,7 +780,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openai,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,cometapi,azure_openai,zai,workers_ai">
+                                        <div class="range-block" data-source="openai,openai_responses,claude,aimlapi,openrouter,ai21,makersuite,vertexai,mistralai,custom,cohere,perplexity,groq,siliconflow,minimax,electronhub,chutes,nanogpt,deepseek,xai,pollinations,fireworks,azure_openai,zai,workers_ai,moonshot">
                                             <div class="range-block-title" data-i18n="Top P">
                                                 Top P
                                             </div>
@@ -790,7 +793,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openrouter,nanogpt,chutes,workers_ai">
+                                        <div class="range-block" data-source="openrouter,custom,nanogpt,chutes,workers_ai">
                                             <div class="range-block-title" data-i18n="Repetition Penalty">
                                                 Repetition Penalty
                                             </div>
@@ -803,7 +806,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openrouter,nanogpt,chutes,siliconflow">
+                                        <div class="range-block" data-source="openrouter,custom,nanogpt,chutes,siliconflow">
                                             <div class="range-block-title" data-i18n="Min P">
                                                 Min P
                                             </div>
@@ -816,7 +819,7 @@
                                                 </div>
                                             </div>
                                         </div>
-                                        <div class="range-block" data-source="openrouter,nanogpt">
+                                        <div class="range-block" data-source="openrouter,custom,nanogpt">
                                             <div class="range-block-title" data-i18n="Top A">
                                                 Top A
                                             </div>
@@ -1005,7 +1008,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div class="range-block" data-source="openai,openrouter,mistralai,custom,cohere,groq,electronhub,chutes,nanogpt,xai,pollinations,aimlapi,makersuite,vertexai,azure_openai,workers_ai">
+                                <div class="range-block" data-source="openai,openrouter,mistralai,custom,cohere,groq,electronhub,chutes,nanogpt,xai,pollinations,aimlapi,makersuite,vertexai,azure_openai,workers_ai,deepseek,fireworks,siliconflow,moonshot,zai">
                                     <div class="range-block-title justifyLeft" data-i18n="Seed">
                                         Seed
                                     </div>
@@ -1097,6 +1100,41 @@
                                         </small>
                                         <input class="neo-range-slider" type="range" id="rep_pen_slope" name="volume" min="0" max="10" step="0.01">
                                         <input class="neo-range-input" type="number" min="0" max="10" step="0.01" data-for="rep_pen_slope" id="rep_pen_slope_counter">
+                                    </div>
+                                    <div class="alignitemscenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
+                                        <small>
+                                            <span data-i18n="Smoothing Factor">Smoothing Factor</span>
+                                            <div class="fa-solid fa-circle-info opacity50p" title="Smoothing Factor is quadratic sampling value." data-i18n="[title]Smoothing_Factor_desc"></div>
+                                        </small>
+                                        <input class="neo-range-slider" type="range" id="smoothing_factor" name="volume" min="0" max="10.0" step="0.01">
+                                        <input class="neo-range-input" type="number" min="0" max="10.0" step="0.01" data-for="smoothing_factor" id="smoothing_factor_counter">
+                                    </div>
+                                    <div class="wide100p flex-container flexFlowRow gap10px flexShrink">
+                                        <div class="alignitemscenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
+                                            <small>
+                                                <span data-i18n="Dynamic Temp. Range">Dynamic Temp. Range</span>
+                                                <div class="fa-solid fa-circle-info opacity50p" title="Dynamic temperature range value." data-i18n="[title]Dynatemp_Range_desc"></div>
+                                            </small>
+                                            <input class="neo-range-slider" type="range" id="dynatemp_range" name="volume" min="0" max="5.0" step="0.01">
+                                            <input class="neo-range-input" type="number" min="0" max="5.0" step="0.01" data-for="dynatemp_range" id="dynatemp_range_counter">
+                                        </div>
+                                        <div class="alignitemscenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
+                                            <small>
+                                                <span data-i18n="Dynamic Temp. Exponent">Dynamic Temp. Exponent</span>
+                                                <div class="fa-solid fa-circle-info opacity50p" title="Dynamic temperature exponent value." data-i18n="[title]Dynatemp_Exponent_desc"></div>
+                                            </small>
+                                            <input class="neo-range-slider" type="range" id="dynatemp_exponent" name="volume" min="0" max="5.0" step="0.01">
+                                            <input class="neo-range-input" type="number" min="0" max="5.0" step="0.01" data-for="dynatemp_exponent" id="dynatemp_exponent_counter">
+                                        </div>
+                                    </div>
+                                    <div class="alignitemscenter justifyCenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
+                                        <label class="checkbox_label alignItemsBaseline" for="singleline">
+                                            <input id="singleline" type="checkbox" />
+                                            <span>
+                                                <span data-i18n="Singleline">Singleline</span>
+                                                <small class="fa-solid fa-circle-info opacity50p" title="Output formatting option. When enabled, removes everything after the first line of the output, including the newline." data-i18n="[title]Singleline_desc"></small>
+                                            </span>
+                                        </label>
                                     </div>
                                     <div name="miroStatBlock-kobold" class="wide100p">
                                         <h4 class="wide100p textAlignCenter" data-i18n="Mirostat">Mirostat</h4>
@@ -1299,7 +1337,7 @@
                                         <input class="neo-range-slider" type="range" id="top_p_textgenerationwebui" name="volume" min="0" max="1" step="0.01">
                                         <input class="neo-range-input" type="number" min="0" max="1" step="0.01" data-for="top_p_textgenerationwebui" id="top_p_counter_textgenerationwebui">
                                     </div>
-                                    <div data-tg-type-mode="except" data-tg-type="generic" data-tg-samplers="typical_p" class="alignitemscenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
+                                    <div data-tg-type-mode="except" data-tg-type="generic,ollama" data-tg-samplers="typical_p" class="alignitemscenter flex-container flexFlowColumn flexBasis30p flexGrow flexShrink gap0">
                                         <small>
                                             <span data-i18n="Typical P">Typical P</span>
                                             <div class="fa-solid fa-circle-info opacity50p" title="Typical P Sampling prioritizes tokens based on their deviation from the average entropy of the set.&#13;It maintains tokens whose cumulative probability is close to a predefined threshold (e.g., 0.5), emphasizing those with average information content.&#13;Set to 1.0 to disable." data-i18n="[title]Typical_P_desc"></div>
@@ -2016,7 +2054,7 @@
                                             </b>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="openai,openai_responses,cohere,mistralai,custom,claude,aimlapi,openrouter,groq,siliconflow,minimax,deepseek,makersuite,vertexai,ai21,xai,pollinations,moonshot,fireworks,cometapi,electronhub,chutes,azure_openai,zai,nanogpt,workers_ai">
+                                    <div class="range-block" data-source="openai,openai_responses,cohere,mistralai,custom,claude,aimlapi,openrouter,groq,siliconflow,minimax,deepseek,makersuite,vertexai,ai21,xai,pollinations,moonshot,fireworks,electronhub,chutes,azure_openai,zai,nanogpt,workers_ai,perplexity">
                                         <label for="openai_function_calling" class="checkbox_label flexWrap widthFreeExpand">
                                             <input id="openai_function_calling" type="checkbox" />
                                             <span data-i18n="Enable function calling">Enable function calling</span>
@@ -2045,7 +2083,7 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="openrouter,custom">
+                                    <div class="range-block" data-source="openai,openai_responses,claude,makersuite,vertexai,openrouter,custom,deepseek,xai,mistralai,groq,cohere,perplexity,moonshot,fireworks,azure_openai,siliconflow,minimax,chutes,electronhub,nanogpt,aimlapi,pollinations,zai,workers_ai">
                                         <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10">
                                             <div class="flex-container oneline-dropdown">
                                                 <label for="tool_reasoning_mode" data-i18n="Interleaved Thinking">
@@ -2069,31 +2107,31 @@
                                             </em>
                                         </div>
                                     </div>
-                                    <div class="range-block" data-source="openai,openai_responses,aimlapi,openrouter,mistralai,makersuite,vertexai,claude,custom,xai,pollinations,moonshot,cohere,cometapi,nanogpt,electronhub,azure_openai,zai,siliconflow,chutes,workers_ai,deepseek,fireworks,groq,perplexity">
+                                    <div class="range-block" data-source="openai,openai_responses,aimlapi,openrouter,mistralai,makersuite,vertexai,claude,custom,xai,pollinations,moonshot,cohere,nanogpt,electronhub,azure_openai,zai,siliconflow,chutes,workers_ai,deepseek,fireworks,groq,perplexity,minimax">
                                         <label for="openai_media_inlining" class="checkbox_label flexWrap widthFreeExpand">
                                             <input id="openai_media_inlining" type="checkbox" />
                                             <span data-i18n="Send inline media">Send inline media</span>
                                             <div class="flex-container">
                                                 <div id="openai_image_inlining_supported">
-                                                    <i class="icon-supported fa-solid fa-image" title="Supported by the current model" data-i18n="[title]Supported by the current model"></i>
-                                                    <i class="icon-unsupported fa-solid fa-image" title="Unsupported by the current model" data-i18n="[title]Unsupported by the current model"></i>
+                                                    <i class="icon-supported fa-solid fa-image" title="Supported by the current API source" data-i18n="[title]Supported by the current API source"></i>
+                                                    <i class="icon-unsupported fa-solid fa-image" title="Unsupported by the current API source" data-i18n="[title]Unsupported by the current API source"></i>
                                                 </div>
-                                                <div id="openai_video_inlining_supported" data-source="makersuite,vertexai,openrouter,zai,custom">
-                                                    <i class="icon-supported fa-solid fa-film" title="Supported by the current model" data-i18n="[title]Supported by the current model"></i>
-                                                    <i class="icon-unsupported fa-solid fa-film" title="Unsupported by the current model" data-i18n="[title]Unsupported by the current model"></i>
+                                                <div id="openai_video_inlining_supported" data-source="openai,openrouter,ai21,makersuite,vertexai,mistralai,custom,perplexity,groq,electronhub,chutes,nanogpt,deepseek,aimlapi,xai,pollinations,moonshot,fireworks,azure_openai,zai,siliconflow,workers_ai,minimax">
+                                                    <i class="icon-supported fa-solid fa-film" title="Supported by the current API source" data-i18n="[title]Supported by the current API source"></i>
+                                                    <i class="icon-unsupported fa-solid fa-film" title="Unsupported by the current API source" data-i18n="[title]Unsupported by the current API source"></i>
                                                 </div>
-                                                <div id="openai_audio_inlining_supported" data-source="makersuite,vertexai,openrouter,openai,custom">
-                                                    <i class="icon-supported fa-solid fa-music" title="Supported by the current model" data-i18n="[title]Supported by the current model"></i>
-                                                    <i class="icon-unsupported fa-solid fa-music" title="Unsupported by the current model" data-i18n="[title]Unsupported by the current model"></i>
+                                                <div id="openai_audio_inlining_supported" data-source="openai,openrouter,ai21,makersuite,vertexai,mistralai,custom,perplexity,groq,electronhub,chutes,nanogpt,deepseek,aimlapi,xai,pollinations,moonshot,fireworks,azure_openai,zai,siliconflow,workers_ai,minimax">
+                                                    <i class="icon-supported fa-solid fa-music" title="Supported by the current API source" data-i18n="[title]Supported by the current API source"></i>
+                                                    <i class="icon-unsupported fa-solid fa-music" title="Unsupported by the current API source" data-i18n="[title]Unsupported by the current API source"></i>
                                                 </div>
                                             </div>
                                         </label>
                                         <div id="image_inlining_hint" class="flexBasis100p toggle-description justifyLeft">
-                                            <span data-i18n="image_inlining_hint_1">Sends attached media in prompts if supported by the model.</span>
+                                            <span data-i18n="Sends attached media in prompts for supported API sources.">Sends attached media in prompts for supported API sources.</span>
                                             <strong data-source="makersuite,vertexai" data-i18n="video_inlining_hint_4">Videos must be less than 20 MB and under 1 minute long.</strong>
                                             <strong data-source="makersuite,vertexai" data-i18n="audio_inlining_hint_2">Audio must be less than 20 MB.</strong>
                                         </div>
-                                        <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,openai_responses,custom,xai,pollinations,cohere,cometapi,nanogpt,moonshot,aimlapi,openrouter,mistralai,electronhub,azure_openai,zai,siliconflow,chutes,makersuite,vertexai,workers_ai,deepseek,fireworks,groq,perplexity">
+                                        <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,openai_responses,custom,xai,pollinations,cohere,nanogpt,moonshot,aimlapi,openrouter,mistralai,electronhub,azure_openai,zai,siliconflow,chutes,makersuite,vertexai,workers_ai,deepseek,fireworks,groq,perplexity,minimax">
                                             <div class="flex-container oneline-dropdown">
                                                 <label for="openai_inline_image_quality" data-i18n="Inline Image Quality">
                                                     Inline Image Quality
@@ -2184,7 +2222,7 @@
                                             <small id="openai_reasoning_effort_hint" class="toggle-description justifyLeft marginBot5"></small>
                                         </div>
                                     </div>
-                                    <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,custom,openrouter,claude">
+                                    <div class="flex-container flexFlowColumn wide100p textAlignCenter marginTop10" data-source="openai,openai_responses,azure_openai,custom,openrouter,claude">
                                         <div class="flex-container oneline-dropdown">
                                             <label for="openai_verbosity">
                                                 <span data-i18n="Verbosity">Verbosity</span>
@@ -2247,7 +2285,7 @@
                                         </div>
                                     </div>
                                 </div>
-                                <div class="range-block m-t-1" data-source="openai,aimlapi,openrouter,custom,electronhub,azure_openai,chutes,workers_ai">
+                                <div class="range-block m-t-1" data-source="openai,aimlapi,openrouter,custom,electronhub,azure_openai,chutes,workers_ai,nanogpt,fireworks,siliconflow,pollinations">
                                     <div id="logit_bias_openai" class="range-block-title openai_restorable" data-i18n="Logit Bias">
                                         Logit Bias
                                     </div>
@@ -2305,8 +2343,8 @@
                 <div class="flex-container flexFlowColumn">
                     <div id="main-API-selector-block">
                         <select id="main_api">
-                            <option value="textgenerationwebui" data-i18n="Text Completion">Text Completion</option>
                             <option value="openai" data-i18n="Chat Completion">Chat Completion</option>
+                            <option value="textgenerationwebui" data-i18n="Text Completion">Text Completion</option>
                             <option value="novel" data-i18n="NovelAI">NovelAI</option>
                             <option value="koboldhorde" data-i18n="AI Horde">AI Horde</option>
                             <option value="kobold" data-i18n="KoboldAI">KoboldAI Classic</option>
@@ -2937,12 +2975,12 @@
                             Chat Completion Source
                         </h4>
                         <select id="chat_completion_source">
-                            <optgroup>
-                                <option value="openai">OpenAI</option>
+                            <optgroup label="OpenAI-compatible" data-i18n="[label]OpenAI-compatible">
                                 <option value="custom" data-i18n="Custom (OpenAI-compatible)">Custom (OpenAI-compatible)</option>
+                                <option value="openai">OpenAI</option>
                                 <option value="openai_responses" data-i18n="OpenAI Responses">OpenAI Responses</option>
                             </optgroup>
-                            <optgroup>
+                            <optgroup label="Other Providers" data-i18n="[label]Other Providers">
                                 <option value="ai21">AI21</option>
                                 <option value="aimlapi">AI/ML API</option>
                                 <option value="azure_openai">Azure OpenAI</option>
@@ -2950,8 +2988,6 @@
                                 <option value="claude">Claude</option>
                                 <option value="workers_ai">Cloudflare Workers AI</option>
                                 <option value="cohere">Cohere</option>
-                                <!-- Temporarily disabled. -->
-                                <!-- <option value="cometapi">CometAPI</option> -->
                                 <option value="deepseek">DeepSeek</option>
                                 <option value="electronhub">Electron Hub</option>
                                 <option value="fireworks">Fireworks AI</option>
@@ -2970,7 +3006,7 @@
                                 <option value="zai">Z.AI (GLM)</option>
                             </optgroup>
                         </select>
-                        <div class="inline-drawer wide100p" data-source="openai,claude,mistralai,makersuite,vertexai,deepseek,xai,zai,moonshot">
+                        <div class="inline-drawer wide100p" data-source="openai,claude,openrouter,ai21,makersuite,vertexai,mistralai,cohere,perplexity,groq,electronhub,chutes,nanogpt,deepseek,aimlapi,xai,pollinations,moonshot,fireworks,zai,siliconflow,workers_ai,minimax">
                             <div class="inline-drawer-toggle inline-drawer-header">
                                 <b data-i18n="API Endpoint">API Endpoint</b>
                                 <div class="fa-solid fa-circle-chevron-up inline-drawer-icon up"></div>
@@ -2987,7 +3023,7 @@
                                 <div class="wide100p">
                                     <input id="openai_base_url" type="text" class="text_pole" placeholder="https://api.openai.com/v1" />
                                 </div>
-                                <div class="inline-drawer wide100p marginTop10">
+                                <div id="legacy_proxy_presets_drawer" class="inline-drawer wide100p marginTop10">
                                     <div class="inline-drawer-toggle inline-drawer-header">
                                         <b data-i18n="Legacy Proxy Presets (Deprecated)">Legacy Proxy Presets (Deprecated)</b>
                                         <div class="fa-solid fa-circle-chevron-down inline-drawer-icon down"></div>
@@ -3064,7 +3100,7 @@
                                 </div>
                             </div>
                         </div>
-                        <div id="ReverseProxyWarningMessage" data-source="openai,claude,mistralai,makersuite,vertexai,deepseek,xai,zai,moonshot">
+                        <div id="ReverseProxyWarningMessage" data-source="openai,claude,openrouter,ai21,makersuite,vertexai,mistralai,cohere,perplexity,groq,electronhub,chutes,nanogpt,deepseek,aimlapi,xai,pollinations,moonshot,fireworks,zai,siliconflow,workers_ai,minimax">
                             <div class="reverse_proxy_warning">
                                 <b>
                                     <div data-i18n="Using a proxy that you're not running yourself is a risk to your data privacy.">
@@ -3118,8 +3154,11 @@
                                 <h4 data-i18n="Available Models">Available Models</h4>
                                 <select id="model_openai_select">
                                     <optgroup label="GPT-6">
-                                        <option value="gpt-6-astra">gpt-6-astra</option>
                                         <option value="gpt-6.1-sol">gpt-6.1-sol</option>
+                                        <option value="gpt-6.1-terra">gpt-6.1-terra</option>
+                                        <option value="gpt-6-astra">gpt-6-astra</option>
+                                        <option value="gpt-6-sol">gpt-6-sol</option>
+                                        <option value="gpt-6-luna">gpt-6-luna</option>
                                     </optgroup>
                                     <optgroup label="GPT-5.6">
                                         <option value="gpt-5.6">gpt-5.6</option>
@@ -3150,12 +3189,12 @@
                                     <optgroup label="GPT-5.1">
                                         <option value="gpt-5.1">gpt-5.1</option>
                                         <option value="gpt-5.1-2025-11-13">gpt-5.1-2025-11-13</option>
-                                        <option value="gpt-5.1-chat-latest">gpt-5.1-chat-latest</option>
+                                        <option value="gpt-5.1-chat-latest">gpt-5.1-chat-latest (deprecated)</option>
                                     </optgroup>
                                     <optgroup label="GPT-5">
                                         <option value="gpt-5">gpt-5</option>
                                         <option value="gpt-5-2025-08-07">gpt-5-2025-08-07 (deprecated)</option>
-                                        <option value="gpt-5-chat-latest">gpt-5-chat-latest</option>
+                                        <option value="gpt-5-chat-latest">gpt-5-chat-latest (deprecated)</option>
                                         <option value="gpt-5-mini">gpt-5-mini</option>
                                         <option value="gpt-5-mini-2025-08-07">gpt-5-mini-2025-08-07 (deprecated)</option>
                                         <option value="gpt-5-nano">gpt-5-nano</option>
@@ -3206,11 +3245,17 @@
                                         <option value="gpt-3.5-turbo-instruct">gpt-3.5-turbo-instruct (deprecated)</option>
                                     </optgroup>
                                     <optgroup label="Other">
-                                        <option value="babbage-002">babbage-002</option>
-                                        <option value="davinci-002">davinci-002</option>
+                                        <option value="babbage-002">babbage-002 (deprecated)</option>
+                                        <option value="davinci-002">davinci-002 (deprecated)</option>
                                     </optgroup>
                                     <optgroup id="openai_external_category" label="External">
                                     </optgroup>
+                                </select>
+                                <h4><label for="openai_token_limit_parameter" data-i18n="Output token limit parameter">Output token limit parameter</label></h4>
+                                <select id="openai_token_limit_parameter">
+                                    <option value="auto" data-i18n="Auto">Auto</option>
+                                    <option value="max_tokens">max_tokens</option>
+                                    <option value="max_completion_tokens">max_completion_tokens</option>
                                 </select>
                                 <label for="openai_bypass_status_check" class="checkbox_label">
                                     <input id="openai_bypass_status_check" type="checkbox" />
@@ -3238,10 +3283,14 @@
                                 <h4 data-i18n="Claude Model">Claude Model</h4>
                                 <input list="model_claude_select_fill" id="claude_model_id" class="text_pole wide100p" value="" autocomplete="off" data-i18n="[placeholder]Example: claude-sonnet-4-6" placeholder="Example: claude-sonnet-4-6">
                                 <datalist id="model_claude_select_fill">
+                                    <option value="claude-fable-5-2"></option>
                                     <option value="claude-fable-5-1"></option>
                                     <option value="claude-fable-5"></option>
+                                    <option value="claude-opus-5-5"></option>
                                     <option value="claude-opus-5"></option>
+                                    <option value="claude-sonnet-5-5"></option>
                                     <option value="claude-sonnet-5"></option>
+                                    <option value="claude-haiku-5-5"></option>
                                     <option value="claude-opus-4-8"></option>
                                     <option value="claude-opus-4-7"></option>
                                     <option value="claude-opus-4-6"></option>
@@ -3252,10 +3301,6 @@
                                     <option value="claude-sonnet-4-5-20250929"></option>
                                     <option value="claude-haiku-4-5"></option>
                                     <option value="claude-haiku-4-5-20251001"></option>
-                                    <option value="claude-opus-4-0"></option>
-                                    <option value="claude-opus-4-20250514"></option>
-                                    <option value="claude-sonnet-4-0"></option>
-                                    <option value="claude-sonnet-4-20250514"></option>
                                 </datalist>
                                 <h4 data-i18n="Available Models">Available Models</h4>
                                 <select id="model_claude_select" class="text_pole"></select>
@@ -3367,6 +3412,14 @@
                                 <datalist id="model_google_select_fill"></datalist>
                                 <h4 data-i18n="Available Models">Available Models</h4>
                                 <select id="model_google_select">
+                                    <optgroup label="Gemini 4">
+                                        <option value="gemini-4-carbon">gemini-4-carbon</option>
+                                        <option value="gemini-4-neon">gemini-4-neon</option>
+                                        <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                                    </optgroup>
+                                    <optgroup label="Gemini 3.8">
+                                        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                                    </optgroup>
                                     <optgroup label="Gemini 3.7">
                                         <option value="gemini-3.7-flash">gemini-3.7-flash</option>
                                     </optgroup>
@@ -3546,6 +3599,15 @@
                                 <h4 data-i18n="Available Models">Available Models</h4>
                                 <select id="model_vertexai_select">
                                     <!-- data-mode="full" is for models that require a service account -->
+                                    <optgroup label="Gemini 4" data-mode="full">
+                                        <option value="gemini-4-carbon">gemini-4-carbon</option>
+                                        <option value="gemini-4-neon">gemini-4-neon</option>
+                                        <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                                        <option value="gemini-helium">gemini-helium</option>
+                                    </optgroup>
+                                    <optgroup label="Gemini 3.8">
+                                        <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                                    </optgroup>
                                     <optgroup label="Gemini 3.7">
                                         <option value="gemini-3.7-flash">gemini-3.7-flash</option>
                                     </optgroup>
@@ -3662,6 +3724,7 @@
                             <h4 data-i18n="MiniMax Model">MiniMax Model</h4>
                             <select id="model_minimax_select">
                                 <option value="MiniMax-M2.7">MiniMax-M2.7</option>
+                                <option value="MiniMax-M4">MiniMax-M4</option>
                                 <option value="MiniMax-M2.7-highspeed">MiniMax-M2.7-highspeed</option>
                                 <option value="MiniMax-M2.5">MiniMax-M2.5</option>
                                 <option value="MiniMax-M2.5-highspeed">MiniMax-M2.5-highspeed</option>
@@ -3775,7 +3838,8 @@
                                 <datalist id="model_deepseek_select_fill"></datalist>
                                 <h4 data-i18n="Available Models">Available Models</h4>
                                 <select id="model_deepseek_select">
-                                    <option value="" data-i18n="-- Connect to the API --">-- Connect to the API --</option>
+                                    <option value="deepseek-flash">deepseek-flash</option>
+                                    <option value="deepseek-v4-pro">deepseek-v4-pro</option>
                                 </select>
                             </div>
                         </div>
@@ -3793,24 +3857,6 @@
                                 <select id="model_fireworks_select">
                                     <option value="" data-i18n="-- Connect to the API --">-- Connect to the API --</option>
                                 </select>
-                            </div>
-                        </div>
-                        <div id="cometapi_form" data-source="cometapi">
-                            <h4><a href="https://api.cometapi.com/" target="_blank" rel="noopener noreferrer" data-i18n="CometAPI API Key">CometAPI API Key</a></h4>
-                            <div class="flex-container">
-                                <input id="api_key_cometapi" name="api_key_cometapi" class="text_pole flex1" value="" type="text" autocomplete="off">
-                                <div title="Manage API keys" data-i18n="[title]Manage API keys" class="menu_button fa-solid fa-key fa-fw manage-api-keys" data-key="api_key_cometapi"></div>
-                            </div>
-                            <div data-for="api_key_cometapi" class="neutral_warning" data-i18n="For privacy reasons, your API key will be hidden after you click 'Connect'.">
-                                For privacy reasons, your API key will be hidden after you click 'Connect'.
-                            </div>
-                            <div>
-                                <h4 data-i18n="CometAPI Model">CometAPI Model</h4>
-                                <div class="flex-container">
-                                    <select id="model_cometapi_select" class="flex1">
-                                        <option value="" data-i18n="-- Connect to the API --">-- Connect to the API --</option>
-                                    </select>
-                                </div>
                             </div>
                         </div>
                         <div id="perplexity_form" data-source="perplexity">
@@ -3882,6 +3928,30 @@
                             </div>
                         </form>
                         <form id="custom_form" data-source="custom">
+                            <div id="custom_provider_card" class="custom_provider_card displayNone">
+                                <div class="flex-container alignItemsCenter justifySpaceBetween">
+                                    <h3 id="custom_provider_name" class="margin0"></h3>
+                                    <div class="flex-container alignItemsCenter">
+                                        <a id="custom_provider_documentation" class="menu_button menu_button_icon margin0" target="_blank" rel="noopener noreferrer">
+                                            <i class="fa-solid fa-book"></i>
+                                            <span data-i18n="Documentation">Documentation</span>
+                                        </a>
+                                        <a id="custom_provider_support" class="menu_button menu_button_icon margin0" target="_blank" rel="noopener noreferrer">
+                                            <i class="fa-solid fa-life-ring"></i>
+                                            <span data-i18n="Support">Support</span>
+                                        </a>
+                                    </div>
+                                </div>
+                                <div class="custom_provider_origin">
+                                    <i class="fa-solid fa-puzzle-piece"></i>
+                                    <span data-i18n="Added by the extension">Added by the extension</span>
+                                    <b id="custom_provider_owner"></b>
+                                </div>
+                                <small id="custom_provider_info"></small>
+                                <div id="custom_provider_extension_settings"></div>
+                            </div>
+                            <div id="custom_provider_error" role="status" aria-live="polite"></div>
+                            <div id="custom_endpoint_block">
                             <h4 data-i18n="Custom Endpoint (Base URL)">Custom Endpoint (Base URL)</h4>
                             <div class="flex-container">
                                 <input id="custom_api_url_text" class="text_pole wide100p" value="" autocomplete="off" data-i18n="[placeholder]Example: http://localhost:1234/v1" placeholder="Example: http://localhost:1234/v1">
@@ -3892,10 +3962,16 @@
                                     <b data-i18n="completions note prefix"></b><code>/chat/completions</code> <b data-i18n="suffix will be added automatically.">suffix will be added automatically.</b>
                                 </small>
                             </div>
+                            </div>
+                            <div id="custom_key_block">
                             <h4>
-                                <span data-i18n="Custom API Key">Custom API Key</span>
-                                <small data-i18n="(Optional)">(Optional)</small>
+                                <span id="custom_key_title" data-i18n="Custom API Key">Custom API Key</span>
+                                <small id="custom_key_optional" data-i18n="(Optional)">(Optional)</small>
                             </h4>
+                            <div id="custom_credential_binding" class="displayNone">
+                                <select id="custom_credential_select" class="text_pole wide100p" aria-describedby="custom_credential_info"></select>
+                                <small id="custom_credential_info" data-i18n="Pick one of your saved keys, or enter a new one below and click Connect.">Pick one of your saved keys, or enter a new one below and click Connect.</small>
+                            </div>
                             <div class="flex-container">
                                 <input id="api_key_custom" name="api_key_custom" class="text_pole flex1" value="" type="text" autocomplete="off">
                                 <div title="Manage API keys" data-i18n="[title]Manage API keys" class="menu_button fa-solid fa-key fa-fw manage-api-keys" data-key="api_key_custom"></div>
@@ -3903,14 +3979,31 @@
                             <div data-for="api_key_custom" class="neutral_warning" data-i18n="For privacy reasons, your API key will be hidden after you click 'Connect'.">
                                 For privacy reasons, your API key will be hidden after you click 'Connect'.
                             </div>
+                            </div>
+                            <div id="custom_model_id_block">
                             <h4 data-i18n="Enter a Model ID">Enter a Model ID</h4>
                             <div class="flex-container">
                                 <input list="model_custom_select_fill" id="custom_model_id" class="text_pole wide100p" value="" autocomplete="off" data-i18n="[placeholder]Example: gpt-4o" placeholder="Example: gpt-4o">
                                 <datalist id="model_custom_select_fill" class="text_pole model_custom_select"></datalist>
                             </div>
-                            <h4 data-i18n="Available Models">Available Models</h4>
+                            </div>
+                            <div id="custom_model_select_block">
+                            <h4 id="custom_model_select_title" data-i18n="Available Models">Available Models</h4>
                             <div class="flex-container">
                                 <select id="model_custom_select" class="text_pole model_custom_select"></select>
+                            </div>
+                            </div>
+                            <div id="custom_provider_advanced" class="displayNone">
+                                <label id="custom_provider_details" class="checkbox_label" for="custom_provider_details_toggle">
+                                    <input id="custom_provider_details_toggle" type="checkbox" />
+                                    <span data-i18n="Advanced: show endpoint and connection details">Advanced: show endpoint and connection details</span>
+                                </label>
+                                <div id="custom_provider_actions" class="flex-container alignItemsCenter displayNone">
+                                    <small id="custom_provider_modified"></small>
+                                    <button id="custom_provider_reset" type="button" class="menu_button menu_button_icon" data-i18n="Reset provider defaults">Reset provider defaults</button>
+                                    <button id="custom_provider_detach" type="button" class="menu_button menu_button_icon" data-i18n="Use these settings manually">Use these settings manually</button>
+                                    <button id="custom_provider_forget" type="button" class="menu_button menu_button_icon" data-i18n="Forget saved setup">Forget saved setup</button>
+                                </div>
                             </div>
                         </form>
                         <form id="responses_form" data-source="openai_responses">
@@ -4056,6 +4149,9 @@
                             <datalist id="model_zai_select_fill"></datalist>
                             <h4 data-i18n="Available Models">Available Models</h4>
                             <select id="model_zai_select">
+                                <option value="glm-5.4">glm-5.4</option>
+                                <option value="glm-5.3">glm-5.3</option>
+                                <option value="glm-5.3-flash">glm-5.3-flash</option>
                                 <option value="glm-5.2">glm-5.2</option>
                                 <option value="glm-5-turbo">glm-5-turbo</option>
                                 <option value="glm-5v-turbo">glm-5v-turbo</option>
@@ -4182,10 +4278,11 @@
                         <div class="flex-container flex">
                             <div id="api_button_openai" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect">Connect</div>
                             <div class="api_loading menu_button menu_button_icon" data-i18n="Cancel">Cancel</div>
-                            <div id="customize_additional_parameters" class="menu_button menu_button_icon" data-i18n="Additional Parameters">Additional Parameters</div>
+                            <div id="customize_additional_parameters" class="menu_button menu_button_icon" title="Power users: add, overwrite or remove fields of the request for this source. Values are sent as they are." data-i18n="[title]Power users: add, overwrite or remove fields of the request for this source. Values are sent as they are."><span data-i18n="Additional Parameters">Additional Parameters</span><span class="additional_parameters_count"></span></div>
                             <div data-source="openrouter" class="menu_button menu_button_icon openrouter_authorize" title="Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai" data-i18n="Authorize;[title]Get your OpenRouter API token using OAuth flow. You will be redirected to openrouter.ai">Authorize</div>
-                            <div id="test_api_button" class="menu_button menu_button_icon" title="Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!" data-i18n="Test Message;[title]Verifies your API connection by sending a short test message. Be aware that you'll be credited for it!">Test Message</div>
+                            <div id="test_api_button" class="menu_button menu_button_icon" title="Verifies your API connection by sending a short test message. This may incur usage charges." data-i18n="Test Message;[title]Verifies your API connection by sending a short test message. This may incur usage charges.">Test Message</div>
                         </div>
+                        <div id="additional_parameters_summary" class="additional_parameters_summary displayNone" role="status"></div>
                         <div class="online_status">
                             <div class="online_status_indicator"></div>
                             <div class="online_status_text" data-i18n="No connection...">No connection...</div>
@@ -5149,7 +5246,7 @@
                                 <h3 class="margin0">
                                     <span data-i18n="User Settings">User Settings</span>
 
-                                    <a id="user_settings_docs_link" href="https://luker.cups.moe/features/user-settings-additions.html" class="notes-link" target="_blank" rel="noopener noreferrer" title="User Settings documentation" aria-label="User Settings documentation" data-i18n="[title]User Settings documentation;[aria-label]User Settings documentation">
+                                    <a id="user_settings_docs_link" href="https://luker.cups.moe/core/settings/user-settings.html" class="notes-link" target="_blank" rel="noopener noreferrer" title="User Settings documentation" aria-label="User Settings documentation" data-i18n="[title]User Settings documentation;[aria-label]User Settings documentation">
                                         <span class="fa-solid fa-circle-question note-link-span"></span>
                                     </a>
                                 </h3>
@@ -5264,13 +5361,16 @@
                                 <div id="UI-presets-block" class="flex-container flexFlowColumn">
                                     <div class="luker-us-row luker-us-row--control luker-us-theme-selector-row" data-us-item data-us-keywords="ui theme preset import export delete update save 主题 预设 导入 导出 删除 保存">
                                         <div class="luker-us-row-text">
-                                            <label class="luker-us-row-title" for="themes" data-i18n="UI Theme">UI Theme</label>
-                                            <span class="luker-us-row-desc" data-i18n="Select a visual theme preset or manage theme files.">Select a visual theme preset or manage theme files.</span>
+                                            <span class="luker-us-row-title-line">
+                                                <label class="luker-us-row-title" for="themes" data-i18n="UI Theme">UI Theme</label>
+                                                <span id="ui_theme_readonly_badge" class="luker-us-readonly-badge" data-i18n="Built-in · Read-only" hidden>Built-in · Read-only</span>
+                                            </span>
+                                            <span class="luker-us-row-desc" data-i18n="Select a visual theme or manage theme files. Layout, typography, and personal settings save automatically.">Select a visual theme or manage theme files. Layout, typography, and personal settings save automatically.</span>
                                         </div>
                                         <div class="luker-us-row-control luker-us-theme-controls">
                                             <div class="flex-container flexnowrap alignitemscenter wide100p">
                                                 <select id="themes" class="margin0 flex1"></select>
-                                                <div id="ui-preset-update-button" title="Update a theme file" data-i18n="[title]Update a theme file" class="menu_button margin0">
+                                                <div id="ui-preset-update-button" title="No unsaved theme file changes" data-i18n="[title]No unsaved theme file changes" class="menu_button margin0">
                                                     <i class="fa-solid fa-save"></i>
                                                 </div>
                                                 <div id="ui-preset-save-button" title="Save as a new theme" data-i18n="[title]Save as a new theme" class="menu_button margin0">
@@ -5316,7 +5416,7 @@
                                 <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="chat style flat bubbles document 聊天风格 气泡 扁平 文档">
                                     <div class="luker-us-row-text">
                                         <label class="luker-us-row-title" for="chat_display" data-i18n="Chat Style">Chat Style</label>
-                                        <span class="luker-us-row-desc" data-i18n="Choose how messages are laid out in the chat log.">Choose how messages are laid out in the chat log.</span>
+                                        <span class="luker-us-row-desc" data-i18n="Choose how messages are laid out in the chat log, remembered per theme.">Choose how messages are laid out in the chat log, remembered per theme.</span>
                                     </div>
                                     <div class="luker-us-row-control">
                                         <select id="chat_display" class="widthNatural flex1 margin0 text_pole">
@@ -5324,12 +5424,15 @@
                                             <option value="1" data-i18n="Bubbles">Bubbles</option>
                                             <option value="2" data-i18n="Document">Document</option>
                                         </select>
+                                        <button type="button" id="chat_display_reset_btn" class="menu_button menu_button_icon luker-us-override-reset-btn" hidden title="Reset to theme defaults" aria-label="Reset to theme defaults" data-i18n="[title]Reset to theme defaults;[aria-label]Reset to theme defaults">
+                                            <i class="fa-solid fa-rotate-left" aria-hidden="true"></i>
+                                        </button>
                                     </div>
                                 </div>
                                 <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="avatar style circle square rounded rectangle 头像样式 圆形 方形 圆角">
                                     <div class="luker-us-row-text">
                                         <label class="luker-us-row-title" for="avatar_style" data-i18n="Avatar Style">Avatar Style</label>
-                                        <span class="luker-us-row-desc" data-i18n="Applies globally to Persona, Character Management, and account avatars.">Applies globally to Persona, Character Management, and account avatars.</span>
+                                        <span class="luker-us-row-desc" data-i18n="Set avatar shape and proportions for the current theme, remembered per theme.">Set avatar shape and proportions for the current theme, remembered per theme.</span>
                                     </div>
                                     <div class="luker-us-row-control">
                                         <select id="avatar_style" class="widthNatural flex1 margin0 text_pole">
@@ -5338,6 +5441,9 @@
                                             <option value="3" data-i18n="Rounded">Rounded</option>
                                             <option value="1" data-i18n="Rectangle">Rectangle</option>
                                         </select>
+                                        <button type="button" id="avatar_style_reset_btn" class="menu_button menu_button_icon luker-us-override-reset-btn" hidden title="Reset to theme defaults" aria-label="Reset to theme defaults" data-i18n="[title]Reset to theme defaults;[aria-label]Reset to theme defaults">
+                                            <i class="fa-solid fa-rotate-left" aria-hidden="true"></i>
+                                        </button>
                                     </div>
                                 </div>
                                 <label for="hideChatAvatarsEnabled" class="checkbox_label luker-us-row" data-us-item data-us-keywords="hide chat avatars 隐藏头像">
@@ -5356,14 +5462,16 @@
                                         <span class="luker-us-row-desc" data-i18n="Width of the main chat window as a percentage of screen width.">Width of the main chat window as a percentage of screen width.</span>
                                     </div>
                                     <div class="luker-us-row-control luker-us-slider-control">
-                                        <input class="neo-range-slider" type="range" id="chat_width_slider" name="chat_width_slider" min="25" max="100" step="1"> <!-- cap-ok: --sheldWidth viewport width percentage cannot exceed 100vw -->
-                                        <input class="neo-range-input" type="number" min="25" max="100" step="1" data-for="chat_width_slider" id="chat_width_slider_counter"> <!-- cap-ok: --sheldWidth viewport width percentage cannot exceed 100vw -->
+                                        <!-- downstream-limit(ui-layout): chat window width percentage cannot exceed 100% of viewport without horizontal overflow -->
+                                        <input class="neo-range-slider" type="range" id="chat_width_slider" name="chat_width_slider" min="25" max="100" step="1">
+                                        <!-- downstream-limit(ui-layout): chat window width percentage cannot exceed 100% of viewport without horizontal overflow -->
+                                        <input class="neo-range-input" type="number" min="25" max="100" step="1" data-for="chat_width_slider" id="chat_width_slider_counter">
                                     </div>
                                 </div>
                                 <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="font scale font size 字号 字体比例">
                                     <div class="luker-us-row-text">
                                         <label class="luker-us-row-title" for="font_scale" data-i18n="Font Scale">Font Scale</label>
-                                        <span class="luker-us-row-desc" data-i18n="Global base UI text scale across drawers and menus, separate from per-theme Reading & Appearance typography.">Global base UI text scale across drawers and menus, separate from per-theme Reading &amp; Appearance typography.</span>
+                                        <span class="luker-us-row-desc" data-i18n="Scale global interface and base chat text size. Per-theme Reading & Appearance font size adjusts on top of this base.">Scale global interface and base chat text size. Per-theme Reading &amp; Appearance font size adjusts on top of this base.</span>
                                     </div>
                                     <div class="luker-us-row-control luker-us-slider-control">
                                         <input class="neo-range-slider" type="range" id="font_scale" name="font_scale" min="0.5" max="1.5" step="0.01">
@@ -5401,39 +5509,12 @@
                                                 </select>
                                             </div>
                                         </div>
-                                        <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="blur strength backdrop filter 模糊强度">
-                                            <div class="luker-us-row-text">
-                                                <label class="luker-us-row-title" for="blur_strength" data-i18n="Blur Strength">Blur Strength</label>
-                                                <span class="luker-us-row-desc" data-i18n="Adjust background blur strength on translucent UI panels.">Adjust background blur strength on translucent UI panels.</span>
-                                            </div>
-                                            <div class="luker-us-row-control luker-us-slider-control">
-                                                <input class="neo-range-slider" type="range" id="blur_strength" name="blur_strength" min="0" max="30" step="1"> <!-- cap-ok: CSS --blurStrength px radius range bound paired with counter -->
-                                                <input class="neo-range-input" type="number" min="0" max="30" step="1" data-for="blur_strength" id="blur_strength_counter"> <!-- cap-ok: CSS --blurStrength px radius range bound paired with slider -->
-                                            </div>
-                                        </div>
                                         <label for="fast_ui_mode" class="checkbox_label luker-us-row" data-us-item data-us-keywords="no blur effect fast ui mode 禁用模糊 性能">
                                             <span class="luker-us-row-text">
                                                 <span class="luker-us-row-title" data-i18n="No Blur Effect">No Blur Effect</span>
                                                 <span class="luker-us-row-desc" data-i18n="Remove blur from window backgrounds for faster rendering.">Remove blur from window backgrounds for faster rendering.</span>
                                             </span>
                                             <input id="fast_ui_mode" type="checkbox" class="luker-us-switch" />
-                                        </label>
-                                        <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="text shadow width 文本阴影宽度">
-                                            <div class="luker-us-row-text">
-                                                <label class="luker-us-row-title" for="shadow_width" data-i18n="Text Shadow Width">Shadow Width</label>
-                                                <span class="luker-us-row-desc" data-i18n="Adjust the spread width of text shadows.">Adjust the spread width of text shadows.</span>
-                                            </div>
-                                            <div class="luker-us-row-control luker-us-slider-control">
-                                                <input class="neo-range-slider" type="range" id="shadow_width" name="shadow_width" min="0" max="5" step="1"> <!-- cap-ok: CSS --shadowWidth px radius range bound paired with counter -->
-                                                <input class="neo-range-input" type="number" min="0" max="5" step="1" data-for="shadow_width" id="shadow_width_counter"> <!-- cap-ok: CSS --shadowWidth px radius range bound paired with slider -->
-                                            </div>
-                                        </div>
-                                        <label for="noShadowsmode" class="checkbox_label luker-us-row" data-us-item data-us-keywords="no text shadows 禁用文本阴影">
-                                            <span class="luker-us-row-text">
-                                                <span class="luker-us-row-title" data-i18n="No Text Shadows">No Text Shadows</span>
-                                                <span class="luker-us-row-desc" data-i18n="Disable drop shadows behind chat and UI text.">Disable drop shadows behind chat and UI text.</span>
-                                            </span>
-                                            <input id="noShadowsmode" type="checkbox" class="luker-us-switch" />
                                         </label>
                                         <label for="waifuMode" class="checkbox_label luker-us-row" data-us-item data-us-keywords="waifu mode visual novel sprite 视觉小说模式">
                                             <span class="luker-us-row-text">
@@ -5472,13 +5553,27 @@
 
                             <details id="us_appearance_custom" class="luker-us-more">
                                 <summary class="luker-us-more-summary">
-                                    <span class="luker-us-more-title" data-i18n="Custom Colors, CSS & Panel Layout">Custom Colors, CSS &amp; Panel Layout</span>
+                                    <span class="luker-us-more-title" data-i18n="Theme Colors, Effects & CSS">Theme Colors, Effects &amp; CSS</span>
                                     <span class="luker-us-more-meta">
                                         <span class="luker-us-more-count"></span>
                                         <i class="fa-solid fa-chevron-down luker-us-more-chevron" aria-hidden="true"></i>
                                     </span>
                                 </summary>
                                 <div class="luker-us-more-body">
+                                    <div id="customCSS_builtin_notice" class="flex-container flexFlowColumn gap5 displayNone">
+                                        <small class="text_muted" data-i18n="Built-in themes are read-only and stay updated with Luker. Create an editable copy to customize colors, effects, or CSS.">Built-in themes are read-only and stay updated with Luker. Create an editable copy to customize colors, effects, or CSS.</small>
+                                        <div id="ui_preset_derive_button" class="menu_button menu_button_icon margin0" title="Create an editable copy of the current theme" data-i18n="[title]Create an editable copy of the current theme">
+                                            <i class="fa-solid fa-copy"></i>
+                                            <span data-i18n="Create editable copy">Create editable copy</span>
+                                        </div>
+                                    </div>
+                                    <div id="customCSS_draft_notice" class="flex-container flexFlowColumn gap5 displayNone" role="status" aria-live="polite">
+                                        <small id="customCSS_draft_notice_text" class="text_muted"></small>
+                                        <div class="flex-container gap5 custom-css-draft-actions">
+                                            <button type="button" id="customCSS_draft_primary_btn" class="menu_button margin0"></button>
+                                            <button type="button" id="customCSS_draft_secondary_btn" class="menu_button margin0"></button>
+                                        </div>
+                                    </div>
                                     <div class="luker-us-card">
                                         <h5 class="luker-us-card-title" data-i18n="Theme Colors">Theme Colors</h5>
                                         <div id="us_theme_colors_palette_hint" class="luker-us-hint" role="note">
@@ -5529,34 +5624,68 @@
                                         </div>
                                     </div>
 
+                                    <div class="luker-us-card">
+                                        <h5 class="luker-us-card-title" data-i18n="Effects & Shadows">Effects &amp; Shadows</h5>
+                                        <div id="blur-strength-block" class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="blur strength backdrop filter 模糊强度">
+                                            <div class="luker-us-row-text">
+                                                <label class="luker-us-row-title" for="blur_strength" data-i18n="Blur Strength">Blur Strength</label>
+                                                <span class="luker-us-row-desc" data-i18n="Adjust background blur strength on translucent UI panels.">Adjust background blur strength on translucent UI panels.</span>
+                                            </div>
+                                            <div class="luker-us-row-control luker-us-slider-control">
+                                                <!-- downstream-limit(ui-layout): HTML range slider and CSS backdrop-filter blur radius bounded to 30px to avoid compositor texture overflow -->
+                                                <input class="neo-range-slider" type="range" id="blur_strength" name="blur_strength" min="0" max="30" step="1">
+                                                <!-- downstream-limit(ui-layout): paired numeric input mirrors CSS backdrop-filter blur radius 30px compositor bound -->
+                                                <input class="neo-range-input" type="number" min="0" max="30" step="1" data-for="blur_strength" id="blur_strength_counter">
+                                            </div>
+                                        </div>
+                                        <div id="shadow-width-block" class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="text shadow width 文本阴影宽度">
+                                            <div class="luker-us-row-text">
+                                                <label class="luker-us-row-title" for="shadow_width" data-i18n="Text Shadow Width">Shadow Width</label>
+                                                <span class="luker-us-row-desc" data-i18n="Adjust the spread width of text shadows.">Adjust the spread width of text shadows.</span>
+                                            </div>
+                                            <div class="luker-us-row-control luker-us-slider-control">
+                                                <!-- downstream-limit(ui-layout): HTML range slider and CSS text-shadow spread bounded to 5px so adjacent chat lines remain legible -->
+                                                <input class="neo-range-slider" type="range" id="shadow_width" name="shadow_width" min="0" max="5" step="1">
+                                                <!-- downstream-limit(ui-layout): paired numeric input mirrors CSS text-shadow spread 5px legibility bound -->
+                                                <input class="neo-range-input" type="number" min="0" max="5" step="1" data-for="shadow_width" id="shadow_width_counter">
+                                            </div>
+                                        </div>
+                                        <label for="noShadowsmode" class="checkbox_label luker-us-row" data-us-item data-us-keywords="no text shadows 禁用文本阴影">
+                                            <span class="luker-us-row-text">
+                                                <span class="luker-us-row-title" data-i18n="No Text Shadows">No Text Shadows</span>
+                                                <span class="luker-us-row-desc" data-i18n="Disable drop shadows behind chat and UI text.">Disable drop shadows behind chat and UI text.</span>
+                                            </span>
+                                            <input id="noShadowsmode" type="checkbox" class="luker-us-switch" />
+                                        </label>
+                                    </div>
+
                                     <div class="luker-us-card" data-us-no-cv="true">
                                         <div id="CustomCSS-block" class="flex-container flexFlowColumn" data-us-item data-us-keywords="custom css stylesheet editable copy derive 自定义 css 样式">
                                             <h5 class="luker-us-card-title title_restorable" title="Apply a custom CSS style to all of the ST GUI." data-i18n="[title]Apply a custom CSS style to all of the ST GUI">
                                                 <span data-i18n="Custom CSS">Custom CSS</span>
+                                                <label class="checkbox_label margin0" for="customCSSEnabled" title="Apply the Custom CSS. Uncheck to turn it off without deleting it." data-i18n="[title]Apply the Custom CSS. Uncheck to turn it off without deleting it.">
+                                                    <input id="customCSSEnabled" type="checkbox" checked />
+                                                </label>
                                                 <i id="customCSS_maximize" class="custom_css_maximize fa-solid fa-maximize right_menu_button" data-for="customCSS" title="Expand the editor" data-i18n="[title]Expand the editor"></i>
                                             </h5>
-                                            <div id="customCSS_builtin_notice" class="flex-container flexFlowColumn gap5 displayNone">
-                                                <small class="text_muted" data-i18n="Built-in theme styles are read-only and stay updated with Luker. Create an editable copy to customize CSS.">Built-in theme styles are read-only and stay updated with Luker. Create an editable copy to customize CSS.</small>
-                                                <div id="ui_preset_derive_button" class="menu_button menu_button_icon margin0" title="Create an editable copy of the current theme" data-i18n="[title]Create an editable copy of the current theme">
-                                                    <i class="fa-solid fa-copy"></i>
-                                                    <span data-i18n="Create editable copy">Create editable copy</span>
-                                                </div>
-                                            </div>
-                                            <div id="customCSS_draft_notice" class="flex-container flexFlowColumn gap5 displayNone" role="status" aria-live="polite">
-                                                <small id="customCSS_draft_notice_text" class="text_muted"></small>
-                                                <div class="flex-container gap5 custom-css-draft-actions">
-                                                    <button type="button" id="customCSS_draft_primary_btn" class="menu_button margin0"></button>
-                                                    <button type="button" id="customCSS_draft_secondary_btn" class="menu_button margin0"></button>
-                                                </div>
-                                            </div>
                                             <div id="CustomCSS-textAreaBlock" class="flex-container flexnowrap alignitemscenter">
                                                 <div id="customCSS" class="luker_custom_css_editor margin0 margin-r5" data-code-editor="css" role="region" aria-label="Custom CSS"></div>
                                             </div>
                                         </div>
                                     </div>
+                                </div>
+                            </details>
 
+                            <details id="us_appearance_panels" class="luker-us-more">
+                                <summary class="luker-us-more-summary">
+                                    <span class="luker-us-more-title" data-i18n="Movable UI Panels">Movable UI Panels</span>
+                                    <span class="luker-us-more-meta">
+                                        <span class="luker-us-more-count"></span>
+                                        <i class="fa-solid fa-chevron-down luker-us-more-chevron" aria-hidden="true"></i>
+                                    </span>
+                                </summary>
+                                <div class="luker-us-more-body">
                                     <div class="luker-us-card">
-                                        <h5 class="luker-us-card-title" data-i18n="Movable UI Panels">Movable UI Panels</h5>
                                         <div class="luker-us-row luker-us-row--with-action" data-us-item data-us-device="desktop" data-us-keywords="movingui movable ui panels drag reset 可移动 面板 拖拽 重置">
                                             <label id="movingUIModeCheckBlock" for="movingUImode" class="checkbox_label luker-us-row-main">
                                                 <span class="luker-us-row-text">
@@ -5723,7 +5852,8 @@
                                             <span class="luker-us-row-desc" data-i18n="Control how fast buffered characters reveal during smooth streaming.">Control how fast buffered characters reveal during smooth streaming.</span>
                                         </div>
                                         <div class="luker-us-row-control luker-us-slider-stack">
-                                            <input type="range" id="smooth_streaming_speed" name="smooth_streaming_speed" min="0" max="100" step="10" value="50"> <!-- cap-ok: 0-100 scale consumed by sse-stream speedFactor = Math.max(100 - speed, 1) -->
+                                            <!-- downstream-limit(ui-layout): HTML range slider requires a finite 0..100 percentage scale for smooth streaming speed -->
+                                            <input type="range" id="smooth_streaming_speed" name="smooth_streaming_speed" min="0" max="100" step="10" value="50">
                                             <div class="slider_hint">
                                                 <span data-i18n="Slow">Slow</span>
                                                 <span></span>
@@ -5738,8 +5868,10 @@
                                         <span class="luker-us-row-desc" data-i18n="How many times per second the UI repaints incoming streamed text.">How many times per second the UI repaints incoming streamed text.</span>
                                     </div>
                                     <div class="luker-us-row-control luker-us-slider-control">
-                                        <input class="neo-range-slider" type="range" id="streaming_fps" name="streaming_fps" min="5" max="100" step="5"> <!-- cap-ok: 1000/fps repaint interval approaches 10ms browser timer floor at 100 FPS -->
-                                        <input class="neo-range-input" type="number" min="5" max="100" step="5" data-for="streaming_fps" id="streaming_fps_counter"> <!-- cap-ok: 1000/fps repaint interval approaches 10ms browser timer floor at 100 FPS -->
+                                        <!-- downstream-limit(ui-layout): HTML range slider repaint rate bounded to 100 FPS within browser requestAnimationFrame refresh ceiling -->
+                                        <input class="neo-range-slider" type="range" id="streaming_fps" name="streaming_fps" min="5" max="100" step="5">
+                                        <!-- downstream-limit(ui-layout): paired numeric input mirrors 100 FPS browser repaint rate range ceiling -->
+                                        <input class="neo-range-input" type="number" min="5" max="100" step="5" data-for="streaming_fps" id="streaming_fps_counter">
                                     </div>
                                 </div>
                                 <label for="stream_fade_in" class="checkbox_label luker-us-row" data-us-item data-us-keywords="stream fade in 流式渐显">
@@ -5859,8 +5991,10 @@
                                                 <span class="luker-us-row-desc" data-i18n="Number of recent chat messages loaded before pagination. Set 0 to load all.">Number of recent chat messages loaded before pagination. Set 0 to load all.</span>
                                             </div>
                                             <div class="luker-us-row-control luker-us-slider-control">
-                                                <input class="neo-range-slider" type="range" id="chat_truncation" name="chat_truncation" min="0" max="1000" step="5"> <!-- cap-ok: HTML range track bound paired with #chat_truncation_counter (0 = load all) -->
-                                                <input class="neo-range-input" type="number" min="0" max="1000" step="5" data-for="chat_truncation" id="chat_truncation_counter"> <!-- cap-ok: HTML range track bound paired with #chat_truncation (0 = load all) -->
+                                                <!-- downstream-limit(ui-layout): HTML range slider pagination window bounded to 1000 messages per page (0 loads all) for WebView DOM layer budget -->
+                                                <input class="neo-range-slider" type="range" id="chat_truncation" name="chat_truncation" min="0" max="1000" step="5">
+                                                <!-- downstream-limit(ui-layout): paired numeric input mirrors 1000-message pagination window ceiling (0 loads all) -->
+                                                <input class="neo-range-input" type="number" min="0" max="1000" step="5" data-for="chat_truncation" id="chat_truncation_counter">
                                             </div>
                                         </div>
                                         <label for="expandMessageActions" class="checkbox_label luker-us-row" data-us-item data-us-keywords="auto expand message actions 展开消息操作菜单">
@@ -6033,7 +6167,7 @@
                                                         <span class="luker-us-row-desc" data-i18n="Desired minimum length in tokens before Auto-Continue stops extending.">Desired minimum length in tokens before Auto-Continue stops extending.</span>
                                                     </div>
                                                     <div class="luker-us-row-control">
-                                                        <input id="auto_continue_target_length" type="number" class="text_pole textarea_compact" min="0" max="1024" /> <!-- cap-ok: preserved Auto-Continue target token ceiling for existing presets -->
+                                                        <input id="auto_continue_target_length" type="number" class="text_pole textarea_compact" min="0" />
                                                     </div>
                                                 </div>
                                             </div>
@@ -6467,8 +6601,10 @@
                                                 <span class="luker-us-row-desc" data-i18n="Sets the font size inside the autocomplete popup.">Sets the font size inside the autocomplete popup.</span>
                                             </div>
                                             <div class="luker-us-row-control luker-us-slider-control">
-                                                <input class="neo-range-slider" type="range" id="stscript_autocomplete_font_scale" min="0.5" max="2" step="0.01"> <!-- cap-ok: CSS --ac-font-scale multiplier bound (2x) paired with counter -->
-                                                <input class="neo-range-input" type="number" min="0.5" max="2" step="0.01" data-for="stscript_autocomplete_font_scale" id="stscript_autocomplete_font_scale_counter"> <!-- cap-ok: CSS --ac-font-scale multiplier bound (2x) paired with slider -->
+                                                <!-- downstream-limit(ui-layout): HTML range slider autocomplete popup font scale bounded to 2x so popup stays within viewport -->
+                                                <input class="neo-range-slider" type="range" id="stscript_autocomplete_font_scale" min="0.5" max="2" step="0.01">
+                                                <!-- downstream-limit(ui-layout): paired numeric input mirrors 2x autocomplete popup font scale viewport bound -->
+                                                <input class="neo-range-input" type="number" min="0.5" max="2" step="0.01" data-for="stscript_autocomplete_font_scale" id="stscript_autocomplete_font_scale_counter">
                                             </div>
                                         </div>
                                         <div class="luker-us-row luker-us-row--control" data-us-item data-us-keywords="autocomplete width 宽度">
@@ -6479,7 +6615,8 @@
                                             <div class="luker-us-row-control">
                                                 <div class="doubleRangeContainer">
                                                     <div class="doubleRangeInputContainer">
-                                                        <input type="range" id="stscript_autocomplete_width_left" min="0" max="2" step="1"> <!-- cap-ok: 3-stop enum index (0=input, 1=chat, 2=full) matching AUTOCOMPLETE_WIDTH -->
+                                                        <!-- downstream-limit(ui-layout): discrete 3-stop enum slider (0=input, 1=chat, 2=full) matching datalist options -->
+                                                        <input type="range" id="stscript_autocomplete_width_left" min="0" max="2" step="1">
                                                         <datalist id="stscript_autocomplete_width_left_values">
                                                             <option value="0" label="input" title="chat input box" data-i18n="[title]chat input box"></option>
                                                             <option value="1" label="chat" title="entire chat width" data-i18n="[title]entire chat width"></option>
@@ -6487,7 +6624,8 @@
                                                         </datalist>
                                                     </div>
                                                     <div class="doubleRangeInputContainer">
-                                                        <input type="range" id="stscript_autocomplete_width_right" min="0" max="2" step="1"> <!-- cap-ok: 3-stop enum index (0=input, 1=chat, 2=full) matching AUTOCOMPLETE_WIDTH -->
+                                                        <!-- downstream-limit(ui-layout): discrete 3-stop enum slider (0=input, 1=chat, 2=full) matching datalist options -->
+                                                        <input type="range" id="stscript_autocomplete_width_right" min="0" max="2" step="1">
                                                         <datalist id="stscript_autocomplete_width_right_values">
                                                             <option value="0" label="input" title="chat input box" data-i18n="[title]chat input box"></option>
                                                             <option value="1" label="chat" title="entire chat width" data-i18n="[title]entire chat width"></option>
@@ -7297,10 +7435,6 @@
     <div name="templatesAndPopupsWrapper"> <!--this div is just for IDE sanity for quick collapsing-->
         <!-- Point to this element when you need a no-op selector -->
         <template id="NULL_SELECTOR" class="displayNone"></template>
-        <div id="export_format_popup" class="list-group">
-            <div class="export_format list-group-item" data-format="png">PNG</div>
-            <div class="export_format list-group-item" data-format="json">JSON</div>
-        </div>
         <div id="zoomed_avatar_template" class="template_element">
             <div class="zoomed_avatar">
                 <div class="panelControlBar flex-container">
@@ -7324,7 +7458,7 @@
         <div id="user_avatar_template" class="template_element">
             <div class="avatar-container">
                 <div imgfile="" class="avatar">
-                    <img src="" alt="User Avatar">
+                    <img src="" alt="User Avatar" loading="lazy" decoding="async">
                 </div>
                 <div class="flex-container wide100pLess70px character_select_container">
                     <div class="wide100p character_name_block">
@@ -7645,41 +7779,6 @@
             </div>
         </div>
         <!-- templates for JS to reuse when needed -->
-        <div id="character_world_template" class="template_element">
-            <div class="character_world range-block flexFlowColumn flex-container">
-                <div class="range-block-title">
-                    <h3>
-                        <span data-i18n="Select a World Info file for">Select a World Info file for</span>
-                        <span class="character_name"></span>:
-                    </h3>
-                </div>
-                <h4 data-i18n="Primary Lorebook">Primary Lorebook</h4>
-                <div class="range-block-counter justifyLeft flex-container flexFlowColumn margin-bot-10px">
-                    <span data-i18n="A selected World Info will be bound to this character as its own Lorebook.">A selected World Info will be bound to this character as its own Lorebook.</span>
-                    <span data-i18n="When generating an AI reply, it will be combined with the entries from a global World Info selector.">When generating an AI reply, it will be combined with the entries from a global World Info selector.</span>
-                    <span data-i18n="Exporting a character would also export the selected Lorebook file embedded in the JSON data.">Exporting a character would also export the selected Lorebook file embedded in the JSON data.</span>
-                </div>
-                <div class="range-block-range wide100p">
-                    <select class="character_world_info_selector wide100p">
-                        <option value="">--- None ---</option>
-                    </select>
-                </div>
-                <div class="range-block-title">
-                    <h4>
-                        <span data-i18n="Additional Lorebooks">Additional Lorebooks</span>
-                    </h4>
-                </div>
-                <div class="range-block-counter justifyLeft flex-container flexFlowColumn margin-bot-10px">
-                    <span data-i18n="Associate one or more auxillary Lorebooks with this character.">Associate one or more auxillary Lorebooks with this character.</span><br>
-                    <span data-i18n="NOTE: These choices are optional and won't be preserved on character export!">NOTE: These choices are optional and won't be preserved on character export!</span>
-                </div>
-                <div class="range-block-range wide100p">
-                    <select class="character_extra_world_info_selector wide100p" multiple>
-                        <option value="" data-i18n="-- World Info not found --">-- World Info not found --</option>
-                    </select>
-                </div>
-            </div>
-        </div>
         <div id="past_chat_template" class="template_element">
             <div class="select_chat_block_wrapper flex-container">
                 <div class="select_chat_block  wide100p flex-container" file_name="">
@@ -7953,18 +8052,10 @@
                 <div class="flex-container wide100p flexGap10 wi-entry-filter-grid">
                     <div class="flex4 flex-container flexFlowColumn flexNoGap">
                         <div class="flex-container justifySpaceBetween">
-                            <small for="characterFilter" data-i18n="Filter to Characters or Tags">
-                                Filter to Characters or Tags
+                            <small for="characterFilter">
+                                <span data-i18n="Filter to Characters, Tags, or Personas">Filter to Characters, Tags, or Personas</span>
+                                <div class="fa-solid fa-circle-info opacity50p" title="Click a selected item to cycle its filter mode: ○ One of (OR) → ✓ Required (AND) → ✗ Excluded (NOT)" data-i18n="[title]Click a selected item to cycle its filter mode: ○ One of (OR) → ✓ Required (AND) → ✗ Excluded (NOT)"></div>
                             </small>
-                            <label class="checkbox_label flexNoGap margin-r5" for="character_exclusion">
-                                <input type="checkbox" name="character_exclusion" />
-                                <span>
-                                    <small title="Switch the Character/Tags filter around to exclude the listed characters and tags from matching for this entry" data-i18n="[title]Switch the Character/Tags filter around to exclude the listed characters and tags from matching for this entry">
-                                        <span data-i18n="Exclude">Exclude</span>
-                                        <div class="fa-solid fa-circle-info opacity50p"></div>
-                                    </small>
-                                </span>
-                            </label>
                         </div>
                         <div class="range-block-range">
                             <select name="characterFilter" multiple>
@@ -8070,8 +8161,8 @@
                 <form class="world_entry_form  wi-card-entry">
                     <div class="inline-drawer wide100p wi-entry-drawer">
                         <div class="inline-drawer-header gap5px padding0 wi-entry-header">
-                            <span class="drag-handle wi-entry-drag-handle">&#9776;</span>
                             <div class="gap5px world_entry_thin_controls wide100p alignitemscenter wi-entry-header-main">
+                                <span class="drag-handle wi-entry-drag-handle">&#9776;</span>
                                 <div class="inline-drawer-toggle fa-fw fa-solid fa-circle-chevron-down inline-drawer-icon down wi-entry-toggle"></div>
                                 <div class="fa-solid fa-toggle-on killSwitch wi-entry-enabled-toggle" name="entryKillSwitch" data-i18n="[title]Toggle entry's active state." title="Toggle entry's active state."></div>
                                 <label class="checkbox_label world_entry_select_label wi-entry-bulk-select" title="Select this entry for bulk actions" data-i18n="[title]Select this entry for bulk actions">
@@ -8081,7 +8172,7 @@
                                 <div class="flex-container alignitemscenter wide100p wi-entry-header-fields">
                                     <div class="WIEntryTitleAndStatus flex-container flex1 alignitemscenter wi-entry-title-row">
                                         <div class="flex-container flex1">
-                                            <textarea class="text_pole autoSetHeight" rows="1" name="comment" data-i18n="[placeholder]Entry Title/Memo" placeholder="Entry Title/Memo"></textarea>
+                                            <textarea class="text_pole autoSetHeight" rows="1" name="comment" placeholder="Entry Title/Memo"></textarea>
                                         </div>
                                         <!-- <span class="world_entry_form_position_value"></span> -->
                                         <select data-i18n="[title]WI Entry Status:🔵 Constant🟢 Normal🔗 Vectorized" title="WI Entry Status:&#13;🔵 Constant&#13;🟢 Normal&#13;🔗 Vectorized" name="entryStateSelector" class="text_pole widthNatural margin0">
@@ -8155,7 +8246,7 @@
         <div id="character_template" class="template_element">
             <div class="character_select entity_block flex-container wide100p alignitemsflexstart" chid="" id="">
                 <div class="avatar" title="">
-                    <img src="">
+                    <img src="" loading="lazy" decoding="async">
                 </div>
                 <div class="flex-container wide100pLess70px character_select_container">
                     <div class="wide100p character_name_block">
@@ -8422,6 +8513,7 @@
                         <div class="mes_reasoning"></div>
                     </details>
                     <div class="mes_text"></div>
+                    <div class="mes_swipe_tool_calls"></div>
                     <div class="mes_citations_wrapper"></div>
                     <div class="mes_media_wrapper"></div>
                     <div class="mes_file_wrapper"></div>
@@ -8613,7 +8705,7 @@
         </div>
         <div id="inline_avatar_template" class="template_element">
             <div class="avatar inline_avatar flex alignitemscenter textAlignCenter">
-                <img src="">
+                <img src="" loading="lazy" decoding="async">
             </div>
         </div>
         <div id="alternate_greetings_template" class="template_element">
@@ -9074,7 +9166,7 @@
     </div>
     <div id="sheld">
         <div id="sheldheader" class="fa-solid fa-grip drag-grabber"></div>
-        <div id="chat">
+        <div id="chat" data-empty-hint="This chat has no messages. Its file only has chat details, like the creation date and settings. Write a message to start." data-i18n="[data-empty-hint]This chat has no messages. Its file only has chat details, like the creation date and settings. Write a message to start.">
         </div>
         <div id="form_sheld">
             <div id="current_chat_tools_panel" class="displayNone">
@@ -9191,10 +9283,6 @@
     <!-- popups live outside sheld to avoid blur conflicts -->
     <div id="options" class="font-family-reset" style="display: none;">
         <div class="options-content">
-            <a id="option_close_chat" class="displayNone">
-                <i class="fa-lg fa-solid fa-times"></i>
-                <span data-i18n="Close chat">Close chat</span>
-            </a>
             <a id="option_settings" class="displayNone">
                 <i class="fa-lg fa-solid fa-cog"></i>
                 <span data-i18n="Toggle Panels">Toggle Panels</span>
@@ -9277,8 +9365,6 @@
     <script src="lib/jquery.ui.touch-punch.min.js"></script>
     <script src="lib/cropper.min.js"></script>
     <script src="lib/jquery-cropper.min.js"></script>
-    <script src="lib/select2.min.js"></script>
-    <script src="lib/select2-search-placeholder.js"></script>
     <script src="lib/pagination.js"></script>
     <script src="lib/toolcool-color-picker.js"></script>
     <script src="lib/jquery.izoomify.js"></script>
@@ -9296,15 +9382,24 @@
             // so WebKit pans the composer upward a second time. Android still
             // needs the measured height for its WebView dvh reflow workaround.
             const useNativeViewportHeight = CSS.supports('-webkit-touch-callout', 'none');
-            const documentHeight = () => {
-                const doc = document.documentElement;
-                doc.style.setProperty('--doc-height', useNativeViewportHeight ? '100dvh' : `${window.innerHeight}px`);
+            let lastDocHeight = '';
+            let docHeightRaf = 0;
+            const applyDocumentHeight = () => {
+                docHeightRaf = 0;
+                const next = useNativeViewportHeight ? '100dvh' : `${window.innerHeight}px`;
+                if (next === lastDocHeight) return;
+                lastDocHeight = next;
+                document.documentElement.style.setProperty('--doc-height', next);
             };
-            window.addEventListener('resize', documentHeight);
+            const scheduleDocumentHeight = () => {
+                if (useNativeViewportHeight || docHeightRaf) return;
+                docHeightRaf = requestAnimationFrame(applyDocumentHeight);
+            };
+            window.addEventListener('resize', scheduleDocumentHeight);
             if (window.visualViewport) {
-                window.visualViewport.addEventListener('resize', documentHeight);
+                window.visualViewport.addEventListener('resize', scheduleDocumentHeight);
             }
-            documentHeight();
+            applyDocumentHeight();
         })();
     </script>
 </body>

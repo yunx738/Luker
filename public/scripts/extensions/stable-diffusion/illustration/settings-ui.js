@@ -21,6 +21,7 @@ import { openWorkspaceInPopup } from '../../../lens-shared/workspace-popup.js';
 import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
 import { saveSettingsChecked } from '../../../lens-shared/model/patch.js';
 import { computeImageCapabilities } from '../capabilities.js';
+import { openSdExtensionSettings } from '../jump-to-settings.js';
 import { buildIllustrationMainSummary, buildIllustrationProfileAgentSummary } from '../behavior-summary-models.js';
 import { getSdWorkspace } from '../lens/index.js';
 import { setSdSettingsStore } from '../settings-store.js';
@@ -387,22 +388,13 @@ export async function initSettingsUi({
     // ---- live behavior summaries & "?" popup lines --------------------------
 
     const externalFieldFocuser = createExternalFieldFocuser();
-    const focusSdCharacterReferenceCheckbox = (renderer) => {
-        if (typeof document === 'undefined') return false;
-        if (renderer === 'workbench') {
-            getWorkbenchApi(context)?.collapse?.();
-            const extDrawer = document.getElementById('rm_extensions_block');
-            if (extDrawer && extDrawer.classList.contains('closedDrawer')) {
-                const extToggle = document.querySelector('#extensions-settings-button > .drawer-toggle > .drawer-icon')
-                    || document.querySelector('#extensions-settings-button .drawer-toggle')
-                    || document.getElementById('extensions-settings-button');
-                extToggle?.click?.();
-            }
-        }
-        const target = document.getElementById('sd_character_reference_enabled');
-        if (!(target instanceof Element)) return false;
-        return externalFieldFocuser.focus(target, { highlightEl: target.closest('.checkbox_label') || target });
-    };
+    const focusSdCharacterReferenceCheckbox = (renderer) => openSdExtensionSettings({
+        context,
+        targetId: 'sd_character_reference_enabled',
+        highlightSelector: '.checkbox_label',
+        focuser: externalFieldFocuser,
+        collapseWorkbench: renderer === 'workbench',
+    });
 
     const presetNames = () => getOpenAIPresetNames(context);
     const buildMainSummaryModel = () => {
@@ -552,7 +544,7 @@ export async function initSettingsUi({
                         type: 'button',
                         label: T('Iterate prompts with AI'),
                         visibleWhen: hasWorkbench,
-                        run: () => getWorkbenchApi(context)?.open?.({ page: 'ai', ws: 'sd' }),
+                        run: () => getWorkbenchApi(context)?.open?.({ page: 'ask', ws: 'sd' }),
                     },
                 ],
             },
@@ -572,7 +564,7 @@ export async function initSettingsUi({
                 title: T('Model'),
                 collapsed: true,
                 fields: [
-                    { key: 'preset.llm.apiPresetName', type: 'connection-profile', label: () => translate('Connection profile', 'sd_illustration_api_preset'), emptyLabel: T('(Current API config)'), disabledWhen: noPreset },
+                    { key: 'preset.llm.apiPresetName', type: 'connection-profile', label: () => translate('Connection profile', 'sd_illustration_api_preset'), emptyLabel: T('Follow Background Helper API'), disabledWhen: noPreset },
                     { key: 'preset.llm.llmPresetName', type: 'preset-ref', label: () => translate('Completion preset', 'sd_illustration_llm_preset'), builtin: 'plugin-only', disabledWhen: noPreset },
                     {
                         type: 'button',
@@ -696,8 +688,15 @@ export async function initSettingsUi({
                         id: 'sdProfileAgent',
                         label: () => translate('Image Generation · Character profile agent'),
                         note: () => translate('Researches character looks and reference images — empty follows the prompt writer'),
-                        connection: { key: 'preset.explorationLlm.apiPresetName', kind: 'chat' },
-                        preset: { key: 'preset.explorationLlm.llmPresetName' },
+                        connection: {
+                            key: 'preset.explorationLlm.apiPresetName',
+                            kind: 'chat',
+                            emptyLabel: T('(Inherit illustration connection)'),
+                        },
+                        preset: {
+                            key: 'preset.explorationLlm.llmPresetName',
+                            emptyLabel: T('(Inherit illustration preset)'),
+                        },
                     },
                 ],
                 askSnapshot: () => {

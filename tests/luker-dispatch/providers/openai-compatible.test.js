@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { jest } from '@jest/globals';
+import { createDispatchContext } from '../../../src/luker-dispatch/context.js';
 import { dispatchOpenAICompatible } from '../../../src/luker-dispatch/providers/chat-completions/openai-compatible.js';
+import { SECRET_KEYS, SecretManager, SecretResolutionError } from '../../../src/secrets/manager.js';
 import { CHAT_COMPLETION_SOURCES } from '../../../src/constants.js';
 
 /**
@@ -45,6 +50,7 @@ function fakeCtx({ body = {}, onFetch, secretMap = {}, signal } = {}) {
                 attachCalls.push(args);
             }),
             fail: jest.fn(),
+            abort: jest.fn(),
         },
         emit: {
             head: (h) => emitted.push({ kind: 'head', data: h }),
@@ -170,6 +176,81 @@ describe('dispatchOpenAICompatible', () => {
             const [url, init] = ctx.fetch.mock.calls[0];
             expect(String(url)).toBe('https://proxy.example.com/v1/chat/completions');
             expect(init.headers['Authorization']).toBe('Bearer proxy-pw');
+        });
+
+        test.each([
+            ['openai', CHAT_COMPLETION_SOURCES.OPENAI, 'api_key_openai'],
+            ['moonshot', CHAT_COMPLETION_SOURCES.MOONSHOT, 'api_key_moonshot'],
+            ['zai', CHAT_COMPLETION_SOURCES.ZAI, 'api_key_zai'],
+        ])('%s keyless reverse_proxy preserves custom/v2 verbatim and never falls back to stored secret', async (_label, source, secretKey) => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: source,
+                    reverse_proxy: 'https://proxy.example/custom/v2',
+                    proxy_password: '',
+                },
+                secretMap: { [secretKey]: 'official-secret' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe('https://proxy.example/custom/v2/chat/completions');
+            expect(ctx.secrets.read).not.toHaveBeenCalled();
+            expect(JSON.stringify(init.headers)).not.toContain('official-secret');
+        });
+
+        test.each([
+            ['openai', CHAT_COMPLETION_SOURCES.OPENAI, 'api_key_openai'],
+            ['moonshot', CHAT_COMPLETION_SOURCES.MOONSHOT, 'api_key_moonshot'],
+            ['zai', CHAT_COMPLETION_SOURCES.ZAI, 'api_key_zai'],
+        ])('%s base_url normalizes endpoint suffix, ignores stale proxy_password, and uses saved secret', async (_label, source, secretKey) => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: source,
+                    base_url: 'https://gw.example/v1/chat/completions',
+                    proxy_password: 'stale-pw',
+                },
+                secretMap: { [secretKey]: 'saved-key' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe('https://gw.example/v1/chat/completions');
+            expect(init.headers['Authorization']).toBe('Bearer saved-key');
+        });
+
+        test.each([
+            ['openai', CHAT_COMPLETION_SOURCES.OPENAI, 'https://local-gw.example/v1/chat/completions'],
+            ['moonshot', CHAT_COMPLETION_SOURCES.MOONSHOT, 'https://local-gw.example/v1/chat/completions'],
+            ['zai', CHAT_COMPLETION_SOURCES.ZAI, 'https://local-gw.example/api/paas/v4/chat/completions'],
+        ])('%s keyless base_url succeeds without 400 and omits Authorization header', async (_label, source, expectedUrl) => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: source,
+                    base_url: 'https://local-gw.example',
+                },
+                secretMap: {},
+            });
+            await dispatchOpenAICompatible(ctx);
+            expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(expectedUrl);
+            expect('Authorization' in init.headers).toBe(false);
+        });
+
+        test.each([
+            ['invalid reverse_proxy', { reverse_proxy: 'not a url' }],
+            ['invalid base_url', { base_url: 'not a url' }],
+        ])('%s emits 400 error without calling fetch', async (_label, urlOverride) => {
+            const ctx = fakeCtx({
+                body: urlOverride,
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            expect(ctx.fetch).not.toHaveBeenCalled();
+            expect(ctx.inspection.fail).toHaveBeenCalledWith(expect.any(Error), 400);
+            expect(ctx._emitted.some(e => e.kind === 'error')).toBe(true);
         });
     });
 
@@ -652,7 +733,7 @@ describe('dispatchOpenAICompatible', () => {
             expect(parsed.billing_mode).toBe('paygo');
         });
 
-        test('POLLINATIONS (uses readSecret with secret_id)', async () => {
+        test('POLLINATIONS reads SECRET_KEYS.POLLINATIONS via ctx.secrets.read without manual secretId option', async () => {
             const ctx = fakeCtx({
                 body: {
                     chat_completion_source: CHAT_COMPLETION_SOURCES.POLLINATIONS,
@@ -664,18 +745,104 @@ describe('dispatchOpenAICompatible', () => {
             const [url, init] = ctx.fetch.mock.calls[0];
             expect(String(url)).toBe('https://gen.pollinations.ai/v1/chat/completions');
             expect(init.headers['Authorization']).toBe('Bearer pk-secret');
-            // Verify secret_id was forwarded to secrets.read.
-            expect(ctx.secrets.read).toHaveBeenCalledWith(
-                expect.any(String),
-                expect.objectContaining({ secretId: 'user-scoped-id' }),
-            );
+            expect(ctx.secrets.read).toHaveBeenCalledWith(SECRET_KEYS.POLLINATIONS);
         });
 
-        test('MOONSHOT (reverse_proxy honored)', async () => {
+        test('POLLINATIONS and WORKERS_AI resolve non-active secret_id strictly via real DispatchContext', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-oai-compat-secret-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                const manager = new SecretManager(directories);
+                const nonActivePollId = manager.writeSecret(SECRET_KEYS.POLLINATIONS, 'poll-slot-one', 'Poll One');
+                manager.writeSecret(SECRET_KEYS.POLLINATIONS, 'poll-slot-active', 'Poll Active');
+                const nonActiveWorkersId = manager.writeSecret(SECRET_KEYS.WORKERS_AI, 'workers-slot-one', 'Workers One');
+                manager.writeSecret(SECRET_KEYS.WORKERS_AI, 'workers-slot-active', 'Workers Active');
+
+                const pollFetch = jest.fn(async () => new Response(JSON.stringify({
+                    id: 'p1', choices: [{ message: { role: 'assistant', content: 'ok' } }],
+                }), { status: 200, headers: { 'content-type': 'application/json' } }));
+                const pollCtx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                chat_completion_source: CHAT_COMPLETION_SOURCES.POLLINATIONS,
+                                model: 'openai',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                secret_id: nonActivePollId,
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: new AbortController(),
+                        onEmit: () => {},
+                    }),
+                    fetch: pollFetch,
+                };
+                await dispatchOpenAICompatible(pollCtx);
+                expect(pollFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer poll-slot-one');
+
+                const workersFetch = jest.fn(async () => new Response(JSON.stringify({
+                    id: 'w1', choices: [{ message: { role: 'assistant', content: 'ok' } }],
+                }), { status: 200, headers: { 'content-type': 'application/json' } }));
+                const workersCtx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                chat_completion_source: CHAT_COMPLETION_SOURCES.WORKERS_AI,
+                                workers_ai_account_id: 'acct-1',
+                                model: '@cf/meta/llama-3',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                secret_id: nonActiveWorkersId,
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: new AbortController(),
+                        onEmit: () => {},
+                    }),
+                    fetch: workersFetch,
+                };
+                await dispatchOpenAICompatible(workersCtx);
+                expect(workersFetch.mock.calls[0][1].headers.Authorization).toBe('Bearer workers-slot-one');
+
+                const missingEmitted = [];
+                const missingFetch = jest.fn();
+                const missingCtx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                chat_completion_source: CHAT_COMPLETION_SOURCES.POLLINATIONS,
+                                model: 'openai',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                secret_id: 'deleted-poll-id',
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: new AbortController(),
+                        onEmit: (event) => missingEmitted.push(event),
+                    }),
+                    fetch: missingFetch,
+                };
+                missingCtx.inspection.fail = jest.fn();
+                await dispatchOpenAICompatible(missingCtx);
+                expect(missingFetch).not.toHaveBeenCalled();
+                expect(missingEmitted.find(e => e.kind === 'error')?.data).toMatchObject({
+                    status: 400,
+                    code: 'secret_not_found',
+                });
+                expect(missingCtx.inspection.fail).toHaveBeenCalledWith(expect.any(SecretResolutionError), 400);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        test('MOONSHOT (reverse_proxy honored with proxy_password)', async () => {
             const ctx = fakeCtx({
                 body: {
                     chat_completion_source: CHAT_COMPLETION_SOURCES.MOONSHOT,
                     reverse_proxy: 'https://moonshot-proxy.example.com/v1',
+                    proxy_password: 'mpw',
                 },
                 secretMap: { api_key_moonshot: 'mk' },
             });
@@ -683,7 +850,8 @@ describe('dispatchOpenAICompatible', () => {
             const [url, init] = ctx.fetch.mock.calls[0];
             expect(String(url)).toContain('moonshot-proxy.example.com');
             expect(String(url)).toContain('/chat/completions');
-            expect(init.headers['Authorization']).toBe('Bearer mk');
+            expect(init.headers['Authorization']).toBe('Bearer mpw');
+            expect(ctx.secrets.read).not.toHaveBeenCalled();
         });
 
         test('MOONSHOT renames assistant `reasoning` to `reasoning_content` on wire', async () => {
@@ -724,7 +892,7 @@ describe('dispatchOpenAICompatible', () => {
             const wireBody = JSON.parse(init.body);
             const assistantMsg = wireBody.messages.find(m => m.role === 'assistant');
             expect(assistantMsg.reasoning_content).toBe('authoritative');
-            expect(assistantMsg.reasoning).toBe('stray');
+            expect(assistantMsg.reasoning).toBeUndefined();
         });
 
         test('MOONSHOT does not add reasoning_content when reasoning is absent or empty', async () => {
@@ -971,6 +1139,24 @@ describe('dispatchOpenAICompatible', () => {
                 expect(wireBody2.messages).toHaveLength(2);
                 expect(wireBody2.messages.some(m => m.role === 'assistant')).toBe(false);
             });
+
+            test('does not attach partial:true via addAssistantPrefix when tools are enabled', async () => {
+                const ctx = fakeCtx({
+                    body: {
+                        chat_completion_source: CHAT_COMPLETION_SOURCES.MOONSHOT,
+                        model: 'kimi-k2.5',
+                        tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }],
+                        messages: [
+                            { role: 'user', content: 'hi' },
+                            { role: 'assistant', content: 'prefill' },
+                        ],
+                    },
+                    secretMap: { api_key_moonshot: 'mk' },
+                });
+                await dispatchOpenAICompatible(ctx);
+                const wireBody = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+                expect(wireBody.messages[1].partial).toBeUndefined();
+            });
         });
 
         describe('moonshot reasoning params by model', () => {
@@ -1103,18 +1289,6 @@ describe('dispatchOpenAICompatible', () => {
                 await dispatchOpenAICompatible(highCtx);
                 expect(wireBody(highCtx).thinking).toEqual({ type: 'enabled' });
             });
-        });
-
-        test('COMETAPI (temporarily disabled: emits error, no fetch)', async () => {
-            const ctx = fakeCtx({
-                body: { chat_completion_source: CHAT_COMPLETION_SOURCES.COMETAPI },
-                secretMap: { api_key_cometapi: 'ck' },
-            });
-            await dispatchOpenAICompatible(ctx);
-            const errs = ctx._emitted.filter(e => e.kind === 'error');
-            expect(errs.length).toBeGreaterThan(0);
-            expect(errs[0].error.message).toContain('temporarily disabled');
-            expect(ctx.fetch).not.toHaveBeenCalled();
         });
 
         test('ZAI (adds Accept-Language, chooses common URL by default)', async () => {
@@ -1300,6 +1474,173 @@ describe('dispatchOpenAICompatible', () => {
             expect(assistant.reasoning_blocks).toBeUndefined();
         });
 
+        test('strips reasoning, signature, reasoning_details, and tool_calls[].signature on official OpenAI-compatible channels while preserving NanoGPT cache_control and Custom extension fields', async () => {
+            const standardChannels = [
+                [CHAT_COMPLETION_SOURCES.OPENAI, { api_key_openai: 'k' }, { model: 'gpt-4o' }],
+                [CHAT_COMPLETION_SOURCES.GROQ, { api_key_groq: 'k' }, { model: 'llama-3.3-70b-versatile' }],
+                [CHAT_COMPLETION_SOURCES.FIREWORKS, { api_key_fireworks: 'k' }, { model: 'accounts/fireworks/models/llama-v3' }],
+                [CHAT_COMPLETION_SOURCES.POLLINATIONS, { api_key_pollinations: 'k' }, { model: 'openai' }],
+                [CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'k' }, { model: 'gpt-4o' }],
+                [CHAT_COMPLETION_SOURCES.SILICONFLOW, { api_key_siliconflow: 'k' }, { model: 'Qwen/Qwen3-32B' }],
+                [CHAT_COMPLETION_SOURCES.WORKERS_AI, { api_key_workers_ai: 'k' }, { model: '@cf/meta/llama-3', workers_ai_account_id: 'acc-1' }],
+            ];
+
+            for (const [source, secretMap, extraBody] of standardChannels) {
+                const ctx = fakeCtx({
+                    body: {
+                        chat_completion_source: source,
+                        ...extraBody,
+                        messages: [
+                            { role: 'user', content: 'hi', cache_control: { type: 'ephemeral' } },
+                            {
+                                role: 'assistant',
+                                content: 'hello',
+                                reasoning: 'internal thought',
+                                signature: 'sig-1',
+                                reasoning_details: [{ type: 'reasoning.encrypted', id: 'r1', data: 'enc' }],
+                                reasoning_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }],
+                                native_parts: [{ text: 'hello' }],
+                                native_content_blocks: [{ type: 'text', text: 'hello' }],
+                                responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] }],
+                                tool_calls: [{ id: 'tc1', index: 0, type: 'function', function: { name: 'f', arguments: '{}' }, signature: 'tc-sig' }],
+                            },
+                            { role: 'tool', tool_call_id: 'tc1', content: 'ok' },
+                        ],
+                    },
+                    secretMap,
+                });
+                await dispatchOpenAICompatible(ctx);
+                const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+                expect(sent.messages[0].cache_control).toEqual({ type: 'ephemeral' });
+                const assistant = sent.messages[1];
+                expect(assistant.reasoning).toBeUndefined();
+                expect(assistant.signature).toBeUndefined();
+                expect(assistant.reasoning_details).toBeUndefined();
+                expect(assistant.reasoning_blocks).toBeUndefined();
+                expect(assistant.native_parts).toBeUndefined();
+                expect(assistant.native_content_blocks).toBeUndefined();
+                expect(assistant.responses_output_items).toBeUndefined();
+                expect(assistant.tool_calls[0].signature).toBeUndefined();
+                expect(assistant.tool_calls[0].index).toBe(0);
+            }
+
+            const customCtx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.CUSTOM,
+                    model: 'gpt-4o',
+                    custom_url: 'http://127.0.0.1:8317/v1',
+                    messages: [
+                        { role: 'user', content: 'hi', cache_control: { type: 'ephemeral' } },
+                        {
+                            role: 'assistant',
+                            content: 'hello',
+                            reasoning: 'internal thought',
+                            signature: 'sig-1',
+                            reasoning_details: [{ type: 'reasoning.encrypted', id: 'r1', data: 'enc' }],
+                            reasoning_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }],
+                            native_parts: [{ text: 'hello' }],
+                            native_content_blocks: [{ type: 'text', text: 'hello' }],
+                            responses_output_items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello' }] }],
+                            audio: { id: 'aud-1' },
+                            x_custom: 'keep-me',
+                            tool_calls: [{
+                                id: 'tc1',
+                                index: 0,
+                                type: 'function',
+                                function: { name: 'f', arguments: '{}' },
+                                signature: 'tc-sig',
+                                extra_content: { google: { thought_signature: 'g-sig' } },
+                                x_tc_meta: 'keep-tc',
+                            }],
+                        },
+                        { role: 'tool', tool_call_id: 'tc1', content: 'ok' },
+                    ],
+                },
+                secretMap: { api_key_custom: 'k' },
+            });
+            await dispatchOpenAICompatible(customCtx);
+            const customSent = JSON.parse(customCtx.fetch.mock.calls[0][1].body);
+            expect(customSent.messages[0].cache_control).toEqual({ type: 'ephemeral' });
+            const customAssistant = customSent.messages[1];
+            expect(customAssistant.reasoning).toBeUndefined();
+            expect(customAssistant.reasoning_content).toBe('internal thought');
+            expect(customAssistant.reasoning_details).toEqual([{ type: 'reasoning.encrypted', id: 'r1', data: 'enc' }]);
+            expect(customAssistant.audio).toEqual({ id: 'aud-1' });
+            expect(customAssistant.x_custom).toBe('keep-me');
+            expect(customAssistant.signature).toBeUndefined();
+            expect(customAssistant.reasoning_blocks).toBeUndefined();
+            expect(customAssistant.native_parts).toBeUndefined();
+            expect(customAssistant.native_content_blocks).toBeUndefined();
+            expect(customAssistant.responses_output_items).toBeUndefined();
+            expect(customAssistant.tool_calls[0]).toEqual({
+                id: 'tc1',
+                index: 0,
+                type: 'function',
+                function: { name: 'f', arguments: '{}' },
+                extra_content: { google: { thought_signature: 'g-sig' } },
+                x_tc_meta: 'keep-tc',
+            });
+        });
+
+        test('ZAI maps assistant reasoning to reasoning_content and strips non-whitelisted internal fields', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.ZAI,
+                    model: 'glm-5',
+                    messages: [
+                        { role: 'user', content: 'q1' },
+                        {
+                            role: 'assistant',
+                            content: 'a1',
+                            reasoning: 'glm thought',
+                            signature: 'sig-1',
+                            reasoning_details: [{ type: 'reasoning.encrypted', data: 'enc' }],
+                            reasoning_blocks: [{ type: 'thinking', thinking: 't' }],
+                        },
+                        { role: 'user', content: 'q2' },
+                    ],
+                },
+                secretMap: { api_key_zai: 'zk' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+            const assistant = sent.messages[1];
+            expect(assistant.reasoning_content).toBe('glm thought');
+            expect(assistant.reasoning).toBeUndefined();
+            expect(assistant.signature).toBeUndefined();
+            expect(assistant.reasoning_details).toBeUndefined();
+            expect(assistant.reasoning_blocks).toBeUndefined();
+        });
+
+        test('MOONSHOT strips stray reasoning, signature, and reasoning_details even when reasoning_content is already present', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.MOONSHOT,
+                    model: 'kimi-k2.5',
+                    messages: [
+                        { role: 'user', content: 'q1' },
+                        {
+                            role: 'assistant',
+                            content: 'a1',
+                            reasoning: 'stray',
+                            reasoning_content: 'authoritative',
+                            signature: 'sig-1',
+                            reasoning_details: [{ type: 'reasoning.encrypted', data: 'enc' }],
+                        },
+                        { role: 'user', content: 'q2' },
+                    ],
+                },
+                secretMap: { api_key_moonshot: 'mk' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+            const assistant = sent.messages[1];
+            expect(assistant.reasoning_content).toBe('authoritative');
+            expect(assistant.reasoning).toBeUndefined();
+            expect(assistant.signature).toBeUndefined();
+            expect(assistant.reasoning_details).toBeUndefined();
+        });
+
         test('PERPLEXITY strips foreign replay fields before strict role-alternation merging', async () => {
             const ctx = fakeCtx({
                 body: {
@@ -1462,7 +1803,7 @@ describe('dispatchOpenAICompatible', () => {
             expect('presence_penalty' in claudeSent).toBe(false);
             expect('frequency_penalty' in claudeSent).toBe(false);
             expect('verbosity' in claudeSent).toBe(false);
-            expect('reasoning_effort' in claudeSent).toBe(false);
+            expect(claudeSent.reasoning_effort).toBe('high');
         });
 
         test('OPENAI strips penalties, stop, logit_bias, logprobs, sampling, and max_tokens on gpt-6 and reasoning gpt-5', async () => {
@@ -1511,6 +1852,297 @@ describe('dispatchOpenAICompatible', () => {
             expect(gpt54OffSent.top_p).toBe(0.9);
             expect('presence_penalty' in gpt54OffSent).toBe(false);
             expect('frequency_penalty' in gpt54OffSent).toBe(false);
+        });
+
+        test('explicit openai_token_limit_parameter preserves the selected token field after capability normalization', async () => {
+            const maxTokensCtx = fakeCtx({
+                body: {
+                    model: 'gpt-6-astra',
+                    max_tokens: 321,
+                    max_completion_tokens: 999,
+                    openai_token_limit_parameter: 'max_tokens',
+                },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(maxTokensCtx);
+            const maxTokensSent = JSON.parse(maxTokensCtx.fetch.mock.calls[0][1].body);
+            expect(maxTokensSent.max_tokens).toBe(321);
+            expect('max_completion_tokens' in maxTokensSent).toBe(false);
+
+            const maxCompletionCtx = fakeCtx({
+                body: {
+                    model: 'gpt-4o',
+                    max_tokens: 999,
+                    max_completion_tokens: 321,
+                    openai_token_limit_parameter: 'max_completion_tokens',
+                },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(maxCompletionCtx);
+            const maxCompletionSent = JSON.parse(maxCompletionCtx.fetch.mock.calls[0][1].body);
+            expect(maxCompletionSent.max_completion_tokens).toBe(321);
+            expect('max_tokens' in maxCompletionSent).toBe(false);
+        });
+
+        test('OpenRouter Gemini cache-support probe aborts immediately on ctx.signal and skips main completion request', async () => {
+            const ac = new AbortController();
+            const onFetch = jest.fn((url, init) => {
+                if (String(url).endsWith('/models')) {
+                    return new Promise((_resolve, reject) => {
+                        const onAbort = () => {
+                            const err = new Error('The operation was aborted.');
+                            err.name = 'AbortError';
+                            reject(err);
+                        };
+                        if (init?.signal?.aborted) {
+                            onAbort();
+                            return;
+                        }
+                        init?.signal?.addEventListener('abort', onAbort, { once: true });
+                        queueMicrotask(() => ac.abort());
+                    });
+                }
+                return Promise.resolve(new Response(JSON.stringify({ choices: [] }), { status: 200 }));
+            });
+
+            const ctx = fakeCtx({
+                signal: ac.signal,
+                onFetch,
+                secretMap: { api_key_openrouter: 'or-test-key' },
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.OPENROUTER,
+                    model: 'google/gemini-abort-probe-test',
+                    gemini_enable_history_cache: true,
+                },
+            });
+
+            await dispatchOpenAICompatible(ctx);
+
+            expect(onFetch).toHaveBeenCalledTimes(1);
+            expect(String(onFetch.mock.calls[0][0])).toBe('https://openrouter.ai/api/v1/models');
+            expect(onFetch.mock.calls[0][1].signal === ctx.signal).toBe(true);
+            expect(ctx.inspection.abort).toHaveBeenCalledTimes(1);
+            expect(ctx.inspection.fail).not.toHaveBeenCalled();
+            expect(ctx._emitted.some(e => e.kind === 'error')).toBe(true);
+        });
+
+        test('maps assistant reasoning to reasoning_content on custom and aggregator OpenAI-compatible channels without injecting into official OpenAI/Groq', async () => {
+            const aggregatorCases = [
+                [CHAT_COMPLETION_SOURCES.CUSTOM, { api_key_custom: 'k' }, { model: 'deepseek-reasoner', custom_url: 'http://127.0.0.1:8317/v1' }],
+                [CHAT_COMPLETION_SOURCES.SILICONFLOW, { api_key_siliconflow: 'k' }, { model: 'deepseek-ai/DeepSeek-V3' }],
+                [CHAT_COMPLETION_SOURCES.FIREWORKS, { api_key_fireworks: 'k' }, { model: 'accounts/fireworks/models/deepseek-v3' }],
+                [CHAT_COMPLETION_SOURCES.NANOGPT, { api_key_nanogpt: 'k' }, { model: 'deepseek-r1' }],
+                [CHAT_COMPLETION_SOURCES.WORKERS_AI, { api_key_workers_ai: 'k' }, { model: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b', workers_ai_account_id: 'acc-1' }],
+            ];
+            for (const [source, secretMap, extraBody] of aggregatorCases) {
+                const ctx = fakeCtx({
+                    body: {
+                        chat_completion_source: source,
+                        ...extraBody,
+                        messages: [
+                            { role: 'user', content: 'run tool' },
+                            {
+                                role: 'assistant',
+                                content: '',
+                                reasoning: 'tool thought',
+                                tool_calls: [{
+                                    id: 'tc1',
+                                    type: 'function',
+                                    function: { name: 'lookup', arguments: '{}' },
+                                    extra_content: { google: { thought_signature: 'g-sig' } },
+                                }],
+                            },
+                            { role: 'tool', tool_call_id: 'tc1', content: 'done' },
+                        ],
+                    },
+                    secretMap,
+                });
+                await dispatchOpenAICompatible(ctx);
+                const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+                expect(sent.messages[1].reasoning_content).toBe('tool thought');
+                expect(sent.messages[1].reasoning).toBeUndefined();
+                expect(sent.messages[1].tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
+            }
+
+            const officialOpenAI = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.OPENAI,
+                    model: 'gpt-4o',
+                    messages: [
+                        { role: 'user', content: 'run tool' },
+                        {
+                            role: 'assistant',
+                            content: '',
+                            reasoning: 'stray thought',
+                            reasoning_content: 'stray cot',
+                            tool_calls: [{
+                                id: 'tc1',
+                                type: 'function',
+                                function: { name: 'lookup', arguments: '{}' },
+                                extra_content: { google: { thought_signature: 'g-sig' } },
+                            }],
+                        },
+                        { role: 'tool', tool_call_id: 'tc1', content: 'done' },
+                    ],
+                },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(officialOpenAI);
+            const officialSent = JSON.parse(officialOpenAI.fetch.mock.calls[0][1].body);
+            expect(officialSent.messages[1].reasoning_content).toBeUndefined();
+            expect(officialSent.messages[1].tool_calls[0].extra_content).toBeUndefined();
+        });
+
+        test('OPENAI with custom base_url or reverse_proxy preserves tool_calls[].extra_content and tool-turn reasoning_content', async () => {
+            for (const endpointOverride of [
+                { base_url: 'https://generativelanguage.googleapis.com/v1beta/openai' },
+                { reverse_proxy: 'https://proxy.example.com/v1', proxy_password: 'pw' },
+            ]) {
+                const ctx = fakeCtx({
+                    body: {
+                        chat_completion_source: CHAT_COMPLETION_SOURCES.OPENAI,
+                        model: 'gemini-3-pro-preview',
+                        ...endpointOverride,
+                        messages: [
+                            { role: 'user', content: 'search' },
+                            {
+                                role: 'assistant',
+                                content: '',
+                                reasoning: 'proxy thought',
+                                tool_calls: [{
+                                    id: 'call_1',
+                                    type: 'function',
+                                    function: { name: 'lookup', arguments: '{}' },
+                                    extra_content: { google: { thought_signature: 'sig_gemini3' } },
+                                }],
+                            },
+                            { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+                        ],
+                    },
+                    secretMap: { api_key_openai: 'oa-key' },
+                });
+                await dispatchOpenAICompatible(ctx);
+                const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+                expect(sent.messages[1].tool_calls[0].extra_content).toEqual({
+                    google: { thought_signature: 'sig_gemini3' },
+                });
+                expect(sent.messages[1].reasoning_content).toBe('proxy thought');
+                expect(sent.messages[1].reasoning).toBeUndefined();
+            }
+        });
+
+        test('OPENAI with custom base_url or reverse_proxy preserves non-tool assistant reasoning_content across history', async () => {
+            const ctx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.OPENAI,
+                    model: 'deepseek-reasoner',
+                    base_url: 'https://custom-gw.example/v1',
+                    messages: [
+                        { role: 'user', content: 'first question' },
+                        { role: 'assistant', content: 'first answer', reasoning: 'non-tool chain of thought' },
+                        { role: 'user', content: 'follow up' },
+                    ],
+                },
+                secretMap: { api_key_openai: 'oa-key' },
+            });
+            await dispatchOpenAICompatible(ctx);
+            const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+            expect(sent.messages[1].reasoning_content).toBe('non-tool chain of thought');
+            expect(sent.messages[1].reasoning).toBeUndefined();
+        });
+
+        test('official OPENAI rejects native tools on gpt-6-sol and gpt-6-luna when reasoning is active and allows them when reasoning_effort is off', async () => {
+            const sampleTools = [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } }];
+
+            for (const model of ['gpt-6-sol', 'gpt-6-luna']) {
+                for (const activeEffort of [undefined, 'auto', 'low', 'minimal']) {
+                    const blockedCtx = fakeCtx({
+                        body: {
+                            chat_completion_source: CHAT_COMPLETION_SOURCES.OPENAI,
+                            model,
+                            reasoning_effort: activeEffort,
+                            tools: sampleTools,
+                        },
+                        secretMap: { api_key_openai: 'oa-key' },
+                    });
+                    await dispatchOpenAICompatible(blockedCtx);
+                    expect(blockedCtx.fetch).not.toHaveBeenCalled();
+                    expect(blockedCtx._emitted.find((e) => e.kind === 'head')?.data.status).toBe(400);
+                    const payload = JSON.parse(
+                        new TextDecoder().decode(blockedCtx._emitted.find((e) => e.kind === 'chunk').data),
+                    );
+                    expect(payload.error.code).toBe('openai_chat_tools_require_reasoning_off');
+                    expect(payload.error.non_retryable).toBe(true);
+                }
+
+                const allowedCtx = fakeCtx({
+                    body: {
+                        chat_completion_source: CHAT_COMPLETION_SOURCES.OPENAI,
+                        model,
+                        reasoning_effort: 'off',
+                        tools: sampleTools,
+                    },
+                    secretMap: { api_key_openai: 'oa-key' },
+                });
+                await dispatchOpenAICompatible(allowedCtx);
+                expect(allowedCtx.fetch).toHaveBeenCalledTimes(1);
+                const sent = JSON.parse(allowedCtx.fetch.mock.calls[0][1].body);
+                expect(sent.reasoning_effort).toBe('none');
+                expect(sent.tools).toEqual(sampleTools);
+            }
+        });
+
+        test('OPENROUTER skips /models cache probe when Gemini caching is disabled and uses configured apiUrl when enabled', async () => {
+            const disabledCtx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.OPENROUTER,
+                    model: 'google/gemini-2.5-cache-disabled-test',
+                    gemini_enable_system_prompt_cache: false,
+                    gemini_enable_history_cache: false,
+                    messages: [{ role: 'user', content: 'hi' }],
+                },
+                secretMap: { api_key_openrouter: 'or-key' },
+            });
+            await dispatchOpenAICompatible(disabledCtx);
+            expect(disabledCtx.fetch).toHaveBeenCalledTimes(1);
+            expect(String(disabledCtx.fetch.mock.calls[0][0])).toBe('https://openrouter.ai/api/v1/chat/completions');
+
+            const customGatewayCtx = fakeCtx({
+                body: {
+                    chat_completion_source: CHAT_COMPLETION_SOURCES.OPENROUTER,
+                    model: 'google/gemini-2.5-cache-custom-gw-test',
+                    base_url: 'https://or-gw.example/api/v1',
+                    gemini_enable_system_prompt_cache: true,
+                    gemini_enable_history_cache: false,
+                    messages: [
+                        { role: 'system', content: 'sys' },
+                        { role: 'user', content: 'hi' },
+                    ],
+                },
+                secretMap: { api_key_openrouter: 'or-key' },
+            });
+            customGatewayCtx.fetch.mockImplementation(async (url) => {
+                if (String(url).endsWith('/models')) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        headers: { get: () => 'application/json' },
+                        json: async () => ({
+                            data: [{ id: 'google/gemini-2.5-cache-custom-gw-test', pricing: { input_cache_write: '0.0001' } }],
+                        }),
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: () => 'application/json' },
+                    text: async () => JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+                    json: async () => ({ choices: [{ message: { content: 'ok' } }] }),
+                };
+            });
+            await dispatchOpenAICompatible(customGatewayCtx);
+            expect(String(customGatewayCtx.fetch.mock.calls[0][0])).toBe('https://or-gw.example/api/v1/models');
+            expect(String(customGatewayCtx.fetch.mock.calls[1][0])).toBe('https://or-gw.example/api/v1/chat/completions');
         });
     });
 });

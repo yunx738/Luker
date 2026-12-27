@@ -8,8 +8,10 @@
 import { PanelRenderer, DEFAULT_KIND_ICONS } from './render-incremental.js';
 import * as EV from './events.js';
 import { createActivityPill } from '../activity-pill.js';
+import { resolvePublicAssetUrl } from '../lib/asset-url.js';
+import { escapeHtml } from '../lib/html-escape.js';
 
-const DEFAULT_STYLESHEET_URL = '/scripts/run-panel/panel.css';
+const DEFAULT_STYLESHEET_PATH = 'scripts/run-panel/panel.css';
 const DEFAULT_EMPTY_STATE = 'No active run yet. Start a conversation to see run progress here.';
 
 // Below this viewport width the mobile layout makes the chat column
@@ -18,6 +20,10 @@ const SIDEBAR_MIN_VIEWPORT_PX = 1024;
 // Narrowest sidebar the panel rows fit in; must match the clamp() lower
 // bound of the sidebar width in panel.css.
 const SIDEBAR_MIN_WIDTH_PX = 255;
+
+function readInlineSheldWidth() {
+    return document.documentElement?.style?.getPropertyValue('--sheldWidth').trim() || '';
+}
 
 /**
  * Width of the chat column in px, from the `--sheldWidth` var the Chat
@@ -56,7 +62,7 @@ export function createRunPanel(options = {}) {
     }
     const t = typeof options.t === 'function' ? options.t : (s) => String(s ?? '');
     const idPrefix = String(options.idPrefix || 'luker-run-panel');
-    const stylesheetUrl = String(options.stylesheetUrl || DEFAULT_STYLESHEET_URL);
+    const stylesheetUrl = String(options.stylesheetUrl || resolvePublicAssetUrl(DEFAULT_STYLESHEET_PATH));
     const autoOpen = options.autoOpen !== false;
     const pillOnStart = options.pillOnStart === true;
     const pillFormatter = typeof options.pillFormatter === 'function' ? options.pillFormatter : null;
@@ -85,6 +91,8 @@ export function createRunPanel(options = {}) {
     let unsubscribe = null;
     let pillTimer = null;
     let layoutObserver = null;
+    let lastLayoutWidth = null;
+    let lastSheldWidth = '';
 
     function buildShellHtml() {
         return `
@@ -97,17 +105,17 @@ export function createRunPanel(options = {}) {
             <span class="elapsed">0.0s</span>
         </div>
         <div class="panel-actions">
-            <button data-action="stop" title="${t('Stop')}" hidden>■</button>
-            <button data-action="export" title="${t('Export trace')}">⬇</button>
-            <button data-action="collapse-all" title="${t('Collapse all')}">⇡</button>
-            <button data-action="close" title="${t('Close')}">✕</button>
+            <button data-action="stop" title="${escapeHtml(t('Stop'))}" hidden>■</button>
+            <button data-action="export" title="${escapeHtml(t('Export trace'))}">⬇</button>
+            <button data-action="collapse-all" title="${escapeHtml(t('Collapse all'))}">⇡</button>
+            <button data-action="close" title="${escapeHtml(t('Close'))}">✕</button>
         </div>
         <div class="panel-summary"></div>
     </header>
     <main class="panel-body" data-scroll-pin="bottom">
         <ol class="rounds-list"></ol>
         <section class="final-output" hidden>
-            <header>${t('Final output')}</header>
+            <header>${escapeHtml(t('Final output'))}</header>
             <pre></pre>
         </section>
     </main>
@@ -127,6 +135,7 @@ export function createRunPanel(options = {}) {
     function setState(state) {
         const root = document.getElementById(rootId);
         if (root) root.dataset.state = state;
+        renderer?.setVisible(state === 'open');
     }
 
     function mountOnce() {
@@ -149,9 +158,11 @@ export function createRunPanel(options = {}) {
 
         renderer = new PanelRenderer(root, rendererOptions);
 
-        window.addEventListener('resize', updateLayout);
+        lastLayoutWidth = window.innerWidth;
+        lastSheldWidth = readInlineSheldWidth();
+        window.addEventListener('resize', onWindowResize);
         // The Chat Width setting writes --sheldWidth on <html>.
-        layoutObserver = new MutationObserver(updateLayout);
+        layoutObserver = new MutationObserver(onRootStyleMutation);
         layoutObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['style'] });
 
         root.querySelector('[data-action="close"]').addEventListener('click', () => {
@@ -170,8 +181,24 @@ export function createRunPanel(options = {}) {
     }
 
     function updateLayout() {
+        lastLayoutWidth = window.innerWidth;
+        lastSheldWidth = readInlineSheldWidth();
         const root = document.getElementById(rootId);
-        if (root) root.dataset.layout = computeLayout().layout;
+        if (!root) return;
+        const nextLayout = computeLayout().layout;
+        if (root.dataset.layout !== nextLayout) {
+            root.dataset.layout = nextLayout;
+        }
+    }
+
+    function onWindowResize() {
+        if (window.innerWidth === lastLayoutWidth) return;
+        updateLayout();
+    }
+
+    function onRootStyleMutation() {
+        if (readInlineSheldWidth() === lastSheldWidth) return;
+        updateLayout();
     }
 
     function panelIsOpen() {
@@ -277,11 +304,13 @@ export function createRunPanel(options = {}) {
 
     function destroy() {
         if (unsubscribe) { unsubscribe(); unsubscribe = null; }
-        window.removeEventListener('resize', updateLayout);
+        window.removeEventListener('resize', onWindowResize);
         if (layoutObserver) {
             layoutObserver.disconnect();
             layoutObserver = null;
         }
+        lastLayoutWidth = null;
+        lastSheldWidth = '';
         if (renderer && typeof renderer.destroy === 'function') renderer.destroy();
         hidePill();
         if (pill) { pill.destroy(); pill = null; }

@@ -4,6 +4,7 @@
 // run limits, capsule injection and the iteration AI.
 
 import { h, clear, put } from '../../../../lens-shared/util.js';
+import { destroyLukerSelectsIn } from '../../../../lens-shared/select.js';
 import { escapeHtml } from '../../../../lib/html-escape.js';
 import { renderFieldHelpButtonElement } from '../../../../lib/field-help-button.js';
 import { createBehaviorSummary } from '../../../../lens-shared/behavior-summary.js';
@@ -15,7 +16,6 @@ import { buildPluginGroupedPresetModel } from '../../../../lens-shared/preset-se
 import { createGroupedPresetSelect } from '../../../../lens-shared/grouped-preset-select.js';
 import {
     BUILTIN_PRESET_IDS,
-    BUILTIN_PRESET_REFS,
     isAnyBuiltinPresetRefSyntax,
     isCurrentPresetSentinel,
 } from '../../../../lib/builtin-presets.js';
@@ -26,13 +26,6 @@ import {
     buildOrchCapsuleSummary,
 } from '../model/behavior-summary-models.js';
 import { renderMemoryConflictCard } from './conflict-guard.js';
-
-const PROMPTS = [
-    ['iterModePromptSpec', 'Spec mode iteration prompt', 'spec'],
-    ['iterModePromptLoop', 'Loop mode iteration prompt', 'loop'],
-    ['iterModePromptDirector', 'Director mode iteration prompt', 'director'],
-    ['iterModePromptAgenda', 'Agenda mode iteration prompt', 'agenda'],
-];
 
 const intAtLeast = (min, fallback) => (value) => Math.max(min, Math.floor(Number(value) || fallback));
 const PREVIEW_RULES = {
@@ -101,6 +94,7 @@ export function createSettingsView(app) {
 
     function render() {
         if (isEditing(el)) return;
+        destroyLukerSelectsIn(el);
         clear(el);
         const access = app.source.settings;
         const snapshot = app.snapshot();
@@ -146,7 +140,7 @@ export function createSettingsView(app) {
             access.set(key, value);
             summary?.update();
         };
-        const connectionOptions = (names, value) => [{ value: '', label: i18n('Current') }, ...[...new Set([...names, value].filter(Boolean))].map(name => ({ value: name, label: name }))];
+        const connectionOptions = (names, value) => [{ value: '', label: i18n('Follow Background Helper API') }, ...[...new Set([...names, value].filter(Boolean))].map(name => ({ value: name, label: name }))];
         const groupedPresetInput = (value, defaultBuiltin, onChange, ariaLabel) => createGroupedPresetSelect({
             resolveModel: (val) => {
                 const liveOpts = app.modelOptions();
@@ -264,8 +258,7 @@ export function createSettingsView(app) {
                 limit('Max total agent runs', 'maxTotalRuns', profile.limits?.maxTotalRuns, n => ({ maxTotalRuns: n })));
         } else if (snapshot.mode === 'loop') {
             limits.push(
-                limit('Loop max rounds', 'max_rounds', profile.max_rounds, n => ({ max_rounds: n })),
-                limit('Loop wall-clock budget (seconds)', 'wall_clock_budget_ms', Math.round(Number(profile.wall_clock_budget_ms || 300000) / 1000), n => ({ wall_clock_budget_ms: Math.max(10, n) * 1000 })));
+                limit('Loop max rounds', 'max_rounds', profile.max_rounds, n => ({ max_rounds: n })));
         } else {
             limits.push(
                 number('Node tool iteration max rounds', 'nodeIterationMaxRounds', runtimeLimitsSummary),
@@ -329,21 +322,13 @@ export function createSettingsView(app) {
 
         put(el,
             conflictCard,
-            h('p', { class: 'ol-setup-note', text: i18n('The AI Workbench uses to edit these settings is selected in Workbench → Settings.') }),
             defaultModelSec,
             runPanelSec,
             runtimeLimitsSec,
             crossModeSec,
             capsuleSec,
             app.source.editLastResult ? section('Latest Orchestration Result',
-                button(i18n('Edit latest orchestration result text.'), async () => { if (await app.source.editLastResult()) await app.reload(); }, { iconName: 'pen' })) : null,
-            section('AI Iteration Studio configuration',
-                formRow(i18n('Connection profile'), selectInput(connectionOptions(connections, values.requestApiPresetName), values.requestApiPresetName, set('requestApiPresetName'))),
-                formRow(i18n('Generation preset'), groupedPresetInput(values.requestLlmPresetName, BUILTIN_PRESET_IDS.pluginOnly, set('requestLlmPresetName'), i18n('Generation preset'))),
-                presetActions({ key: 'requestLlmPresetName', builtinId: BUILTIN_PRESET_IDS.pluginOnly, builtinRef: BUILTIN_PRESET_REFS.pluginOnly, deriveMode: 'jailbreak-only' }),
-                formRow(i18n('Iteration AI base system prompt'), textArea(values.requestSystemPrompt, set('requestSystemPrompt'), { rows: 6 })),
-                reset('requestSystemPrompt', defaults.request),
-                PROMPTS.map(([key, label, id]) => [formRow(i18n(label), textArea(values[key], set(key), { rows: 6 })), reset(key, defaults[id])])));
+                button(i18n('Edit latest orchestration result text.'), async () => { if (await app.source.editLastResult()) await app.reload(); }, { iconName: 'pen' })) : null);
 
         defaultModelSummary.bindScope(defaultModelSec);
         defaultModelSummary.update();
@@ -359,6 +344,7 @@ export function createSettingsView(app) {
         el,
         render,
         destroy() {
+            destroyLukerSelectsIn(el);
             unsubDockPrefs?.();
             defaultModelSummary.destroy();
             runtimeLimitsSummary.destroy();

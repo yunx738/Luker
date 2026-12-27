@@ -215,6 +215,10 @@ export function createToastEngine() {
     let containerEl = null;
     /** @type {MutationObserver | null} */
     let containerObserver = null;
+    /** @type {HTMLElement | null} */
+    let watchedDialogHost = null;
+    /** @type {MutationObserver | null} */
+    let dialogHostObserver = null;
     /** @type {HTMLButtonElement | null} */
     let stackBadgeEl = null;
 
@@ -431,7 +435,7 @@ export function createToastEngine() {
                 : Math.max(0, Math.floor(viewport.width - rect.right - VIEWPORT_EDGE_MARGIN_PX));
         } else {
             const pos = String(positionClass || '');
-            // cap-ok: mirrors #toast-container CSS min(560px/340px/320px, 100vw - margin) container width in public/css/luker-toast.css when layout rect is unmeasured
+            // mirrors #toast-container CSS min(560px/340px/320px, 100vw - margin) container width in public/css/luker-toast.css when layout rect is unmeasured
             const cssMaxWidth = pos.includes('full-width') ? 560 : (viewport.width <= 480 ? 320 : 340);
             const cssMargin = (!pos.includes('full-width') && viewport.width <= 480) ? 20 : 24;
             const defaultWidth = Math.min(cssMaxWidth, viewport.width - cssMargin);
@@ -499,25 +503,78 @@ export function createToastEngine() {
         return String(value || '').trim().split(/\s+/).filter(Boolean);
     }
 
+    function onWatchedDialogClose() {
+        syncContainerForDialogs();
+    }
+
+    function watchDialogHost(dialogEl) {
+        if (watchedDialogHost === dialogEl) return;
+        if (dialogHostObserver) {
+            dialogHostObserver.disconnect();
+            dialogHostObserver = null;
+        }
+        if (watchedDialogHost) {
+            watchedDialogHost.removeEventListener('close', onWatchedDialogClose);
+            watchedDialogHost = null;
+        }
+        if (!dialogEl) return;
+
+        watchedDialogHost = dialogEl;
+        dialogEl.addEventListener('close', onWatchedDialogClose);
+        if (typeof MutationObserver === 'function') {
+            dialogHostObserver = new MutationObserver(() => {
+                if (!dialogEl.isConnected || !dialogEl.hasAttribute('open') || dialogEl.hasAttribute('closing')) {
+                    syncContainerForDialogs();
+                }
+            });
+            dialogHostObserver.observe(dialogEl, {
+                attributes: true,
+                attributeFilter: ['open', 'closing'],
+            });
+        }
+    }
+
+    function resolveFallbackTarget(options) {
+        if (typeof document === 'undefined') return null;
+        const targetCandidate = typeof options?.target === 'string'
+            ? document.querySelector(options.target)
+            : options?.target;
+        return (targetCandidate instanceof HTMLElement ? targetCandidate : null) || document.body;
+    }
+
     function ensureContainer(options, create) {
         const containerId = options.containerId || 'toast-container';
         let existing = typeof document !== 'undefined' ? document.getElementById(containerId) : null;
+        const topDialog = getTopmostOpenDialog();
+        const fallbackTarget = resolveFallbackTarget(options);
+        const mountTarget = topDialog || fallbackTarget;
 
-        if (!existing && create && typeof document !== 'undefined') {
+        if (!existing && create && typeof document !== 'undefined' && mountTarget) {
             existing = document.createElement('div');
             existing.id = containerId;
             const posTokens = splitClassTokens(options.positionClass);
             if (posTokens.length > 0) {
                 existing.classList.add(...posTokens);
             }
-            const topDialog = getTopmostOpenDialog();
-            const mountTarget = topDialog
-                || (typeof options.target === 'string' ? document.querySelector(options.target) : options.target)
-                || document.body;
             mountTarget.appendChild(existing);
         }
 
         if (existing) {
+            if (topDialog) {
+                if (!topDialog.contains(existing)) {
+                    suppressedContainerObserver = true;
+                    topDialog.appendChild(existing);
+                    suppressedContainerObserver = false;
+                }
+                watchDialogHost(topDialog);
+            } else {
+                watchDialogHost(null);
+                if (fallbackTarget && existing.parentElement !== fallbackTarget && !fallbackTarget.contains(existing)) {
+                    suppressedContainerObserver = true;
+                    fallbackTarget.appendChild(existing);
+                    suppressedContainerObserver = false;
+                }
+            }
             const posTokens = splitClassTokens(options.positionClass);
             if (posTokens.length > 0) {
                 const hasKnown = KNOWN_POSITION_CLASSES.some(cls => existing.classList.contains(cls));
@@ -967,15 +1024,22 @@ export function createToastEngine() {
      */
     function syncContainerForDialogs() {
         if (typeof document === 'undefined') return;
-        const containerId = getResolvedOptions().containerId || 'toast-container';
+        const resolved = getResolvedOptions();
+        const containerId = resolved.containerId || 'toast-container';
         const existing = document.getElementById(containerId);
-        if (!existing) return;
+        if (!existing) {
+            watchDialogHost(null);
+            return;
+        }
 
         const topDialog = getTopmostOpenDialog();
         if (topDialog) {
             if (!topDialog.contains(existing)) {
+                suppressedContainerObserver = true;
                 topDialog.appendChild(existing);
+                suppressedContainerObserver = false;
             }
+            watchDialogHost(topDialog);
             if (containerEl !== existing) {
                 containerEl = existing;
                 attachContainerObserver(existing);
@@ -983,6 +1047,8 @@ export function createToastEngine() {
             refreshLayout();
             return;
         }
+
+        watchDialogHost(null);
 
         if (!existing.childNodes.length && entries.size === 0) {
             if (containerObserver) {
@@ -996,8 +1062,11 @@ export function createToastEngine() {
             return;
         }
 
-        if (existing.parentElement !== document.body) {
-            document.body.appendChild(existing);
+        const fallbackTarget = resolveFallbackTarget(resolved);
+        if (fallbackTarget && existing.parentElement !== fallbackTarget) {
+            suppressedContainerObserver = true;
+            fallbackTarget.appendChild(existing);
+            suppressedContainerObserver = false;
         }
         const posTokens = splitClassTokens(userOptions.positionClass || getDefaultOptions().positionClass);
         if (posTokens.length > 0) {
@@ -1624,13 +1693,9 @@ export function createToastEngine() {
         surfaceEl.className = 'luker-toast-surface';
 
         const iconWrap = document.createElement('span');
-        iconWrap.className = 'luker-toast-icon';
+        iconWrap.className = isOngoingTask ? 'luker-toast-icon luker-toast-task-spinner' : 'luker-toast-icon';
         iconWrap.setAttribute('aria-hidden', 'true');
-        if (isOngoingTask) {
-            iconWrap.appendChild(createSvgIcon(ICON_PATHS.spinner, 'luker-toast-svg luker-toast-task-spinner'));
-        } else {
-            iconWrap.appendChild(createSvgIcon(ICON_PATHS[map.type] || ICON_PATHS.info, 'luker-toast-svg'));
-        }
+        iconWrap.appendChild(createSvgIcon(isOngoingTask ? ICON_PATHS.spinner : (ICON_PATHS[map.type] || ICON_PATHS.info), 'luker-toast-svg'));
 
         const bodyEl = document.createElement('div');
         bodyEl.className = 'luker-toast-body';
@@ -1701,13 +1766,9 @@ export function createToastEngine() {
             capsuleEl.tabIndex = 0;
 
             const capIconWrap = document.createElement('span');
-            capIconWrap.className = 'luker-toast-capsule-icon';
+            capIconWrap.className = isOngoingTask ? 'luker-toast-capsule-icon luker-toast-task-spinner' : 'luker-toast-capsule-icon';
             capIconWrap.setAttribute('aria-hidden', 'true');
-            if (isOngoingTask) {
-                capIconWrap.appendChild(createSvgIcon(ICON_PATHS.spinner, 'luker-toast-svg luker-toast-task-spinner'));
-            } else {
-                capIconWrap.appendChild(createSvgIcon(ICON_PATHS[map.type] || ICON_PATHS.info, 'luker-toast-svg'));
-            }
+            capIconWrap.appendChild(createSvgIcon(isOngoingTask ? ICON_PATHS.spinner : (ICON_PATHS[map.type] || ICON_PATHS.info), 'luker-toast-svg'));
 
             capsuleLabelEl = document.createElement('span');
             capsuleLabelEl.className = 'luker-toast-capsule-label';
@@ -1867,6 +1928,7 @@ export function createToastEngine() {
             containerObserver.disconnect();
             containerObserver = null;
         }
+        watchDialogHost(null);
         if (containerEl && containerEl.parentNode) {
             containerEl.remove();
         }

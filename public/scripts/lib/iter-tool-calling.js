@@ -39,7 +39,7 @@
 import {
     TOOL_PROTOCOL_STYLE,
     validateParsedToolCalls,
-} from '../extensions/function-call-runtime.js';
+} from './function-call-runtime.js';
 import {
     isAbortError,
     isAbortSignalLike,
@@ -49,10 +49,12 @@ import {
     buildToolSchemaMap,
     validateToolCall,
 } from './tool-call-validation.js';
+import { isToolResult, normalizeToolResultContent } from './tool-result.js';
 
 export { validateToolCall };
+export { isToolResult, normalizeToolResultContent, toolResult } from './tool-result.js';
 
-const MODULE_NAME = 'orchestrator';
+const MODULE_NAME = 'iter-tool-calling';
 
 const DEFAULT_RPM_BUCKET = 'default';
 const _rpmTimestamps = new Map();
@@ -161,11 +163,13 @@ export async function requestToolTurn(context, settings, {
     includeCharacterCard = true,
     promptContext = null,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     activity = undefined,
     onFirstChunk = null,
     onUsage = null,
     onRetry = null,
+    isNonRetryableError = null,
     reservedToolCallIds = null,
     toolChoice = 'auto',
     requiredFunctionName = '',
@@ -205,6 +209,7 @@ export async function requestToolTurn(context, settings, {
                 abortSignal: attemptSignal,
                 ...(promptContext !== null && promptContext !== undefined ? { promptContext } : {}),
                 ...(transientSessionId !== undefined ? { transientSessionId } : {}),
+                ...(requestSource !== undefined ? { requestSource } : {}),
                 ...(typeof onPreparedRequest === 'function' ? { onPreparedRequest } : {}),
                 ...(activity !== undefined ? { activity } : {}),
             };
@@ -294,7 +299,9 @@ export async function requestToolTurn(context, settings, {
                 usage: result?.usage && typeof result.usage === 'object' ? result.usage : null,
             };
         } catch (error) {
-            if (isAbortError(error, abortSignal) || isNonRetryableToolError(error)) {
+            if (isAbortError(error, abortSignal)
+                || isNonRetryableToolError(error)
+                || (typeof isNonRetryableError === 'function' && isNonRetryableError(error))) {
                 throw error;
             }
             lastError = error;
@@ -387,7 +394,7 @@ export async function executeToolTurn(turn, {
     execute,
     formatValidationError = null,
     formatExecutionError = null,
-    serializeResult = serializeToolResultContent,
+    serializeResult = normalizeToolResultContent,
     abortSignal = null,
     beforeCall = null,
     afterCall = null,
@@ -535,10 +542,12 @@ export async function requestToolCallsWithRetry(context, settings, {
     onControlCall = null,
     onUsage = null,
     onRetry = null,
+    isNonRetryableError = null,
     isControlCall = null,
     includeCharacterCard = true,
     promptContext = null,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     activity = undefined,
     onFirstChunk = null,
@@ -576,6 +585,7 @@ export async function requestToolCallsWithRetry(context, settings, {
                 includeCharacterCard,
                 promptContext,
                 transientSessionId,
+                requestSource,
                 onPreparedRequest,
                 activity,
                 onFirstChunk,
@@ -673,7 +683,9 @@ export async function requestToolCallsWithRetry(context, settings, {
 
             return returnValue;
         } catch (error) {
-            if (isAbortError(error, abortSignal) || isNonRetryableToolError(error)) {
+            if (isAbortError(error, abortSignal)
+                || isNonRetryableToolError(error)
+                || (typeof isNonRetryableError === 'function' && isNonRetryableError(error))) {
                 throw error;
             }
             lastError = error;
@@ -828,6 +840,9 @@ export function makeAiIterationMessageId(prefix = 'orch_msg') {
 }
 
 export function serializeToolResultContent(result) {
+    if (isToolResult(result)) {
+        return JSON.stringify(result.parts, null, 2);
+    }
     if (typeof result === 'string') {
         return result;
     }
@@ -922,7 +937,7 @@ function normalizePersistentToolResults(message, toolCalls = []) {
     return (Array.isArray(message?.tool_results) ? message.tool_results : [])
         .map((item) => ({
             tool_call_id: String(item?.tool_call_id || '').trim(),
-            content: String(item?.content ?? ''),
+            content: Array.isArray(item?.content) ? item.content : String(item?.content ?? ''),
         }))
         .filter(item => item.tool_call_id && toolCallIds.has(item.tool_call_id));
 }
@@ -1136,7 +1151,7 @@ export function appendStandardToolRoundMessages(targetMessages, executedCalls, a
         targetMessages.push({
             role: 'tool',
             tool_call_id: toolCall.id,
-            content: serializeToolResultContent(toolCall._result),
+            content: normalizeToolResultContent(toolCall._result),
         });
     }
 }

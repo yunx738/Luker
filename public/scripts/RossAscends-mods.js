@@ -43,12 +43,17 @@ import { debounce_timeout, SWIPE_SOURCE } from './constants.js';
 
 import { Popup } from './popup.js';
 import { accountStorage } from './util/AccountStorage.js';
+import { canPanelStayPinned, subscribeNavPanelLayoutChanges } from './lib/nav-panel-layout.js';
 import { getCurrentUserHandle } from './user.js';
 import { kai_settings } from './kai-settings.js';
+import { t } from './i18n.js';
 
 var RPanelPin = document.getElementById('rm_button_panel_pin');
 var LPanelPin = document.getElementById('lm_button_panel_pin');
 var WIPanelPin = document.getElementById('WI_panel_pin');
+var RPanelPinDiv = document.getElementById('rm_button_panel_pin_div');
+var LPanelPinDiv = document.getElementById('lm_button_panel_pin_div');
+var WIPanelPinDiv = document.getElementById('WI_panel_pin_div');
 
 var RightNavPanel = document.getElementById('right-nav-panel');
 var RightNavDrawerIcon = document.getElementById('rightNavDrawerIcon');
@@ -430,6 +435,8 @@ async function RA_autoloadchat() {
     }
 }
 
+let lastHotswapSignature = null;
+
 export async function favsToHotswap() {
     const entities = getEntitiesList({ doFilter: false });
     const container = $('#right-nav-panel .hotswap');
@@ -441,9 +448,23 @@ export async function favsToHotswap() {
 
     //helpful instruction message if no characters are favorited
     if (favs.length == 0) {
-        container.html(`<small><span><i class="fa-solid fa-star"></i>&nbsp;${DOMPurify.sanitize(container.attr('no_favs'))}</span></small>`);
+        const emptyText = String(container.attr('no_favs') || '');
+        const emptySig = `empty:${emptyText}`;
+        if (lastHotswapSignature === emptySig && container.children().length > 0) {
+            return;
+        }
+        lastHotswapSignature = emptySig;
+        container.html(`<small><span><i class="fa-solid fa-star"></i>&nbsp;${DOMPurify.sanitize(emptyText)}</span></small>`);
         return;
     }
+
+    const nextSignature = favs
+        .map(x => `${x.type}:${x.id}:${x.item?.avatar ?? ''}:${x.item?.name ?? ''}`)
+        .join('|');
+    if (lastHotswapSignature === nextSignature && container.children().length === favs.length) {
+        return;
+    }
+    lastHotswapSignature = nextSignature;
 
     buildAvatarList(container, favs, { interactable: true, highlightFavs: false });
 }
@@ -511,32 +532,32 @@ function RA_autoconnect(PrevApi) {
                     $('#api_button_textgenerationwebui').trigger('click');
                 }
                 break;
-            case 'openai':
-                if (((secret_state[SECRET_KEYS.OPENAI] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
-                    || ((secret_state[SECRET_KEYS.CLAUDE] || oai_settings.reverse_proxy) && oai_settings.chat_completion_source == chat_completion_sources.CLAUDE)
-                    || (secret_state[SECRET_KEYS.OPENROUTER] && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER)
-                    || (secret_state[SECRET_KEYS.AI21] && oai_settings.chat_completion_source == chat_completion_sources.AI21)
-                    || (secret_state[SECRET_KEYS.MAKERSUITE] && oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE)
-                    || (secret_state[SECRET_KEYS.VERTEXAI] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'express')
-                    || (secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT] && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full')
-                    || (secret_state[SECRET_KEYS.MISTRALAI] && oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI)
-                    || (secret_state[SECRET_KEYS.COHERE] && oai_settings.chat_completion_source == chat_completion_sources.COHERE)
-                    || (secret_state[SECRET_KEYS.PERPLEXITY] && oai_settings.chat_completion_source == chat_completion_sources.PERPLEXITY)
-                    || (secret_state[SECRET_KEYS.GROQ] && oai_settings.chat_completion_source == chat_completion_sources.GROQ)
-                    || (secret_state[SECRET_KEYS.CHUTES] && oai_settings.chat_completion_source == chat_completion_sources.CHUTES)
-                    || (secret_state[SECRET_KEYS.SILICONFLOW] && oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW)
-                    || (secret_state[SECRET_KEYS.ELECTRONHUB] && oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB)
-                    || (secret_state[SECRET_KEYS.NANOGPT] && oai_settings.chat_completion_source == chat_completion_sources.NANOGPT)
-                    || (secret_state[SECRET_KEYS.DEEPSEEK] && oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK)
-                    || (secret_state[SECRET_KEYS.XAI] && oai_settings.chat_completion_source == chat_completion_sources.XAI)
-                    || (secret_state[SECRET_KEYS.AIMLAPI] && oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI)
-                    || (secret_state[SECRET_KEYS.MOONSHOT] && oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT)
-                    || (secret_state[SECRET_KEYS.FIREWORKS] && oai_settings.chat_completion_source == chat_completion_sources.FIREWORKS)
-                    || (secret_state[SECRET_KEYS.COMETAPI] && oai_settings.chat_completion_source == chat_completion_sources.COMETAPI)
-                    || (secret_state[SECRET_KEYS.ZAI] && oai_settings.chat_completion_source == chat_completion_sources.ZAI)
-                    || ((secret_state[SECRET_KEYS.POLLINATIONS] || oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.ANONYMOUS) && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS)
-                    || (secret_state[SECRET_KEYS.WORKERS_AI] && oai_settings.chat_completion_source == chat_completion_sources.WORKERS_AI)
-                    || (secret_state[SECRET_KEYS.MINIMAX] && oai_settings.chat_completion_source == chat_completion_sources.MINIMAX)
+            case 'openai': {
+                const hasCustomEndpoint = Boolean(String(oai_settings.reverse_proxy || '').trim() || String(oai_settings.base_url || '').trim());
+                if (((secret_state[SECRET_KEYS.OPENAI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI)
+                    || ((secret_state[SECRET_KEYS.CLAUDE] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.CLAUDE)
+                    || ((secret_state[SECRET_KEYS.OPENROUTER] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.OPENROUTER)
+                    || ((secret_state[SECRET_KEYS.AI21] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.AI21)
+                    || ((secret_state[SECRET_KEYS.MAKERSUITE] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.MAKERSUITE)
+                    || ((secret_state[SECRET_KEYS.VERTEXAI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'express')
+                    || ((secret_state[SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.VERTEXAI && oai_settings.vertexai_auth_mode === 'full')
+                    || ((secret_state[SECRET_KEYS.MISTRALAI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.MISTRALAI)
+                    || ((secret_state[SECRET_KEYS.COHERE] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.COHERE)
+                    || ((secret_state[SECRET_KEYS.PERPLEXITY] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.PERPLEXITY)
+                    || ((secret_state[SECRET_KEYS.GROQ] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.GROQ)
+                    || ((secret_state[SECRET_KEYS.CHUTES] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.CHUTES)
+                    || ((secret_state[SECRET_KEYS.SILICONFLOW] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.SILICONFLOW)
+                    || ((secret_state[SECRET_KEYS.ELECTRONHUB] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.ELECTRONHUB)
+                    || ((secret_state[SECRET_KEYS.NANOGPT] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.NANOGPT)
+                    || ((secret_state[SECRET_KEYS.DEEPSEEK] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.DEEPSEEK)
+                    || ((secret_state[SECRET_KEYS.XAI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.XAI)
+                    || ((secret_state[SECRET_KEYS.AIMLAPI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.AIMLAPI)
+                    || ((secret_state[SECRET_KEYS.MOONSHOT] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.MOONSHOT)
+                    || ((secret_state[SECRET_KEYS.FIREWORKS] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.FIREWORKS)
+                    || ((secret_state[SECRET_KEYS.ZAI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.ZAI)
+                    || ((secret_state[SECRET_KEYS.POLLINATIONS] || hasCustomEndpoint || oai_settings.pollinations_endpoint === POLLINATIONS_ENDPOINT.ANONYMOUS) && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS)
+                    || ((secret_state[SECRET_KEYS.WORKERS_AI] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.WORKERS_AI)
+                    || ((secret_state[SECRET_KEYS.MINIMAX] || hasCustomEndpoint) && oai_settings.chat_completion_source == chat_completion_sources.MINIMAX)
                     || (isValidUrl(oai_settings.custom_url) && oai_settings.chat_completion_source == chat_completion_sources.CUSTOM)
                     || (secret_state[SECRET_KEYS.OPENAI_RESPONSES] && oai_settings.chat_completion_source == chat_completion_sources.OPENAI_RESPONSES)
                     || (isValidUrl(oai_settings.responses_url) && oai_settings.chat_completion_source == chat_completion_sources.OPENAI_RESPONSES)
@@ -545,6 +566,7 @@ function RA_autoconnect(PrevApi) {
                     $('#api_button_openai').trigger('click');
                 }
                 break;
+            }
         }
 
         if (!connection_made) {
@@ -556,36 +578,68 @@ function RA_autoconnect(PrevApi) {
 }
 
 function OpenNavPanels() {
-    if (!isMobile()) {
-        //auto-open R nav if locked and previously open
-        if (accountStorage.getItem('NavLockOn') == 'true' && accountStorage.getItem('NavOpened') == 'true') {
-            //console.log("RA -- clicking right nav to open");
-            $('#rightNavDrawerIcon').trigger('click');
-        }
+    const layoutContext = { isMobileDevice: isMobile() };
 
-        //auto-open L nav if locked and previously open
-        if (accountStorage.getItem('LNavLockOn') == 'true' && accountStorage.getItem('LNavOpened') == 'true') {
-            console.debug('RA -- clicking left nav to open');
-            $('#leftNavDrawerIcon').trigger('click');
-        }
+    //auto-open R nav if locked and previously open
+    if (canPanelStayPinned(RightNavPanel, layoutContext)
+        && accountStorage.getItem('NavLockOn') == 'true'
+        && accountStorage.getItem('NavOpened') == 'true') {
+        //console.log("RA -- clicking right nav to open");
+        $('#rightNavDrawerIcon').trigger('click');
+    }
 
-        //auto-open WI if locked and previously open
-        if (accountStorage.getItem('WINavLockOn') == 'true' && accountStorage.getItem('WINavOpened') == 'true') {
-            console.debug('RA -- clicking WI to open');
-            $('#WIDrawerIcon').trigger('click');
-        }
+    //auto-open L nav if locked and previously open
+    if (canPanelStayPinned(LeftNavPanel, layoutContext)
+        && accountStorage.getItem('LNavLockOn') == 'true'
+        && accountStorage.getItem('LNavOpened') == 'true') {
+        console.debug('RA -- clicking left nav to open');
+        $('#leftNavDrawerIcon').trigger('click');
+    }
+
+    //auto-open WI if locked and previously open
+    if (canPanelStayPinned(WorldInfo, layoutContext)
+        && accountStorage.getItem('WINavLockOn') == 'true'
+        && accountStorage.getItem('WINavOpened') == 'true') {
+        console.debug('RA -- clicking WI to open');
+        $('#WIDrawerIcon').trigger('click');
     }
 }
 
-function syncNavPanelPin($pin, $panel, $drawerIcon, storageKey) {
-    const isPinned = !isMobile() && accountStorage.getItem(storageKey) === 'true';
+function syncNavPanelPin($pin, $pinDiv, $panel, $drawerIcon, storageKey) {
+    const panelEl = $panel[0];
+    const canPin = canPanelStayPinned(panelEl, { isMobileDevice: isMobile() });
+    const wasPinned = $panel.hasClass('pinnedOpen');
+    const isPinned = canPin && accountStorage.getItem(storageKey) === 'true';
+
+    $pinDiv.toggleClass('displayNone', !canPin);
     $pin.prop('checked', isPinned);
     $panel.toggleClass('pinnedOpen', isPinned);
     $drawerIcon.toggleClass('drawerPinnedOpen', isPinned);
+
+    // When a pinned drawer loses pin eligibility due to entering a full-screen
+    // drawer layout while another drawer is also open, close it synchronously
+    // without overwriting the persisted desktop preference in accountStorage.
+    if (!canPin && wasPinned && $panel.hasClass('openDrawer') && $('.openDrawer').length > 1) {
+        $panel.removeClass('openDrawer').addClass('closedDrawer');
+        $drawerIcon.removeClass('openIcon').addClass('closedIcon');
+    }
+}
+
+function syncAllNavPanelPins() {
+    syncNavPanelPin($(RPanelPin), $(RPanelPinDiv), $(RightNavPanel), $(RightNavDrawerIcon), 'NavLockOn');
+    syncNavPanelPin($(LPanelPin), $(LPanelPinDiv), $(LeftNavPanel), $(LeftNavDrawerIcon), 'LNavLockOn');
+    syncNavPanelPin($(WIPanelPin), $(WIPanelPinDiv), $(WorldInfo), $(WIDrawerIcon), 'WINavLockOn');
 }
 
 function bindNavPanelPin($pin, $panel, $drawerIcon, storageKey, closeToggleSelector = null) {
     $pin.off('change.navPin').on('change.navPin', function () {
+        const canPin = canPanelStayPinned($panel[0], { isMobileDevice: isMobile() });
+        if (!canPin) {
+            $(this).prop('checked', false);
+            $panel.removeClass('pinnedOpen');
+            $drawerIcon.removeClass('drawerPinnedOpen');
+            return;
+        }
         const isPinned = $(this).prop('checked') === true;
         accountStorage.setItem(storageKey, String(isPinned));
         $panel.toggleClass('pinnedOpen', isPinned);
@@ -599,9 +653,7 @@ function bindNavPanelPin($pin, $panel, $drawerIcon, storageKey, closeToggleSelec
 }
 
 export function initNavPanelPins() {
-    syncNavPanelPin($(RPanelPin), $(RightNavPanel), $(RightNavDrawerIcon), 'NavLockOn');
-    syncNavPanelPin($(LPanelPin), $(LeftNavPanel), $(LeftNavDrawerIcon), 'LNavLockOn');
-    syncNavPanelPin($(WIPanelPin), $(WorldInfo), $(WIDrawerIcon), 'WINavLockOn');
+    syncAllNavPanelPins();
 
     if (navPanelPinsInitialized) {
         return;
@@ -610,6 +662,7 @@ export function initNavPanelPins() {
     bindNavPanelPin($(RPanelPin), $(RightNavPanel), $(RightNavDrawerIcon), 'NavLockOn', '#unimportantYes');
     bindNavPanelPin($(LPanelPin), $(LeftNavPanel), $(LeftNavDrawerIcon), 'LNavLockOn', '#ai-config-button>.drawer-toggle');
     bindNavPanelPin($(WIPanelPin), $(WorldInfo), $(WIDrawerIcon), 'WINavLockOn', '#WI-SP-button>.drawer-toggle');
+    subscribeNavPanelLayoutChanges(() => syncAllNavPanelPins());
     navPanelPinsInitialized = true;
 }
 
@@ -985,9 +1038,9 @@ export async function initRossMods() {
         } else { accountStorage.setItem('LNavOpened', 'false'); }
     });
 
-    //save state of Left nav being open or closed
-    $('#WorldInfo').on('click', function () {
-        if (!$('#WorldInfo').hasClass('openIcon')) {
+    //save state of World Info drawer being open or closed
+    $('#WIDrawerIcon').on('click', function () {
+        if (!$('#WIDrawerIcon').hasClass('openIcon')) {
             accountStorage.setItem('WINavOpened', 'true');
         } else { accountStorage.setItem('WINavOpened', 'false'); }
     });
@@ -1007,23 +1060,6 @@ export async function initRossMods() {
 
     $(SelectedCharacterTab).on('click', function () { accountStorage.setItem('SelectedNavTab', 'rm_button_selected_ch'); });
     $('#rm_button_characters').on('click', function () { accountStorage.setItem('SelectedNavTab', 'rm_button_characters'); });
-
-    // when a char is selected from the list, save them as the auto-load character for next page load
-
-    // when a char is selected from the list, save their name as the auto-load character for next page load
-    $(document).on('click', '.character_select', function () {
-        const characterId = $(this).attr('data-chid');
-        setActiveCharacter(characterId);
-        setActiveGroup(null);
-        saveSettingsDebounced();
-    });
-
-    $(document).on('click', '.group_select', function () {
-        const groupId = $(this).attr('data-chid') || $(this).attr('data-grid');
-        setActiveCharacter(null);
-        setActiveGroup(groupId);
-        saveSettingsDebounced();
-    });
 
     if (sendTextareaCssAutofit) {
         let lastHeight = chatBlock.offsetHeight;
@@ -1128,7 +1164,7 @@ export async function initRossMods() {
                 $('#chat').animate({
                     scrollTop: contextLine.offset().top - $('#chat').offset().top + $('#chat').scrollTop(),
                 }, 300);
-            } else { toastr.warning('Context line not found, send a message first!'); }
+            } else { toastr.warning(t`Context line not found, send a message first!`); }
             return;
         }
         //ctrl+shift+down to scroll to bottom of chat
@@ -1257,7 +1293,7 @@ export async function initRossMods() {
             ) {
                 const isUserMesList = document.querySelectorAll('div[is_user="true"]');
                 const lastIsUserMes = isUserMesList[isUserMesList.length - 1];
-                const editMes = lastIsUserMes.querySelector('.mes_block .mes_edit');
+                const editMes = lastIsUserMes?.querySelector('.mes_block .mes_edit') ?? null;
                 if (editMes !== null) {
                     $(editMes).trigger('click');
                     return;
@@ -1276,8 +1312,8 @@ export async function initRossMods() {
                 $('#shadow_select_chat_popup').css('display') === 'none'
             ) {
                 const lastMes = document.querySelector('.last_mes');
-                const editMes = lastMes.querySelector('.mes_block .mes_edit');
-                if (editMes !== null) {
+                const editMes = lastMes?.querySelector('.mes_block .mes_edit');
+                if (editMes) {
                     $(editMes).trigger('click');
                     return;
                 }

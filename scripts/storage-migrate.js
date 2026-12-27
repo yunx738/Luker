@@ -14,9 +14,11 @@
 // operator edits `storage.mode` and restarts the server so the live engine
 // picks up the new backend.
 
+import fs from 'node:fs';
 import process from 'node:process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { serverDirectory } from '../src/server-directory.js';
 
 // ---------------------------------------------------------------------------
 // Argument parsing — kept import-free + side-effect-free so `--help`, missing
@@ -31,6 +33,7 @@ function parseArgs(argv) {
         from: null,
         to: null,
         handle: null,
+        configPath: null,
         dryRun: false,
         help: false,
         mysqlUrl: null,
@@ -40,20 +43,72 @@ function parseArgs(argv) {
         fromZip: null,
         mode: null,
     };
+    const readValue = (flag, inlineValue, index) => {
+        if (inlineValue !== undefined) {
+            return { value: inlineValue, nextIndex: index };
+        }
+        const nextArg = argv[index + 1];
+        if (nextArg === undefined || nextArg.startsWith('-')) {
+            throw new Error(`Missing value for ${flag}`);
+        }
+        return { value: nextArg, nextIndex: index + 1 };
+    };
     for (let i = 2; i < argv.length; i++) {
         const arg = argv[i];
-        if (arg === '--help' || arg === '-h') args.help = true;
-        else if (arg === '--from') args.from = argv[++i];
-        else if (arg === '--to') args.to = argv[++i];
-        else if (arg === '--handle') args.handle = argv[++i];
-        else if (arg === '--dry-run') args.dryRun = true;
-        else if (arg === '--mysql-url') args.mysqlUrl = argv[++i];
-        else if (arg === '--mysql-pool-size') args.mysqlPoolSize = Number(argv[++i]);
-        else if (arg === '--postgres-url') args.postgresUrl = argv[++i];
-        else if (arg === '--postgres-pool-size') args.postgresPoolSize = Number(argv[++i]);
-        else if (arg === '--from-zip') args.fromZip = argv[++i];
-        else if (arg === '--mode') args.mode = argv[++i];
-        else throw new Error(`Unknown argument: ${arg}`);
+        if (arg === '--help' || arg === '-h') {
+            args.help = true;
+            continue;
+        }
+        if (arg === '--dry-run') {
+            args.dryRun = true;
+            continue;
+        }
+        const eqIndex = arg.indexOf('=');
+        const flag = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
+        const inlineValue = eqIndex >= 0 ? arg.slice(eqIndex + 1) : undefined;
+        if (flag === '--from') {
+            const parsed = readValue('--from', inlineValue, i);
+            i = parsed.nextIndex;
+            args.from = parsed.value;
+        } else if (flag === '--to') {
+            const parsed = readValue('--to', inlineValue, i);
+            i = parsed.nextIndex;
+            args.to = parsed.value;
+        } else if (flag === '--handle') {
+            const parsed = readValue('--handle', inlineValue, i);
+            i = parsed.nextIndex;
+            args.handle = parsed.value;
+        } else if (flag === '--configPath') {
+            const parsed = readValue('--configPath', inlineValue, i);
+            i = parsed.nextIndex;
+            args.configPath = parsed.value;
+        } else if (flag === '--mysql-url') {
+            const parsed = readValue('--mysql-url', inlineValue, i);
+            i = parsed.nextIndex;
+            args.mysqlUrl = parsed.value;
+        } else if (flag === '--mysql-pool-size') {
+            const parsed = readValue('--mysql-pool-size', inlineValue, i);
+            i = parsed.nextIndex;
+            args.mysqlPoolSize = Number(parsed.value);
+        } else if (flag === '--postgres-url') {
+            const parsed = readValue('--postgres-url', inlineValue, i);
+            i = parsed.nextIndex;
+            args.postgresUrl = parsed.value;
+        } else if (flag === '--postgres-pool-size') {
+            const parsed = readValue('--postgres-pool-size', inlineValue, i);
+            i = parsed.nextIndex;
+            args.postgresPoolSize = Number(parsed.value);
+        } else if (flag === '--from-zip') {
+            const parsed = readValue('--from-zip', inlineValue, i);
+            i = parsed.nextIndex;
+            args.fromZip = parsed.value;
+        } else if (flag === '--mode') {
+            const parsed = readValue('--mode', inlineValue, i);
+            i = parsed.nextIndex;
+            args.mode = parsed.value;
+        } else {
+            throw new Error(`Unknown argument: ${arg}`);
+        }
     }
     return args;
 }
@@ -73,6 +128,7 @@ Modes:
 Options:
   --from <mode>          Source engine (required)
   --to <mode>            Destination engine (required)
+  --configPath <path>    Path to config.yaml (default: <repo>/config.yaml)
   --handle <handle>      Migrate only a specific user handle (default: all users)
   --dry-run              Enumerate + verify source data without writing destination or taking a backup
   --mysql-url <url>      MySQL connection string (required if --from=mysql or --to=mysql,
@@ -154,27 +210,47 @@ function validateArgs(args) {
 // Bootstrap helpers — invoked only after arg validation passes.
 // ---------------------------------------------------------------------------
 
-async function bootstrap() {
-    // Mirrors recover.js: standalone tools read ./config.yaml relative to CWD.
-    // We document this in --help so the operator knows to run from the repo
-    // root. `initConfig` calls setConfigFilePath() AND addMissingConfigValues()
-    // so getConfigValue() works against the freshly written file.
-    const { initConfig } = await import('../src/config-init.js');
-    const { getConfigValue } = await import('../src/util.js');
-    const configPath = './config.yaml';
-    initConfig(configPath);
+async function bootstrap({ configPath: configPathArg = null, dryRun = false } = {}) {
+    const resolvedConfigPath = configPathArg
+        ? path.resolve(configPathArg)
+        : path.resolve(serverDirectory, 'config.yaml');
+    if (!fs.existsSync(resolvedConfigPath) || !fs.statSync(resolvedConfigPath).isFile()) {
+        console.error(`Config file not found: ${resolvedConfigPath}`);
+        process.exit(2);
+    }
 
-    // server.js does globalThis.DATA_ROOT = cliArgs.dataRoot; cliArgs.dataRoot
-    // is filled from config.dataRoot when --dataRoot isn't passed. We don't
-    // support the standalone CommandLineParser here — too heavy, and most of
-    // its flags don't apply. So pull dataRoot straight from config (with the
-    // same './data' fallback the parser would have applied).
-    const dataRoot = getConfigValue('dataRoot', './data');
+    const { setConfigFilePath, getConfigValue } = await import('../src/util.js');
+    setConfigFilePath(resolvedConfigPath);
+
+    const rawDataRoot = getConfigValue('dataRoot', './data');
+    const dataRoot = path.resolve(path.dirname(resolvedConfigPath), rawDataRoot);
     globalThis.DATA_ROOT = dataRoot;
 
     const { initUserStorage, getAllUserHandles, getUserDirectories } = await import('../src/users.js');
-    await initUserStorage(dataRoot);
+    if (dryRun) {
+        if (!fs.existsSync(dataRoot) || !fs.statSync(dataRoot).isDirectory()) {
+            console.error(`Data root directory not found: ${dataRoot}`);
+            process.exit(2);
+        }
+        const storageDir = path.join(dataRoot, '_storage');
+        if (fs.existsSync(storageDir) && fs.statSync(storageDir).isDirectory()) {
+            const storage = (await import('node-persist')).default;
+            await storage.init({
+                dir: storageDir,
+                ttl: false,
+                expiredInterval: 0,
+            });
+            return { dataRoot, getAllUserHandles, getUserDirectories, getConfigValue };
+        }
+        return {
+            dataRoot,
+            getAllUserHandles: async () => [],
+            getUserDirectories,
+            getConfigValue,
+        };
+    }
 
+    await initUserStorage(dataRoot);
     return { dataRoot, getAllUserHandles, getUserDirectories, getConfigValue };
 }
 
@@ -249,7 +325,10 @@ async function main() {
     }
 
     // From here on we need a real config + data root + node-persist.
-    const { dataRoot, getAllUserHandles, getUserDirectories, getConfigValue } = await bootstrap();
+    const { dataRoot, getAllUserHandles, getUserDirectories, getConfigValue } = await bootstrap({
+        configPath: args.configPath,
+        dryRun: args.dryRun,
+    });
 
     // Branch: --from-zip uses the cross-mode-restore orchestrator instead of
     // the live-engine MigrationRunner path. The destination engine is the
@@ -366,9 +445,15 @@ async function main() {
         });
         if (!preflight.ok) {
             console.error(formatPreflightOffenders(preflight.offenders));
-            if (sourceEngine.close) { try { await sourceEngine.close(); } catch { /* best-effort */ } }
-            if (destEngine.close) { try { await destEngine.close(); } catch { /* best-effort */ } }
-            await releaseMigrationLock({ dataRoot, holderId: lockHolderId }).catch(() => {});
+            if (sourceEngine.close) {
+                try { await sourceEngine.close(); } catch (closeErr) { console.warn(`Failed to close source engine: ${closeErr?.message || closeErr}`); }
+            }
+            if (destEngine.close) {
+                try { await destEngine.close(); } catch (closeErr) { console.warn(`Failed to close destination engine: ${closeErr?.message || closeErr}`); }
+            }
+            await releaseMigrationLock({ dataRoot, holderId: lockHolderId }).catch((unlockErr) => {
+                console.warn(`Failed to release migration lock: ${unlockErr?.message || unlockErr}`);
+            });
             process.exit(2);
         }
     }
@@ -402,11 +487,25 @@ async function main() {
     }
 
     // Close engines before reporting summary so any teardown errors surface.
+    let closeFailed = false;
     if (sourceEngine.close) {
-        try { await sourceEngine.close(); } catch { /* best-effort */ }
+        try {
+            await sourceEngine.close();
+        } catch (closeErr) {
+            closeFailed = true;
+            console.error(`Failed to close source engine: ${closeErr?.message || closeErr}`);
+        }
     }
     if (destEngine.close) {
-        try { await destEngine.close(); } catch { /* best-effort */ }
+        try {
+            await destEngine.close();
+        } catch (closeErr) {
+            closeFailed = true;
+            console.error(`Failed to close destination engine: ${closeErr?.message || closeErr}`);
+        }
+    }
+    if (closeFailed) {
+        process.exit(1);
     }
 
     console.log(`Summary: ${okCount} migrated, ${failCount} failed.`);
@@ -530,7 +629,7 @@ export async function runFromZip({ args, dataRoot, getAllUserHandles, getUserDir
     const path = await import('node:path');
     const yauzl = (await import('yauzl')).default;
     const { initStorage, getStorageEngine } = await import('../src/storage/index.js');
-    const { initUserStorage } = await import('../src/users.js');
+    const { PUBLIC_DIRECTORIES } = await import('../src/constants.js');
     const { ENGINE_META_ENTRY } = await import('../src/storage/engine-backup-entries.js');
     const { crossModeRestore } = await import('../src/storage/migration/cross-mode-restore.js');
     const { getConfigValue } = await import('../src/util.js');
@@ -547,11 +646,10 @@ export async function runFromZip({ args, dataRoot, getAllUserHandles, getUserDir
         console.error('--from-zip: backup ZIP has no _engine_meta.json. Legacy fs-only backups cannot be ingested via --from-zip; restore from the web UI on an fs-mode server instead.');
         process.exit(2);
     }
-    console.log(`Cross-mode restore from ZIP:`);
+    console.log('Cross-mode restore from ZIP:');
     console.log(`  source engine: ${engineMeta.engineKind} (handle=${engineMeta.handle || '(unknown)'})`);
 
     // Initialize the LIVE engine from config.yaml.
-    await initUserStorage(dataRoot);
     await initStorage({
         mode: getConfigValue('storage.mode', 'fs'),
         directoriesByHandle: getUserDirectories,
@@ -600,7 +698,7 @@ export async function runFromZip({ args, dataRoot, getAllUserHandles, getUserDir
     }
 
     const mode = args.mode === 'merge' ? 'merge' : 'overwrite';
-    const dirs = getUserDirectories(targetHandle);
+    const dirs = { ...getUserDirectories(targetHandle), globalExtensions: PUBLIC_DIRECTORIES.globalExtensions };
     // Restore all categories — same as web UI's "select all".
     const selection = {
         settings: true, secrets: true, characters: true, chats: true,
@@ -635,16 +733,31 @@ export async function runFromZip({ args, dataRoot, getAllUserHandles, getUserDir
         console.log(`Done. Restored ${result.restoredCount} fs-tree files; cross-mode duration ${result.crossMode.durationMs}ms.`);
         const c = result.crossMode.converted;
         console.log(`  settings=${c.settings} presets=${c.presets} (states=${c.preset_states}) worlds=${c.worlds} chats=${c.chats} (states=${c.chat_states}) named_docs=${c.named_docs} groups=${c.groups} stats=${c.stats}`);
-        if (currentEngine.close) try { await currentEngine.close(); } catch {}
+        if (currentEngine.close) {
+            await currentEngine.close();
+        }
         process.exit(0);
     } catch (err) {
         console.error(`Cross-mode restore failed: ${err?.message || err}`);
         if (err?.snapshotPath) {
             console.error(`Snapshot preserved at: ${err.snapshotPath}`);
-            console.error(`Run restoreFromSnapshot manually if rollback was incomplete.`);
+            console.error('Run restoreFromSnapshot manually if rollback was incomplete.');
         }
-        if (currentEngine.close) try { await currentEngine.close(); } catch {}
+        if (currentEngine.close) {
+            try { await currentEngine.close(); } catch (closeErr) { console.warn(`Failed to close engine after error: ${closeErr?.message || closeErr}`); }
+        }
         process.exit(1);
+    }
+}
+
+function closeZipQuietly(zipfile) {
+    try {
+        zipfile.close();
+    } catch (err) {
+        // yauzl throws if close() runs twice on an already-ended handle.
+        if (!/closed/i.test(String(err?.message || ''))) {
+            console.warn(`Failed to close backup ZIP handle: ${err?.message || err}`);
+        }
     }
 }
 
@@ -661,14 +774,14 @@ function readEngineMetaFromZipCli(zipPath, yauzl, ENGINE_META_ENTRY) {
                 }
                 zipfile.openReadStream(entry, (streamErr, readStream) => {
                     if (settled) return;
-                    if (streamErr) { settled = true; try { zipfile.close(); } catch {} return reject(streamErr); }
+                    if (streamErr) { settled = true; closeZipQuietly(zipfile); return reject(streamErr); }
                     const chunks = [];
                     readStream.on('data', (c) => chunks.push(c));
-                    readStream.on('error', (e) => { if (!settled) { settled = true; try { zipfile.close(); } catch {} reject(e); } });
+                    readStream.on('error', (e) => { if (!settled) { settled = true; closeZipQuietly(zipfile); reject(e); } });
                     readStream.on('end', () => {
                         if (settled) return;
                         settled = true;
-                        try { zipfile.close(); } catch {}
+                        closeZipQuietly(zipfile);
                         try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(e); }
                     });
                 });

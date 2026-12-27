@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, test, expect, jest } from '@jest/globa
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getImages } from '../src/util';
+import AdmZip from 'adm-zip';
+import { extractFileFromZipBuffer, extractFilesFromZipBuffer, getImages, readFirstLine } from '../src/util';
 import { MEDIA_REQUEST_TYPE } from '../src/constants';
 
 describe('getImages', () => {
@@ -132,5 +133,63 @@ describe('getImages', () => {
     test('returns empty array for an empty directory', () => {
         expect(getImages(tmpDir, 'name')).toEqual([]);
         expect(getImages(tmpDir, 'date')).toEqual([]);
+    });
+});
+
+describe('extractFileFromZipBuffer and extractFilesFromZipBuffer', () => {
+    test('extracts present entries and returns null or partial Map when absent from a valid archive', async () => {
+        const zip = new AdmZip();
+        zip.addFile('manifest.json', Buffer.from('{"ok":true}', 'utf8'));
+        zip.addFile('assets/icon.png', Buffer.from('png-bytes', 'utf8'));
+        const validBuf = zip.toBuffer();
+
+        const manifest = await extractFileFromZipBuffer(validBuf, '.json');
+        expect(manifest?.toString('utf8')).toBe('{"ok":true}');
+        expect(await extractFileFromZipBuffer(validBuf, '.yaml')).toBeNull();
+
+        const files = await extractFilesFromZipBuffer(validBuf, ['assets/icon.png', 'assets/missing.png']);
+        expect(files.get('assets/icon.png')?.toString('utf8')).toBe('png-bytes');
+        expect(files.has('assets/missing.png')).toBe(false);
+    });
+
+    test('rejects with decompression error when given a corrupt ZIP buffer instead of returning null or empty Map', async () => {
+        const corrupt = Buffer.from('not-a-valid-zip-archive-at-all', 'utf8');
+        await expect(extractFileFromZipBuffer(corrupt, '.json')).rejects.toThrow();
+        await expect(extractFilesFromZipBuffer(corrupt, ['card.json'])).rejects.toThrow();
+    });
+});
+
+describe('readFirstLine', () => {
+    let tmpDir;
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-firstline-'));
+    });
+
+    afterEach(() => {
+        jest.restoreAllMocks();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    test.each([
+        ['a file with more lines', 'first\nsecond', 'first'],
+        ['Windows line endings', 'first\r\nsecond', 'first'],
+        ['a line without an end', 'first', 'first'],
+        ['an empty file', '', ''],
+        ['a line that is longer than one read', `${'x'.repeat(200000)}\nsecond`, 'x'.repeat(200000)],
+    ])('reads %s and closes it', async (_name, text, expected) => {
+        const filePath = path.join(tmpDir, 'chat.jsonl');
+        fs.writeFileSync(filePath, text);
+        const open = jest.spyOn(fs, 'createReadStream');
+
+        expect(await readFirstLine(filePath)).toBe(expected);
+
+        // Windows could not replace the file if it was still open.
+        expect(open).toHaveBeenCalledTimes(1);
+        expect(open.mock.results[0].value.closed).toBe(true);
+    });
+
+    test('rejects if the file can not be read', async () => {
+        await expect(readFirstLine(path.join(tmpDir, 'missing.jsonl'))).rejects.toThrow('ENOENT');
     });
 });

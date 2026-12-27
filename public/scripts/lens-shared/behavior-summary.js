@@ -7,7 +7,7 @@
 import { h, clear, put, prefersReducedMotion, findLocalScrollContainer, scrollChildIntoView } from './util.js';
 
 const PLACEHOLDER_RE = /\$\{([^{}]+)\}/g;
-const FOCUSABLE_SELECTOR = 'input:not([type="hidden"]):not(:disabled), select:not(:disabled):not(.luker-gpselect-native), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])';
+const FOCUSABLE_SELECTOR = 'input:not([type="hidden"]):not(:disabled), select:not(:disabled):not(.luker-gpselect-native):not(.luker-select-native):not(.luker-tag-input-native), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])';
 
 // Matches @keyframes luker-bsum-pulse (1.2s) in public/css/luker-studio.css.
 const PULSE_DURATION_MS = 1200;
@@ -181,15 +181,57 @@ export function createExternalFieldFocuser() {
     return { focus, clear };
 }
 
+function isElementVisibleForFocus(el) {
+    if (!(el instanceof Element)) return false;
+    const doc = el.ownerDocument;
+    const win = doc?.defaultView || globalThis;
+    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        if (cur.hasAttribute?.('hidden')) return false;
+        if (cur.style?.display === 'none' || cur.style?.visibility === 'hidden') return false;
+        if (typeof win?.getComputedStyle === 'function') {
+            try {
+                const cs = win.getComputedStyle(cur);
+                if (cs?.display === 'none' || cs?.visibility === 'hidden') return false;
+            } catch { /* ignore detached/jsdom */ }
+        }
+    }
+    if (typeof el.getClientRects === 'function') {
+        const rects = el.getClientRects();
+        const hasLayoutEngine = Boolean(doc?.documentElement?.getClientRects?.().length);
+        if (rects.length === 0 && (hasLayoutEngine || Object.prototype.hasOwnProperty.call(el, 'getClientRects'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function resolveFocusable(targetEl) {
     if (!(targetEl instanceof Element)) return null;
     if (targetEl.classList?.contains('luker-gpselect-native')) {
         const trigger = targetEl.closest('.luker-gpselect')?.querySelector(':scope > .luker-gpselect-trigger');
-        if (trigger instanceof Element && trigger.matches(FOCUSABLE_SELECTOR)) return trigger;
+        if (trigger instanceof Element && trigger.matches(FOCUSABLE_SELECTOR) && isElementVisibleForFocus(trigger)) {
+            return trigger;
+        }
     }
-    if (targetEl.matches(FOCUSABLE_SELECTOR)) return targetEl;
-    return targetEl.querySelector(FOCUSABLE_SELECTOR)
-        || (targetEl.matches('input, select, textarea, button') ? targetEl : null);
+    if (targetEl.classList?.contains('luker-select-native')) {
+        const trigger = targetEl.closest('.luker-select')?.querySelector(':scope > .luker-select-trigger');
+        if (trigger instanceof Element && trigger.matches(FOCUSABLE_SELECTOR) && isElementVisibleForFocus(trigger)) {
+            return trigger;
+        }
+    }
+    if (targetEl.classList?.contains('luker-tag-input-native')) {
+        const input = targetEl.closest('.luker-tag-input')?.querySelector('.luker-tag-input__input');
+        if (input instanceof Element && input.matches(FOCUSABLE_SELECTOR) && isElementVisibleForFocus(input)) {
+            return input;
+        }
+    }
+    if (targetEl.matches(FOCUSABLE_SELECTOR) && isElementVisibleForFocus(targetEl)) return targetEl;
+    for (const candidate of targetEl.querySelectorAll(FOCUSABLE_SELECTOR)) {
+        if (isElementVisibleForFocus(candidate)) {
+            return candidate;
+        }
+    }
+    return (targetEl.matches('input, select, textarea, button') && isElementVisibleForFocus(targetEl)) ? targetEl : null;
 }
 
 function queryAllInRoot(root, selector) {
@@ -410,6 +452,14 @@ export function createBehaviorSummary({
                 if (entry.control.classList?.contains('luker-gpselect-native')) {
                     const gpWrapper = entry.control.closest('.luker-gpselect');
                     if (gpWrapper) group.add(gpWrapper);
+                }
+                if (entry.control.classList?.contains('luker-select-native')) {
+                    const selWrapper = entry.control.closest('.luker-select');
+                    if (selWrapper) group.add(selWrapper);
+                }
+                if (entry.control.classList?.contains('luker-tag-input-native')) {
+                    const tagWrapper = entry.control.closest('.luker-tag-input');
+                    if (tagWrapper) group.add(tagWrapper);
                 }
             }
             hoverGroupsCache.set(key, group);

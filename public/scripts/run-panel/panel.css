@@ -234,6 +234,12 @@
 .luker-run-panel .section-image-link {
     display: block;
     width: fit-content;
+    cursor: zoom-in;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.luker-run-panel .section-image-link:hover {
+    filter: none;
 }
 
 .luker-run-panel .section-image {

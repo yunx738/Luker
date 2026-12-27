@@ -1,12 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { jest } from '@jest/globals';
-import { dispatchMakerSuite } from '../../../src/luker-dispatch/providers/chat-completions/makersuite.js';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { generateKeyPairSync } from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, jest, test } from '@jest/globals';
 import {
     ProtocolParseError,
     WIRE_PROTOCOLS,
     isParsedTurnEmpty,
     parseProtocolResponse,
 } from '../../../public/scripts/lib/protocol-parser/index.js';
+import { SECRET_KEYS, SecretManager, SecretResolutionError } from '../../../src/endpoints/secrets.js';
+import { createDispatchContext } from '../../../src/luker-dispatch/context.js';
+
+const tokenFetch = jest.fn(async () => ({
+    ok: true,
+    json: async () => ({ access_token: 'sa-access-token' }),
+}));
+
+jest.unstable_mockModule('node-fetch', () => ({ default: tokenFetch }));
+
+let dispatchMakerSuite;
+
+beforeAll(async () => {
+    ({ dispatchMakerSuite } = await import('../../../src/luker-dispatch/providers/chat-completions/makersuite.js'));
+});
 
 /**
  * Build a fake DispatchContext matching src/luker-dispatch/context.js shape.
@@ -19,6 +37,7 @@ import {
  */
 function fakeCtx({
     body = {},
+    directories = {},
     onFetch,
     secret = 'gemini-fake-key',
     secretsReadImpl,
@@ -54,7 +73,7 @@ function fakeCtx({
         },
         user: {
             handle: 'alice',
-            directories: {},
+            directories,
             profile: { handle: 'alice' },
         },
         signal: signal || ac.signal,
@@ -75,6 +94,7 @@ function fakeCtx({
             attach: jest.fn((url) => attachedInspections.push(url)),
             complete: jest.fn(),
             fail: jest.fn(),
+            abort: jest.fn(),
         },
         emit: {
             head: (h) => emitted.push({ kind: 'head', data: h }),
@@ -544,16 +564,16 @@ describe('dispatchMakerSuite', () => {
             }
         });
 
-        test('gemini-4-neon and gemini-4-hydrogen forward xhigh while gemini-4-argon clamps xhigh to high', async () => {
+        test('gemini-4-neon and gemini-4-hydrogen forward XHIGH while gemini-4-argon clamps xhigh to HIGH', async () => {
             for (const model of ['gemini-4-neon', 'gemini-4-hydrogen']) {
                 const ctx = fakeCtx({ body: { model, reasoning_effort: 'xhigh' } });
                 await dispatchMakerSuite(ctx);
-                expect(thinkingConfigFromCtx(ctx).thinkingLevel).toBe('xhigh');
+                expect(thinkingConfigFromCtx(ctx).thinkingLevel).toBe('XHIGH');
             }
 
             const argon = fakeCtx({ body: { model: 'gemini-4-argon', reasoning_effort: 'xhigh' } });
             await dispatchMakerSuite(argon);
-            expect(thinkingConfigFromCtx(argon).thinkingLevel).toBe('high');
+            expect(thinkingConfigFromCtx(argon).thinkingLevel).toBe('HIGH');
         });
 
         test('gemini-5-pro uses thinkingLevel instead of legacy integer thinkingBudget', async () => {
@@ -588,18 +608,18 @@ describe('dispatchMakerSuite', () => {
             expect(thinkingConfigFromCtx(ctx).thinkingLevel).toBe('high');
         });
 
-        test('gemini-4-argon + high → thinkingConfig carries includeThoughts and thinkingLevel === high', async () => {
+        test('gemini-4-argon + high → thinkingConfig carries includeThoughts and thinkingLevel === HIGH', async () => {
             const ctx = fakeCtx({ body: { model: 'gemini-4-argon', reasoning_effort: 'high', include_reasoning: true } });
             await dispatchMakerSuite(ctx);
             const cfg = thinkingConfigFromCtx(ctx);
             expect(cfg.includeThoughts).toBe(true);
-            expect(cfg.thinkingLevel).toBe('high');
+            expect(cfg.thinkingLevel).toBe('HIGH');
         });
 
-        test('gemini-4-argon + off → thinkingLevel === low (no minimal support)', async () => {
+        test('gemini-4-argon + off → thinkingLevel === LOW (no minimal support)', async () => {
             const ctx = fakeCtx({ body: { model: 'gemini-4-argon', reasoning_effort: 'off' } });
             await dispatchMakerSuite(ctx);
-            expect(thinkingConfigFromCtx(ctx).thinkingLevel).toBe('low');
+            expect(thinkingConfigFromCtx(ctx).thinkingLevel).toBe('LOW');
         });
 
         test('gemini-4-argon drops deprecated sampling parameters', async () => {
@@ -966,6 +986,509 @@ describe('dispatchMakerSuite', () => {
             expect(sent.toolConfig.functionCallingConfig).toEqual(expectedConfig);
             expect(Boolean(sent.toolConfig.functionCallingConfig.streamFunctionCallArguments)).toBe(enabled);
             expect(sent).not.toHaveProperty('luker_streaming_tool_reply');
+        });
+    });
+
+    describe('base_url and reverse_proxy separation', () => {
+        const tempDirs = [];
+
+        function makeSecretsDir(entries = []) {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-makersuite-endpoint-test-'));
+            tempDirs.push(root);
+            const directories = { root, backups: root };
+            if (entries.length > 0) {
+                const manager = new SecretManager(directories);
+                for (const [key, value, label] of entries) {
+                    manager.writeSecret(key, value, label);
+                }
+            }
+            return directories;
+        }
+
+        afterAll(() => {
+            for (const dir of tempDirs) {
+                fs.rmSync(dir, { recursive: true, force: true });
+            }
+        });
+
+        test('Vertex base_url with express mode sends x-goog-api-key header without query key', async () => {
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI, 'vertex-express-key', 'Express Key'],
+            ]);
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    vertexai_auth_mode: 'express',
+                    vertexai_express_project_id: 'my-proj',
+                    vertexai_region: 'global',
+                    base_url: 'https://vertex-gw.example/v1/',
+                    proxy_password: 'stale-proxy-password',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://vertex-gw.example/v1/projects/my-proj/locations/global/publishers/google/models/gemini-2.5-pro:generateContent',
+            );
+            expect(String(url)).not.toContain('key=');
+            expect(init.headers['x-goog-api-key']).toBe('vertex-express-key');
+            expect(init.headers).not.toHaveProperty('Authorization');
+        });
+
+        test('Vertex base_url with express mode supports keyless requests', async () => {
+            const directories = makeSecretsDir();
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                secret: '',
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    vertexai_auth_mode: 'express',
+                    base_url: 'https://vertex-gw.example/v1beta1',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://vertex-gw.example/v1/publishers/google/models/gemini-2.5-pro:generateContent',
+            );
+            expect(String(url)).not.toContain('key=');
+            expect(init.headers).not.toHaveProperty('x-goog-api-key');
+            expect(init.headers).not.toHaveProperty('Authorization');
+        });
+
+        test('Vertex base_url with full mode targets normalized base URL with Bearer access token', async () => {
+            const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+            const serviceAccountJson = JSON.stringify({
+                type: 'service_account',
+                project_id: 'sa-project',
+                client_email: 'sa@example.iam.gserviceaccount.com',
+                private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+            });
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, serviceAccountJson, 'SA'],
+            ]);
+            tokenFetch.mockClear();
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                secretsReadImpl: (key) => (key === SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT ? serviceAccountJson : ''),
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    vertexai_auth_mode: 'full',
+                    vertexai_region: 'eu',
+                    base_url: 'https://vertex-gw.example/gw/v1/',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(tokenFetch).toHaveBeenCalledTimes(1);
+            expect(tokenFetch.mock.calls[0][0]).toBe('https://oauth2.googleapis.com/token');
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://vertex-gw.example/gw/v1/projects/sa-project/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent',
+            );
+            expect(String(url)).not.toContain('aiplatform.googleapis.com');
+            expect(init.headers.Authorization).toBe('Bearer sa-access-token');
+        });
+
+        test('Vertex reverse_proxy preserves path prefix and ignores stored Vertex secret', async () => {
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI, 'saved-vertex-key', 'Saved Vertex Key'],
+            ]);
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                secret: 'saved-vertex-key',
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    reverse_proxy: 'https://vertex-proxy.example/custom/v1',
+                    proxy_password: '',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url, init] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://vertex-proxy.example/custom/v1/v1/publishers/google/models/gemini-2.5-pro:generateContent',
+            );
+            expect(init.headers.Authorization).toBe('Bearer ');
+            expect(ctx.secrets.read).not.toHaveBeenCalled();
+        });
+
+        test('AI Studio reverse_proxy preserves path prefix and never falls back to stored secret', async () => {
+            const ctx = fakeCtx({
+                secret: 'saved-studio-key',
+                body: {
+                    model: 'gemini-2.5-pro',
+                    reverse_proxy: 'https://studio-proxy.example/gw/v1beta',
+                    proxy_password: '',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://studio-proxy.example/gw/v1beta/v1beta/models/gemini-2.5-pro:generateContent?key=',
+            );
+            expect(String(url)).not.toContain('saved-studio-key');
+            expect(ctx.secrets.read).not.toHaveBeenCalled();
+        });
+
+        test('AI Studio base_url keyless normalizes path, omits query key, and ignores proxy_password', async () => {
+            const ctx = fakeCtx({
+                secret: '',
+                body: {
+                    model: 'gemini-2.5-pro',
+                    base_url: 'https://studio-gw.example/gw/v1beta',
+                    proxy_password: 'stale',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).toHaveBeenCalledTimes(1);
+            const [url] = ctx.fetch.mock.calls[0];
+            expect(String(url)).toBe(
+                'https://studio-gw.example/gw/v1beta/models/gemini-2.5-pro:generateContent',
+            );
+            expect(String(url)).not.toContain('key=');
+            expect(String(url)).not.toContain('stale');
+        });
+
+        test('MakerSuite with strict_secret_id false rejects deleted secret_id with 400 instead of falling back', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-makersuite-strict-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                new SecretManager(directories).writeSecret(SECRET_KEYS.MAKERSUITE, 'active-studio-key', 'Active');
+                const emitted = [];
+                const fetchSpy = jest.fn();
+                const ctx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                chat_completion_source: 'makersuite',
+                                model: 'gemini-2.5-flash',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                strict_secret_id: false,
+                                secret_id: 'deleted-studio-id',
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: new AbortController(),
+                        onEmit: (event) => emitted.push(event),
+                    }),
+                    fetch: fetchSpy,
+                };
+                ctx.inspection.fail = jest.fn();
+
+                await dispatchMakerSuite(ctx);
+
+                expect(fetchSpy).not.toHaveBeenCalled();
+                const errEvent = emitted.find(e => e.kind === 'error');
+                expect(errEvent).toBeDefined();
+                expect(errEvent.data.status).toBe(400);
+                expect(errEvent.data.code).toBe('secret_not_found');
+                expect(errEvent.data.message).toContain('deleted-studio-id');
+                expect(errEvent.data.message).not.toContain('upstream URL invalid');
+                expect(ctx.inspection.fail).toHaveBeenCalledWith(expect.any(SecretResolutionError), 400);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        test('Vertex AI Express and Full reject deleted secret_id with 400 instead of falling back', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-vertex-strict-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                const manager = new SecretManager(directories);
+                manager.writeSecret(SECRET_KEYS.VERTEXAI, 'active-vertex-key', 'Active Vertex');
+                manager.writeSecret(
+                    SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT,
+                    JSON.stringify({ project_id: 'proj-active', client_email: 'a@b.c', private_key: 'unused' }),
+                    'Active SA',
+                );
+
+                for (const authMode of ['express', 'full']) {
+                    const emitted = [];
+                    const fetchSpy = jest.fn();
+                    const ctx = {
+                        ...createDispatchContext({
+                            request: {
+                                body: {
+                                    chat_completion_source: 'vertexai',
+                                    vertexai_auth_mode: authMode,
+                                    model: 'gemini-2.5-pro',
+                                    messages: [{ role: 'user', content: 'hi' }],
+                                    secret_id: 'deleted-vertex-id',
+                                },
+                                user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                                headers: {},
+                            },
+                            abortController: new AbortController(),
+                            onEmit: (event) => emitted.push(event),
+                        }),
+                        fetch: fetchSpy,
+                    };
+                    ctx.inspection.fail = jest.fn();
+
+                    await dispatchMakerSuite(ctx);
+
+                    expect(fetchSpy).not.toHaveBeenCalled();
+                    const errEvent = emitted.find(e => e.kind === 'error');
+                    expect(errEvent).toBeDefined();
+                    expect(errEvent.data.status).toBe(400);
+                    expect(errEvent.data.code).toBe('secret_not_found');
+                    expect(errEvent.data.message).toContain('deleted-vertex-id');
+                    expect(ctx.inspection.fail).toHaveBeenCalledWith(expect.any(SecretResolutionError), 400);
+                }
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        test('Vertex AI reverse_proxy with stale secret_id succeeds using proxy_password', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-vertex-proxy-stale-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                new SecretManager(directories).writeSecret(SECRET_KEYS.VERTEXAI, 'active-vertex-key', 'Active Vertex');
+                const emitted = [];
+                const fetchSpy = jest.fn(async () => new Response(JSON.stringify({
+                    candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+                }), { status: 200, headers: { 'content-type': 'application/json' } }));
+                const ctx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                chat_completion_source: 'vertexai',
+                                vertexai_auth_mode: 'express',
+                                model: 'gemini-2.5-pro',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                reverse_proxy: 'https://vertex-proxy.example/custom/v1',
+                                proxy_password: 'vp-pw',
+                                secret_id: 'stale-vertex-id',
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: new AbortController(),
+                        onEmit: (event) => emitted.push(event),
+                    }),
+                    fetch: fetchSpy,
+                };
+
+                await dispatchMakerSuite(ctx);
+
+                expect(fetchSpy).toHaveBeenCalledTimes(1);
+                expect(fetchSpy.mock.calls[0][1].headers.Authorization).toBe('Bearer vp-pw');
+                expect(emitted.find(e => e.kind === 'error')).toBeUndefined();
+                expect(emitted.find(e => e.kind === 'head')?.data.status).toBe(200);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        test('Vertex full mode forwards ctx.signal to token exchange and records abort instead of 400 fail', async () => {
+            const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+            const serviceAccountJson = JSON.stringify({
+                type: 'service_account',
+                project_id: 'sa-project',
+                client_email: 'sa@example.iam.gserviceaccount.com',
+                private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+            });
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, serviceAccountJson, 'SA'],
+            ]);
+            const ac = new AbortController();
+            let observedSignal = null;
+            tokenFetch.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+                observedSignal = init?.signal ?? null;
+                const onAbort = () => {
+                    const err = new Error('The operation was aborted.');
+                    err.name = 'AbortError';
+                    reject(err);
+                };
+                if (init?.signal?.aborted) {
+                    onAbort();
+                    return;
+                }
+                init?.signal?.addEventListener('abort', onAbort, { once: true });
+                queueMicrotask(() => ac.abort());
+            }));
+
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                signal: ac.signal,
+                secretsReadImpl: (key) => (key === SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT ? serviceAccountJson : ''),
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    vertexai_auth_mode: 'full',
+                    vertexai_region: 'us-central1',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(observedSignal).toBe(ac.signal);
+            expect(ctx.fetch).not.toHaveBeenCalled();
+            expect(ctx.inspection.abort).toHaveBeenCalledTimes(1);
+            expect(ctx.inspection.fail).not.toHaveBeenCalled();
+            expect(ctx._emitted.some(e => e.kind === 'error')).toBe(true);
+        });
+
+        test('Vertex full mode aborts cleanly without calling ctx.fetch when signal aborts as token exchange resolves', async () => {
+            const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+            const serviceAccountJson = JSON.stringify({
+                type: 'service_account',
+                project_id: 'sa-project',
+                client_email: 'sa@example.iam.gserviceaccount.com',
+                private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+            });
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, serviceAccountJson, 'SA'],
+            ]);
+            const ac = new AbortController();
+            tokenFetch.mockImplementationOnce(async () => {
+                ac.abort();
+                return {
+                    ok: true,
+                    json: async () => ({ access_token: 'sa-access-token' }),
+                };
+            });
+
+            const ctx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                signal: ac.signal,
+                secretsReadImpl: (key) => (key === SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT ? serviceAccountJson : ''),
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-pro',
+                    vertexai_auth_mode: 'full',
+                    vertexai_region: 'us-central1',
+                },
+            });
+
+            await dispatchMakerSuite(ctx);
+
+            expect(ctx.fetch).not.toHaveBeenCalled();
+            expect(ctx.inspection.abort).toHaveBeenCalledTimes(1);
+            expect(ctx.inspection.fail).not.toHaveBeenCalled();
+            expect(ctx._emitted.some(e => e.kind === 'error')).toBe(true);
+        });
+
+        test('encodes apiKey query strings and vertexai_express_project_id path segments in upstream URLs', async () => {
+            const geminiCtx = fakeCtx({
+                source: 'makersuite',
+                secretsReadImpl: (key) => (key === SECRET_KEYS.MAKERSUITE ? 'key+with&special=chars#1' : ''),
+                body: {
+                    chat_completion_source: 'makersuite',
+                    model: 'gemini-2.5-flash',
+                    messages: [{ role: 'user', content: 'hi' }],
+                },
+            });
+            await dispatchMakerSuite(geminiCtx);
+            expect(String(geminiCtx.fetch.mock.calls[0][0])).toContain('?key=key%2Bwith%26special%3Dchars%231');
+
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI, 'vx+key&1=2#3', 'VX'],
+            ]);
+            const vertexCtx = fakeCtx({
+                source: 'vertexai',
+                directories,
+                secretsReadImpl: (key) => (key === SECRET_KEYS.VERTEXAI ? 'vx+key&1=2#3' : ''),
+                body: {
+                    chat_completion_source: 'vertexai',
+                    model: 'gemini-2.5-flash',
+                    vertexai_auth_mode: 'express',
+                    vertexai_region: 'us-central1',
+                    vertexai_express_project_id: 'proj/with space?x=1',
+                    messages: [{ role: 'user', content: 'hi' }],
+                },
+            });
+            await dispatchMakerSuite(vertexCtx);
+            const vertexUrl = String(vertexCtx.fetch.mock.calls[0][0]);
+            expect(vertexUrl).toContain('/projects/proj%2Fwith%20space%3Fx%3D1/locations/us-central1/');
+            expect(vertexUrl).toContain('?key=vx%2Bkey%261%3D2%233');
+        });
+
+        test('Vertex AI express mode uses multi-region hosts for eu/us with and without project id', async () => {
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI, 'vertex-express-key', 'VX'],
+            ]);
+            for (const [region, projectId, expectedUrl] of [
+                ['eu', 'express-project', 'https://aiplatform.eu.rep.googleapis.com/v1/projects/express-project/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent?key=vertex-express-key'],
+                ['us', 'express-project', 'https://aiplatform.us.rep.googleapis.com/v1/projects/express-project/locations/us/publishers/google/models/gemini-2.5-pro:generateContent?key=vertex-express-key'],
+                ['eu', undefined, 'https://aiplatform.eu.rep.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:generateContent?key=vertex-express-key'],
+            ]) {
+                const ctx = fakeCtx({
+                    source: 'vertexai',
+                    directories,
+                    body: {
+                        chat_completion_source: 'vertexai',
+                        model: 'gemini-2.5-pro',
+                        vertexai_auth_mode: 'express',
+                        vertexai_region: region,
+                        ...(projectId ? { vertexai_express_project_id: projectId } : {}),
+                    },
+                });
+                await dispatchMakerSuite(ctx);
+                expect(String(ctx.fetch.mock.calls[0][0])).toBe(expectedUrl);
+            }
+        });
+
+        test('Vertex AI full (service account) mode routes eu, us, global, and single regions to their exact hosts', async () => {
+            const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+            const serviceAccountJson = JSON.stringify({
+                type: 'service_account',
+                project_id: 'sa-project',
+                client_email: 'sa@example.iam.gserviceaccount.com',
+                private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString(),
+            });
+            const directories = makeSecretsDir([
+                [SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT, serviceAccountJson, 'SA'],
+            ]);
+            for (const [region, expectedUrl] of [
+                ['eu', 'https://aiplatform.eu.rep.googleapis.com/v1/projects/sa-project/locations/eu/publishers/google/models/gemini-2.5-pro:generateContent'],
+                ['us', 'https://aiplatform.us.rep.googleapis.com/v1/projects/sa-project/locations/us/publishers/google/models/gemini-2.5-pro:generateContent'],
+                ['global', 'https://aiplatform.googleapis.com/v1/projects/sa-project/locations/global/publishers/google/models/gemini-2.5-pro:generateContent'],
+                ['europe-west2', 'https://europe-west2-aiplatform.googleapis.com/v1/projects/sa-project/locations/europe-west2/publishers/google/models/gemini-2.5-pro:generateContent'],
+            ]) {
+                const ctx = fakeCtx({
+                    source: 'vertexai',
+                    directories,
+                    secretsReadImpl: (key) => (key === SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT ? serviceAccountJson : ''),
+                    body: {
+                        chat_completion_source: 'vertexai',
+                        model: 'gemini-2.5-pro',
+                        vertexai_auth_mode: 'full',
+                        vertexai_region: region,
+                    },
+                });
+                await dispatchMakerSuite(ctx);
+                expect(String(ctx.fetch.mock.calls[0][0])).toBe(expectedUrl);
+            }
         });
     });
 });

@@ -23,13 +23,19 @@ export function getCommonCredentials(request) {
     const secretId = typeof request?.body?.secret_id === 'string'
         ? request.body.secret_id.trim()
         : (typeof request?.body?.secretId === 'string' ? request.body.secretId.trim() : '');
+    const strictSecretId = request?.body?.strict_secret_id === true || request?.body?.strict_secret_id === 'true';
     const reverseProxy = typeof request?.body?.reverse_proxy === 'string'
         ? request.body.reverse_proxy.trim()
         : '';
     const proxyPassword = typeof request?.body?.proxy_password === 'string'
         ? request.body.proxy_password
         : '';
-    return { secretId, reverseProxy, proxyPassword };
+    return {
+        secretId,
+        reverseProxy,
+        proxyPassword,
+        ...(strictSecretId ? { strictSecretId: true } : {}),
+    };
 }
 
 /**
@@ -80,6 +86,7 @@ export function getSourceSettings(source, request) {
             const apiUrl = credentials.reverseProxy || String(request.body.apiUrl || '');
             return {
                 apiUrl,
+                model: String(request.body.model || ''),
                 ...credentials,
             };
         }

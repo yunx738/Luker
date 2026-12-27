@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { CONTRACT_HARNESSES, makeTempFsEngineHarness } from '../harness/contract-harness.js';
 import { WorldInfoRepo } from '../../../src/storage/repositories/world-info-repo.js';
-import { ConflictError, PatchTestFailedError } from '../../../src/storage/errors.js';
+import { ConflictError, PatchTestFailedError, UnreadableResourceError } from '../../../src/storage/errors.js';
 import { normalizeWorldInfoFile } from '../../../src/endpoints/worldinfo.js';
 
 describe.each(CONTRACT_HARNESSES)('WorldInfoRepo on $name — basic CRUD', ({ make }) => {
@@ -133,6 +133,53 @@ describe.each(CONTRACT_HARNESSES)('WorldInfoRepo on $name — patch', ({ make })
             { op: 'test', path: '/entries/0/content', value: 'WRONG' },
         ])).rejects.toBeInstanceOf(PatchTestFailedError);
     });
+
+    test('patch refuses to overwrite an existing corrupt world document with an empty seed', async () => {
+        const rawCorrupt = '{not valid json, preserve me';
+        const nonObjectJson = '["corrupt","preserve me"]';
+        if (h.engine.kind === 'fs') {
+            fs.writeFileSync(path.join(h.dirs.worlds, 'Broken.json'), rawCorrupt, 'utf8');
+        } else if (h.engine.kind === 'sqlite') {
+            h.engine._dbFor(h.handle);
+            const db = h.engine._dbs.get(h.handle);
+            db.prepare('INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES (?, ?, ?, ?, ?)')
+                .run(h.handle, 'Broken', rawCorrupt, Date.now(), 'rev-1');
+        } else if (h.engine.kind === 'mysql') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._conn.execute(
+                'INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES (?, ?, ?, ?, ?)',
+                [h.handle, 'Broken', nonObjectJson, Date.now(), 'rev-1'],
+            ));
+        } else if (h.engine.kind === 'postgres') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._client.query(
+                'INSERT INTO worlds (handle, name, doc, updated_at, revision) VALUES ($1, $2, $3::jsonb, $4, $5)',
+                [h.handle, 'Broken', nonObjectJson, Date.now(), 'rev-1'],
+            ));
+        }
+        await expect(repo.patch(h.handle, 'Broken', [
+            { op: 'add', path: '/entries/0', value: { content: 'clobber' } },
+        ])).rejects.toBeInstanceOf(UnreadableResourceError);
+        let persisted;
+        if (h.engine.kind === 'fs') {
+            persisted = fs.readFileSync(path.join(h.dirs.worlds, 'Broken.json'), 'utf8');
+        } else if (h.engine.kind === 'sqlite') {
+            persisted = h.engine._dbs.get(h.handle)
+                .prepare('SELECT doc FROM worlds WHERE handle=? AND name=?')
+                .get(h.handle, 'Broken').doc;
+        } else if (h.engine.kind === 'mysql') {
+            const [rows] = await h.engine.withTransaction(h.handle, (tx) => tx._conn.execute(
+                'SELECT CAST(doc AS CHAR) AS doc FROM worlds WHERE handle=? AND name=?',
+                [h.handle, 'Broken'],
+            ));
+            persisted = JSON.stringify(JSON.parse(rows[0].doc));
+        } else if (h.engine.kind === 'postgres') {
+            const { rows } = await h.engine.withTransaction(h.handle, (tx) => tx._client.query(
+                'SELECT doc::text AS doc FROM worlds WHERE handle=$1 AND name=$2',
+                [h.handle, 'Broken'],
+            ));
+            persisted = JSON.stringify(JSON.parse(rows[0].doc));
+        }
+        expect(persisted).toBe(h.engine.kind === 'fs' || h.engine.kind === 'sqlite' ? rawCorrupt : nonObjectJson);
+    });
 });
 
 describe.each(CONTRACT_HARNESSES)('WorldInfoRepo on $name — list and resolveName', ({ make }) => {
@@ -145,16 +192,16 @@ describe.each(CONTRACT_HARNESSES)('WorldInfoRepo on $name — list and resolveNa
     afterEach(() => h.cleanup());
 
     test('list returns sorted entries with name + extensions', async () => {
-        await repo.save(h.handle, 'B', { entries: {}, name: 'Bee', extensions: { tag: 'x' } });
-        await repo.save(h.handle, 'A', { entries: {} });
+        await repo.save(h.handle, 'zeta', { entries: {} });
+        await repo.save(h.handle, 'Beta', { entries: {}, name: 'Bee', extensions: { tag: 'x' } });
+        await repo.save(h.handle, 'amber', { entries: {} });
+        await repo.save(h.handle, 'Apex', { entries: {} });
         const list = await repo.list(h.handle);
-        expect(list).toHaveLength(2);
-        expect(list[0].key.name).toBe('A');
-        expect(list[1].key.name).toBe('B');
+        expect(list.map((e) => e.key.name)).toEqual(['Apex', 'Beta', 'amber', 'zeta']);
         expect(list[1].name).toBe('Bee');
         expect(list[1].extensions).toEqual({ tag: 'x' });
         // fallback name when parsed.name is absent
-        expect(list[0].name).toBe('A');
+        expect(list[0].name).toBe('Apex');
         expect(list[0].extensions).toEqual({});
     });
 
@@ -184,6 +231,17 @@ describe.each(CONTRACT_HARNESSES)('WorldInfoRepo on $name — list and resolveNa
         const file = await repo.get(h.handle, canonical);
         expect(file).not.toBeNull();
         expect(file.entries['0'].content).toBe('x');
+    });
+
+    test('listNames returns empty, sorted names, and reflects deletes', async () => {
+        expect(await repo.listNames(h.handle)).toEqual([]);
+        await repo.save(h.handle, 'Zeta', { entries: {} });
+        await repo.save(h.handle, 'Alpha', { entries: {} });
+        await repo.save(h.handle, 'Mid', { entries: {} });
+        expect(await repo.listNames(h.handle)).toEqual(['Alpha', 'Mid', 'Zeta']);
+
+        await repo.delete(h.handle, 'Alpha');
+        expect(await repo.listNames(h.handle)).toEqual(['Mid', 'Zeta']);
     });
 });
 

@@ -84,15 +84,6 @@ async function createRealSkillsAdapter({ deleteOverride } = {}) {
     return { dir, repo, api, seed };
 }
 
-async function waitUntil(predicate, timeoutMs = 5000) {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-        if (await predicate()) return;
-        await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    throw new Error('Timed out waiting for async lifecycle condition');
-}
-
 function makeContext({
     skills,
     extensionSettings = {},
@@ -149,6 +140,7 @@ function makeContext({
             CHARACTER_DELETED: 'characterDeleted',
             CHARACTER_RENAMED: 'character_renamed',
             PRESET_DELETED: 'preset_deleted',
+            PRESET_RENAMED: 'preset_renamed',
         },
     };
 }
@@ -248,42 +240,6 @@ describe('embed-lifecycle — pure helpers and real repository cascade', () => {
         const a = makePayload(['x']);
         expect(mod.mergePayloads([a])).toBe(a);
     });
-
-    test('cascadeDeleteSkillsInScope deletes each installed skill from the real repository', async () => {
-        const { repo, api, seed } = await createRealSkillsAdapter();
-        const scope = { kind: 'character', characterFile: 'A.png' };
-        await seed(scope, ['a', 'b', 'c']);
-        const ctx = makeContext({ skills: api });
-        const out = await mod.cascadeDeleteSkillsInScope({ context: ctx, scope });
-        expect(out).toEqual({ deleted: 3, failed: 0 });
-        expect(await repo.list({ scope })).toEqual([]);
-    });
-
-    test('cascadeDeleteSkillsInScope continues deleting sibling skills when one delete fails', async () => {
-        const { repo, api, seed } = await createRealSkillsAdapter({
-            deleteOverride: async (_scope, name, proceed) => {
-                if (name === 'b') throw new Error('nope');
-                return proceed();
-            },
-        });
-        const scope = { kind: 'character', characterFile: 'Partial.png' };
-        await seed(scope, ['a', 'b']);
-        const ctx = makeContext({ skills: api });
-        const out = await mod.cascadeDeleteSkillsInScope({ context: ctx, scope });
-        expect(out).toEqual({ deleted: 1, failed: 1 });
-        expect((await repo.list({ scope })).map(skill => skill.name)).toEqual(['b']);
-    });
-
-    test('cascadeDeleteSkillsInScope handles empty scope without deleting', async () => {
-        const { api } = await createRealSkillsAdapter();
-        const ctx = makeContext({ skills: api });
-        const out = await mod.cascadeDeleteSkillsInScope({
-            context: ctx,
-            scope: { kind: 'character', characterFile: 'Empty.png' },
-        });
-        expect(out).toEqual({ deleted: 0, failed: 0 });
-        expect(api.delete).not.toHaveBeenCalled();
-    });
 });
 
 describe('embed-lifecycle — character handlers', () => {
@@ -356,7 +312,37 @@ describe('embed-lifecycle — character handlers', () => {
         expect(api.previewExtractEmbed).not.toHaveBeenCalled();
     });
 
-    test('onCharacterDeletedCascade: removes character-scope skills from real repository and clears prompt flag', async () => {
+    test('checkCharEmbeddedSkills: failure does not suppress future prompts and surfaces error via toastr', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { repo, api } = await createRealSkillsAdapter();
+        api.previewExtractEmbed.mockRejectedValueOnce(new Error('network boom'));
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const payload = makePayload(['s1']);
+        const ctx = makeContext({
+            skills: api,
+            characters: [{
+                avatar: 'Retry.png',
+                data: { extensions: { luker: { embedded_skills_source: payload } } },
+            }],
+            characterId: 0,
+        });
+        try {
+            await mod.checkCharEmbeddedSkills({ context: ctx });
+            expect(ctx.accountStorage.getItem('AlertSkills_Retry.png')).toBeNull();
+            expect(global.toastr.error).toHaveBeenCalledWith(expect.stringContaining('network boom'));
+            expect(errSpy).toHaveBeenCalled();
+
+            // Retry succeeds and marks prompt key only after flow completes
+            await mod.checkCharEmbeddedSkills({ context: ctx });
+            expect(ctx.accountStorage.getItem('AlertSkills_Retry.png')).toBe('true');
+            const installed = await repo.list({ scope: { kind: 'character', characterFile: 'Retry.png' } });
+            expect(installed.map(s => s.name)).toEqual(['s1']);
+        } finally {
+            errSpy.mockRestore();
+        }
+    });
+
+    test('onCharacterDeletedCascade: clears prompt flag synchronously without invoking skills network cascade', async () => {
         const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
         const { repo, api, seed } = await createRealSkillsAdapter();
         const scope = { kind: 'character', characterFile: 'A.png' };
@@ -367,8 +353,10 @@ describe('embed-lifecycle — character handlers', () => {
             { id: 0, character: { avatar: 'A.png' } },
             { context: ctx },
         );
-        expect(await repo.list({ scope })).toEqual([]);
         expect(ctx.accountStorage.getItem('AlertSkills_A.png')).toBeNull();
+        expect(api.list).not.toHaveBeenCalled();
+        expect(api.deleteScope).not.toHaveBeenCalled();
+        expect((await repo.list({ scope })).map(s => s.name)).toEqual(['s1', 's2']);
     });
 
     test('onCharacterDeletedCascade: missing avatar → no-op', async () => {
@@ -449,7 +437,27 @@ describe('embed-lifecycle — preset handlers', () => {
         expect(api.previewExtractEmbed).not.toHaveBeenCalled();
     });
 
-    test('onPresetDeletedCascade: removes preset-scope skills from real repository and clears prompt flag', async () => {
+    test('checkPresetEmbeddedSkills: failure does not suppress future prompts and surfaces error via toastr', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { api } = await createRealSkillsAdapter();
+        api.previewExtractEmbed.mockRejectedValueOnce(new Error('preset preview failed'));
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const payload = makePayload(['s1']);
+        const ctx = makeContext({ skills: api });
+        try {
+            await mod.checkPresetEmbeddedSkills({
+                data: { extensions: { luker: { embedded_skills_source: payload } } },
+                presetName: 'rp-retry',
+            }, { context: ctx });
+            expect(ctx.accountStorage.getItem('AlertSkills_preset_rp-retry')).toBeNull();
+            expect(global.toastr.error).toHaveBeenCalledWith(expect.stringContaining('preset preview failed'));
+            expect(errSpy).toHaveBeenCalled();
+        } finally {
+            errSpy.mockRestore();
+        }
+    });
+
+    test('onPresetDeletedCascade: clears prompt flag synchronously without invoking skills network cascade', async () => {
         const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
         const { repo, api, seed } = await createRealSkillsAdapter();
         const scope = { kind: 'preset', name: 'rp4' };
@@ -460,8 +468,11 @@ describe('embed-lifecycle — preset handlers', () => {
             { name: 'rp4' },
             { context: ctx },
         );
-        expect(await repo.list({ scope })).toEqual([]);
         expect(ctx.accountStorage.getItem('AlertSkills_preset_rp4')).toBeNull();
+        expect(api.list).not.toHaveBeenCalled();
+        expect(api.delete).not.toHaveBeenCalled();
+        expect(api.deleteScope).not.toHaveBeenCalled();
+        expect((await repo.list({ scope })).map(s => s.name)).toEqual(['rp-pal']);
     });
 
     test('onPresetDeletedCascade: missing name → no-op', async () => {
@@ -520,45 +531,47 @@ describe('embed-lifecycle — registerSkillEmbedLifecycle', () => {
         expect(first.eventSource._listeners.get('oai_preset_export_ready')).toHaveLength(1);
     });
 
-    test('PRESET_DELETED event triggers real repository cascade delete', async () => {
+    test('PRESET_DELETED event clears prompt flag without calling skills API', async () => {
         const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
         const { repo, api, seed } = await createRealSkillsAdapter();
         const scope = { kind: 'preset', name: 'rp4' };
         await seed(scope, ['pumpernickel']);
         const ctx = makeContext({ skills: api });
+        ctx.accountStorage.setItem('AlertSkills_preset_rp4', 'true');
         mod.registerSkillEmbedLifecycle({ context: ctx });
         await ctx.eventSource.emit('preset_deleted', { name: 'rp4' });
-        await waitUntil(async () => (await repo.list({ scope })).length === 0);
-        expect(await repo.list({ scope })).toEqual([]);
+        expect(ctx.accountStorage.getItem('AlertSkills_preset_rp4')).toBeNull();
+        expect(api.list).not.toHaveBeenCalled();
+        expect(api.delete).not.toHaveBeenCalled();
+        expect(api.deleteScope).not.toHaveBeenCalled();
+        expect((await repo.list({ scope })).map(s => s.name)).toEqual(['pumpernickel']);
     });
 
-    test('CHARACTER_DELETED event triggers real character-scope cascade delete', async () => {
+    test('CHARACTER_DELETED event clears prompt flag without calling skills API', async () => {
         const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
-        const { repo, api, seed } = await createRealSkillsAdapter();
-        const scope = { kind: 'character', characterFile: 'B.png' };
-        await seed(scope, ['char-rule']);
+        const { api } = await createRealSkillsAdapter();
         const ctx = makeContext({ skills: api });
+        ctx.accountStorage.setItem('AlertSkills_B.png', 'true');
         mod.registerSkillEmbedLifecycle({ context: ctx });
         await ctx.eventSource.emit('characterDeleted', { id: 0, character: { avatar: 'B.png' } });
-        await waitUntil(async () => (await repo.list({ scope })).length === 0);
-        expect(await repo.list({ scope })).toEqual([]);
+        expect(ctx.accountStorage.getItem('AlertSkills_B.png')).toBeNull();
+        expect(api.list).not.toHaveBeenCalled();
+        expect(api.deleteScope).not.toHaveBeenCalled();
     });
 
-    test('CHARACTER_RENAMED migrates AlertSkills flag and renames character-scope skills directory', async () => {
+    test('CHARACTER_RENAMED migrates AlertSkills flag synchronously without calling skills.renameScope', async () => {
         const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
         const { repo, api, seed } = await createRealSkillsAdapter();
         const oldScope = { kind: 'character', characterFile: 'Ash v1.png' };
-        const newScope = { kind: 'character', characterFile: 'Ash v2.png' };
         await seed(oldScope, ['tide-rule']);
         const ctx = makeContext({ skills: api });
         ctx.accountStorage.setItem('AlertSkills_Ash v1.png', 'true');
         mod.registerSkillEmbedLifecycle({ context: ctx });
         await ctx.eventSource.emit('character_renamed', 'Ash v1.png', 'Ash v2.png');
-        await waitUntil(async () => (await repo.list({ scope: newScope })).length === 1);
         expect(ctx.accountStorage.getItem('AlertSkills_Ash v1.png')).toBeNull();
         expect(ctx.accountStorage.getItem('AlertSkills_Ash v2.png')).toBe('true');
-        expect((await repo.list({ scope: oldScope }))).toEqual([]);
-        expect((await repo.list({ scope: newScope })).map(s => s.name)).toEqual(['tide-rule']);
+        expect(api.renameScope).not.toHaveBeenCalled();
+        expect((await repo.list({ scope: oldScope })).map(s => s.name)).toEqual(['tide-rule']);
     });
 
     test('CHARACTER_RENAMED migrates AlertSkills flag cleanly when character has no installed skills', async () => {
@@ -570,5 +583,140 @@ describe('embed-lifecycle — registerSkillEmbedLifecycle', () => {
         await ctx.eventSource.emit('character_renamed', 'Plain v1.png', 'Plain v2.png');
         expect(ctx.accountStorage.getItem('AlertSkills_Plain v1.png')).toBeNull();
         expect(ctx.accountStorage.getItem('AlertSkills_Plain v2.png')).toBe('true');
+        expect(api.renameScope).not.toHaveBeenCalled();
+    });
+
+    test('PRESET_RENAMED migrates AlertSkills_preset_ flag synchronously for global presets and ignores character-origin renames', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { api } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+        ctx.accountStorage.setItem('AlertSkills_preset_OldGlobal', 'true');
+        ctx.accountStorage.setItem('AlertSkills_preset_SharedName', 'true');
+        mod.registerSkillEmbedLifecycle({ context: ctx });
+
+        await ctx.eventSource.emit('preset_renamed', {
+            apiId: 'openai',
+            oldName: 'OldGlobal',
+            newName: 'NewGlobal',
+        });
+        expect(ctx.accountStorage.getItem('AlertSkills_preset_OldGlobal')).toBeNull();
+        expect(ctx.accountStorage.getItem('AlertSkills_preset_NewGlobal')).toBe('true');
+        expect(api.renameScope).not.toHaveBeenCalled();
+
+        // Card-bound preset rename must not touch global preset prompt memory.
+        await ctx.eventSource.emit('preset_renamed', {
+            apiId: 'openai',
+            oldName: 'SharedName',
+            newName: 'RenamedCard',
+            origin: { kind: 'character', avatar: 'Alice.png' },
+        });
+        expect(ctx.accountStorage.getItem('AlertSkills_preset_SharedName')).toBe('true');
+        expect(ctx.accountStorage.getItem('AlertSkills_preset_RenamedCard')).toBeNull();
+    });
+});
+
+describe('orch-preset embedded skill lifecycle', () => {
+    let origToastr;
+
+    beforeEach(() => {
+        origToastr = global.toastr;
+        global.toastr = { info: jest.fn(), success: jest.fn(), error: jest.fn() };
+    });
+
+    afterEach(() => {
+        global.toastr = origToastr;
+    });
+
+    test('onOrchPresetDeletedCascade deletes the real orch-preset scope directory on disk and clears prompt key', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { repo, api, seed } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+        const scope = { kind: 'orch-preset', mode: 'director', name: 'RP4' };
+        await seed(scope, ['director-skill']);
+        expect((await repo.list({ scope })).map(s => s.name)).toEqual(['director-skill']);
+        ctx.accountStorage.setItem('AlertSkills_orch_preset_director_RP4', 'true');
+
+        await mod.onOrchPresetDeletedCascade({ mode: 'director', name: 'RP4' }, { context: ctx });
+
+        expect(await repo.list({ scope })).toEqual([]);
+        expect(ctx.accountStorage.getItem('AlertSkills_orch_preset_director_RP4')).toBeNull();
+    });
+
+    test('onOrchPresetDeletedCascade is a no-op when name is missing', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { api } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+        ctx.accountStorage.setItem('AlertSkills_orch_preset_director_RP4', 'true');
+
+        await mod.onOrchPresetDeletedCascade({ mode: 'director' }, { context: ctx });
+
+        expect(ctx.skills.deleteScope).not.toHaveBeenCalled();
+        expect(ctx.accountStorage.getItem('AlertSkills_orch_preset_director_RP4')).toBe('true');
+    });
+
+    test('checkOrchPresetEmbeddedSkills materializes embedded skills into real orch-preset scope on disk', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { repo, api } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+        const embeddedPayload = {
+            version: 1,
+            items: [{
+                bundleFormat: 'inline-files-v1',
+                name: 'skill-a',
+                files: [{ path: 'SKILL.md', encoding: 'utf8', content: '---\nname: skill-a\ndescription: "Description for skill-a"\n---\n\nDirector skill body.\n' }],
+            }],
+        };
+        const importedData = { name: 'RP5', extensions: { luker: { embedded_skills_source: embeddedPayload } } };
+
+        await mod.checkOrchPresetEmbeddedSkills(
+            { data: importedData, mode: 'director', name: 'RP5' },
+            { context: ctx, t: (s) => s },
+        );
+
+        const scope = { kind: 'orch-preset', mode: 'director', name: 'RP5' };
+        const installed = await repo.list({ scope });
+        expect(installed.map(skill => skill.name)).toEqual(['skill-a']);
+        const file = await repo.readFile({ scope, name: 'skill-a', path: 'SKILL.md' });
+        expect(file.content).toContain('Director skill body.');
+    });
+
+    test('checkOrchPresetEmbeddedSkills is a no-op when data lacks embedded_skills_source', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { api } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+
+        await mod.checkOrchPresetEmbeddedSkills(
+            { data: { name: 'RP5', mainAgent: { systemPrompt: 'plain' } }, mode: 'director', name: 'RP5' },
+            { context: ctx, t: (s) => s },
+        );
+
+        expect(ctx.skills.previewExtractEmbed).not.toHaveBeenCalled();
+    });
+
+    test('checkOrchPresetEmbeddedSkills does not set prompt key when import fails and surfaces toastr error', async () => {
+        const mod = await import('../../public/scripts/skills/embed-lifecycle.js');
+        const { api } = await createRealSkillsAdapter();
+        const ctx = makeContext({ skills: api });
+        ctx.skills.previewExtractEmbed.mockRejectedValueOnce(new Error('orch preview failed'));
+        const errSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+        const embeddedPayload = {
+            version: 1,
+            items: [{
+                bundleFormat: 'inline-files-v1',
+                name: 'skill-a',
+                files: [{ path: 'SKILL.md', encoding: 'utf8', content: '---\nname: skill-a\ndescription: "desc"\n---\nbody\n' }],
+            }],
+        };
+        try {
+            await mod.checkOrchPresetEmbeddedSkills(
+                { data: { name: 'RP6', extensions: { luker: { embedded_skills_source: embeddedPayload } } }, mode: 'director', name: 'RP6' },
+                { context: ctx, t: (s) => s },
+            );
+            expect(ctx.accountStorage.getItem('AlertSkills_orch_preset_director_RP6')).toBeNull();
+            expect(global.toastr.error).toHaveBeenCalledWith(expect.stringContaining('orch preview failed'));
+            expect(errSpy).toHaveBeenCalled();
+        } finally {
+            errSpy.mockRestore();
+        }
     });
 });

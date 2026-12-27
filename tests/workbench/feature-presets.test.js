@@ -4,8 +4,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
-import fs from 'node:fs';
-import path from 'node:path';
 import { TextEncoder } from 'node:util';
 import {
     createFeaturePresetsSection,
@@ -14,8 +12,8 @@ import {
     importPresetFromUrlToLibrary,
     translateImportErrorCode,
 } from '../../public/scripts/extensions/workbench/pages/feature-presets.js';
-import { registerWorkbenchLocaleData } from '../../public/scripts/extensions/workbench/locale-data.js';
-import { CURRENT_PRESET_SENTINEL, BUILTIN_PRESET_REFS } from '../../public/scripts/lib/builtin-presets.js';
+import { ZH_CN as WB_ZH_CN, ZH_TW as WB_ZH_TW } from '../../public/scripts/extensions/workbench/i18n.js';
+import { CURRENT_PRESET_SENTINEL } from '../../public/scripts/lib/builtin-presets.js';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
@@ -24,7 +22,6 @@ const ALL_IMPORT_ERROR_CODES = [
     'invalid_url',
     'unsupported_protocol',
     'url_credentials_forbidden',
-    'non_default_port',
     'ssrf_blocked',
     'response_too_large',
     'invalid_json',
@@ -44,10 +41,10 @@ let activeLocale = 'en';
 
 function makeLocaleContext(locale = 'en', { existingPresets = [], savePreset = jest.fn(async () => {}) } = {}) {
     activeLocale = locale;
-    const tables = {};
-    registerWorkbenchLocaleData((loc, map) => {
-        tables[loc] = { ...(tables[loc] || {}), ...map };
-    });
+    const tables = {
+        'zh-cn': { ...WB_ZH_CN },
+        'zh-tw': { ...WB_ZH_TW },
+    };
     const lookup = (loc, text, key = null) => {
         const lookupKey = key || text;
         if (loc === 'en') return lookupKey;
@@ -93,32 +90,6 @@ describe('workbench feature presets section & helpers', () => {
         delete globalThis.Luker;
         delete globalThis.fetch;
         jest.restoreAllMocks();
-    });
-
-    test('renders only the 2 built-in virtual presets with Imported badge plus Local JSON and Import from URL actions', () => {
-        const userPresets = ['plugin-only', 'My Story Preset'];
-        globalThis.Luker = { getContext: () => makeLocaleContext('en', { existingPresets: userPresets }) };
-        const app = {
-            toast: jest.fn(),
-            listOpenAIPresetNames: () => [...userPresets],
-        };
-
-        const sec = createFeaturePresetsSection(app);
-        document.body.appendChild(sec.el);
-
-        const rows = [...sec.el.querySelectorAll('.wb-fp-row')];
-        expect(rows).toHaveLength(2);
-        expect(rows.map(r => r.dataset.presetId)).toEqual(['plugin-only', 'agent-director']);
-
-        // plugin-only shows Imported badge; agent-director does not; My Story Preset is NOT listed in Section 3
-        expect(rows[0].classList.contains('is-imported')).toBe(true);
-        expect(rows[0].querySelector('[data-fp-imported="true"]')).not.toBeNull();
-        expect(rows[1].classList.contains('is-imported')).toBe(false);
-        expect(rows[1].querySelector('[data-fp-imported="true"]')).toBeNull();
-        expect(sec.el.textContent).not.toContain('My Story Preset');
-
-        expect(sec.el.querySelector('[data-fp-action="upload-local"]')).not.toBeNull();
-        expect(sec.el.querySelector('[data-fp-action="import-url"]')).not.toBeNull();
     });
 
     test('local JSON upload validates UTF-8 byte size <= 2 MiB, strips connection fields, confirms overwrite, and saves with { select: false }', async () => {
@@ -280,7 +251,7 @@ describe('workbench feature presets section & helpers', () => {
         expect(document.querySelector('dialog.wb-fp-url-dialog')).toBeNull();
     });
 
-    test('translates all 18 backend import error codes without raw English fallback and saves data.preset directly without re-stringifying/re-parsing', async () => {
+    test('translates all backend import error codes without raw English fallback and saves data.preset directly without re-stringifying/re-parsing', async () => {
         for (const loc of ['zh-cn', 'zh-tw']) {
             const ctxLoc = makeLocaleContext(loc);
             globalThis.Luker = { getContext: () => ctxLoc };
@@ -337,7 +308,7 @@ describe('workbench feature presets section & helpers', () => {
             }),
         }));
 
-        const res = await importPresetFromUrlToLibrary('https://example.com/remote-clean.json', {
+        const res = await importPresetFromUrlToLibrary('https://example.com:8443/remote-clean.json', {
             context: ctxEn,
             fetchImpl: fetchOk,
         });
@@ -460,46 +431,4 @@ describe('workbench feature presets section & helpers', () => {
         expect(savePreset).not.toHaveBeenCalled();
     });
 
-    test('renders "Derive from an existing preset" button, invokes openPresetDerivation with plugin-only ref, and refreshes after completion', async () => {
-        const userPresets = ['plugin-only'];
-        const zhCnCore = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), '..', 'public/locales/zh-cn.json'), 'utf8'));
-        const zhTwCore = JSON.parse(fs.readFileSync(path.resolve(process.cwd(), '..', 'public/locales/zh-tw.json'), 'utf8'));
-        expect(zhCnCore['Derive from an existing preset']).toBe('从现有预设派生');
-        expect(zhTwCore['Derive from an existing preset']).toBe('從現有預設派生');
-
-        const ctx = makeLocaleContext('en', { existingPresets: userPresets });
-        globalThis.Luker = { getContext: () => ctx };
-        const onImported = jest.fn();
-        const openDerivation = jest.fn(async () => {
-            userPresets.push('Derived Clean');
-            return { opened: true };
-        });
-        const app = {
-            toast: jest.fn(),
-            listOpenAIPresetNames: () => [...userPresets],
-        };
-
-        const sec = createFeaturePresetsSection(app, { onImported, openDerivation });
-        document.body.appendChild(sec.el);
-
-        const deriveBtn = sec.el.querySelector('[data-fp-action="derive-existing"]');
-        expect(deriveBtn).not.toBeNull();
-        expect(deriveBtn.textContent).toContain('Derive from an existing preset');
-        expect(sec.el.querySelector('.wb-fp-sources').contains(deriveBtn)).toBe(true);
-
-        deriveBtn.click();
-        await flush();
-
-        expect(openDerivation).toHaveBeenCalledTimes(1);
-        expect(openDerivation).toHaveBeenCalledWith('jailbreak-only', { referencePreset: BUILTIN_PRESET_REFS.pluginOnly });
-        expect(onImported).toHaveBeenCalledTimes(1);
-
-        // Error from openDerivation surfaces via toast error instead of unhandled rejection
-        openDerivation.mockRejectedValueOnce(new Error('Workbench unavailable'));
-        deriveBtn.click();
-        await flush();
-        expect(app.toast).toHaveBeenCalledWith('Workbench unavailable', { error: true });
-
-        sec.destroy();
-    });
 });

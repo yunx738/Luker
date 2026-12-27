@@ -1,15 +1,24 @@
 import path from 'node:path';
 import fs from 'node:fs';
-import { finished } from 'node:stream/promises';
+import { pipeline } from 'node:stream/promises';
 
 import mime from 'mime-types';
 import express from 'express';
 import sanitize from 'sanitize-filename';
-import fetch from 'node-fetch';
 
 import { UNSAFE_EXTENSIONS } from '../constants.js';
-import { clientRelativePath, isValidUrl } from '../util.js';
-import { getHostFromUrl, isHostWhitelisted } from './content-manager.js';
+import { assertWritable, isReadOnly } from '../storage/read-only-mode.js';
+import { StorageReadOnlyError } from '../storage/errors.js';
+import { clientRelativePath, clientRelativeUrl, isValidUrl } from '../util.js';
+import {
+    HostNotWhitelistedError,
+    buildHostNotWhitelistedPayload,
+    fetchFromWhitelistedHost,
+    getHostFromUrl,
+    getHttpProtocolFromUrl,
+    isHostWhitelisted,
+    normalizeApprovedHosts,
+} from '../import-whitelist.js';
 import { runGatedWrite } from '../sync/in-progress-gate.js';
 import { makeStagingPath, isStagingEntryName } from '../sync/staging.js';
 
@@ -21,6 +30,13 @@ const VALID_CATEGORIES = ['bgm', 'ambient', 'blip', 'live2d', 'vrm', 'character'
  * @returns {{error: boolean, message?: string}} Whether validation failed, and why if so
  */
 export function validateAssetFileName(inputFilename) {
+    if (typeof inputFilename !== 'string') {
+        return {
+            error: true,
+            message: 'Filename is required.',
+        };
+    }
+
     if (!/^[a-zA-Z0-9_\-.]+$/.test(inputFilename)) {
         return {
             error: true,
@@ -114,7 +130,9 @@ router.post('/get', async (request, response) => {
 
     try {
         if (fs.existsSync(folderPath) && fs.statSync(folderPath).isDirectory()) {
-            ensureFoldersExist(request.user.directories);
+            if (!isReadOnly()) {
+                ensureFoldersExist(request.user.directories);
+            }
 
             const folders = fs.readdirSync(folderPath, { withFileTypes: true })
                 .filter(file => file.isDirectory());
@@ -178,6 +196,7 @@ router.post('/get', async (request, response) => {
         }
     } catch (err) {
         console.error(err);
+        return response.status(500).send({ error: 'Failed to read assets.' });
     }
     return response.send(output);
 });
@@ -205,6 +224,7 @@ router.post('/download', async (request, response) => {
         stagingDir = null;
     };
     try {
+        assertWritable();
         if (!isValidUrl(request.body.url)) {
             console.warn('Asset download failed: Must be a valid URL');
             return response.sendStatus(400);
@@ -212,11 +232,22 @@ router.post('/download', async (request, response) => {
 
         const url = String(request.body.url);
         const inputCategory = request.body.category;
+        const isAdmin = Boolean(request.user?.profile?.admin);
+        const approvedHosts = isAdmin ? normalizeApprovedHosts(request.body?.approvedHosts) : null;
 
         const host = getHostFromUrl(url);
-        if (!isHostWhitelisted(host)) {
+        if (!host) {
+            console.warn('Asset download failed: Must be a valid HTTP(S) URL');
+            return response.sendStatus(400);
+        }
+        if (!isHostWhitelisted(host, approvedHosts)) {
             console.error(`Received an import for "${host}", but site is not whitelisted. This domain must be added to the config key "whitelistImportDomains" to allow import from this source.`);
-            return response.sendStatus(404);
+            return response.status(403).json(buildHostNotWhitelistedPayload({
+                host,
+                protocol: getHttpProtocolFromUrl(url),
+                isRedirect: false,
+                canApprove: isAdmin,
+            }));
         }
 
         // Check category
@@ -231,7 +262,6 @@ router.post('/download', async (request, response) => {
         }
 
         // Validate filename
-        ensureFoldersExist(request.user.directories);
         const validation = validateAssetFileName(request.body.filename);
         if (validation.error)
             return response.status(400).send(validation.message);
@@ -244,13 +274,13 @@ router.post('/download', async (request, response) => {
         const tempPath = path.join(stagingDir, request.body.filename);
         console.info('Request received to download', url, 'to', file_path);
 
-        const res = await fetch(url);
+        const { response: res } = await fetchFromWhitelistedHost(url, { approvedHosts });
         if (!res.ok || res.body === null) {
             throw new Error(`Unexpected response ${res.statusText}`);
         }
         const fileStream = fs.createWriteStream(tempPath, { flags: 'wx' });
         // @ts-ignore
-        await finished(res.body.pipe(fileStream));
+        await pipeline(res.body, fileStream);
 
         if (category === 'character') {
             const fileContent = fs.readFileSync(tempPath);
@@ -264,13 +294,27 @@ router.post('/download', async (request, response) => {
         console.info('Download finished, moving file from', tempPath, 'to', file_path);
         const syncOwner = { handle: request.user.profile.handle, userRoot: request.user.directories.root };
         await runGatedWrite(syncOwner, async () => {
-            fs.copyFileSync(tempPath, file_path);
+            ensureFoldersExist(request.user.directories);
+            fs.renameSync(tempPath, file_path);
         });
         await removeStaging();
         response.sendStatus(200);
     } catch (error) {
-        console.error(error);
         await removeStaging();
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).json({ error: 'storage_read_only', message: error.message });
+        }
+        if (error instanceof HostNotWhitelistedError) {
+            const isAdmin = Boolean(request.user?.profile?.admin);
+            console.error(`Received an import for "${error.host}", but site is not whitelisted. This domain must be added to the config key "whitelistImportDomains" to allow import from this source.`);
+            return response.status(403).json(buildHostNotWhitelistedPayload({
+                host: error.host,
+                protocol: error.protocol,
+                isRedirect: error.isRedirect,
+                canApprove: isAdmin,
+            }));
+        }
+        console.error(error);
         response.sendStatus(500);
     }
 });
@@ -284,6 +328,15 @@ router.post('/download', async (request, response) => {
  * @returns {void}
  */
 router.post('/delete', async (request, response) => {
+    try {
+        assertWritable();
+    } catch (error) {
+        if (error instanceof StorageReadOnlyError) {
+            return response.status(503).json({ error: 'storage_read_only', message: error.message });
+        }
+        throw error;
+    }
+
     const inputCategory = request.body.category;
 
     // Check category
@@ -334,6 +387,10 @@ router.post('/character', async (request, response) => {
 
     // For backwards compatibility, don't reject invalid character names, just sanitize them
     const name = sanitize(request.query.name.toString());
+    if (!name) {
+        console.error('Bad request: invalid character name.');
+        return response.sendStatus(400);
+    }
     const inputCategory = request.query.category;
 
     // Check category
@@ -376,7 +433,7 @@ router.post('/character', async (request, response) => {
                 });
 
             for (let i of files)
-                output.push(`/characters/${name}/${category}/${i}`);
+                output.push(clientRelativeUrl(request.user.directories.root, path.join(folderPath, i)));
         }
         return response.send(output);
     } catch (err) {

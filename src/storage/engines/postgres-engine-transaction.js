@@ -1,6 +1,12 @@
 import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
-import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
+import {
+    chatHeaderWithIntegrity,
+    chatLocation,
+    normalizeChatTimestampMs,
+    parseChatDocument,
+    parseChatJson,
+} from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
 import { randomUUID } from 'node:crypto';
 import { findNameMatch } from '../../util.js';
@@ -128,8 +134,8 @@ export function registerChatHandler(tx) {
                 header: parsed.header,
                 body: parsed.body,
                 integrity: row.integrity ?? '',
-                updatedAt: row.updated_at,
-                createdAt: row.created_at,
+                updatedAt: normalizeChatTimestampMs(row.updated_at),
+                createdAt: normalizeChatTimestampMs(row.created_at),
             };
         },
         async put(key, record, { ifAbsent = false } = {}) {
@@ -145,8 +151,8 @@ export function registerChatHandler(tx) {
             // Preserve existing created_at on upsert; only set fresh on first insert.
             const existing = await readRow(p);
             const now = Date.now();
-            const updatedAt = record.updatedAt ?? now;
-            const createdAt = record.createdAt ?? existing?.created_at ?? now;
+            const updatedAt = normalizeChatTimestampMs(record.updatedAt ?? now);
+            const createdAt = normalizeChatTimestampMs(record.createdAt ?? existing?.created_at ?? now);
             if (ifAbsent) {
                 const result = await client.query(`INSERT INTO chats (handle, char_dir, name, is_group, group_id, doc, updated_at, created_at)
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
@@ -203,9 +209,12 @@ export function registerChatHandler(tx) {
                 header: undefined,
                 body: undefined,
                 integrity: undefined,
-                updatedAt: row.updated_at,
-                createdAt: row.created_at,
+                updatedAt: normalizeChatTimestampMs(row.updated_at),
+                createdAt: normalizeChatTimestampMs(row.created_at),
             }));
+            if (filter.orderBy !== 'name') {
+                out.sort((a, b) => b.updatedAt - a.updatedAt);
+            }
             if (typeof filter.limit === 'number') return out.slice(0, filter.limit);
             return out;
         },
@@ -304,18 +313,28 @@ export function registerSettingsHandler(tx) {
     const client = tx._client;
     tx._handlers.set('settings', {
         async get(key) {
-            const r = await client.query('SELECT doc FROM settings WHERE handle=$1', [key.handle]);
+            const r = await client.query('SELECT doc::text AS doc FROM settings WHERE handle=$1', [key.handle]);
             if (!r.rows.length) return null;
-            return coerceJson(r.rows[0].doc);
+            const raw = r.rows[0].doc;
+            return typeof raw === 'string' ? JSON.parse(raw) : raw;
         },
         async read(key) {
-            const r = await client.query('SELECT doc FROM settings WHERE handle=$1', [key.handle]);
+            const r = await client.query('SELECT doc::text AS doc FROM settings WHERE handle=$1', [key.handle]);
             if (!r.rows.length) return { exists: false };
-            return { exists: true, valid: true, value: coerceJson(r.rows[0].doc) };
+            const raw = r.rows[0].doc;
+            const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            return { exists: true, valid: true, value };
         },
         async getResourceField(key, segments) {
             const r = await client.query(
-                'SELECT jsonb_typeof(doc #> $2::text[]) AS type, doc #> $2::text[] AS value FROM settings WHERE handle=$1',
+                `SELECT CASE
+                    WHEN coalesce(array_length($2::text[], 1), 0) = 0
+                      OR (SELECT bool_and(jsonb_typeof(doc #> ($2::text[])[1:i]) = 'object')
+                          FROM generate_series(0, array_length($2::text[], 1) - 1) AS i)
+                    THEN jsonb_typeof(doc #> $2::text[])
+                 END AS type,
+                 doc #> $2::text[] AS value
+                 FROM settings WHERE handle=$1`,
                 [key.handle, segments],
             );
             if (!r.rows.length || r.rows[0].type == null) return { exists: false };
@@ -327,7 +346,13 @@ export function registerSettingsHandler(tx) {
         },
         async getResourceFieldType(key, segments) {
             const r = await client.query(
-                'SELECT jsonb_typeof(doc #> $2::text[]) AS type FROM settings WHERE handle=$1',
+                `SELECT CASE
+                    WHEN coalesce(array_length($2::text[], 1), 0) = 0
+                      OR (SELECT bool_and(jsonb_typeof(doc #> ($2::text[])[1:i]) = 'object')
+                          FROM generate_series(0, array_length($2::text[], 1) - 1) AS i)
+                    THEN jsonb_typeof(doc #> $2::text[])
+                 END AS type
+                 FROM settings WHERE handle=$1`,
                 [key.handle, segments],
             );
             if (!r.rows.length || r.rows[0].type == null) return { exists: false };
@@ -365,8 +390,13 @@ export function registerPresetHandler(tx) {
             );
             if (!r.rows.length) return null;
             const parsed = coerceJson(r.rows[0].doc);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-            return null;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw Object.assign(
+                    new Error(`Unsupported preset document shape for ${p.dir_key}/${p.name}; expected an object`),
+                    { code: 'PRESET_DOCUMENT_INVALID' },
+                );
+            }
+            return parsed;
         },
         async read(key) {
             const p = presetKeyToParams(key);
@@ -422,8 +452,13 @@ export function registerPresetHandler(tx) {
         );
         if (!r.rows.length) return null;
         const parsed = coerceJson(r.rows[0].doc);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-        return null;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw Object.assign(
+                new Error(`Unsupported preset document shape for ${p.dir_key}/${p.name} [${namespace}]; expected an object`),
+                { code: 'PRESET_DOCUMENT_INVALID' },
+            );
+        }
+        return parsed;
     };
 
     tx.putPresetState = async (key, namespace, doc) => {
@@ -724,7 +759,7 @@ export function registerGroupHandler(tx) {
             [filter.handle],
         );
         const chatQ = await client.query(
-            `SELECT group_id, updated_at, LENGTH(doc::text) AS doc_len
+            `SELECT group_id, updated_at, octet_length(doc::text) AS doc_len
              FROM chats WHERE handle=$1 AND is_group=1`,
             [filter.handle],
         );
@@ -749,12 +784,18 @@ export function registerGroupHandler(tx) {
             let chat_size = 0;
             let date_last_chat = 0;
             if (Array.isArray(group.chats)) {
-                for (const chatId of group.chats) {
-                    const matches = chatByGroupId.get(String(chatId));
+                const memberChats = new Set(
+                    group.chats
+                        .map((id) => String(id ?? '').trim().replace(/\.jsonl$/i, ''))
+                        .filter(Boolean),
+                );
+                for (const chatId of memberChats) {
+                    const matches = chatByGroupId.get(chatId);
                     if (!matches) continue;
                     for (const c of matches) {
                         chat_size += Number(c.doc_len) || 0;
-                        if (c.updated_at > date_last_chat) date_last_chat = c.updated_at;
+                        const updatedAtMs = normalizeChatTimestampMs(c.updated_at);
+                        if (updatedAtMs > date_last_chat) date_last_chat = updatedAtMs;
                     }
                 }
             }

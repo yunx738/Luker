@@ -3,8 +3,14 @@
 // Shared UI primitives for the lens and workbench surfaces. All DOM nodes are
 // built with h() using textContent / createTextNode — never innerHTML.
 
-import { h } from './util.js';
+import { resolvePublicAssetUrl } from '../lib/asset-url.js';
+import { cleanupPopupChildOverlays, getTopmostNativePopupDialog, hasOpenPopupChildOverlay } from '../lib/popup-dialog.js';
+import { shouldBlockEscapeClose } from '../lib/code-editor-core.js';
+import { getTopmostOpenDialog, h } from './util.js';
 import { fitToViewport } from './viewport.js';
+import { createLukerSelect } from './select.js';
+
+const OVERLAY_DISMISS_SYMBOL = Symbol.for('luker.overlay.dismiss');
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const circle = (cx, cy, r) => `M${cx - r} ${cy}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
@@ -30,6 +36,8 @@ const SHARED_ICON_PATHS = {
     externalLink: 'M14 4h6v6M10 14L20 4M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6',
     terminal: 'M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 10l3 2.5L8 15M13 15h4',
     image: `M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM4 16l4.5-4.5 3.5 3.5 3-3 5 5${circle(9, 9.5, 1.3)}`,
+    paperclip: 'M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48',
+    file: 'M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6',
     bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9M13.73 21a2 2 0 0 1-3.46 0',
     smartphone: 'M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM12 18h.01',
 };
@@ -214,26 +222,45 @@ export function emptyState(iconName, title, hint = '', action = null, {
         action);
 }
 
-/** @param {{ value: string, label: string, disabled?: boolean }[]} options */
+/**
+ * Unified `luker-select` input. Returns the `.luker-select` wrapper with synced `.value`,
+ * `.selectedIndex`, `.disabled`, `.options`, `.select`, `.trigger`, `.sync()`, `.refresh()`,
+ * and `.destroy()`. `dataset` entries are attached strictly to the backing `.select` element
+ * so attribute selectors always hit the real `<select>`.
+ * @param {{ value: string, label: string, disabled?: boolean, group?: string }[]} options
+ */
 export function selectInput(options, value, onChange = null, {
     ariaLabel = '',
     follow = false,
     className = '',
     disabled = false,
+    dataset = null,
+    searchable = 'auto',
+    allowClear = false,
+    placeholder = '',
+    searchPlaceholder = '',
+    emptyText = '',
+    dropdownClassName = '',
+    translate = null,
 } = {}) {
-    const el = h('select', {
-        class: `lw-select ${className}`.trim(),
-        'aria-label': ariaLabel || null,
+    return createLukerSelect({
+        options,
+        value,
+        onChange,
+        ariaLabel,
+        follow,
+        className,
+        selectClassName: 'lw-select',
         disabled,
-    }, options.map(o => h('option', { value: o.value, text: o.label, disabled: o.disabled })));
-    el.value = String(value ?? '');
-    const paint = () => el.classList.toggle('is-follow', Boolean(follow) && el.value === options[0]?.value);
-    paint();
-    el.addEventListener('change', () => {
-        paint();
-        onChange?.(el.value);
+        dataset,
+        searchable,
+        allowClear,
+        placeholder,
+        searchPlaceholder,
+        emptyText,
+        dropdownClassName,
+        translate,
     });
-    return el;
 }
 
 export function formField(label, control, { className = '' } = {}) {
@@ -256,7 +283,7 @@ export function ensureDialogStyles(doc = globalThis.document) {
         link = doc.createElement('link');
         link.id = TOKENS_CSS_ID;
         link.rel = 'stylesheet';
-        link.href = new URL('./tokens.css', import.meta.url).href;
+        link.href = resolvePublicAssetUrl('scripts/lens-shared/tokens.css');
         doc.head.appendChild(link);
     }
     return link;
@@ -303,11 +330,43 @@ const FOCUSABLE_SELECTOR = [
 ].join(', ');
 
 const activeModalStack = [];
+/** @type {WeakMap<Element, Set<Element>>} */
+const bodyDialogBackdrops = new WeakMap();
+
+function syncBodyDialogOpenClass(docBody, backdrop, isOpen) {
+    if (!docBody?.classList) return;
+    let set = bodyDialogBackdrops.get(docBody);
+    if (set) {
+        for (const el of set) {
+            if (!el.isConnected && el !== backdrop) set.delete(el);
+        }
+    }
+    if (isOpen) {
+        if (!set) {
+            set = new Set();
+            bodyDialogBackdrops.set(docBody, set);
+        }
+        set.add(backdrop);
+        if (!docBody.classList.contains('lw-dialog-open')) {
+            docBody.classList.add('lw-dialog-open');
+        }
+    } else if (set) {
+        set.delete(backdrop);
+        if (set.size === 0) {
+            bodyDialogBackdrops.delete(docBody);
+            docBody.classList.remove('lw-dialog-open');
+        }
+    }
+}
 
 function normalizeDialogCall(hostOrOptions, maybeOptions) {
     const hasHost = hostOrOptions instanceof Node;
     const options = (maybeOptions !== undefined ? maybeOptions : (hasHost ? {} : hostOrOptions)) || {};
-    const host = hasHost ? hostOrOptions : (options.host || globalThis.document?.body);
+    const doc = globalThis.document;
+    const defaultHost = getTopmostNativePopupDialog()
+        || getTopmostOpenDialog(doc)
+        || doc?.body;
+    const host = hasHost ? hostOrOptions : (options.host || defaultHost);
     return { host, options };
 }
 
@@ -324,6 +383,7 @@ function attachModalLifecycle({
     focusInitial,
 }) {
     activeModalStack.push(backdrop);
+    backdrop[OVERLAY_DISMISS_SYMBOL] = onDismiss;
     const isTopmost = () => backdrop.isConnected && activeModalStack[activeModalStack.length - 1] === backdrop;
     const ownerDialog = host instanceof Element ? host.closest('dialog') : null;
 
@@ -333,6 +393,7 @@ function attachModalLifecycle({
     const onDocKeydownCapture = (event) => {
         if (!isTopmost() || isImeComposing(event)) return;
         if (event.key === 'Escape') {
+            if (shouldBlockEscapeClose(event.target) || hasOpenPopupChildOverlay(backdrop, doc)) return;
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation?.();
@@ -369,6 +430,7 @@ function attachModalLifecycle({
         event.preventDefault();
         event.stopPropagation();
         event.stopImmediatePropagation?.();
+        if (shouldBlockEscapeClose(doc?.activeElement) || hasOpenPopupChildOverlay(backdrop, doc)) return;
         if (!isBusy()) {
             onDismiss();
         }
@@ -384,7 +446,13 @@ function attachModalLifecycle({
         ownerDialog.addEventListener('close', onOwnerDialogClose);
     }
 
-    const isViewportAnchoredHost = host === (doc?.body || globalThis.document?.body) || host?.tagName === 'DIALOG';
+    const docBody = doc?.body || globalThis.document?.body;
+    const isBodyHost = Boolean(docBody && host === docBody);
+    const isViewportAnchoredHost = isBodyHost || host?.tagName === 'DIALOG';
+    if (isViewportAnchoredHost && docBody) {
+        syncBodyDialogOpenClass(docBody, backdrop, true);
+    }
+
     if (isViewportAnchoredHost) {
         backdrop.style.position = 'fixed';
         viewportFit = fitToViewport(backdrop, { resetAnimation: false });
@@ -405,12 +473,17 @@ function attachModalLifecycle({
             globalThis.cancelAnimationFrame(rafId);
             rafId = 0;
         }
+        delete backdrop[OVERLAY_DISMISS_SYMBOL];
         const stackIdx = activeModalStack.lastIndexOf(backdrop);
         if (stackIdx >= 0) activeModalStack.splice(stackIdx, 1);
         doc?.removeEventListener?.('keydown', onDocKeydownCapture, true);
         if (ownerDialog) {
             ownerDialog.removeEventListener('cancel', onOwnerDialogCancel, true);
             ownerDialog.removeEventListener('close', onOwnerDialogClose);
+        }
+        cleanupPopupChildOverlays(backdrop);
+        if (isViewportAnchoredHost && docBody) {
+            syncBodyDialogOpenClass(docBody, backdrop, false);
         }
         viewportFit?.destroy();
         viewportFit = null;
@@ -535,7 +608,7 @@ export function confirmDialog(hostOrOptions, maybeOptions) {
             },
             onKeydown: (event) => {
                 event.stopPropagation();
-                if (!busy && event.key === 'Escape' && !isImeComposing(event)) {
+                if (!busy && event.key === 'Escape' && !isImeComposing(event) && !shouldBlockEscapeClose(event.target) && !hasOpenPopupChildOverlay(backdrop, doc)) {
                     event.preventDefault();
                     close(false);
                 }
@@ -705,7 +778,7 @@ export function promptDialog(hostOrOptions, maybeOptions) {
             },
             onKeydown: (event) => {
                 event.stopPropagation();
-                if (event.key === 'Escape' && !isImeComposing(event)) {
+                if (event.key === 'Escape' && !isImeComposing(event) && !shouldBlockEscapeClose(event.target) && !hasOpenPopupChildOverlay(backdrop, doc)) {
                     event.preventDefault();
                     close(null);
                 }

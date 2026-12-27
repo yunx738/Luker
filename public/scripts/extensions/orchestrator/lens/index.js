@@ -1,52 +1,22 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Orchestra Lens 入口：
-//   - 向工作台注册 `orch` 工作区、AskProvider、SuggestRuleProvider 与 `orch` 迭代目标
+//   - 向工作台注册 `orch` 工作区、AskProvider、SuggestRuleProvider
 //   - 全部挂载 `isEnabled` 与 `advancedOnly: true`，在奶人版未启用编排时完全隐身零占位
 //   - 将编排器 RunStore 挂载到共享运行面板 Dock（魔杖菜单入口已交由 run-panel 中立按需注册）
 
-import { sanitizeDirectorProfile } from '../defaults.js';
-import { readAgentPresetRouting } from '../agent-resolution.js';
-import { sanitizeAgendaWorkingProfile } from '../agenda-profile.js';
-import {
-    clearCharacterExtensionForMode,
-    getCharacterActivePresetId,
-    getCharacterDisplayNameByAvatar,
-    getCharacterExtensionDataByAvatar,
-    getCharacterIndexByAvatar,
-    getRuntimePresetScope,
-} from '../character-overrides.js';
-import { sanitizePresetMap } from '../editable-spec.js';
-import { getIterationDefaultScope } from '../editor-display.js';
-import { persistGlobalPresetWrite, persistOrchestratorCharacterExtension } from '../editor-persist.js';
-import { refreshUiStateFromHost } from '../editor-state.js';
-import {
-    ITERATION_MODE_PROMPT_DEFAULTS,
-    buildAiIterationSystemPrompt,
-    buildAiIterationToolSet,
-    executeAiIterationToolCalls,
-    getDefaultRequestSystemPrompt,
-    getSettings,
-} from '../main.js';
-import { sanitizeLoopProfile } from '../persistence.js';
-import {
-    getActivePreset,
-    getActivePresetId,
-    getPreset,
-    sanitizePresetEntry,
-    writeActivePreset,
-} from '../preset-library.js';
-import { promptEmbedUnembeddedPresetsForCharacterApply } from '../prompt-embed-unembedded.js';
+import { getRuntimePresetScope } from '../character-overrides.js';
+import { getSettings } from '../main.js';
+import { getActivePreset } from '../preset-library.js';
 import { getLatestOrchestrationEntry } from '../snapshot-cache.js';
-import { sanitizeSpec } from '../spec-schema.js';
 import { buildDiagnoseDraft } from './app.js';
 import { i18n } from './i18n.js';
-import { createOrchIterateTarget } from './iterate-target.js';
 import { buildFlow } from './model/profile.js';
 import { buildRunView } from './model/run.js';
 import { createOrchAskProvider, createOrchSuggestRuleProvider } from './providers.js';
 import { createLukerSource } from './source-luker.js';
 import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
+import { openWorkspaceInPopup } from '../../../lens-shared/workspace-popup.js';
 
 const getContext = () => Luker.getContext();
 
@@ -55,9 +25,17 @@ let unregisters = [];
 export async function openRunDock(ctx = getContext()) {
     if (typeof ctx?.runPanel?.openRunDock === 'function') {
         await ctx.runPanel.openRunDock();
-    } else {
-        await getWorkbenchApi(ctx)?.open?.({ ws: 'orch', subview: 'run' });
+        return;
     }
+    const wb = getWorkbenchApi(ctx);
+    if (typeof wb?.open === 'function') {
+        await wb.open({ ws: 'orch', subview: 'run' });
+        return;
+    }
+    openWorkspaceInPopup(createOrchWorkspace({ isEnabled: () => true, advancedOnly: false }), {
+        opts: { subview: 'run' },
+        title: i18n('Orchestration'),
+    });
 }
 
 /**
@@ -132,34 +110,9 @@ export function initOrchestraLens() {
 
     const deps = {
         getSettings,
-        getDefaultRequestSystemPrompt,
-        ITERATION_MODE_PROMPT_DEFAULTS,
-        buildAiIterationToolSet,
-        buildAiIterationSystemPrompt,
-        executeAiIterationToolCalls,
-        readAgentPresetRouting,
-        getIterationDefaultScope,
-        refreshUiStateFromHost,
-        persistGlobalPresetWrite,
-        persistOrchestratorCharacterExtension,
-        clearCharacterExtensionForMode,
-        getCharacterActivePresetId,
-        getCharacterDisplayNameByAvatar,
-        getCharacterExtensionDataByAvatar,
-        getCharacterIndexByAvatar,
         getRuntimePresetScope,
         getActivePreset,
-        getActivePresetId,
-        getPreset,
-        sanitizePresetEntry,
-        writeActivePreset,
-        sanitizeLoopProfile,
-        sanitizeAgendaWorkingProfile,
-        sanitizeDirectorProfile,
-        sanitizeSpec,
-        sanitizePresetMap,
         getLatestOrchestrationEntry,
-        promptEmbedUnembeddedPresetsForCharacterApply,
     };
 
     if (workbench) {
@@ -168,13 +121,11 @@ export function initOrchestraLens() {
         const visibilityGate = { isEnabled, advancedOnly: true };
         const askProvider = Object.assign(createOrchAskProvider(getContext, deps), visibilityGate);
         const suggestProvider = Object.assign(createOrchSuggestRuleProvider(getContext, deps), visibilityGate);
-        const iterateTarget = Object.assign(createOrchIterateTarget(getContext, deps), visibilityGate);
 
         unregisters.push(
             workbench.registerWorkspace(createOrchWorkspace(visibilityGate)),
             workbench.registerAskProvider(askProvider),
             workbench.registerSuggestRuleProvider(suggestProvider),
-            workbench.registerIterateTarget?.(iterateTarget),
         );
     }
 
@@ -204,7 +155,7 @@ export function initOrchestraLens() {
                 || null;
             const view = raw ? buildRunView(raw, Object.keys(cachedFlow?.agents || {})) : null;
             const draft = buildDiagnoseDraft({ runKey, runView: view });
-            void getWorkbenchApi(getContext())?.open?.({ page: 'ai', ws: 'orch', draft });
+            void getWorkbenchApi(getContext())?.open?.({ page: 'ask', ws: 'orch', draft });
         };
 
         runPanel.attachDock(source.runStore(), {
@@ -213,14 +164,21 @@ export function initOrchestraLens() {
             getFlow: () => cachedFlow,
             onInspect: (runKey) => {
                 const wb = getWorkbenchApi(getContext());
-                if (typeof wb?.open !== 'function') return;
-                void wb.open({
-                    ws: 'orch',
-                    subview: 'run',
-                    runKey,
-                    ...(wb.getUiMode?.() === 'simple' ? { chrome: 'focused' } : {}),
+                if (typeof wb?.open === 'function') {
+                    void wb.open({
+                        ws: 'orch',
+                        subview: 'run',
+                        runKey,
+                        ...(wb.getUiMode?.() === 'simple' ? { chrome: 'focused' } : {}),
+                    });
+                    return;
+                }
+                openWorkspaceInPopup(createOrchWorkspace(), {
+                    opts: { subview: 'run', runKey },
+                    title: i18n('Orchestration'),
                 });
             },
+            canDiagnose: () => Boolean(getWorkbenchApi(getContext())?.open),
             onDiagnose: (runKey) => openDiagnose(runKey),
         });
     }

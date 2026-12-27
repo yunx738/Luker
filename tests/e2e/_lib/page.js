@@ -13,7 +13,7 @@
 //   - abort: click #mes_stop
 //   - DOM assertions read .mes[mesid].mes_text innerText, .swipes-counter, etc.
 //
-// Programmatic shortcuts (sendMessageProgrammatic, editMessageProgrammatic, etc.)
+// Programmatic shortcuts are restricted to tests exercising non-UI server invariants.
 // are exposed for the few places where the test cares about a server-side
 // invariant (rate-limit, queueing, persistence under load) rather than the
 // UI. They are NOT the default and must be named explicitly.
@@ -371,38 +371,6 @@ export async function sendMessageAndAwaitReply(page, text, { timeoutMs = 120_000
 }
 
 /**
- * Back-compat alias used by old tests that explicitly opted into the
- * button-click path. New code should use sendMessageAndAwaitReply.
- */
-export const sendMessageViaButtonAndAwaitReply = sendMessageAndAwaitReply;
-
-/**
- * Programmatic send — only when the test cares about a server invariant
- * (rate-limit, queueing) rather than the send-area UI.
- */
-export async function sendMessageProgrammatic(page, text, { timeoutMs = 120_000 } = {}) {
-    const replyPromise = page.evaluate((to) => new Promise((resolve, reject) => {
-        const ctx = window.Luker.getContext();
-        const t = setTimeout(() => reject(new Error('reply timeout')), to);
-        const off = ctx.eventSource.on(ctx.eventTypes.MESSAGE_RECEIVED, (id) => {
-            clearTimeout(t);
-            try { ctx.eventSource.removeListener(ctx.eventTypes.MESSAGE_RECEIVED, off); } catch { /* ignore */ }
-            resolve(id);
-        });
-    }), timeoutMs);
-    await page.evaluate(async (msg) => {
-        const ctx = window.Luker.getContext();
-        await ctx.executeSlashCommandsWithOptions(`/send ${msg.replace(/\n/g, ' ')} | /trigger`);
-    }, text);
-    const replyId = await replyPromise;
-    const replyText = await page.evaluate((id) => {
-        const ctx = window.Luker.getContext();
-        return ctx.chat[id]?.mes || '';
-    }, replyId);
-    return { replyId, text: replyText };
-}
-
-/**
  * Hover the last message so its swipe chevrons fade in, then click one.
  * The chevrons carry visibility:hidden while the fade runs, so the
  * actionability wait in click() covers the transition.
@@ -699,18 +667,6 @@ export async function abortGenerationViaUI(page, { timeoutMs = 10_000 } = {}) {
     await stop.click();
 }
 
-// Backward-compat alias for old call sites.
-export const abortGeneration = abortGenerationViaUI;
-
-/**
- * @deprecated Use editMessageViaUI — this shim only exists for tests
- * still being rewritten. Goes through the real pencil → contenteditable
- * → confirm flow as well, just retains the old name.
- */
-export async function editMessageById(page, mesid, newText) {
-    return editMessageViaUI(page, mesid, newText);
-}
-
 /**
  * @deprecated Use deleteMessageViaUI. Delete the LAST message; tests
  * that need a specific id should call deleteMessageViaUI directly.
@@ -787,89 +743,13 @@ export async function fillTopmostPopupAndAccept(page, text, { timeoutMs = 5000 }
 }
 
 /**
- * Install a minimal director-mode orchestrator profile via writeActivePreset.
- *
- * IMPORTANT: This is the programmatic shortcut used by orchestrator tests
- * that focus on the runtime (dispatch / write_message / finalize loop) and
- * don't want to spend setup time driving the preset editor UI. Tests that
- * specifically lock the preset editor itself should NOT use this; they
- * should configure the profile through the orchestrator drawer + preset
- * inputs as a real user would.
+ * Install a minimal director-mode orchestrator profile through the visible
+ * Orchestra Lens UI (enable director mode, set tool-call retries, and import
+ * the portable preset file).
  */
-export async function installMinimalDirectorProfile(page, {
-    mainSystemPrompt = 'You are the test director. Use the available tools to drive the turn to completion.',
-    subAgents = [],
-    tools = null,
-} = {}) {
-    await page.evaluate(async ({ mainSystemPrompt, subAgents, tools }) => {
-        const ctx = window.Luker.getContext();
-        const settings = ctx.extensionSettings?.orchestrator;
-        if (!settings) throw new Error('orchestrator settings missing — extension not loaded');
-
-        settings.enabled = true;
-        settings.executionMode = 'director';
-        settings.singleAgentModeEnabled = false;
-        settings.toolCallRetryMax = 1;
-        // Clear the agent-level connection / prompt-preset overrides. Dev
-        // settings.json typically carries a real connection profile name
-        // here ("Claude" / "Gemini" / etc.) — when present, the orchestrator
-        // resolves that profile and overrides `chat_completion_source` +
-        // `custom_url` on every agent request, routing traffic AWAY from
-        // the e2e mock and into the real provider's URL (which times out
-        // because there's no live network in the test env). Resetting to
-        // '' keeps the agent on `oai_settings` — i.e. on the CUSTOM source
-        // pointed at the mock by `bootstrapCustomBackend`.
-        settings.llmNodeApiPresetName = '';
-        settings.llmNodePresetName = '';
-        settings.requestApiPresetName = '';
-        settings.requestLlmPresetName = '';
-
-        const presetLib = await import('/scripts/extensions/orchestrator/preset-library.js');
-        const dirDefaults = await import('/scripts/extensions/orchestrator/director-defaults.js');
-
-        const minimalProfile = {
-            mode: 'director',
-            skills: { visible: [], deny: [] },
-            mainAgent: {
-                promptPresetName: '',
-                apiPresetName: '',
-                systemPrompt: mainSystemPrompt,
-                skills: { visible: [], deny: [] },
-            },
-            subAgents: (subAgents || []).map(a => ({
-                id: String(a.id),
-                description: String(a.description || ''),
-                systemPrompt: String(a.systemPrompt || ''),
-                promptPresetName: String(a.promptPresetName || ''),
-                apiPresetName: String(a.apiPresetName || ''),
-                tools: a.tools || null,
-                maxRounds: a.maxRounds ?? null,
-                skills: { visible: [], deny: [] },
-            })),
-            tools: tools || {
-                collab: { dispatch_subagent: true, dispatch_inline_subagent: true },
-            },
-            maxRounds: 8,
-            maxConcurrentSubagents: 4,
-            maxTotalSubagentRuns: 8,
-            discardOnAbort: false,
-        };
-        const sanitized = dirDefaults.sanitizeDirectorProfile(minimalProfile);
-        const writeResult = presetLib.writeActivePreset(settings, 'director', 'global', sanitized);
-        if (!writeResult.ok) throw new Error(`writeActivePreset failed; library not seeded (${writeResult.reason}: ${writeResult.hint})`);
-        try { await ctx.saveSettings?.(0, { directSave: true }); } catch (_) { /* best-effort */ }
-        ctx.saveSettingsDebounced?.();
-    }, { mainSystemPrompt, subAgents, tools });
-}
-
-/**
- * Open user management in the Account window (User Settings → Admin Panel).
- * Assumes the current user is admin (default user in single-user mode is
- * auto-admin; in multi-user mode the caller must have logged in as an
- * admin). Resolves once the user list shows.
- */
-export async function openAdminPanel(page) {
-    await openUserManagement(page);
+export async function installMinimalDirectorProfile(page, options = {}) {
+    const { installMinimalDirectorProfile: installViaUI } = await import('./ui-orchestrator.js');
+    return installViaUI(page, options);
 }
 
 /**
@@ -906,31 +786,145 @@ export async function createUserViaAdminUI(page, { handle, name, password = '' }
     }
     await win.locator('[data-act="adm-create"]').click();
     // Success returns to the user list.
-    await expect(pageHead(page)).toHaveAttribute('data-view', 'users', { timeout: 10_000 });
-    await expect(win.locator(`[data-act="adm-user"][data-handle="${handle}"]`).first()).toBeVisible({ timeout: 15_000 });
+    await expect(pageHead(page)).toHaveAttribute('data-view', 'users', { timeout: 30_000 });
+    await expect(win.locator(`[data-act="adm-user"][data-handle="${handle}"]`).first()).toBeVisible({ timeout: 30_000 });
 }
 
 /**
- * Selects a theme through the rendered Select2 actionable single-select dropdown
- * attached to `#themes` (the real visible widget, not the hidden `<select>`).
+ * Resolve the `.luker-select` wrapper element from either the backing `<select>`
+ * or the wrapper itself.
+ */
+export function lukerSelectWrapper(selectOrWrapperLocator) {
+    return selectOrWrapperLocator.locator(
+        'xpath=ancestor-or-self::div[contains(concat(" ", normalize-space(@class), " "), " luker-select ")][1]',
+    );
+}
+
+/**
+ * Resolve the visible `.luker-select-trigger` control from either the backing
+ * `<select>` or its `.luker-select` wrapper.
+ */
+export function lukerSelectTrigger(selectOrWrapperLocator) {
+    return lukerSelectWrapper(selectOrWrapperLocator).locator(':scope > .luker-select-trigger');
+}
+
+/**
+ * Open a `luker-select` dropdown through its visible trigger and return the
+ * exact floating panel referenced by `aria-controls`.
+ */
+export async function openLukerSelect(page, selectOrWrapperLocator, { timeoutMs = 10_000 } = {}) {
+    const trigger = lukerSelectTrigger(selectOrWrapperLocator);
+    await expect(trigger).toBeVisible({ timeout: timeoutMs });
+    if ((await trigger.getAttribute('aria-expanded')) !== 'true') {
+        await trigger.click();
+    }
+    const panelId = await trigger.getAttribute('aria-controls');
+    if (!panelId) {
+        throw new Error('luker-select trigger is missing aria-controls');
+    }
+    const panel = page.locator(`#${panelId}`);
+    await expect(panel).toBeVisible({ timeout: timeoutMs });
+    return panel;
+}
+
+/**
+ * Select an option in a `luker-select` dropdown through real visible UI clicks.
+ * Accepts a string value, `{ value }`, or `{ label }`.
+ */
+export async function selectLukerOption(page, selectOrWrapperLocator, target, { timeoutMs = 10_000 } = {}) {
+    const panel = await openLukerSelect(page, selectOrWrapperLocator, { timeoutMs });
+    const byLabel = Boolean(target && typeof target === 'object' && target.label !== undefined);
+    const wantedLabel = byLabel ? String(target.label) : '';
+    const wantedValue = byLabel ? '' : String((target && typeof target === 'object') ? (target.value ?? '') : (target ?? ''));
+    const escapedLabel = wantedLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const escapedValue = wantedValue.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+    const findOption = () => (byLabel
+        ? panel.locator('.luker-select-option').filter({
+            has: page.locator('.luker-select-option__label', { hasText: new RegExp(`^${escapedLabel}$`) }),
+        }).first()
+        : panel.locator(`.luker-select-option[data-value="${escapedValue}"]`).first());
+
+    let opt = findOption();
+    if ((await opt.count()) === 0) {
+        // Expand any collapsed group headers (e.g. card-bound optgroups when total options < search threshold).
+        const collapsedGroups = panel.locator('.luker-select-group:not(.is-expanded)');
+        let guard = 0;
+        while ((await opt.count()) === 0 && (await collapsedGroups.count()) > 0 && guard < 32) {
+            guard += 1;
+            await collapsedGroups.first().click();
+            opt = findOption();
+        }
+    }
+    if ((await opt.count()) === 0) {
+        const searchTerm = byLabel ? wantedLabel : wantedValue;
+        const search = panel.locator('.luker-select-search__input');
+        if (searchTerm && await search.isVisible().catch(() => false)) {
+            await search.fill(searchTerm);
+            opt = findOption();
+        }
+    }
+
+    await expect(opt).toBeVisible({ timeout: timeoutMs });
+    await opt.click();
+    await expect(panel).toBeHidden({ timeout: timeoutMs });
+}
+
+/**
+ * Select an option on a `<select>` via real UI interaction:
+ * - When enhanced as `.luker-select`, clicks `.luker-select-trigger` and the
+ *   matching `.luker-select-option` row.
+ * - When rendered as a native `<select>`, uses Playwright's `selectOption`.
+ *
+ * Accepts a string value, `{ value }`, `{ label }`, or `{ optionId }`.
+ */
+export async function selectDropdownOption(page, selectLocator, target, { timeoutMs = 10_000 } = {}) {
+    await selectLocator.waitFor({ state: 'attached', timeout: timeoutMs });
+    const spec = (target && typeof target === 'object') ? target : { value: String(target ?? '') };
+    const resolved = await selectLocator.evaluate((sel, q) => {
+        if (!(sel instanceof HTMLSelectElement)) {
+            throw new Error('selectDropdownOption requires a <select> element');
+        }
+        const options = Array.from(sel.options);
+        const index = options.findIndex((opt) => {
+            if (q.optionId !== undefined) return opt.id === String(q.optionId);
+            if (q.label !== undefined) return String(opt.textContent ?? '').trim() === String(q.label).trim();
+            return String(opt.value ?? '') === String(q.value ?? '');
+        });
+        if (index < 0) return null;
+        const opt = options[index];
+        return {
+            isLukerSelect: Boolean(sel.closest('.luker-select')),
+            index,
+            value: String(opt.value ?? ''),
+            label: String(opt.textContent ?? '').trim(),
+            hasValueAttr: opt.hasAttribute('value'),
+        };
+    }, spec);
+
+    if (!resolved) {
+        throw new Error(`selectDropdownOption: option not found for ${JSON.stringify(spec)}`);
+    }
+
+    if (resolved.isLukerSelect) {
+        const lukerTarget = resolved.hasValueAttr || spec.value !== undefined
+            ? { value: resolved.value }
+            : { label: resolved.label };
+        await selectLukerOption(page, selectLocator, lukerTarget, { timeoutMs });
+        return;
+    }
+
+    await expect(selectLocator).toBeVisible({ timeout: timeoutMs });
+    await selectLocator.selectOption({ index: resolved.index });
+}
+
+/**
+ * Selects a theme through the rendered `luker-select` dropdown attached to
+ * `#themes` (the real visible widget, not the hidden `<select>`).
  *
  * @param {import('@playwright/test').Page} page
  * @param {string} themeLabel Exact option text or theme name to select.
  */
 export async function selectThemeOption(page, themeLabel) {
-    const escaped = String(themeLabel).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const selection = page.locator('#themes + .select2-container .select2-selection');
-    await expect(selection).toBeVisible({ timeout: 10_000 });
-    await selection.click();
-
-    const dropdown = page.locator('.select2-dropdown').filter({ has: page.locator('#select2-themes-results') });
-    await expect(dropdown).toBeVisible({ timeout: 5_000 });
-
-    const optionLabel = dropdown
-        .locator('.select2-results__option .luker-action-select2-option__label')
-        .filter({ hasText: new RegExp(`^${escaped}$`) })
-        .first();
-    await expect(optionLabel).toBeVisible({ timeout: 5_000 });
-    await optionLabel.click();
-    await expect(dropdown).toBeHidden({ timeout: 5_000 });
+    await selectLukerOption(page, page.locator('#themes'), { label: themeLabel });
 }

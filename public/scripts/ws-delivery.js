@@ -183,6 +183,8 @@ export function createLukerDelivery({
     let ticketProvider = null;
     let closed = false;
     const pending = new Map();  // request_id → { controller, lastSeq, initialHeaders }
+    const deferredPersists = new Map(); // request_id → { attempt, refCount }
+    const pendingPersistAcks = new Map(); // request_id → { attempt }
     // Timestamp of the last frame received from the server (ping, chunk, head,
     // anything). Used by the stale-check timer to detect zombie TCP where
     // ws.readyState === OPEN in the browser but no bytes actually flow.
@@ -480,6 +482,23 @@ export function createLukerDelivery({
         return runConnect;
     }
 
+    function sendDeliveryAck(socket, msg, entry) {
+        if (socket.readyState !== WebSocket.OPEN || typeof msg.seq !== 'number' || msg.seq <= 0) {
+            return;
+        }
+        const frameAttempt = Number(msg.attempt);
+        const ackAttempt = entry.attempt ?? (Number.isInteger(frameAttempt) && frameAttempt > 0 ? frameAttempt : null);
+        try {
+            socket.send(JSON.stringify({
+                type: 'ack',
+                request_id: msg.request_id,
+                seq: msg.seq,
+                ...(ackAttempt ? { attempt: ackAttempt } : {}),
+                ...(entry.transientSessionId ? { transient_session_id: entry.transientSessionId } : {}),
+            }));
+        } catch { /* best-effort delivery ack */ }
+    }
+
     function setupHandlers(socket) {
         socket.onmessage = (evt) => {
             noteServerFrame();
@@ -507,6 +526,13 @@ export function createLukerDelivery({
                     console.debug(`[ws-delivery] frame for unknown request_id=${msg.request_id} type=${msg.type}`);
                 }
                 return;
+            }
+            if (entry.attempt !== null && msg.attempt != null) {
+                const frameAttempt = Number(msg.attempt);
+                if (!Number.isInteger(frameAttempt) || frameAttempt !== entry.attempt) {
+                    console.debug(`[ws-delivery] ignoring stale attempt frame request_id=${msg.request_id} type=${msg.type} got=${msg.attempt} expected=${entry.attempt}`);
+                    return;
+                }
             }
             if (msg.type === 'head') {
                 if (typeof msg.seq === 'number') {
@@ -562,6 +588,7 @@ export function createLukerDelivery({
                 try { entry.controller.close(); } catch { /* ignore */ }
                 pending.delete(msg.request_id);
                 entry.onSettle?.();
+                sendDeliveryAck(socket, msg, entry);
             } else if (msg.type === 'error') {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
@@ -573,6 +600,7 @@ export function createLukerDelivery({
                 // sees a retriable 5xx Response.
                 if (msg.code === 'aborted') {
                     const abortErr = new DOMException(msg.message || 'Aborted', 'AbortError');
+                    entry.terminalError = abortErr;
                     if (!entry.headResolved) {
                         entry.headResolved = true;
                         entry.rejectHead(abortErr);
@@ -580,6 +608,7 @@ export function createLukerDelivery({
                     try { entry.controller.error(abortErr); } catch { /* ignore */ }
                     pending.delete(msg.request_id);
                     entry.onSettle?.();
+                    sendDeliveryAck(socket, msg, entry);
                     if (typeof entry.onServerAbort === 'function') {
                         try { entry.onServerAbort(msg.request_id, msg); } catch (cbErr) {
                             console.error('[ws-delivery] onServerAbort callback threw:', cbErr);
@@ -597,6 +626,7 @@ export function createLukerDelivery({
                         'AbortError',
                     );
                     persistedErr.lukerReplayPersisted = true;
+                    entry.terminalError = persistedErr;
                     if (!entry.headResolved) {
                         entry.headResolved = true;
                         entry.rejectHead(persistedErr);
@@ -618,11 +648,29 @@ export function createLukerDelivery({
                     const unavailableErr = new Error(msg.message || 'Generation replay buffer is no longer available.');
                     unavailableErr.code = 'replay_unavailable';
                     unavailableErr.nonRetryable = true;
+                    entry.terminalError = unavailableErr;
                     if (!entry.headResolved) {
                         entry.headResolved = true;
                         entry.rejectHead(unavailableErr);
                     }
                     try { entry.controller.error(unavailableErr); } catch { /* ignore */ }
+                    pending.delete(msg.request_id);
+                    entry.onSettle?.();
+                    return;
+                }
+                // Task missing or evicted on the server. Reject explicitly as
+                // non-retryable instead of synthesizing HTTP 502 so retry
+                // wrappers never replay an evicted or already-reaped request.
+                if (msg.code === 'not_found') {
+                    const notFoundErr = new Error(msg.message || 'Generation task not found.');
+                    notFoundErr.code = 'not_found';
+                    notFoundErr.nonRetryable = true;
+                    entry.terminalError = notFoundErr;
+                    if (!entry.headResolved) {
+                        entry.headResolved = true;
+                        entry.rejectHead(notFoundErr);
+                    }
+                    try { entry.controller.error(notFoundErr); } catch { /* ignore */ }
                     pending.delete(msg.request_id);
                     entry.onSettle?.();
                     return;
@@ -642,16 +690,70 @@ export function createLukerDelivery({
                     try { entry.controller.enqueue(new TextEncoder().encode(body)); } catch { /* ignore */ }
                     try { entry.controller.close(); } catch { /* ignore */ }
                 } else {
-                    try { entry.controller.error(new Error(msg.message || msg.code || 'ws delivery error')); } catch { /* ignore */ }
+                    const streamErr = new Error(msg.message || msg.code || 'ws delivery error');
+                    entry.terminalError = streamErr;
+                    try { entry.controller.error(streamErr); } catch { /* ignore */ }
                 }
                 pending.delete(msg.request_id);
                 entry.onSettle?.();
+                sendDeliveryAck(socket, msg, entry);
             }
         };
         // NOTE: onclose and onerror are intentionally NOT re-installed here.
         // connectOnce() attaches them and they remain active for the whole
         // socket lifetime, so mid-life errors and closes reach the same
         // logging + reconnect path as connect-time ones.
+    }
+
+    function flushPendingPersistAcks() {
+        if (closed || !ws || ws.readyState !== WebSocket.OPEN || pendingPersistAcks.size === 0) {
+            return;
+        }
+        for (const [requestId, ackEntry] of [...pendingPersistAcks.entries()]) {
+            if (closed || !ws || ws.readyState !== WebSocket.OPEN) break;
+            try {
+                ws.send(JSON.stringify({
+                    type: 'ack_persist',
+                    request_id: requestId,
+                    ...(ackEntry?.attempt ? { attempt: ackEntry.attempt } : {}),
+                }));
+                pendingPersistAcks.delete(requestId);
+            } catch {
+                break;
+            }
+        }
+    }
+
+    function flushOpenSocketState() {
+        if (closed || !ws || ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
+        // Re-subscribe / resume all pending. Always use `resume` with
+        // `from_seq >= 1` so the server replays any events that were
+        // emitted (and lost) while disconnected or before initial connect.
+        // Bare `subscribe` is live-only on the server and would miss the
+        // head/first-chunk frame if it landed before the socket opened.
+        for (const [requestId, entry] of pending.entries()) {
+            if (closed || !ws || ws.readyState !== WebSocket.OPEN) break;
+            const fromSeq = entry.lastSeq > 0 ? entry.lastSeq + 1 : 1;
+            console.info(`[ws-delivery] resume request_id=${requestId} from_seq=${fromSeq}`);
+            ws.send(JSON.stringify({
+                type: 'resume',
+                request_id: requestId,
+                from_seq: fromSeq,
+                ...(entry.attempt ? { attempt: entry.attempt } : {}),
+                ...(entry.transientSessionId ? { transient_session_id: entry.transientSessionId } : {}),
+            }));
+        }
+        for (const [requestId, deferEntry] of deferredPersists.entries()) {
+            if (closed || !ws || ws.readyState !== WebSocket.OPEN) break;
+            ws.send(JSON.stringify({
+                type: 'defer_persist',
+                request_id: requestId,
+                ...(deferEntry.attempt ? { attempt: deferEntry.attempt } : {}),
+            }));
+        }
+        flushPendingPersistAcks();
     }
 
     function scheduleReconnect() {
@@ -672,23 +774,7 @@ export function createLukerDelivery({
             if (ws && ws.readyState === WebSocket.OPEN) return;
             try {
                 await connectOnce();
-                // Re-subscribe / resume all pending. Always use `resume` with
-                // `from_seq >= 1` so the server replays any events that were
-                // emitted (and lost) during the disconnect window. Bare
-                // `subscribe` is live-only on the server and would miss the
-                // head/first-chunk frame if it landed while the socket was
-                // closing.
-                for (const [requestId, entry] of pending.entries()) {
-                    if (closed || !ws || ws.readyState !== WebSocket.OPEN) break;
-                    const fromSeq = entry.lastSeq > 0 ? entry.lastSeq + 1 : 1;
-                    console.info(`[ws-delivery] resume request_id=${requestId} from_seq=${fromSeq}`);
-                    ws.send(JSON.stringify({
-                        type: 'resume',
-                        request_id: requestId,
-                        from_seq: fromSeq,
-                        ...(entry.transientSessionId ? { transient_session_id: entry.transientSessionId } : {}),
-                    }));
-                }
+                flushOpenSocketState();
             } catch (err) {
                 console.warn('[ws-delivery] reconnect failed, retrying:', err?.message || err);
                 scheduleReconnect();
@@ -749,11 +835,15 @@ export function createLukerDelivery({
         const transientSessionId = typeof options.transientSessionId === 'string' && options.transientSessionId.trim()
             ? options.transientSessionId.trim()
             : undefined;
+        const parsedAttempt = Number(options.attempt);
+        const attempt = Number.isInteger(parsedAttempt) && parsedAttempt > 0 ? parsedAttempt : null;
         entry = {
             controller,
             lastSeq: fromSeq > 0 ? fromSeq - 1 : 0,
             initialHeaders,
             transientSessionId,
+            attempt,
+            terminalError: null,
             resolveHead,
             rejectHead,
             headResolved: false,
@@ -793,11 +883,13 @@ export function createLukerDelivery({
                     type: 'resume',
                     request_id: requestId,
                     from_seq: fromSeq,
+                    ...(attempt ? { attempt } : {}),
                     ...(transientSessionId ? { transient_session_id: transientSessionId } : {}),
                 }
                 : {
                     type: 'subscribe',
                     request_id: requestId,
+                    ...(attempt ? { attempt } : {}),
                     ...(transientSessionId ? { transient_session_id: transientSessionId } : {}),
                 }));
         } else {
@@ -834,6 +926,7 @@ export function createLukerDelivery({
         return {
             stream,
             headPromise,
+            getTerminalError: () => entry.terminalError,
             unsubscribe: (reason) => unsubscribe(requestId, reason, entry),
         };
     }
@@ -848,7 +941,13 @@ export function createLukerDelivery({
         disarmEntryTimer(entry);
         detachAbortListener(entry);
         if (ws && ws.readyState === WebSocket.OPEN) {
-            try { ws.send(JSON.stringify({ type: 'unsubscribe', request_id: requestId })); } catch { /* ignore */ }
+            try {
+                ws.send(JSON.stringify({
+                    type: 'unsubscribe',
+                    request_id: requestId,
+                    ...(entry?.attempt ? { attempt: entry.attempt } : {}),
+                }));
+            } catch { /* ignore */ }
         }
         if (entry) {
             // Reject headPromise if it never resolved, so a caller doing
@@ -872,6 +971,7 @@ export function createLukerDelivery({
             if (entry.controller) {
                 try {
                     if (reason instanceof Error || (reason && typeof reason.message === 'string')) {
+                        entry.terminalError = reason;
                         entry.controller.error(reason);
                     } else {
                         entry.controller.close();
@@ -888,6 +988,7 @@ export function createLukerDelivery({
             ticketProvider = provider;
             try {
                 await connectOnce();
+                flushOpenSocketState();
             } catch (err) {
                 // Keep retrying in the background even if the initial handshake
                 // fails or hits connectTimeoutMs (which detaches socket.onclose).
@@ -907,6 +1008,69 @@ export function createLukerDelivery({
         },
         resume(requestId, fromSeq, options = {}) {
             return subscribeInternal(requestId, {}, fromSeq, options);
+        },
+        deferPersist(requestId, options = {}) {
+            const id = String(requestId || '').trim();
+            if (!id || closed) return;
+            const parsedAttempt = Number(options?.attempt);
+            const attempt = Number.isInteger(parsedAttempt) && parsedAttempt > 0 ? parsedAttempt : null;
+            const existing = deferredPersists.get(id);
+            if (existing) {
+                existing.refCount += 1;
+                if (attempt !== null) {
+                    existing.attempt = attempt;
+                }
+                return;
+            }
+            deferredPersists.set(id, { attempt, refCount: 1 });
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify({
+                        type: 'defer_persist',
+                        request_id: id,
+                        ...(attempt ? { attempt } : {}),
+                    }));
+                } catch { /* reconnect will re-send active deferrals */ }
+            }
+        },
+        releasePersistDeferral(requestId) {
+            const id = String(requestId || '').trim();
+            if (!id) return;
+            const existing = deferredPersists.get(id);
+            if (!existing) return;
+            existing.refCount -= 1;
+            if (existing.refCount > 0) return;
+            deferredPersists.delete(id);
+            if (!closed && ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify({
+                        type: 'resume_persist',
+                        request_id: id,
+                        ...(existing.attempt ? { attempt: existing.attempt } : {}),
+                    }));
+                } catch { /* server restores timer on socket close */ }
+            }
+        },
+        ackPersist(requestId, options = {}) {
+            const id = String(requestId || '').trim();
+            if (!id || closed) return;
+            const parsedAttempt = Number(options?.attempt);
+            const explicitAttempt = Number.isInteger(parsedAttempt) && parsedAttempt > 0 ? parsedAttempt : null;
+            const deferredEntry = deferredPersists.get(id);
+            deferredPersists.delete(id);
+            const attempt = explicitAttempt ?? deferredEntry?.attempt ?? pendingPersistAcks.get(id)?.attempt ?? null;
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try {
+                    ws.send(JSON.stringify({
+                        type: 'ack_persist',
+                        request_id: id,
+                        ...(attempt ? { attempt } : {}),
+                    }));
+                    pendingPersistAcks.delete(id);
+                    return;
+                } catch { /* queue below for reconnect flush */ }
+            }
+            pendingPersistAcks.set(id, { attempt });
         },
         isConnected() { return ws !== null && ws.readyState === WebSocket.OPEN; },
         // Exposed so page-lifecycle hooks (visibilitychange/online, installed
@@ -938,16 +1102,20 @@ export function createLukerDelivery({
             for (const entry of pending.values()) {
                 disarmEntryTimer(entry);
                 detachAbortListener(entry);
+                const closedErr = new Error('ws-delivery: closed');
+                entry.terminalError = closedErr;
                 if (!entry.headResolved) {
                     entry.headResolved = true;
-                    entry.rejectHead(new Error('ws-delivery: closed'));
+                    entry.rejectHead(closedErr);
                 }
                 if (entry.controller) {
-                    try { entry.controller.error(new Error('ws-delivery: closed')); } catch { /* ignore */ }
+                    try { entry.controller.error(closedErr); } catch { /* ignore */ }
                 }
                 entry.onSettle?.();
             }
             pending.clear();
+            deferredPersists.clear();
+            pendingPersistAcks.clear();
         },
     };
 }
@@ -1017,11 +1185,118 @@ export const PROXY_PATTERNS = [
     '/api/sd/aimlapi/generate-image',
     '/api/sd/zai/generate',
     '/api/sd/workersai/generate',
+    '/api/sd/custom-openai/generate',
+    '/api/sd/minimax/generate',
 ];
 
-function defaultShouldProxy(url) {
-    const s = String(url || '');
+function isRequestLike(input) {
+    return Boolean(input && typeof input === 'object' && typeof input.url === 'string');
+}
+
+function extractInputUrl(input) {
+    if (typeof input === 'string') return input;
+    if (isRequestLike(input)) return input.url;
+    if (input && typeof input === 'object' && typeof input.href === 'string') return input.href;
+    return String(input || '');
+}
+
+function normalizeHeadersToObject(rawHeaders) {
+    const out = {};
+    if (!rawHeaders) return out;
+    if (Array.isArray(rawHeaders)) {
+        for (const pair of rawHeaders) {
+            if (!Array.isArray(pair) || pair.length < 2) continue;
+            out[String(pair[0])] = String(pair[1]);
+        }
+        return out;
+    }
+    if (typeof rawHeaders.entries === 'function') {
+        for (const [key, value] of rawHeaders.entries()) {
+            out[String(key)] = String(value);
+        }
+        return out;
+    }
+    if (typeof rawHeaders.forEach === 'function') {
+        rawHeaders.forEach((value, key) => {
+            out[String(key)] = String(value);
+        });
+        return out;
+    }
+    if (typeof rawHeaders === 'object') {
+        for (const [key, value] of Object.entries(rawHeaders)) {
+            if (value === undefined) continue;
+            out[String(key)] = String(value);
+        }
+    }
+    return out;
+}
+
+function mergeHeadersCaseInsensitive(baseHeaders, overrideHeaders) {
+    const merged = {};
+    const keyByLower = new Map();
+    const apply = (entries) => {
+        for (const [key, value] of Object.entries(entries)) {
+            const lower = String(key).toLowerCase();
+            const prevKey = keyByLower.get(lower);
+            if (prevKey && prevKey !== key) {
+                delete merged[prevKey];
+            }
+            keyByLower.set(lower, key);
+            merged[key] = value;
+        }
+    };
+    apply(normalizeHeadersToObject(baseHeaders));
+    apply(normalizeHeadersToObject(overrideHeaders));
+    return merged;
+}
+
+function defaultShouldProxy(input) {
+    const s = extractInputUrl(input);
     return PROXY_PATTERNS.some(p => s.includes(p));
+}
+
+const RESPONSE_BODY_CONSUMER_METHODS = ['json', 'text', 'arrayBuffer', 'blob', 'bytes'];
+
+// Chromium/Blink Response body consumers (.json(), .text(), etc.) discard
+// ReadableStream controller.error(err) and reject with a generic
+// TypeError("Failed to fetch"), stripping .code, .nonRetryable, AbortError,
+// and lukerReplayPersisted. Wrap each consumer method and .clone() so stream
+// terminal errors are preserved intact while clean-close errors (e.g., JSON
+// SyntaxError when terminalError is null) pass through untouched.
+function attachStreamErrorPreservation(response, getTerminalError) {
+    if (!response || typeof response !== 'object' || typeof getTerminalError !== 'function') {
+        return response;
+    }
+    for (const method of RESPONSE_BODY_CONSUMER_METHODS) {
+        const orig = response[method];
+        if (typeof orig !== 'function') continue;
+        Object.defineProperty(response, method, {
+            configurable: true,
+            writable: true,
+            async value(...args) {
+                try {
+                    return await orig.apply(this, args);
+                } catch (err) {
+                    const terminalErr = getTerminalError();
+                    if (terminalErr && err !== terminalErr) {
+                        throw terminalErr;
+                    }
+                    throw err;
+                }
+            },
+        });
+    }
+    if (typeof response.clone === 'function') {
+        const origClone = response.clone;
+        Object.defineProperty(response, 'clone', {
+            configurable: true,
+            writable: true,
+            value(...args) {
+                return attachStreamErrorPreservation(origClone.apply(this, args), getTerminalError);
+            },
+        });
+    }
+    return response;
 }
 
 export function installFetchProxy(delivery, options = {}) {
@@ -1041,20 +1316,23 @@ export function installFetchProxy(delivery, options = {}) {
     // wrappers around our own proxiedFetch.
     if (targetWindow.__lukerFetchProxyDisposer) return targetWindow.__lukerFetchProxyDisposer;
 
-    // Rebind built-ins to the target realm. Without this, `new Response(...)`
+    // Rebind `Response` to the target realm. Without this, `new Response(...)`
     // constructs a parent-realm Response returned to iframe consumers, so
     // `response instanceof Response` inside the iframe evaluates to `false`
-    // (iframe.Response !== parent.Response). Same for Headers instance-checks
-    // on caller `init.headers`. Shadowing the outer globals via destructure
-    // means the function body below keeps its existing `Response` / `Headers`
-    // identifiers with no further edits, but they now resolve to the
-    // target-window classes. (Abort/timeout DOMExceptions are created in the
-    // shared delivery instance and are detected by `.name` / `.code`, not
-    // `instanceof`, so they do not need per-realm rebinding.)
-    const { Response, Headers } = targetWindow;
+    // (iframe.Response !== parent.Response). Header normalization uses duck
+    // typing (`.entries` / `.forEach`) so cross-realm Headers and Request
+    // instances work seamlessly without `instanceof` checks.
+    const { Response } = targetWindow;
 
     const shouldProxy = options.shouldProxy || defaultShouldProxy;
-    const originalFetch = options.originalFetch || targetWindow.fetch.bind(targetWindow);
+    const earlyBridge = !options.originalFetch
+        && targetWindow.__lukerEarlyFetchBridge
+        && typeof targetWindow.__lukerEarlyFetchBridge.nativeFetch === 'function'
+        && typeof targetWindow.__lukerEarlyFetchBridge.setDelegate === 'function'
+        ? targetWindow.__lukerEarlyFetchBridge
+        : null;
+    const originalFetch = options.originalFetch
+        || (earlyBridge ? earlyBridge.nativeFetch : targetWindow.fetch.bind(targetWindow));
     // Optional headers provider so out-of-band POSTs (like /abort) carry the
     // same CSRF/session headers the SPA uses for normal requests. Without
     // this, `/api/generation/:id/abort` fails CSRF middleware with 403 and
@@ -1066,7 +1344,7 @@ export function installFetchProxy(delivery, options = {}) {
     // Fire-and-forget POST to notify the server that a proxied generation
     // was aborted client-side. The server endpoint may not exist yet; any
     // error (404, network) is swallowed so aborts remain best-effort.
-    function sendAbortNotification(requestId, transientSessionId, attempt = '') {
+    function sendAbortNotification(requestId, transientSessionId, attempt = '', { preAbort = false } = {}) {
         try {
             const p = originalFetch(`/api/generation/${encodeURIComponent(requestId)}/abort`, {
                 method: 'POST',
@@ -1074,6 +1352,7 @@ export function installFetchProxy(delivery, options = {}) {
                     ...getExtraHeaders(),
                     'x-luker-request-id': requestId,
                     ...(attempt ? { 'x-luker-generation-attempt': String(attempt) } : {}),
+                    ...(preAbort ? { 'x-luker-pre-abort': '1' } : {}),
                     ...(transientSessionId ? { [TRANSIENT_SESSION_HEADER]: transientSessionId } : {}),
                 },
             });
@@ -1083,19 +1362,46 @@ export function installFetchProxy(delivery, options = {}) {
         }
     }
 
-    async function proxiedFetch(url, init) {
-        if (!shouldProxy(url)) return originalFetch(url, init);
-        // Normalize caller headers to a plain object so `spread` works even
-        // when the caller passed a `Headers` instance (spread on Headers
-        // yields empty because Headers isn't a plain object).
-        const callerHeaders = init?.headers;
-        const normalizedHeaders = callerHeaders instanceof Headers
-            ? Object.fromEntries(callerHeaders.entries())
-            : Array.isArray(callerHeaders)
-                ? Object.fromEntries(callerHeaders)
-                : (callerHeaders || {});
+    async function proxiedFetch(input, init) {
+        const requestLike = isRequestLike(input);
+        const targetUrl = extractInputUrl(input);
+        if (!shouldProxy(requestLike ? targetUrl : input)) return originalFetch(input, init);
+        // Duck-typed header normalization preserves cross-iframe Headers and
+        // Request.headers without relying on `instanceof Headers`; init.headers
+        // overrides Request.headers case-insensitively per the Fetch spec.
+        const normalizedHeaders = mergeHeadersCaseInsensitive(
+            requestLike ? input.headers : null,
+            init?.headers,
+        );
         const transientSessionId = readTransientSessionHeader(normalizedHeaders);
         const callerHeaderRequestId = readHeaderCaseInsensitive(normalizedHeaders, RESPONSE_META_REQUEST_ID_HEADER);
+        const callerSignal = init?.signal ?? (requestLike ? input.signal : undefined);
+        if (callerSignal?.aborted) {
+            throw new DOMException('The user aborted a request.', 'AbortError');
+        }
+        // Extract request body from init or duck-typed Request so JSON
+        // correlation metadata is parsed and originalFetch receives the intact
+        // body even for cross-realm Request instances.
+        let effectiveBody = init && init.body !== undefined ? init.body : undefined;
+        if (effectiveBody === undefined && requestLike) {
+            const effectiveMethod = String(init?.method || input.method || 'GET').toUpperCase();
+            if (effectiveMethod !== 'GET' && effectiveMethod !== 'HEAD') {
+                if (typeof input.body === 'string') {
+                    effectiveBody = input.body;
+                } else if (input.body !== null && input.body !== undefined) {
+                    const source = typeof input.clone === 'function' ? input.clone() : input;
+                    const contentType = String(readHeaderCaseInsensitive(normalizedHeaders, 'content-type') || '').toLowerCase();
+                    if ((contentType.includes('multipart/form-data') || contentType.includes('application/octet-stream'))
+                        && typeof source.arrayBuffer === 'function') {
+                        effectiveBody = await source.arrayBuffer();
+                    } else if (typeof source.text === 'function') {
+                        effectiveBody = await source.text();
+                    } else {
+                        effectiveBody = input.body;
+                    }
+                }
+            }
+        }
         // Client-provided request id: reuse body.luker_generation.job_id when
         // caller pre-generated one, else caller's x-luker-request-id header,
         // else mint a fresh uuid and let the server echo it via
@@ -1104,9 +1410,8 @@ export function installFetchProxy(delivery, options = {}) {
         let requestTimeoutMs = 0;
         let isStreamRequest = false;
         try {
-            const b = init?.body;
-            if (typeof b === 'string') {
-                const parsed = JSON.parse(b);
+            if (typeof effectiveBody === 'string') {
+                const parsed = JSON.parse(effectiveBody);
                 isStreamRequest = Boolean(parsed?.stream || parsed?.streaming);
                 bodyJobId = String(parsed?.luker_generation?.job_id || '').trim();
                 const bodyTimeout = Number(parsed?.luker_generation?.request_timeout_ms);
@@ -1124,16 +1429,59 @@ export function installFetchProxy(delivery, options = {}) {
             }
         }
         const headers = { ...sanitizedHeaders, [RESPONSE_META_REQUEST_ID_HEADER]: requestId };
-        const httpResp = await originalFetch(url, { ...(init || {}), headers });
-        if (!httpResp.ok) return httpResp;
-        try { await httpResp.clone().json(); } catch { /* body may be empty */ }
+        let preSubscribeAborted = false;
+        let detachPreSubscribeAbort = null;
+        if (callerSignal && typeof callerSignal.addEventListener === 'function') {
+            const onPreSubscribeAbort = () => {
+                preSubscribeAborted = true;
+                sendAbortNotification(requestId, transientSessionId, '', { preAbort: true });
+            };
+            callerSignal.addEventListener('abort', onPreSubscribeAbort, { once: true });
+            detachPreSubscribeAbort = () => callerSignal.removeEventListener('abort', onPreSubscribeAbort);
+        }
+        let forwardedInit;
+        if (requestLike) {
+            const baseInit = {};
+            for (const field of ['method', 'credentials', 'cache', 'mode', 'redirect', 'referrer', 'referrerPolicy', 'integrity', 'keepalive']) {
+                if (input[field] !== undefined) {
+                    baseInit[field] = input[field];
+                }
+            }
+            forwardedInit = {
+                ...baseInit,
+                ...(init || {}),
+                headers,
+                ...(callerSignal ? { signal: callerSignal } : {}),
+                ...(effectiveBody !== undefined ? { body: effectiveBody } : {}),
+            };
+        } else {
+            forwardedInit = { ...(init || {}), headers };
+        }
+        let httpResp;
+        try {
+            httpResp = await originalFetch(requestLike ? targetUrl : input, forwardedInit);
+            if (!httpResp.ok) return httpResp;
+            try { await httpResp.clone().json(); } catch { /* body may be empty */ }
+        } finally {
+            detachPreSubscribeAbort?.();
+            detachPreSubscribeAbort = null;
+        }
         // Server echoes the actual job id via header — take it as source of
         // truth in case body id / header id / server-mint disagree.
+        const initialRequestId = requestId;
         const serverJobId = httpResp.headers.get('x-luker-generation-id');
         if (serverJobId && serverJobId !== requestId) {
             requestId = serverJobId;
         }
         const serverAttempt = String(httpResp.headers.get('x-luker-generation-attempt') || '').trim();
+        if (preSubscribeAborted || callerSignal?.aborted) {
+            if (!preSubscribeAborted || requestId !== initialRequestId) {
+                sendAbortNotification(requestId, transientSessionId, serverAttempt, { preAbort: !serverAttempt });
+            }
+            throw new DOMException('The user aborted a request.', 'AbortError');
+        }
+        const parsedAttempt = Number(serverAttempt);
+        const attemptNumber = Number.isInteger(parsedAttempt) && parsedAttempt > 0 ? parsedAttempt : undefined;
         const initialHeaders = {};
         httpResp.headers.forEach((v, k) => {
             if (k.toLowerCase().startsWith('x-luker-')) initialHeaders[k] = v;
@@ -1162,8 +1510,9 @@ export function installFetchProxy(delivery, options = {}) {
         for (const key of metaKeys) {
             responseMetaByRequestId.set(key, metaSlot);
         }
-        const { stream, headPromise } = delivery.subscribe(requestId, initialHeaders, {
+        const { stream, headPromise, getTerminalError } = delivery.subscribe(requestId, initialHeaders, {
             transientSessionId,
+            ...(attemptNumber !== undefined ? { attempt: attemptNumber } : {}),
             timeoutMs: requestTimeoutMs,
             onTimeout: () => sendAbortNotification(requestId, transientSessionId, serverAttempt),
             // Caller-supplied AbortSignal is wired inside the delivery so the
@@ -1171,7 +1520,7 @@ export function installFetchProxy(delivery, options = {}) {
             // error / timeout / close). The handler terminates the caller's
             // ReadableStream with an AbortError and notifies the server so
             // upstream generation stops. Server endpoint is best-effort.
-            signal: init?.signal,
+            signal: callerSignal,
             onAbort: () => sendAbortNotification(requestId, transientSessionId, serverAttempt),
             // Server-initiated abort (request inspector). The callback lets
             // the owning page abort its local generation controller so
@@ -1194,7 +1543,7 @@ export function installFetchProxy(delivery, options = {}) {
             },
             onSettle: scheduleMetaCleanup,
         });
-        console.info(`[ws-delivery] proxiedFetch subscribe request_id=${requestId} url=${String(url).split('?')[0]}`);
+        console.info(`[ws-delivery] proxiedFetch subscribe request_id=${requestId} url=${targetUrl.split('?')[0]}`);
         // Wait for the dispatch to publish upstream {status, headers} via a
         // `head` frame, OR fallback to {200, {}} when the first chunk/end/
         // error arrives without a head. Contract: every dispatch emits head
@@ -1223,15 +1572,27 @@ export function installFetchProxy(delivery, options = {}) {
             status: head.status || 200,
             headers: mergedHeaders,
         });
+        attachStreamErrorPreservation(resp, getTerminalError);
         responseMetaStore.set(resp, metaSlot);
         return resp;
     }
 
-    targetWindow.fetch = proxiedFetch;
+    if (earlyBridge) {
+        // Wire proxiedFetch into the early bootstrap delegate so outer wrappers
+        // installed before app boot (plain or accessor-guarded) keep working
+        // while every proxied request flows through ws-delivery underneath them.
+        earlyBridge.setDelegate(proxiedFetch);
+    } else {
+        targetWindow.fetch = proxiedFetch;
+    }
     const disposer = () => {
-        // Only restore if nobody else has since re-monkey-patched fetch in
-        // this window; blindly restoring would clobber a later override.
-        if (targetWindow.fetch === proxiedFetch) targetWindow.fetch = originalFetch;
+        if (earlyBridge) {
+            earlyBridge.setDelegate(earlyBridge.nativeFetch);
+        } else if (targetWindow.fetch === proxiedFetch) {
+            // Only restore if nobody else has since re-monkey-patched fetch in
+            // this window; blindly restoring would clobber a later override.
+            targetWindow.fetch = originalFetch;
+        }
         delete targetWindow.__lukerFetchProxyDisposer;
     };
     targetWindow.__lukerFetchProxyDisposer = disposer;
@@ -1245,22 +1606,26 @@ export function installFetchProxy(delivery, options = {}) {
  * not an actionable failure).
  *
  * Motivation: any script runtime that sandboxes user scripts inside
- * `<iframe>` gives each script its own
- * `window.fetch` untouched by the top-window proxy. Under the runner-based
- * `/generate` architecture (src/luker-dispatch/runner.js) the HTTP body is
- * always `{}` and the real payload lands over WebSocket delivery, so iframe
- * scripts calling `fetch('/api/backends/chat-completions/generate', ...)`
- * see `{}` and treat it as an "invalid response format" failure. Patching
- * every iframe realm restores the contract for all such scripts uniformly.
+ * `<iframe>` (or any outer wrapper that spawns a hidden iframe to obtain a
+ * pristine `fetch` after colliding with an accessor-guarded `window.fetch`)
+ * gives each iframe its own `window.fetch` untouched by the top-window proxy.
+ * Under the runner-based `/generate` architecture (src/luker-dispatch/runner.js)
+ * the HTTP body is always `{}` and the real payload lands over WebSocket
+ * delivery, so unproxied iframe fetches to `/api/backends/*\/generate` see `{}`
+ * and fail response parsing. Patching every iframe realm restores the contract
+ * uniformly.
  *
- * Lifecycle coverage is deliberately three-step and none is optional:
+ * Lifecycle coverage is four-step and none is optional:
  *   1. Patch existing iframes at install time — covers iframes that already
- *      landed in the DOM before delivery boot (unlikely for sandbox iframes
- *      at first-load, but not zero for pre-warmed / pinned messages).
- *   2. MutationObserver — sandbox iframes are runtime-created (per rendered
- *      message / per script activation); without this, we cover exactly zero
- *      such scripts in the common case.
- *   3. `iframe.load` event re-patch — browsers reset `contentWindow.fetch`
+ *      landed in the DOM before delivery boot.
+ *   2. Synchronous `HTMLIFrameElement.prototype.contentWindow` and
+ *      `contentDocument` getter hooks — patches same-origin iframes on first
+ *      synchronous access (closing the race where code appends a hidden iframe
+ *      and immediately reads `frame.contentWindow.fetch` before any microtask
+ *      or `MutationObserver` callback runs).
+ *   3. MutationObserver — covers runtime-created iframes whose realms are
+ *      entered without reading `contentWindow` from the parent.
+ *   4. `iframe.load` event re-patch — browsers reset `contentWindow.fetch`
  *      on navigate / reload / srcdoc rewrite. `installFetchProxy` is
  *      idempotent per-window so redundant patch calls are harmless.
  *
@@ -1270,16 +1635,44 @@ export function installFetchProxy(delivery, options = {}) {
  * @param {object} [options] Same shape as `installFetchProxy`'s options
  *     (getExtraHeaders / shouldProxy); `targetWindow` is set per-iframe and
  *     any caller-supplied value is ignored.
- * @returns {() => void} Disposer that disconnects the observer. Already-
- *     patched iframes retain their proxy (there's no safe global unwind).
+ * @returns {() => void} Disposer that disconnects the observer and restores
+ *     prototype getters. Already-patched iframes retain their proxy.
  */
 export function installFetchProxyForAllIframes(delivery, options = {}) {
-    function patchIframe(iframe) {
-        // Cross-origin: contentWindow access throws SecurityError. Silent
-        // skip — this is the browser's boundary, not a diagnosable state.
-        let win;
-        try { win = iframe.contentWindow; } catch { return; }
+    const targetDoc = options.document || (typeof document !== 'undefined' ? document : null);
+    const IframeCtor = options.HTMLIFrameElement
+        || targetDoc?.defaultView?.HTMLIFrameElement
+        || (typeof HTMLIFrameElement !== 'undefined' ? HTMLIFrameElement : null);
+    const iframeProto = IframeCtor?.prototype || null;
+
+    const origContentWindowDesc = iframeProto
+        ? Object.getOwnPropertyDescriptor(iframeProto, 'contentWindow')
+        : null;
+    const origContentDocumentDesc = iframeProto
+        ? Object.getOwnPropertyDescriptor(iframeProto, 'contentDocument')
+        : null;
+
+    const readRawContentWindow = (iframe) => {
+        if (origContentWindowDesc && typeof origContentWindowDesc.get === 'function') {
+            return origContentWindowDesc.get.call(iframe);
+        }
+        return iframe.contentWindow;
+    };
+
+    const attachedLoadIframes = new WeakSet();
+
+    function patchWindow(win) {
         if (!win) return;
+        // Cross-origin WindowProxy throws SecurityError on property reads.
+        // Distinguish browser cross-origin isolation from real patch failures.
+        let alreadyPatched;
+        try {
+            alreadyPatched = Boolean(win.__lukerFetchProxyDisposer);
+            if (!alreadyPatched && typeof win.fetch !== 'function') return;
+        } catch {
+            return;
+        }
+        if (alreadyPatched) return;
         try {
             installFetchProxy(delivery, { ...options, targetWindow: win });
         } catch (err) {
@@ -1291,39 +1684,112 @@ export function installFetchProxyForAllIframes(delivery, options = {}) {
         }
     }
 
+    function patchIframe(iframe) {
+        if (!iframe) return;
+        let win;
+        try { win = readRawContentWindow(iframe); } catch { return; }
+        patchWindow(win);
+    }
+
     function attachLoadHook(iframe) {
+        if (!iframe || typeof iframe.addEventListener !== 'function') return;
+        if (attachedLoadIframes.has(iframe)) return;
+        attachedLoadIframes.add(iframe);
         iframe.addEventListener('load', () => patchIframe(iframe));
     }
 
-    // Step 1: existing iframes.
-    for (const iframe of document.querySelectorAll('iframe')) {
-        patchIframe(iframe);
-        attachLoadHook(iframe);
+    // Step 2: synchronous getter hooks on HTMLIFrameElement.prototype so
+    // `appendChild(frame); frame.contentWindow.fetch` sees proxiedFetch
+    // immediately without waiting for an asynchronous MutationObserver turn.
+    let installedContentWindowGetter = null;
+    let installedContentDocumentGetter = null;
+
+    if (iframeProto && origContentWindowDesc?.configurable && typeof origContentWindowDesc.get === 'function') {
+        installedContentWindowGetter = function lukerPatchedContentWindowGetter() {
+            const win = origContentWindowDesc.get.call(this);
+            if (win) {
+                patchWindow(win);
+                attachLoadHook(this);
+            }
+            return win;
+        };
+        Object.defineProperty(iframeProto, 'contentWindow', {
+            configurable: true,
+            enumerable: origContentWindowDesc.enumerable ?? true,
+            get: installedContentWindowGetter,
+            ...(origContentWindowDesc.set ? { set: origContentWindowDesc.set } : {}),
+        });
     }
 
-    // Step 2 + 3: watch for iframes added at any depth. `subtree: true` so we
-    // pick up iframes wrapped inside a container element (sandbox runtimes wrap
-    // iframes inside a `.mes` bubble subtree, not as direct <body> children).
-    const mo = new MutationObserver(mutations => {
-        for (const m of mutations) {
-            for (const node of m.addedNodes) {
-                if (!(node instanceof Element)) continue;
-                if (node.tagName === 'IFRAME') {
-                    patchIframe(node);
-                    attachLoadHook(node);
-                    continue;
-                }
-                // Container node that may itself contain iframes.
-                const nested = node.querySelectorAll?.('iframe');
-                if (!nested) continue;
-                for (const iframe of nested) {
-                    patchIframe(iframe);
-                    attachLoadHook(iframe);
+    if (iframeProto && origContentDocumentDesc?.configurable && typeof origContentDocumentDesc.get === 'function') {
+        installedContentDocumentGetter = function lukerPatchedContentDocumentGetter() {
+            const doc = origContentDocumentDesc.get.call(this);
+            if (doc) {
+                let win = null;
+                try { win = doc.defaultView; } catch { /* cross-origin */ }
+                if (win) {
+                    patchWindow(win);
+                    attachLoadHook(this);
                 }
             }
-        }
-    });
-    mo.observe(document.documentElement, { childList: true, subtree: true });
+            return doc;
+        };
+        Object.defineProperty(iframeProto, 'contentDocument', {
+            configurable: true,
+            enumerable: origContentDocumentDesc.enumerable ?? true,
+            get: installedContentDocumentGetter,
+            ...(origContentDocumentDesc.set ? { set: origContentDocumentDesc.set } : {}),
+        });
+    }
 
-    return () => mo.disconnect();
+    // Step 1: existing iframes.
+    if (targetDoc && typeof targetDoc.querySelectorAll === 'function') {
+        for (const iframe of targetDoc.querySelectorAll('iframe')) {
+            patchIframe(iframe);
+            attachLoadHook(iframe);
+        }
+    }
+
+    // Step 3 + 4: watch for iframes added at any depth. `subtree: true` so we
+    // pick up iframes wrapped inside a container element (sandbox runtimes wrap
+    // iframes inside a `.mes` bubble subtree, not as direct <body> children).
+    let mo = null;
+    if (targetDoc?.documentElement && typeof MutationObserver !== 'undefined') {
+        mo = new MutationObserver(mutations => {
+            for (const m of mutations) {
+                for (const node of m.addedNodes) {
+                    if (typeof Element !== 'undefined' && !(node instanceof Element)) continue;
+                    if (node.tagName === 'IFRAME') {
+                        patchIframe(node);
+                        attachLoadHook(node);
+                        continue;
+                    }
+                    // Container node that may itself contain iframes.
+                    const nested = node.querySelectorAll?.('iframe');
+                    if (!nested) continue;
+                    for (const iframe of nested) {
+                        patchIframe(iframe);
+                        attachLoadHook(iframe);
+                    }
+                }
+            }
+        });
+        mo.observe(targetDoc.documentElement, { childList: true, subtree: true });
+    }
+
+    return () => {
+        mo?.disconnect();
+        if (iframeProto && installedContentWindowGetter) {
+            const cur = Object.getOwnPropertyDescriptor(iframeProto, 'contentWindow');
+            if (cur?.get === installedContentWindowGetter) {
+                Object.defineProperty(iframeProto, 'contentWindow', origContentWindowDesc);
+            }
+        }
+        if (iframeProto && installedContentDocumentGetter) {
+            const cur = Object.getOwnPropertyDescriptor(iframeProto, 'contentDocument');
+            if (cur?.get === installedContentDocumentGetter) {
+                Object.defineProperty(iframeProto, 'contentDocument', origContentDocumentDesc);
+            }
+        }
+    };
 }

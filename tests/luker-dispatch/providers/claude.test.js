@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { jest } from '@jest/globals';
+import { createDispatchContext } from '../../../src/luker-dispatch/context.js';
 import { dispatchClaude } from '../../../src/luker-dispatch/providers/chat-completions/claude.js';
+import { SECRET_KEYS, SecretManager, SecretResolutionError } from '../../../src/secrets/manager.js';
 
 /**
  * Build a fake DispatchContext matching src/luker-dispatch/context.js shape.
@@ -174,6 +179,56 @@ describe('dispatchClaude', () => {
             expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
             expect(ctx._emitted.find(e => e.kind === 'head')?.data.status).toBe(200);
         }
+    });
+
+    test('keyless reverse_proxy preserves /custom/v2 verbatim and never falls back to stored secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'official-secret',
+            body: {
+                reverse_proxy: 'https://proxy.example/custom/v2',
+                proxy_password: '',
+            },
+        });
+        await dispatchClaude(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://proxy.example/custom/v2/messages');
+        expect(ctx.secrets.read).not.toHaveBeenCalled();
+        expect(JSON.stringify(init.headers)).not.toContain('official-secret');
+    });
+
+    test('base_url normalizes /v1/messages, ignores stale proxy_password, and uses saved secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'saved-key',
+            body: {
+                base_url: 'https://gw.example/v1/messages',
+                proxy_password: 'stale-pw',
+            },
+        });
+        await dispatchClaude(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://gw.example/v1/messages');
+        expect(init.headers['x-api-key']).toBe('saved-key');
+    });
+
+    test('keyless base_url succeeds without 400 and omits x-api-key header', async () => {
+        const ctx = fakeCtx({
+            secret: '',
+            body: {
+                base_url: 'https://local-gw.example',
+            },
+        });
+        await dispatchClaude(ctx);
+
+        expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
+        expect(ctx._emitted.find(e => e.kind === 'head')?.data.status).toBe(200);
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://local-gw.example/v1/messages');
+        expect('x-api-key' in init.headers).toBe(false);
     });
 
     test('streaming: forwards upstream SSE chunks verbatim then end', async () => {
@@ -487,6 +542,50 @@ describe('dispatchClaude', () => {
         test('fable-5 off with include_reasoning still honors summarized display', async () => {
             const { sent } = await send({ model: 'claude-fable-5', reasoning_effort: 'off', include_reasoning: true });
             expect(sent.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+        });
+
+        test('haiku-5 and opus-4-7/4-8 consistently request summarized display across explicit effort and auto paths', async () => {
+            for (const model of ['claude-haiku-5', 'claude-opus-4-7', 'claude-opus-4-8']) {
+                const { sent: explicitSent } = await send({ model, reasoning_effort: 'high', include_reasoning: true });
+                expect(explicitSent.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+                expect(explicitSent.output_config?.effort).toBe('high');
+
+                const { sent: autoSent } = await send({ model, reasoning_effort: 'auto', include_reasoning: true });
+                expect(autoSent.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+            }
+
+            // opus-4-7 with off still omits thinking even if include_reasoning is true
+            const { sent: offSent } = await send({ model: 'claude-opus-4-7', reasoning_effort: 'off', include_reasoning: true });
+            expect(offSent).not.toHaveProperty('thinking');
+
+            // opus-4-6 does not attach display: summarized on either path (even with adaptive thinking enabled)
+            const prevAdaptive = process.env.SILLYTAVERN_CLAUDE_ENABLEADAPTIVETHINKING;
+            process.env.SILLYTAVERN_CLAUDE_ENABLEADAPTIVETHINKING = 'true';
+            try {
+                const { sent: opus46High } = await send({ model: 'claude-opus-4-6', reasoning_effort: 'high', include_reasoning: true });
+                expect(opus46High.thinking).toEqual({ type: 'adaptive' });
+                const { sent: opus46Auto } = await send({ model: 'claude-opus-4-6', reasoning_effort: 'auto', include_reasoning: true });
+                expect(opus46Auto).not.toHaveProperty('thinking');
+            } finally {
+                if (prevAdaptive === undefined) delete process.env.SILLYTAVERN_CLAUDE_ENABLEADAPTIVETHINKING;
+                else process.env.SILLYTAVERN_CLAUDE_ENABLEADAPTIVETHINKING = prevAdaptive;
+            }
+        });
+
+        test('future unknown Claude model passes through web search, native json_schema, and explicit reasoning without closed-default blocking', async () => {
+            const { sent } = await send({
+                model: 'claude-opus-6',
+                max_tokens: 8192,
+                reasoning_effort: 'high',
+                enable_web_search: true,
+                json_schema: { name: 'reply', value: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+            });
+            expect(sent.tools?.some(t => t.name === 'web_search')).toBe(true);
+            expect(sent.output_config?.format).toEqual({
+                type: 'json_schema',
+                schema: { type: 'object', properties: { ok: { type: 'boolean' } } },
+            });
+            expect(sent.thinking).toBeDefined();
         });
 
         test('haiku-5-5 high uses adaptive thinking with output_config effort', async () => {
@@ -825,6 +924,94 @@ describe('dispatchClaude', () => {
             }
             expect(otherTool.eager_input_streaming).toBeUndefined();
             expect(sent).not.toHaveProperty('luker_streaming_tool_reply');
+        });
+    });
+
+    describe('strict secret_id resolution', () => {
+        test('propagates SecretResolutionError (400) for deleted secret_id without misclassifying as invalid URL or calling upstream', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-claude-secret-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                new SecretManager(directories).writeSecret(SECRET_KEYS.CLAUDE, 'sk-active-claude', 'Active');
+                const emitted = [];
+                const ac = new AbortController();
+                const fetchSpy = jest.fn();
+                const ctx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                model: 'claude-3-5-sonnet-20241022',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                max_tokens: 64,
+                                secret_id: 'deleted-claude-id',
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: ac,
+                        onEmit: (event) => emitted.push(event),
+                    }),
+                    fetch: fetchSpy,
+                };
+                ctx.inspection.fail = jest.fn();
+
+                await dispatchClaude(ctx);
+
+                expect(fetchSpy).not.toHaveBeenCalled();
+                const errEvent = emitted.find(e => e.kind === 'error');
+                expect(errEvent).toBeDefined();
+                expect(errEvent.data.status).toBe(400);
+                expect(errEvent.data.code).toBe('secret_not_found');
+                expect(errEvent.data.message).toContain('deleted-claude-id');
+                expect(errEvent.data.message).not.toContain('upstream URL invalid');
+                expect(ctx.inspection.fail).toHaveBeenCalledWith(expect.any(SecretResolutionError), 400);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
+        });
+
+        test('reverse_proxy with proxy_password succeeds even when a deleted secret_id lingers in body', async () => {
+            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-claude-proxy-secret-'));
+            try {
+                const directories = { root: tmpDir, backups: tmpDir };
+                new SecretManager(directories).writeSecret(SECRET_KEYS.CLAUDE, 'sk-active-claude', 'Active');
+                const emitted = [];
+                const ac = new AbortController();
+                const fetchSpy = jest.fn(async () => new Response(JSON.stringify({
+                    id: 'msg_proxy',
+                    type: 'message',
+                    role: 'assistant',
+                    content: [{ type: 'text', text: 'proxy ok' }],
+                }), { status: 200, headers: { 'content-type': 'application/json' } }));
+                const ctx = {
+                    ...createDispatchContext({
+                        request: {
+                            body: {
+                                model: 'claude-3-5-sonnet-20241022',
+                                messages: [{ role: 'user', content: 'hi' }],
+                                max_tokens: 64,
+                                reverse_proxy: 'https://proxy.example/v1',
+                                proxy_password: 'proxy-pw',
+                                secret_id: 'deleted-claude-id',
+                            },
+                            user: { handle: 'alice', directories, profile: { handle: 'alice' } },
+                            headers: {},
+                        },
+                        abortController: ac,
+                        onEmit: (event) => emitted.push(event),
+                    }),
+                    fetch: fetchSpy,
+                };
+
+                await dispatchClaude(ctx);
+
+                expect(fetchSpy).toHaveBeenCalledTimes(1);
+                expect(fetchSpy.mock.calls[0][1].headers['x-api-key']).toBe('proxy-pw');
+                expect(emitted.find(e => e.kind === 'error')).toBeUndefined();
+                expect(emitted.find(e => e.kind === 'head')?.data.status).toBe(200);
+            } finally {
+                fs.rmSync(tmpDir, { recursive: true, force: true });
+            }
         });
     });
 });

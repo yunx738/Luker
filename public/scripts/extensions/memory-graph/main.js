@@ -23,7 +23,6 @@ import './api.js';
 // isn't loaded — memory-graph stays independently functional.
 import { registerMemoryGraphOrchestrationTools } from './orchestrator-tools.js';
 import { i18n, i18nFormat } from './i18n.js';
-import { resolveMgPresetRef } from './preset-ref.js';
 import {
     DEFAULT_PER_TYPE_INSTRUCTIONS,
     computeActiveExtractionTypes,
@@ -40,9 +39,7 @@ import {
     getCharacterAdvancedOverrideByAvatar,
     getEffectiveSettings,
     getEffectiveNodeTypeSchema,
-    getSchemaScopeInfo,
     getAdvancedScopeInfo,
-    persistCharacterAdvancedOverride,
     persistCharacterAdvancedOverridePatch,
     removeCharacterAdvancedOverride,
 } from './character-overrides.js';
@@ -53,7 +50,6 @@ import {
     clearImportedStoreTransientState,
     bindImportedStoreToAssistantFloor,
 } from './import-export.js';
-import { migrateConfigIterationPrompt } from './config-iteration/prompt-migration.js';
 import {
     MODULE_NAME,
     RECALL_INJECT_POSITION_SCHEMA_VERSION,
@@ -75,7 +71,7 @@ import {
     normalizeExtractExcludeRecentTurns,
     normalizeExtractMaxContinuations,
     sanitizeRecallQueryMessages,
-} from './config-iteration/advanced-settings.js';
+} from './advanced-settings.js';
 export {
     applyAdvancedSettings,
     normalizeAdvancedSettings,
@@ -96,6 +92,7 @@ import {
 } from '../../lib/iter-tool-calling.js';
 import { buildToolSchemaMap } from '../../lib/tool-call-validation.js';
 import { getConnectionProfileNames, getOpenAIPresetNames } from '../../lens-shared/preset-selectors.js';
+import { migrateLegacyPluginIterationAi } from '../../lens-shared/model/workbench-ai-migration.js';
 import { runRagRecall, hasRecallableNodes } from './retriever.js';
 import {
     getVectorConfigFromSettings,
@@ -107,7 +104,7 @@ import {
     buildCollectionId,
     purgeVectorCollection,
 } from './vector-index.js';
-import { resolveGraphVectorProfile, syncGraphVectorsAfterMutation as runGraphVectorSync } from './graph-iteration/vector-sync.js';
+import { resolveGraphVectorProfile, syncGraphVectorsAfterMutation as runGraphVectorSync } from './vector-sync.js';
 import {
     getFloorStateInstance,
     resetFloorStateInstance,
@@ -162,6 +159,7 @@ import { escapeHtml } from '../../lib/html-escape.js';
 import { createAbortError, isAbortError, isAbortSignalLike, linkAbortSignals, throwIfAborted } from '../../lib/abort-utils.js';
 import { getWorkbenchApi } from '../../lens-shared/workbench-api.js';
 import { notifyMemorySettingsChanged } from './settings-events.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../lib/binding-lifecycle.js';
 
 const CHAT_STATE_NAMESPACE = MODULE_NAME;
 const META_NAMESPACE = floorStateAdapterConstants.META_NAMESPACE;
@@ -233,37 +231,19 @@ let generationVisibleHistoryRegexProvider = null;
 // regenerate races the cache/lorebook refresh and stale persistent
 // entries (event summaries) leak into the prompt.
 let pendingMutationInvalidation = Promise.resolve();
-
-// Test-only injection points. Production keeps these null; the dedicated
-// test suite (tests/memory-graph/wi-scan-listeners.test.js) installs
-// stubs via the `_set*HookForTest` exports below to assert side effects
-// without exercising the real LLM / lorebook stack.
-let __testSafeInjectMemoryPromptsHook = null;
-let __testPersistentDrainHook = null;
 // 统一解析记忆图辅助任务模型（提取/压缩/召回/改写）：优先单槽覆写，其次继承全局后台辅助模型与官方内置 plugin-only 预设
 function resolveAuxTaskAi(context, ownConnection = '', ownPreset = '') {
     const conn = String(ownConnection || '').trim();
     const preset = String(ownPreset || '').trim();
     const resolver = context?.resolveTaskAi || getContext()?.resolveTaskAi;
-    if (typeof resolver === 'function') {
-        const resolved = resolver({
-            role: 'auxiliary',
-            ownConnection: conn,
-            ownPreset: preset,
-        });
-        if (resolved && typeof resolved === 'object') {
-            return {
-                apiPresetName: String(resolved.apiPresetName || '').trim(),
-                llmPresetName: String(resolved.llmPresetName || '').trim(),
-            };
-        }
-    }
-    const cmApi = context?.getExtensionApi?.('connection-manager') || getContext()?.getExtensionApi?.('connection-manager');
-    const cm = cmApi?.getState?.() || {};
-    const rawPreset = preset || String(cm?.auxiliaryPreset || '').trim();
+    const resolved = resolver({
+        role: 'auxiliary',
+        ownConnection: conn,
+        ownPreset: preset,
+    });
     return {
-        apiPresetName: conn || String(cm?.auxiliaryProfile || '').trim(),
-        llmPresetName: resolveMgPresetRef(context, rawPreset),
+        apiPresetName: String(resolved?.apiPresetName || '').trim(),
+        llmPresetName: String(resolved?.llmPresetName || '').trim(),
     };
 }
 
@@ -334,7 +314,7 @@ function cloneDefault(value) {
  */
 function migrateLegacyProfileSettings() {
     const s = extension_settings[MODULE_NAME];
-    if (!s || typeof s !== 'object') return;
+    if (!s || typeof s !== 'object') return false;
 
     let changed = false;
 
@@ -378,11 +358,7 @@ function migrateLegacyProfileSettings() {
     if ('rerankSource' in s) { delete s.rerankSource; changed = true; }
     if ('rerankModel' in s) { delete s.rerankModel; changed = true; }
 
-    if (changed) {
-        try {
-            saveSettingsDebounced();
-        } catch { /* settings layer not yet available — caller saves later. */ }
-    }
+    return changed;
 }
 
 export function getDefaultNodeTypeSchema() {
@@ -537,8 +513,10 @@ function getExtractableLatestSeq(totalTurns, settings = null) {
     return Math.max(0, total - excludedRecentTurns);
 }
 
-function ensureSettings() {
-    if (!extension_settings[MODULE_NAME] || typeof extension_settings[MODULE_NAME] !== 'object') {
+export function ensureSettings() {
+    const existed = Boolean(extension_settings[MODULE_NAME] && typeof extension_settings[MODULE_NAME] === 'object');
+    const beforeSerialized = existed ? JSON.stringify(extension_settings[MODULE_NAME]) : null;
+    if (!existed) {
         extension_settings[MODULE_NAME] = {};
     }
     const hasRecallInjectPositionSchemaVersion = Object.prototype.hasOwnProperty.call(
@@ -546,17 +524,14 @@ function ensureSettings() {
         'recallInjectPositionSchemaVersion',
     );
 
-    migrateConfigIterationPrompt(extension_settings[MODULE_NAME]);
-    const migratedWorldInfo = migrateLegacyWorldInfoToggle(extension_settings[MODULE_NAME]);
+    migrateLegacyWorldInfoToggle(extension_settings[MODULE_NAME]);
     for (const [key, value] of Object.entries(defaultSettings)) {
         if (extension_settings[MODULE_NAME][key] === undefined) {
             extension_settings[MODULE_NAME][key] = cloneDefault(value);
         }
     }
 
-    if (migrateAdvancedPromptSettings(extension_settings[MODULE_NAME]) || migratedWorldInfo) {
-        saveSettingsDebounced();
-    }
+    migrateAdvancedPromptSettings(extension_settings[MODULE_NAME]);
 
     const normalizedAdvanced = normalizeAdvancedSettings(extension_settings[MODULE_NAME], defaultSettings);
     for (const key of Object.keys(ADVANCED_SETTING_DEFAULTS)) {
@@ -566,16 +541,10 @@ function ensureSettings() {
     // Legacy migration: convert old embeddingSource/embeddingModel + rerankSource/rerankModel
     // into Connection Manager profiles so memory-graph stops reading the vectors plugin's
     // private settings.
-    migrateLegacyProfileSettings();
+    const migratedProfile = migrateLegacyProfileSettings();
 
-    if (extension_settings[MODULE_NAME].schemaIterationApiPresetName !== undefined) {
-        extension_settings[MODULE_NAME].requestApiPresetName ||= String(extension_settings[MODULE_NAME].schemaIterationApiPresetName || '');
-        delete extension_settings[MODULE_NAME].schemaIterationApiPresetName;
-    }
-    if (extension_settings[MODULE_NAME].schemaIterationPresetName !== undefined) {
-        extension_settings[MODULE_NAME].requestLlmPresetName ||= String(extension_settings[MODULE_NAME].schemaIterationPresetName || '');
-        delete extension_settings[MODULE_NAME].schemaIterationPresetName;
-    }
+    // Migrate legacy iteration AI keys into Workbench AI settings even when Workbench is disabled.
+    const migratedIterationAi = migrateLegacyPluginIterationAi(extension_settings);
 
     extension_settings[MODULE_NAME].toolCallRetryMax = normalizeToolCallRetryMax(
         extension_settings[MODULE_NAME].toolCallRetryMax,
@@ -609,11 +578,13 @@ function ensureSettings() {
     const ragDefaultPerTypeKRaw = Number(extension_settings[MODULE_NAME].ragDefaultPerTypeK);
     extension_settings[MODULE_NAME].ragDefaultPerTypeK = Math.max(
         0,
-        Math.min(50, Math.floor(Number.isFinite(ragDefaultPerTypeKRaw) ? ragDefaultPerTypeKRaw : defaultSettings.ragDefaultPerTypeK)),
+        Math.floor(Number.isFinite(ragDefaultPerTypeKRaw) ? ragDefaultPerTypeKRaw : defaultSettings.ragDefaultPerTypeK),
     );
     extension_settings[MODULE_NAME].nodeTypeSchema = normalizeNodeTypeSchema(extension_settings[MODULE_NAME].nodeTypeSchema);
 
     normalizeLegacyRecallSettings(extension_settings[MODULE_NAME]);
+    const afterSerialized = JSON.stringify(extension_settings[MODULE_NAME]);
+    return !existed || migratedProfile || migratedIterationAi.mutated || afterSerialized !== beforeSerialized;
 }
 
 /**
@@ -889,7 +860,7 @@ async function deleteMemoryStoreByTarget(context, target) {
     }
     // The singleton is now dead; clear the cache so the next mutation gets
     // a fresh instance bound to the (now-empty) namespace.
-    resetFloorStateInstance();
+    await resetFloorStateInstance();
     try {
         const metaResult = await context.deleteChatState(META_NAMESPACE, { target });
         if (metaResult && metaResult.ok === false) {
@@ -1546,6 +1517,87 @@ export async function syncGraphVectorsAfterMutation(context, chatKey, store) {
     });
 }
 
+/**
+ * Drops all cached in-memory floor-state and runtime store state for the
+ * active chat and reloads the graph fresh from persisted floor-state logs.
+ * Used by the Page Bridge rehydration path after server-side VFS mutations.
+ *
+ * @param {object | null} [contextOverride]
+ * @returns {Promise<{ ok: boolean, chatKey: string, nodeCount: number }>}
+ */
+export async function reloadActiveStore(contextOverride = null) {
+    const context = contextOverride || getContext();
+    const target = buildMemoryTargetFromContext(context);
+    if (!target) {
+        return { ok: false, chatKey: '', nodeCount: 0 };
+    }
+    const chatKey = getChatKey(context, target);
+    await resetFloorStateInstance();
+    context?.invalidateFloorStateCache?.(CHAT_STATE_NAMESPACE);
+    await context?.invalidateChatStateCache?.({
+        target,
+        namespaces: [
+            CHAT_STATE_NAMESPACE,
+            `${CHAT_STATE_NAMESPACE}__floor_log`,
+            META_NAMESPACE,
+            `${CHAT_STATE_NAMESPACE}__orphans`,
+        ],
+    });
+    memoryLoadTasks.delete(chatKey);
+    memoryStoreCache.delete(chatKey);
+    clearCachedMeta(chatKey);
+    clearRollbackHistory(chatKey);
+    invalidateLatestRecallSnapshot();
+
+    const store = await ensureMemoryStoreLoaded(context, { force: true });
+    const effectiveSettings = getEffectiveSettings(context, getSettings());
+    if (store && effectiveSettings?.enabled) {
+        await syncPersistentLorebookProjection(context, effectiveSettings, store);
+    }
+    try {
+        refreshUiStats();
+    } catch { /* UI optional in headless contexts */ }
+    emitStoreCommit(chatKey);
+    return {
+        ok: Boolean(store),
+        chatKey,
+        nodeCount: store?.nodes && typeof store.nodes === 'object' ? Object.keys(store.nodes).length : 0,
+    };
+}
+
+/**
+ * Triggers incremental vector-index synchronization for node mutations written
+ * externally (e.g. via server VFS). Skips when callers explicitly pass empty
+ * node mutation lists (edge-only writes).
+ *
+ * @param {{ upsertedNodeIds?: string[], deletedNodeIds?: string[] }} [mutation]
+ * @param {object | null} [contextOverride]
+ * @returns {Promise<{ skipped: boolean, reason?: string }>}
+ */
+export async function syncVectorsForMutation(mutation = {}, contextOverride = null) {
+    const hasExplicitArrays = mutation
+        && typeof mutation === 'object'
+        && (Array.isArray(mutation.upsertedNodeIds) || Array.isArray(mutation.deletedNodeIds));
+    if (hasExplicitArrays) {
+        const upsertedCount = Array.isArray(mutation.upsertedNodeIds) ? mutation.upsertedNodeIds.length : 0;
+        const deletedCount = Array.isArray(mutation.deletedNodeIds) ? mutation.deletedNodeIds.length : 0;
+        if (upsertedCount === 0 && deletedCount === 0) {
+            return { skipped: true, reason: 'no node mutations' };
+        }
+    }
+    const context = contextOverride || getContext();
+    const target = buildMemoryTargetFromContext(context);
+    if (!target) {
+        return { skipped: true, reason: 'no active chat' };
+    }
+    const chatKey = getChatKey(context, target);
+    const store = await ensureMemoryStoreLoaded(context);
+    if (!store) {
+        return { skipped: true, reason: 'no store' };
+    }
+    return await syncGraphVectorsAfterMutation(context, chatKey, store);
+}
+
 export async function commitSessionMutation(context, chatKey, beforeStore, afterStore) {
     const key = String(chatKey || '').trim();
     const store = afterStore;
@@ -1577,6 +1629,13 @@ export async function commitSessionMutation(context, chatKey, beforeStore, after
     } catch (err) {
         console.warn('[memory-graph] commitSessionMutation: lorebook projection sync failed, persisting graph only', err);
         await persistMemoryStoreByChatKey(context, key, store, { syncPersistentProjection: false });
+    }
+    if (beforeStore?.nodes !== store.nodes || JSON.stringify(beforeStore?.nodes || {}) !== JSON.stringify(store.nodes || {})) {
+        try {
+            await syncGraphVectorsAfterMutation(context, key, store);
+        } catch (err) {
+            console.error('[memory-graph] commitSessionMutation: vector sync failed', err);
+        }
     }
     try { refreshUiStats(); } catch (_) { /* UI optional in headless / test env */ }
     emitStoreCommit(key);
@@ -2221,9 +2280,6 @@ export function createNode(store, node) {
 
     return store.nodes[id];
 }
-
-export { createNode as _createNodeForTest };
-export { createRollupWithChildren as _createRollupWithChildrenForTest };
 
 function listNodesByLevel(store, level) {
     return Object.values(store.nodes)
@@ -5400,7 +5456,11 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
                     if (asOfNeighbors.length === 0) {
                         error = `not_found: node_id "${id}" has no matching neighbors.`;
                     } else {
-                        result = asOfNeighbors.slice(0, Math.max(1, Math.min(20, Number(args.limit) || 10))).map(item => ({ // cap-ok: neighbor briefs feed the crawl prompt verbatim; bounded rows keep one tool result inside typical tool-output context limits
+                        const hasExplicitLimit = args.limit !== undefined && args.limit !== null && String(args.limit).trim() !== '';
+                        const neighborSlice = hasExplicitLimit
+                            ? asOfNeighbors.slice(0, Math.max(1, Math.floor(Number(args.limit) || 1)))
+                            : asOfNeighbors;
+                        result = neighborSlice.map(item => ({
                             id: item?.node?.id, type: item?.node?.type, title: item?.node?.title,
                             edge_type: item?.edge_type, direction: item?.direction,
                         }));
@@ -5414,7 +5474,11 @@ async function buildExtractionCrawlGraph(context, store, settings, schema, messa
                 } else if (readKeys.has(`search:${query.toLowerCase()}`)) {
                     error = 'already_read: this exact query was searched earlier; refer to crawl_observations.';
                 } else {
-                    const hits = readApi.keywordSearch({ query, types: args.types, k: Math.max(1, Math.min(20, Number(args.limit) || 10)) }); // cap-ok: search hits feed the crawl prompt verbatim; bounded rows keep one tool result inside typical tool-output context limits
+                    const hasExplicitLimit = args.limit !== undefined && args.limit !== null && String(args.limit).trim() !== '';
+                    const k = hasExplicitLimit
+                        ? Math.max(1, Math.floor(Number(args.limit) || 1))
+                        : Number.MAX_SAFE_INTEGER;
+                    const hits = readApi.keywordSearch({ query, types: args.types, k });
                     const asOfHits = Array.from(hits || []).filter(isAsOfNode);
                     if (asOfHits.length === 0) {
                         error = 'not_found: no nodes match this query. Try different keywords or proceed without it.';
@@ -7565,19 +7629,23 @@ function syncMutableGenerationPayloadState(target, source) {
 async function ensureSharedLorebook(context, allowCreate = true) {
     const loaded = await context.loadWorldInfo(SHARED_LOREBOOK_NAME);
     if (loaded && typeof loaded === 'object') {
-        return SHARED_LOREBOOK_NAME;
+        return { bookName: SHARED_LOREBOOK_NAME, created: false };
     }
     if (!allowCreate) {
-        return '';
+        return { bookName: '', created: false };
     }
 
     await context.saveWorldInfo(SHARED_LOREBOOK_NAME, { entries: {} }, true, { refreshEditor: true });
-    return SHARED_LOREBOOK_NAME;
+    return { bookName: SHARED_LOREBOOK_NAME, created: true };
 }
 
-async function refreshSharedLorebookVisibilityAndSelection(context, selected) {
+async function refreshSharedLorebookVisibilityAndSelection(context, selected, { refreshList = false } = {}) {
     if (typeof selected === 'boolean') {
-        await setGlobalWorldInfoSelection(SHARED_LOREBOOK_NAME, selected, { refreshList: true });
+        const worldNames = typeof context?.getWorldInfoNames === 'function' ? context.getWorldInfoNames() : null;
+        const missingFromList = Boolean(selected && Array.isArray(worldNames) && !worldNames.includes(SHARED_LOREBOOK_NAME));
+        await setGlobalWorldInfoSelection(SHARED_LOREBOOK_NAME, selected, {
+            refreshList: Boolean(refreshList || missingFromList),
+        });
     }
 }
 
@@ -7682,6 +7750,7 @@ async function upsertManagedLorebookProjection(context, settings, {
         .filter(([name, text]) => Boolean(name) && Boolean(text));
     let bookName = SHARED_LOREBOOK_NAME;
     let data = null;
+    let createdLorebook = false;
     const loaded = await context.loadWorldInfo(bookName);
     if (loaded && typeof loaded === 'object') {
         data = loaded;
@@ -7691,7 +7760,9 @@ async function upsertManagedLorebookProjection(context, settings, {
         if (normalizedSections.length === 0 || !allowCreate) {
             return { changed: false, bookName };
         }
-        bookName = await ensureSharedLorebook(context, true);
+        const ensured = await ensureSharedLorebook(context, true);
+        bookName = ensured.bookName;
+        createdLorebook = ensured.created;
         const created = await context.loadWorldInfo(bookName);
         data = created && typeof created === 'object' ? created : { entries: {} };
     }
@@ -7725,7 +7796,9 @@ async function upsertManagedLorebookProjection(context, settings, {
 
     await context.saveWorldInfo(bookName, data, true, { refreshEditor: true });
     if (bookName === SHARED_LOREBOOK_NAME) {
-        await refreshSharedLorebookVisibilityAndSelection(context, Boolean(settings?.enabled));
+        await refreshSharedLorebookVisibilityAndSelection(context, Boolean(settings?.enabled), {
+            refreshList: createdLorebook,
+        });
     }
     return { changed: true, bookName };
 }
@@ -7805,14 +7878,14 @@ async function clearAllMemoryLorebookProjection(context, settings) {
     await clearPersistentLorebookProjection(context, settings);
 }
 
-async function syncMemoryLorebookActivation(context, settings) {
+export async function syncMemoryLorebookActivation(context, settings) {
     if (settings?.enabled) {
-        await ensureSharedLorebook(context, true);
-        await refreshSharedLorebookVisibilityAndSelection(context, true);
+        const { created } = await ensureSharedLorebook(context, true);
+        await refreshSharedLorebookVisibilityAndSelection(context, true, { refreshList: created });
         return;
     }
 
-    await setGlobalWorldInfoSelection(SHARED_LOREBOOK_NAME, false);
+    await refreshSharedLorebookVisibilityAndSelection(context, false);
 }
 
 async function syncPersistentProjectionForCurrentChat(context = getContext()) {
@@ -9388,7 +9461,22 @@ async function persistAdvancedToCharacter(context, avatar, advancedSettings) {
         return false;
     }
     invalidateLatestRecallSnapshot();
-    return await persistCharacterAdvancedOverride(context, targetAvatar, advancedSettings);
+    const globalNormalized = normalizeAdvancedSettings(getSettings(), defaultSettings);
+    const nextNormalized = normalizeAdvancedSettings(advancedSettings, globalNormalized);
+    const existing = getCharacterAdvancedOverrideByAvatar(context, targetAvatar) || {};
+    const set = {};
+    const unset = [];
+    for (const [key, nextVal] of Object.entries(nextNormalized)) {
+        if (key === 'promptDefaultsInitialized') continue;
+        const globalVal = globalNormalized[key];
+        const hadOverride = Object.prototype.hasOwnProperty.call(existing, key);
+        if (nextVal !== globalVal) {
+            set[key] = nextVal;
+        } else if (hadOverride) {
+            unset.push(key);
+        }
+    }
+    return await persistCharacterAdvancedOverridePatch(context, targetAvatar, { set, unset });
 }
 
 
@@ -9596,14 +9684,14 @@ export function getRebuildableLatestSeq(context, settings = getSettings()) {
     return getRebuildableRange(context, settings).latestSeq;
 }
 
-/** Routes to Workbench AI iteration for the chat memory graph. */
+/** Routes to Workbench AI Assistant for the chat memory graph. */
 export function openMemoryGraphStudio(context = getContext()) {
     const wb = getWorkbenchApi(context);
     if (typeof wb?.open !== 'function') {
         notifyError(i18n('Workbench is unavailable.'));
         return Promise.resolve(null);
     }
-    return wb.open({ page: 'ai', ws: 'memory_graph', scope: 'chat' });
+    return wb.open({ page: 'ask', ws: 'memory_graph' });
 }
 
 const clampInt = (value, min, max, fallback) => Math.max(min, Math.min(max, Math.floor(Number(value) || fallback)));
@@ -9645,8 +9733,7 @@ const MEMORY_SETTING_RULES = {
     vectorTopK: { read: (v) => clampInt(v, 5, 100, 20), recall: true },
     hybridMaxResults: { read: (v) => clampInt(v, 3, 50, 15), recall: true },
     ragDefaultPerTypeK: {
-        // cap-ok: bounded by hybridMaxResults ceiling (50) in RAG retrieval
-        read: (v) => Math.max(0, Math.min(50, Math.floor(Number.isFinite(Number(v)) ? Number(v) : defaultSettings.ragDefaultPerTypeK))),
+        read: (v) => Math.max(0, Math.floor(Number.isFinite(Number(v)) ? Number(v) : defaultSettings.ragDefaultPerTypeK)),
         recall: true,
     },
     embeddingProfileId: { read: (v) => String(v || ''), recall: true },
@@ -9662,8 +9749,6 @@ const MEMORY_SETTING_RULES = {
     recallPresetName: recallPreset,
     extractApiPresetName: plainPreset,
     extractPresetName: plainPreset,
-    requestApiPresetName: plainPreset,
-    requestLlmPresetName: plainPreset,
     lorebookEntryOrderBase: {
         read: (v) => (Number.isFinite(Number(v)) ? Math.max(100, Math.min(100000, Math.floor(Number(v)))) : 9800),
         recall: true,
@@ -10151,8 +10236,8 @@ export async function runRecallDebug(context, query = '') {
 
         const alwaysInjectNodes = collectAlwaysInjectNodes(
             store,
-            context,
             effectiveSettings,
+            context,
             computeRecallAlwaysInjectOptions(store, effectiveSettings),
         );
         const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
@@ -10306,16 +10391,14 @@ export async function runFillGraph(context, settings = getSettings()) {
     });
 }
 
-/** Routes to Workbench AI iteration for Memory Graph configuration. */
+/** Routes to Workbench AI Assistant for Memory Graph configuration. */
 export function openMemoryConfigStudio(context = getContext(), _settings = getSettings()) {
     const wb = getWorkbenchApi(context);
     if (typeof wb?.open !== 'function') {
         notifyError(i18n('Workbench is unavailable.'));
         return Promise.resolve(null);
     }
-    const info = getSchemaScopeInfo(context, getSettings());
-    const scope = info?.hasAvatar && !context?.groupId ? 'character' : 'global';
-    return wb.open({ page: 'ai', ws: 'memory', scope });
+    return wb.open({ page: 'ask', ws: 'memory' });
 }
 
 /** Runs manual compression with already-collected options. */
@@ -10809,10 +10892,6 @@ function isRecallEligiblePayload(payload) {
  */
 async function drainAndSyncPersistentForCurrentChat() {
     await pendingMutationInvalidation.catch(() => {});
-    if (__testPersistentDrainHook) {
-        await __testPersistentDrainHook();
-        return;
-    }
     const ctx = getContext();
     const settings = getEffectiveSettings(ctx, getSettings());
     if (!settings.enabled) {
@@ -10864,8 +10943,7 @@ async function _handleWiBeforeScan(payload) {
 async function _handleWiAfterScan(payload) {
     if (!isRecallEligiblePayload(payload)) return;
     await pendingMutationInvalidation.catch(() => {});
-    const inject = __testSafeInjectMemoryPromptsHook || safeInjectMemoryPrompts;
-    await inject(getContext(), payload, 'after_world_info_scan');
+    await safeInjectMemoryPrompts(getContext(), payload, 'after_world_info_scan');
     if (payload?.signal?.aborted) {
         if (payload && typeof payload === 'object') {
             payload.__lukerRpgMemoryNeedRescan = false;
@@ -10878,41 +10956,6 @@ async function _handleWiAfterScan(payload) {
     }
 }
 
-// ---- Test-only exports --------------------------------------------------
-// Mirror the `_*ForTest` convention used elsewhere in this module
-// (`_createNodeForTest`, etc.). Production code never touches these.
-export { _handleWiBeforeScan as _handleWiBeforeScanForTest };
-export { _handleWiAfterScan as _handleWiAfterScanForTest };
-export function _getRecallRuntimeStateForTest() {
-    return {
-        activeRecallRunToken,
-        activeRecallAbortController,
-        pendingMutationInvalidation,
-    };
-}
-export function _getLatestRecallSnapshotForTest() {
-    return latestRecallSnapshot
-        ? structuredClone(latestRecallSnapshot)
-        : null;
-}
-export function _resetRecallRuntimeStateForTest(seed = {}) {
-    activeRecallRunToken = Number.isFinite(Number(seed.activeRecallRunToken))
-        ? Number(seed.activeRecallRunToken)
-        : 0;
-    activeRecallAbortController = Object.prototype.hasOwnProperty.call(seed, 'activeRecallAbortController')
-        ? seed.activeRecallAbortController
-        : null;
-    pendingMutationInvalidation = seed.pendingMutationInvalidation instanceof Promise
-        ? seed.pendingMutationInvalidation
-        : Promise.resolve();
-}
-export function _setSafeInjectMemoryPromptsHookForTest(hook) {
-    __testSafeInjectMemoryPromptsHook = (typeof hook === 'function') ? hook : null;
-}
-export function _setPersistentDrainHookForTest(hook) {
-    __testPersistentDrainHook = (typeof hook === 'function') ? hook : null;
-}
-export { buildRoleSplitChatMessages as _buildRoleSplitChatMessagesForTest };
 export {
     runScheduledExtractionPass,
     isRollupNode,
@@ -10947,7 +10990,7 @@ jQuery(async () => {
     import('./lens/index.js')
         .then(({ initMemoryLens }) => initMemoryLens())
         .catch(err => console.error(`[${MODULE_NAME}] Failed to start Memory Lens`, err));
-    ensureSettings();
+    const settingsChanged = ensureSettings();
     configureCharacterOverrides({
         MODULE_NAME,
         defaultSettings,
@@ -10959,8 +11002,56 @@ jQuery(async () => {
     registerMemoryGraphCardBindingSlot(getContext());
     generationVisibleHistoryRegexProvider = getContext().regex.registerManagedRegexProvider(GENERATION_VISIBLE_HISTORY_REGEX_PROVIDER_ID);
     syncGenerationVisibleHistoryRuntimeRegexScripts();
-    saveSettingsDebounced();
+    if (settingsChanged) {
+        saveSettingsDebounced();
+    }
     ensureUi();
+    const MEMORY_CHAT_CONNECTION_KEYS = Object.freeze([
+        'extractApiPresetName',
+        'recallApiPresetName',
+        'ragRewriteApiPresetName',
+    ]);
+    const MEMORY_PRESET_KEYS = Object.freeze([
+        'extractPresetName',
+        'recallPresetName',
+        'ragRewriteLlmPresetName',
+    ]);
+    const MEMORY_RECALL_AFFECTING_KEYS = new Set([
+        'recallApiPresetName',
+        'recallPresetName',
+        'ragRewriteApiPresetName',
+        'ragRewriteLlmPresetName',
+        'embeddingProfileId',
+        'rerankProfileId',
+    ]);
+    const commitMemoryBindingSync = (keys, matcher, nextValue) => {
+        const settings = extension_settings[MODULE_NAME];
+        if (!settings || typeof settings !== 'object') return;
+        let recallTouched = false;
+        let mutated = false;
+        for (const key of keys) {
+            if (syncNamedBinding(settings, key, matcher, nextValue)) {
+                mutated = true;
+                if (MEMORY_RECALL_AFFECTING_KEYS.has(key)) recallTouched = true;
+            }
+        }
+        if (!mutated) return;
+        if (recallTouched) invalidateLatestRecallSnapshot();
+        saveSettingsDebounced();
+        notifyMemorySettingsChanged();
+    };
+    subscribeBindingLifecycle(context.eventSource, context.eventTypes, {
+        onChatConnectionRenamed: ({ oldName, newName }) => commitMemoryBindingSync(MEMORY_CHAT_CONNECTION_KEYS, oldName, newName),
+        onEmbedProfileDeleted: ({ id }) => {
+            if (!id) return;
+            commitMemoryBindingSync(['embeddingProfileId'], id, '');
+        },
+        onRerankProfileDeleted: ({ id }) => {
+            if (!id) return;
+            commitMemoryBindingSync(['rerankProfileId'], id, '');
+        },
+        onPresetRenamed: ({ oldName, newName }) => commitMemoryBindingSync(MEMORY_PRESET_KEYS, oldName, newName),
+    });
     void ensureMemoryStoreLoaded(context).catch(() => {});
     void syncPersistentProjectionForCurrentChat();
     // memory-graph publishes its 15 read/write tools into the
@@ -10980,17 +11071,26 @@ jQuery(async () => {
     // early on every chat switch; (b) run an explicit migration for the
     // initial chat before mounting the singleton.
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
+        const recallRunToken = Number(activeRecallRunToken || 0);
+        if (recallRunToken > 0) {
+            activeRecallRunToken += 1;
+        }
+        if (activeRecallAbortController && !activeRecallAbortController.signal.aborted) {
+            activeRecallAbortController.abort();
+        }
         if (activeExtractionAbortController && !activeExtractionAbortController.signal.aborted) {
             activeExtractionAbortController.abort();
         }
         if (activeVectorAbortController && !activeVectorAbortController.signal.aborted) {
             activeVectorAbortController.abort();
         }
+        if (recallRunToken > 0) {
+            await abortActiveRecallRequests(recallRunToken);
+        }
         await initializeCharacterPromptDefaults(getContext());
         latestRecallSnapshot = null;
         // 切换聊天时先同步一次隐藏窗口（避免上一聊天的覆盖状态残留到新聊天）
         syncGenerationVisibleHistoryRuntimeRegexScripts();
-        void ensureMemoryStoreLoaded(getContext()).catch(() => {});
         const runtimeContext = getContext();
         const newTarget = buildMemoryTargetFromContext(runtimeContext);
         const newChatKey = getChatKey(runtimeContext);
@@ -11004,10 +11104,49 @@ jQuery(async () => {
                     applyMemoryLogEntryToStore,
                 );
             } catch (error) {
-                console.warn(`[${MODULE_NAME}] Schema migration failed on CHAT_CHANGED`, { target: newTarget, error });
+                console.error(`[${MODULE_NAME}] Schema migration failed on CHAT_CHANGED`, { target: newTarget, error });
             }
         }
+        void ensureMemoryStoreLoaded(runtimeContext).catch((error) => {
+            console.error(`[${MODULE_NAME}] Failed to load memory store on CHAT_CHANGED`, error);
+        });
     });
+
+    if (context.eventTypes.CHAT_DELETED) {
+        context.eventSource.on(context.eventTypes.CHAT_DELETED, (fileName) => {
+            const targetFile = String(fileName || '').trim();
+            if (!targetFile) return;
+            for (const [key, target] of memoryStoreTargets.entries()) {
+                if (!target?.is_group && String(target?.file_name || '') === targetFile) {
+                    memoryStoreTargets.delete(key);
+                    memoryStoreCache.delete(key);
+                    rollbackHistoryCache.delete(key);
+                    memoryLoadTasks.delete(key);
+                    clearCachedMeta(key);
+                }
+            }
+            for (const key of [...memoryStoreCache.keys()]) {
+                if (key.startsWith('char:') && key.endsWith(`:${targetFile}`)) {
+                    memoryStoreCache.delete(key);
+                    rollbackHistoryCache.delete(key);
+                    memoryLoadTasks.delete(key);
+                    clearCachedMeta(key);
+                }
+            }
+        });
+    }
+    if (context.eventTypes.GROUP_CHAT_DELETED) {
+        context.eventSource.on(context.eventTypes.GROUP_CHAT_DELETED, (chatId) => {
+            const targetId = String(chatId || '').trim();
+            if (!targetId) return;
+            const key = `group:${targetId}`;
+            memoryStoreTargets.delete(key);
+            memoryStoreCache.delete(key);
+            rollbackHistoryCache.delete(key);
+            memoryLoadTasks.delete(key);
+            clearCachedMeta(key);
+        });
+    }
 
     // Mount the floor-state singleton AFTER subscribing the migration
     // handler. The initial migration writes the log for the current chat,

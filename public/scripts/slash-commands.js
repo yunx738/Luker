@@ -1,4 +1,4 @@
-import { Fuse, DOMPurify } from '../lib.js';
+import { Fuse, DOMPurify, sha256 } from '../lib.js';
 import { canUseNegativeLookbehind, copyText, escapeHtml, findPersona, flashHighlight, resolveAvatarData } from './utils.js';
 
 import {
@@ -54,6 +54,7 @@ import {
     renameCharacter,
     renameChat,
     saveChatConditional,
+    setChatSavesPaused,
     saveSettings,
     saveSettingsDebounced,
     selectCharacterById,
@@ -74,6 +75,7 @@ import {
     this_chid,
     updateSwipeCounter,
 } from '../script.js';
+import { createCharacterRequest, editCharacterAvatarRequest, mergeCharacterAttributes } from './character/api-client.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommandParserError } from './slash-commands/SlashCommandParserError.js';
 import { getMessageTimeStamp, isMobile } from './RossAscends-mods.js';
@@ -81,7 +83,8 @@ import { hideChatMessageRange } from './chats.js';
 import { getContext, saveMetadataDebounced } from './extensions.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { findGroupMemberId, groups, is_group_generating, openGroupById, regenerateGroup, saveGroupChat, selected_group, getGroupMembers } from './group-chats.js';
-import { chat_completion_sources, MINIMAX_ENDPOINT, oai_settings, POLLINATIONS_ENDPOINT, promptManager, SILICONFLOW_ENDPOINT, ZAI_ENDPOINT } from './openai.js';
+import { chat_completion_sources, isCustomConnectionTransition, oai_settings, promptManager, getAdditionalParameters, setAdditionalParameters } from './openai.js';
+import { CHAT_SOURCE_API_URL_FIELDS, CHAT_SOURCE_MODEL_CONTROL_IDS } from './lib/connection-field-registry.js';
 import { user_avatar } from './personas.js';
 import { addEphemeralStoppingString, chat_styles, context_presets, flushEphemeralStoppingStrings, playMessageSound, power_user } from './power-user.js';
 import { SERVER_INPUTS, textgen_types, textgenerationwebui_settings } from './textgen-settings.js';
@@ -288,6 +291,7 @@ export function initDefaultSlashCommands() {
                 return '';
             }
 
+            const autoConnect = !isFalseBoolean(String(args?.connect ?? 'true'));
             let connectionRequired = false;
 
             if (main_api !== apiConfig.selected) {
@@ -298,25 +302,26 @@ export function initDefaultSlashCommands() {
 
             if (apiConfig.source && oai_settings.chat_completion_source !== apiConfig.source) {
                 $(`#chat_completion_source option[value='${apiConfig.source}']`).prop('selected', true);
-                $('#chat_completion_source').trigger('change');
+                $('#chat_completion_source').trigger('change', [{ skipReconnect: !autoConnect }]);
                 connectionRequired = true;
             }
 
             if (apiConfig.type && textgenerationwebui_settings.type !== apiConfig.type) {
                 $(`#textgen_type option[value='${apiConfig.type}']`).prop('selected', true);
-                $('#textgen_type').trigger('change');
+                $('#textgen_type').trigger('change', [{ skipReconnect: !autoConnect }]);
                 connectionRequired = true;
             }
 
-            if (connectionRequired && apiConfig.button) {
+            if (isCustomConnectionTransition()) return text?.toString()?.trim() ?? '';
+            if (connectionRequired && autoConnect && apiConfig.button) {
                 $(apiConfig.button).trigger('click');
             }
 
             const quiet = isTrueBoolean(args?.quiet?.toString());
-            const toast = quiet ? jQuery() : toastr.info(t`API set to ${text}, trying to connect..`);
+            const toast = (quiet || !autoConnect) ? jQuery() : toastr.info(t`API set to ${text}, trying to connect..`);
 
             try {
-                if (connectionRequired) {
+                if (connectionRequired && autoConnect) {
                     await waitUntilCondition(() => online_status !== 'no_connection', 5000, 100);
                 }
                 console.log('Connection successful');
@@ -334,6 +339,13 @@ export function initDefaultSlashCommands() {
                 description: t`Suppress the toast message on connection`,
                 typeList: [ARGUMENT_TYPE.BOOLEAN],
                 defaultValue: 'false',
+                enumList: commonEnumProviders.boolean('trueFalse')(),
+            }),
+            SlashCommandNamedArgument.fromProps({
+                name: 'connect',
+                description: t`Whether to connect to the API after switching`,
+                typeList: [ARGUMENT_TYPE.BOOLEAN],
+                defaultValue: 'true',
                 enumList: commonEnumProviders.boolean('trueFalse')(),
             }),
         ],
@@ -3140,12 +3152,11 @@ export function initDefaultSlashCommands() {
                 description: t`API to set/get the URL for - if not provided, current API is used`,
                 typeList: [ARGUMENT_TYPE.STRING],
                 enumList: [
-                    new SlashCommandEnumValue('custom', 'custom OpenAI-compatible', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'openai')), 'O'),
-                    new SlashCommandEnumValue('zai', 'Z.AI', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'zai')), 'Z'),
-                    new SlashCommandEnumValue('vertexai', 'Google Vertex AI', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'vertexai')), 'V'),
-                    new SlashCommandEnumValue('siliconflow', 'SiliconFlow', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'siliconflow')), 'S'),
-                    new SlashCommandEnumValue('minimax', 'MiniMax', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'minimax')), 'M'),
-                    new SlashCommandEnumValue('pollinations', 'Pollinations', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'pollinations')), 'P'),
+                    ...Object.entries(CHAT_SOURCE_API_URL_FIELDS).map(([source, spec]) => {
+                        const colorKey = UNIQUE_APIS.includes(source) ? source : 'openai';
+                        const badge = source === 'custom' || source === 'openai_responses' ? 'O' : source[0].toUpperCase();
+                        return new SlashCommandEnumValue(source, spec.label, enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === colorKey)), badge);
+                    }),
                     new SlashCommandEnumValue('kobold', 'KoboldAI Classic', enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'kobold')), 'K'),
                     ...Object.values(textgen_types).filter(api => Object.keys(SERVER_INPUTS).includes(api)).map(api => new SlashCommandEnumValue(api, null, enumTypes.getBasedOnIndex(UNIQUE_APIS.findIndex(x => x === 'textgenerationwebui')), 'T')),
                 ],
@@ -3568,6 +3579,67 @@ export function initDefaultSlashCommands() {
     }));
 
 
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'additional-parameters',
+        aliases: ['api-params'],
+        returns: t`the additional parameters of the selected Chat Completion source as JSON, or an empty string if it has none`,
+        helpString: `
+            <div>
+                ${t`Gets or sets the "Additional Parameters" of the selected Chat Completion source: request body fields to add or overwrite, body fields to remove, and request headers to add. Each one is YAML text. The values are sent as they are.`}
+            </div>
+            <div>
+                ${t`Without arguments, returns the current values as JSON. The unnamed argument takes such a JSON value and replaces all three, which is how Connection Profiles save and restore them.`}
+            </div>
+            <div>
+                <strong>${t`Examples:`}</strong>
+            </div>
+            <ul>
+                <li><pre><code class="language-stscript">/additional-parameters | /echo</code></pre></li>
+                <li><pre><code class="language-stscript">/additional-parameters include_body="reasoning_effort: xhigh"</code></pre></li>
+                <li><pre><code class="language-stscript">/additional-parameters exclude_body="- temperature"</code></pre></li>
+                <li><pre><code class="language-stscript">/additional-parameters force=true</code></pre> ${t`removes all of them`}</li>
+            </ul>
+        `,
+        namedArgumentList: [
+            SlashCommandNamedArgument.fromProps({ name: 'include_body', description: t`YAML mapping merged into the request body`, typeList: [ARGUMENT_TYPE.STRING] }),
+            SlashCommandNamedArgument.fromProps({ name: 'exclude_body', description: t`YAML list of body fields to remove, dotted paths reach nested fields`, typeList: [ARGUMENT_TYPE.STRING] }),
+            SlashCommandNamedArgument.fromProps({ name: 'include_headers', description: t`YAML mapping of request headers to add`, typeList: [ARGUMENT_TYPE.STRING] }),
+            SlashCommandNamedArgument.fromProps({ name: 'force', description: t`with no other argument, removes all additional parameters of the source`, typeList: [ARGUMENT_TYPE.BOOLEAN], defaultValue: 'false' }),
+        ],
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({ description: t`JSON with include_body, exclude_body and include_headers`, typeList: [ARGUMENT_TYPE.STRING], acceptsMultiple: false, isRequired: false }),
+        ],
+        callback: (args, value) => {
+            if (main_api !== 'openai') {
+                return '';
+            }
+
+            const jsonValue = String(value ?? '').trim();
+            const named = { include_body: args.include_body, exclude_body: args.exclude_body, include_headers: args.include_headers };
+            const hasNamed = Object.values(named).some(item => item !== undefined);
+
+            if (jsonValue) {
+                let parsed;
+                try {
+                    parsed = JSON.parse(jsonValue);
+                } catch {
+                    throw new Error(t`The value must be JSON with include_body, exclude_body and include_headers.`);
+                }
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error(t`The value must be JSON with include_body, exclude_body and include_headers.`);
+                }
+                setAdditionalParameters({ include_body: parsed.include_body ?? '', exclude_body: parsed.exclude_body ?? '', include_headers: parsed.include_headers ?? '' });
+            } else if (hasNamed) {
+                setAdditionalParameters(Object.fromEntries(Object.entries(named).filter(([, item]) => item !== undefined).map(([field, item]) => [field, String(item)])));
+            } else if (isTrueBoolean(String(args.force))) {
+                setAdditionalParameters({ include_body: '', exclude_body: '', include_headers: '' });
+            }
+
+            const current = getAdditionalParameters();
+            return Object.values(current).some(Boolean) ? JSON.stringify(current) : '';
+        },
+    }));
+
     const promptPostProcessingEnumProvider = () => Array
         .from(document.getElementById('custom_prompt_post_processing').querySelectorAll('option'))
         .map(option => new SlashCommandEnumValue(option.value || 'none', option.textContent, enumTypes.enum));
@@ -3597,20 +3669,21 @@ export function initDefaultSlashCommands() {
                 enumProvider: promptPostProcessingEnumProvider,
             }),
         ],
-        callback: (_args, value) => {
+        callback: (args, value) => {
             const stringValue = String(value ?? '').trim().toLowerCase();
-            if (!stringValue) {
+            // An empty value only clears the setting when forced (e.g. by connection profiles); otherwise it is a getter.
+            if (!stringValue && !isTrueBoolean(args?.force?.toString())) {
                 return oai_settings.custom_prompt_post_processing || 'none';
             }
 
             const validValues = promptPostProcessingEnumProvider().map(option => option.value);
-            if (!validValues.includes(stringValue)) {
+            if (stringValue && !validValues.includes(stringValue)) {
                 throw new Error(t`Invalid value "${stringValue}". Valid values are: ${validValues.join(', ')}`);
             }
 
             // 'none' value must be coerced to an empty string
             oai_settings.custom_prompt_post_processing = stringValue === 'none' ? '' : stringValue;
-            $('#custom_prompt_post_processing').val(oai_settings.custom_prompt_post_processing);
+            $('#custom_prompt_post_processing').val(oai_settings.custom_prompt_post_processing).trigger('change');
             saveSettingsDebounced();
 
             return oai_settings.custom_prompt_post_processing;
@@ -3843,6 +3916,10 @@ function injectCallback(args, value) {
     if (value) {
         const inject = { value, position, depth, scan, role, filter, ephemeral };
         chat_metadata.script_injects[id] = inject;
+        if (filter) {
+            // A filter set by running /inject here needs no further confirmation for this chat
+            approveInjectFilters(getCurrentChatId(), [filter]);
+        }
     } else {
         delete chat_metadata.script_injects[id];
     }
@@ -3928,12 +4005,123 @@ function flushInjectsCallback(_, value) {
     return '';
 }
 
+const INJECT_FILTER_APPROVAL_KEY_PREFIX = 'InjectFilterApproval_';
+
+/**
+ * Filter confirmations that were declined in this session, as `chatId:hash` keys.
+ * Declined filters are not asked about again until the page is reloaded.
+ * @type {Set<string>}
+ */
+const declinedInjectFilters = new Set();
+
+/**
+ * Chats that currently have an open filter confirmation.
+ * @type {Set<string>}
+ */
+const pendingInjectFilterPrompts = new Set();
+
+/**
+ * Gets a stable hash of an inject filter text.
+ * @param {string} filter Filter closure text
+ * @returns {string} Hash of the filter text
+ */
+function getInjectFilterHash(filter) {
+    return sha256(String(filter));
+}
+
+/**
+ * Gets the hashes of the inject filters approved on this account for a chat.
+ * Approvals are kept in account storage, not in the chat file.
+ * @param {string} chatId Chat ID
+ * @returns {Set<string>} Approved filter hashes
+ */
+function getApprovedInjectFilters(chatId) {
+    if (!chatId) {
+        return new Set();
+    }
+
+    try {
+        const stored = JSON.parse(accountStorage.getItem(`${INJECT_FILTER_APPROVAL_KEY_PREFIX}${chatId}`) ?? '[]');
+        return new Set(Array.isArray(stored) ? stored.filter(x => typeof x === 'string') : []);
+    } catch {
+        return new Set();
+    }
+}
+
+/**
+ * Marks inject filters as approved for a chat.
+ * @param {string} chatId Chat ID
+ * @param {string[]} filters Filter closure texts
+ */
+function approveInjectFilters(chatId, filters) {
+    if (!chatId || !filters.length) {
+        return;
+    }
+
+    const approved = getApprovedInjectFilters(chatId);
+    const sizeBefore = approved.size;
+    filters.forEach(filter => approved.add(getInjectFilterHash(filter)));
+
+    if (approved.size !== sizeBefore) {
+        accountStorage.setItem(`${INJECT_FILTER_APPROVAL_KEY_PREFIX}${chatId}`, JSON.stringify([...approved]));
+    }
+}
+
+/**
+ * Asks once whether the stored inject filters of a chat may run.
+ * On approval, the chat's injections are applied again with their filters.
+ * @param {string} chatId Chat ID
+ * @param {string[]} filters Filter closure texts that are not approved yet
+ */
+async function confirmInjectFilters(chatId, filters) {
+    const unasked = filters.filter(filter => !declinedInjectFilters.has(`${chatId}:${getInjectFilterHash(filter)}`));
+    if (!unasked.length || pendingInjectFilterPrompts.has(chatId)) {
+        return;
+    }
+
+    pendingInjectFilterPrompts.add(chatId);
+    try {
+        const filterList = unasked.map(filter => `<pre><code>${escapeHtml(filter)}</code></pre>`).join('');
+        const content = `
+            <h3>${t`Run injection filters for this chat?`}</h3>
+            <div class="justifyLeft">
+                <p>${t`This chat has script injections with filters that run STscript before each generation. Only allow them if you trust where this chat came from.`}</p>
+                ${filterList}
+                <p>${t`Until they are allowed, these injections are not applied. Running /inject again replaces a filter.`}</p>
+            </div>`;
+        const result = await callGenericPopup(content, POPUP_TYPE.CONFIRM, '', {
+            okButton: t`Allow`,
+            cancelButton: t`Keep disabled`,
+            defaultResult: POPUP_RESULT.NEGATIVE,
+            allowVerticalScrolling: true,
+            wide: true,
+        });
+
+        if (result !== POPUP_RESULT.AFFIRMATIVE) {
+            unasked.forEach(filter => declinedInjectFilters.add(`${chatId}:${getInjectFilterHash(filter)}`));
+            return;
+        }
+
+        approveInjectFilters(chatId, unasked);
+        if (getCurrentChatId() === chatId) {
+            processChatSlashCommands();
+        }
+    } finally {
+        pendingInjectFilterPrompts.delete(chatId);
+    }
+}
+
 export function processChatSlashCommands() {
     const context = getContext();
 
     if (!(context.chatMetadata.script_injects)) {
         return;
     }
+
+    const chatId = getCurrentChatId();
+    const approvedFilters = getApprovedInjectFilters(chatId);
+    /** @type {string[]} */
+    const unapprovedFilters = [];
 
     for (const id of Object.keys(context.extensionPrompts)) {
         if (!id.startsWith(SCRIPT_PROMPT_KEY)) {
@@ -3963,10 +4151,23 @@ export function processChatSlashCommands() {
         }
 
         const prefixedId = `${SCRIPT_PROMPT_KEY}${id}`;
+
+        if (inject.filter && !approvedFilters.has(getInjectFilterHash(inject.filter))) {
+            // Not applied until the filter is allowed on this account or set again with /inject
+            console.log('Holding script injection until its filter is allowed', id);
+            unapprovedFilters.push(String(inject.filter));
+            setExtensionPrompt(prefixedId, inject.value, inject.position, inject.depth, inject.scan, inject.role, async () => false);
+            continue;
+        }
+
         const filterClosure = reviveFilterClosure();
         const filter = filterClosure ? closureToFilter(filterClosure) : null;
         console.log('Adding script injection', id);
         setExtensionPrompt(prefixedId, inject.value, inject.position, inject.depth, inject.scan, inject.role, filter);
+    }
+
+    if (chatId && unapprovedFilters.length) {
+        confirmInjectFilters(chatId, unapprovedFilters.filter(onlyUnique));
     }
 }
 
@@ -4663,7 +4864,7 @@ async function addSwipeCallback(args, value) {
         return '';
     }
 
-    if (!value) {
+    if (value == null) {
         console.warn('WARN: No argument provided for /addswipe command');
         return '';
     }
@@ -4723,7 +4924,15 @@ async function deleteSwipeCallback(_, arg) {
     return String(newSwipeId);
 }
 
+/** Set while an /ask runs. A second one would select its character while the first one's is still selected. */
+let isAskRunning = false;
+
 async function askCharacter(args, text) {
+    if (isAskRunning) {
+        toastr.warning(t`Wait for the running /ask command to finish.`);
+        return '';
+    }
+
     // Prevent generate recursion
     $('#send_textarea').val('')[0].dispatchEvent(new Event('input', { bubbles: true }));
 
@@ -4749,7 +4958,25 @@ async function askCharacter(args, text) {
     }
 
     const chId = getCharIndex(character);
+    isAskRunning = true;
 
+    try {
+        return await askSelectedCharacter(args, text, prevChId, character, chId);
+    } finally {
+        isAskRunning = false;
+    }
+}
+
+/**
+ * Selects the character for a moment, generates its reply in the current chat, then selects the previous character again.
+ * @param {object} args The /ask arguments
+ * @param {string} text The message to send first, if any
+ * @param {string|undefined} prevChId The character selected before
+ * @param {object} character The character to ask
+ * @param {number} chId Its index
+ * @returns {Promise<string>} The /ask result
+ */
+async function askSelectedCharacter(args, text, prevChId, character, chId) {
     if (text) {
         const mesText = getRegexedString(text.trim(), regex_placement.SLASH_COMMAND);
         // Sending a message implicitly saves the chat, so this needs to be done before changing the character
@@ -4757,7 +4984,9 @@ async function askCharacter(args, text) {
         await sendMessageAsUser(mesText, '');
     }
 
-    // Override character and send a user message
+    // Override character and send a user message. Until the previous character is selected again,
+    // a save would write this chat into the asked character's chat file.
+    setChatSavesPaused(true);
     setCharacterId(String(chId));
 
     const { name, force_avatar, original_avatar } = getNameAndAvatarForMessage(character, args?.name);
@@ -4766,6 +4995,7 @@ async function askCharacter(args, text) {
 
     const restoreCharacter = () => {
         if (String(this_chid) !== String(chId)) {
+            setChatSavesPaused(false);
             return;
         }
 
@@ -4776,6 +5006,7 @@ async function askCharacter(args, text) {
             setCharacterId(undefined);
             setCharacterName(neutralCharacterName);
         }
+        setChatSavesPaused(false);
 
         // Only force the new avatar if the character name is the same
         // This skips if an error was fired
@@ -4788,15 +5019,23 @@ async function askCharacter(args, text) {
 
     let askResult = '';
 
+    const onMessageReceived = () => {
+        eventSource.removeListener(event_types.MESSAGE_RECEIVED, onMessageReceived);
+        restoreCharacter();
+    };
+
     // Run generate and restore previous character
     try {
-        eventSource.once(event_types.MESSAGE_RECEIVED, restoreCharacter);
+        eventSource.on(event_types.MESSAGE_RECEIVED, onMessageReceived);
         toastr.info(t`Asking ${name} something...`);
         askResult = await Generate('normal');
     } catch (error) {
-        restoreCharacter();
         console.error('Error running /ask command', error);
     } finally {
+        // Generate can also return without a reply, for example with no API connected. The previous character
+        // must be selected again then too, and the listener must not fire on a later, unrelated message.
+        eventSource.removeListener(event_types.MESSAGE_RECEIVED, onMessageReceived);
+        restoreCharacter();
         if (String(this_chid) === String(prevChId)) {
             await saveChatConditional();
         } else {
@@ -4805,6 +5044,11 @@ async function askCharacter(args, text) {
     }
 
     const message = askResult ? chat[chat.length - 1] : null;
+
+    // No reply, for example when the generation was stopped: return nothing instead of failing on the missing message.
+    if (!message) {
+        return '';
+    }
 
     return await slashCommandReturnHelper.doReturn(args.return ?? 'pipe', message, { objectToStringFunc: x => x.mes });
 }
@@ -5196,16 +5440,10 @@ async function uploadCharacterAvatar(avatarKey, base64Data, { resizePrompt = fal
         formData.append('avatar', blob, 'avatar.png');
         formData.append('avatar_url', avatarKey);
 
-        const uploadResponse = await fetch('/api/characters/edit-avatar', {
-            method: 'POST',
-            headers: getRequestHeaders({ omitContentType: true }),
-            body: formData,
+        await editCharacterAvatarRequest({
+            formData,
+            getHeaders: getRequestHeaders,
         });
-
-        if (!uploadResponse.ok) {
-            const errorText = await uploadResponse.text();
-            throw new Error(errorText); // Will be caught and logged below
-        }
 
         // Bust cache for the avatar thumbnail and character image
         const thumbnailUrl = getThumbnailUrl('avatar', avatarKey);
@@ -5275,18 +5513,11 @@ async function createCharacterCallback(args) {
     const avatarData = args.avatar ? await resolveAvatarData(args.avatar) : null;
 
     try {
-        const response = await fetch('/api/characters/create', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(characterData),
+        const { avatarKey } = await createCharacterRequest({
+            body: characterData,
+            isFormData: false,
+            getHeaders: getRequestHeaders,
         });
-
-        if (!response.ok) {
-            const errorText = await response.text();
-            throw new Error(errorText); // Will be caught and logged below
-        }
-
-        const avatarKey = await response.text();
 
         // Upload avatar if provided
         if (avatarData) {
@@ -5447,16 +5678,11 @@ async function updateCharacterCallback(args) {
     }
 
     try {
-        const response = await fetch('/api/characters/merge-attributes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(updateData),
+        await mergeCharacterAttributes({
+            avatar: updateData.avatar,
+            data: updateData.data,
+            getHeaders: getRequestHeaders,
         });
-
-        if (!response.ok) {
-            const errorData = await response.json().catch(() => ({}));
-            throw new Error(errorData.message || `Server returned ${response.status}`); // Will be caught and logged below
-        }
 
         // Upload avatar if provided
         if (avatarData) {
@@ -6297,32 +6523,11 @@ function getModelOptions(quiet) {
         { id: 'tabby_model', api: 'textgenerationwebui', type: textgen_types.TABBY },
         { id: 'llamacpp_model', api: 'textgenerationwebui', type: textgen_types.LLAMACPP },
         { id: 'featherless_model', api: 'textgenerationwebui', type: textgen_types.FEATHERLESS },
-        { id: 'model_openai_select', api: 'openai', type: chat_completion_sources.OPENAI },
-        { id: 'model_responses_select', api: 'openai', type: chat_completion_sources.OPENAI_RESPONSES },
-        { id: 'model_claude_select', api: 'openai', type: chat_completion_sources.CLAUDE },
-        { id: 'model_openrouter_select', api: 'openai', type: chat_completion_sources.OPENROUTER },
-        { id: 'model_ai21_select', api: 'openai', type: chat_completion_sources.AI21 },
-        { id: 'model_google_select', api: 'openai', type: chat_completion_sources.MAKERSUITE },
-        { id: 'model_vertexai_select', api: 'openai', type: chat_completion_sources.VERTEXAI },
-        { id: 'model_mistralai_select', api: 'openai', type: chat_completion_sources.MISTRALAI },
-        { id: 'custom_model_id', api: 'openai', type: chat_completion_sources.CUSTOM },
-        { id: 'model_cohere_select', api: 'openai', type: chat_completion_sources.COHERE },
-        { id: 'model_perplexity_select', api: 'openai', type: chat_completion_sources.PERPLEXITY },
-        { id: 'model_groq_select', api: 'openai', type: chat_completion_sources.GROQ },
-        { id: 'model_chutes_select', api: 'openai', type: chat_completion_sources.CHUTES },
-        { id: 'model_siliconflow_select', api: 'openai', type: chat_completion_sources.SILICONFLOW },
-        { id: 'model_minimax_select', api: 'openai', type: chat_completion_sources.MINIMAX },
-        { id: 'model_electronhub_select', api: 'openai', type: chat_completion_sources.ELECTRONHUB },
-        { id: 'model_nanogpt_select', api: 'openai', type: chat_completion_sources.NANOGPT },
-        { id: 'model_deepseek_select', api: 'openai', type: chat_completion_sources.DEEPSEEK },
-        { id: 'model_aimlapi_select', api: 'openai', type: chat_completion_sources.AIMLAPI },
-        { id: 'model_xai_select', api: 'openai', type: chat_completion_sources.XAI },
-        { id: 'model_pollinations_select', api: 'openai', type: chat_completion_sources.POLLINATIONS },
-        { id: 'model_moonshot_select', api: 'openai', type: chat_completion_sources.MOONSHOT },
-        { id: 'model_fireworks_select', api: 'openai', type: chat_completion_sources.FIREWORKS },
-        { id: 'model_cometapi_select', api: 'openai', type: chat_completion_sources.COMETAPI },
-        { id: 'model_zai_select', api: 'openai', type: chat_completion_sources.ZAI },
-        { id: 'model_workers_ai_select', api: 'openai', type: chat_completion_sources.WORKERS_AI },
+        ...Object.entries(CHAT_SOURCE_MODEL_CONTROL_IDS).map(([type, id]) => ({
+            id,
+            api: 'openai',
+            type,
+        })),
         { id: 'model_novel_select', api: 'novel', type: null },
         { id: 'horde_model', api: 'koboldhorde', type: null },
     ];
@@ -6360,7 +6565,7 @@ function getModelOptions(quiet) {
      */
     const getOptions = (control) => {
         if (control instanceof HTMLSelectElement) {
-            return Array.from(control.options);
+            return Array.from(control.options).filter(option => option.matches(':enabled'));
         }
 
         const valueOption = new Option(control.value, control.value);
@@ -6431,7 +6636,7 @@ function modelCallback(args, model) {
         return model;
     }
 
-    if (!options.length) {
+    if (!options.length && !(modelSelectControl instanceof HTMLSelectElement)) {
         !quiet && toastr.warning(t`No model options found. Check your API settings.`);
         return '';
     }
@@ -6653,183 +6858,65 @@ function setPromptEntryCallback(args, targetState) {
  * @param {string} url - the API URL to set
  * @returns {Promise<string>}
  */
-async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false' }, url) {
+async function setApiUrlCallback({ api = null, connect = 'true', quiet = 'false', force = 'false' }, url) {
     const isQuiet = isTrueBoolean(quiet);
     const autoConnect = isTrueBoolean(connect);
+    const forceApply = isTrueBoolean(force);
 
-    // Special handling for Chat Completion Custom OpenAI compatible, that one can also support API url handling
-    const isCurrentlyCustomOpenai = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.CUSTOM;
-    if (api === chat_completion_sources.CUSTOM || (!api && isCurrentlyCustomOpenai)) {
-        if (!url) {
-            return oai_settings.custom_url ?? '';
+    // Unified handling for all Chat Completion sources registered with an api-url field.
+    const requestedChatSource = api && Object.hasOwn(CHAT_SOURCE_API_URL_FIELDS, api)
+        ? api
+        : (!api && main_api === 'openai' && Object.hasOwn(CHAT_SOURCE_API_URL_FIELDS, oai_settings.chat_completion_source)
+            ? oai_settings.chat_completion_source
+            : null);
+
+    if (requestedChatSource) {
+        const spec = CHAT_SOURCE_API_URL_FIELDS[requestedChatSource];
+        const isCurrentlyTarget = main_api === 'openai' && oai_settings.chat_completion_source === requestedChatSource;
+        const normalizedUrl = String(url ?? '').trim();
+
+        if (!normalizedUrl && !forceApply) {
+            return oai_settings[spec.settingKey] || spec.defaultValue;
         }
 
-        if (!isCurrentlyCustomOpenai && autoConnect) {
-            toastr.warning(t`Custom OpenAI API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
+        const effectiveValue = normalizedUrl || spec.defaultValue;
+
+        if (normalizedUrl && Array.isArray(spec.allowedValues) && !spec.allowedValues.includes(normalizedUrl)) {
+            !isQuiet && toastr.warning(t`Valid options are: ${spec.allowedValues.join(', ')}`, t`${spec.label} endpoint '${normalizedUrl}' is not a valid option.`);
             return '';
         }
 
-        $('#custom_api_url_text').val(url).trigger('input');
+        if (normalizedUrl && requestedChatSource === chat_completion_sources.VERTEXAI) {
+            const permittedValues = Array
+                .from(document.querySelectorAll('#vertexai_region_suggestions option'))
+                .map(e => e instanceof HTMLOptionElement ? e.value : '')
+                .filter(x => x);
+            if (!permittedValues.includes(normalizedUrl)) {
+                !isQuiet && toastr.info(t`Generation requests may fail.`, t`Unknown VertexAI region '${normalizedUrl}'`);
+            }
+        }
+
+        if (!isCurrentlyTarget && autoConnect) {
+            toastr.warning(t`${spec.label} is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
+            return '';
+        }
+
+        const $input = $(spec.selector);
+        if ($input.length) {
+            $input.val(effectiveValue);
+            if (spec.skipReconnectOnQuietInput) {
+                $input.trigger('input', [{ skipReconnect: !autoConnect }]);
+            } else {
+                $input.trigger('input');
+            }
+        }
+        oai_settings[spec.settingKey] = effectiveValue;
 
         if (autoConnect) {
             $('#api_button_openai').trigger('click');
         }
 
-        return url;
-    }
-
-    const isCurrentlyResponsesOpenai = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.OPENAI_RESPONSES;
-    if (api === chat_completion_sources.OPENAI_RESPONSES || (!api && isCurrentlyResponsesOpenai)) {
-        if (!url) {
-            return oai_settings.responses_url ?? '';
-        }
-
-        if (!isCurrentlyResponsesOpenai && autoConnect) {
-            toastr.warning(t`OpenAI Responses API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#responses_url_text').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return url;
-    }
-
-    const isCurrentlyZAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.ZAI;
-    if (api === chat_completion_sources.ZAI || (!api && isCurrentlyZAI)) {
-        if (!url) {
-            return oai_settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-        }
-
-        const permittedValues = Object.values(ZAI_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`ZAI endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyZAI && autoConnect) {
-            toastr.warning(t`Z.AI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#zai_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return oai_settings.zai_endpoint || ZAI_ENDPOINT.COMMON;
-    }
-
-    const isCurrentlySiliconFlow = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.SILICONFLOW;
-    if (api === chat_completion_sources.SILICONFLOW || (!api && isCurrentlySiliconFlow)) {
-        if (!url) {
-            return oai_settings.siliconflow_endpoint || SILICONFLOW_ENDPOINT.GLOBAL;
-        }
-
-        const permittedValues = Object.values(SILICONFLOW_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`SiliconFlow endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlySiliconFlow && autoConnect) {
-            toastr.warning(t`SiliconFlow is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#siliconflow_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return oai_settings.siliconflow_endpoint || SILICONFLOW_ENDPOINT.GLOBAL;
-    }
-
-    const isCurrentlyMinimax = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.MINIMAX;
-    if (api === chat_completion_sources.MINIMAX || (!api && isCurrentlyMinimax)) {
-        if (!url) {
-            return oai_settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-        }
-
-        const permittedValues = Object.values(MINIMAX_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`MiniMax endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyMinimax && autoConnect) {
-            toastr.warning(t`MiniMax is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#minimax_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return oai_settings.minimax_endpoint || MINIMAX_ENDPOINT.GLOBAL;
-    }
-
-    const isCurrentlyVertexAI = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.VERTEXAI;
-    if (api === chat_completion_sources.VERTEXAI || (!api && isCurrentlyVertexAI)) {
-        const defaultRegion = 'us-central1';
-        const permittedValues = Array
-            .from(document.querySelectorAll('#vertexai_region_suggestions option'))
-            .map(e => e instanceof HTMLOptionElement ? e.value : '')
-            .filter(x => x);
-
-        if (!url) {
-            return oai_settings.vertexai_region || defaultRegion;
-        }
-
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.info(t`Generation requests may fail.`, t`Unknown VertexAI region '${url}'`);
-        }
-
-        if (!isCurrentlyVertexAI && autoConnect) {
-            toastr.warning(t`VertexAI is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#vertexai_region').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return oai_settings.vertexai_region || defaultRegion;
-    }
-
-    const isCurrentlyPollinations = main_api === 'openai' && oai_settings.chat_completion_source === chat_completion_sources.POLLINATIONS;
-    if (api === chat_completion_sources.POLLINATIONS || (!api && isCurrentlyPollinations)) {
-        if (!url) {
-            return oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
-        }
-
-        const permittedValues = Object.values(POLLINATIONS_ENDPOINT);
-        if (!permittedValues.includes(url)) {
-            !isQuiet && toastr.warning(t`Valid options are: ${permittedValues.join(', ')}`, t`Pollinations endpoint '${url}' is not a valid option.`);
-            return '';
-        }
-
-        if (!isCurrentlyPollinations && autoConnect) {
-            toastr.warning(t`Pollinations API is not the currently selected API, so we cannot do an auto-connect. Consider switching to it via /api beforehand.`);
-            return '';
-        }
-
-        $('#pollinations_endpoint').val(url).trigger('input');
-
-        if (autoConnect) {
-            $('#api_button_openai').trigger('click');
-        }
-
-        return oai_settings.pollinations_endpoint || POLLINATIONS_ENDPOINT.AUTHENTICATED;
+        return oai_settings[spec.settingKey] || spec.defaultValue;
     }
 
     // Special handling for Kobold Classic API
@@ -7074,9 +7161,9 @@ export async function executeSlashCommandsOnChatInput(text, options = {}) {
                 /**@type {SlashCommandExecutionError}*/
                 const ex = e;
                 const toast = `
-                    <div>${ex.message}</div>
+                    <div>${escapeHtml(ex.message)}</div>
                     <div>${t`Line`}: ${ex.line} ${t`Column`}: ${ex.column}</div>
-                    <pre style="text-align:left;">${ex.hint}</pre>
+                    <pre style="text-align:left;">${escapeHtml(ex.hint)}</pre>
                     `;
                 const clickHint = `<p>${t`Click to see details`}</p>`;
                 toastr.error(
@@ -7131,9 +7218,9 @@ async function executeSlashCommandsWithOptions(text, options = {}) {
             /**@type {SlashCommandParserError}*/
             const ex = e;
             const toast = `
-                <div>${ex.message}</div>
+                <div>${escapeHtml(ex.message)}</div>
                 <div>${t`Line`}: ${ex.line} ${t`Column`}: ${ex.column}</div>
-                <pre style="text-align:left;">${ex.hint}</pre>
+                <pre style="text-align:left;">${escapeHtml(ex.hint)}</pre>
                 `;
             const clickHint = `<p>${t`Click to see details`}</p>`;
             toastr.error(
@@ -7161,9 +7248,9 @@ async function executeSlashCommandsWithOptions(text, options = {}) {
                 /**@type {SlashCommandExecutionError}*/
                 const ex = e;
                 const toast = `
-                    <div>${ex.message}</div>
+                    <div>${escapeHtml(ex.message)}</div>
                     <div>Line: ${ex.line} Column: ${ex.column}</div>
-                    <pre style="text-align:left;">${ex.hint}</pre>
+                    <pre style="text-align:left;">${escapeHtml(ex.hint)}</pre>
                     `;
                 const clickHint = '<p>Click to see details</p>';
                 toastr.error(

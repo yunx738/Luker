@@ -1,9 +1,9 @@
 import { DOMPurify, Fuse } from '../../../lib.js';
 
-import { activateSendButtons, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, getRequestHeaders, main_api, online_status, saveSettings, saveSettingsDebounced } from '../../../script.js';
+import { activateSendButtons, cancelStatusCheck, CONNECT_API_MAP, deactivateSendButtons, event_types, eventSource, getRequestHeaders, main_api, online_status, resultCheckStatus, saveSettings, saveSettingsDebounced } from '../../../script.js';
 import { extension_settings, getContext, renderExtensionTemplateAsync } from '../../extensions.js';
 import { EmbeddingService } from '../../embedding-service.js';
-import { callGenericPopup, Popup, POPUP_TYPE } from '../../popup.js';
+import { callGenericPopup, Popup, POPUP_RESULT, POPUP_TYPE } from '../../popup.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { SlashCommandAbortController } from '../../slash-commands/SlashCommandAbortController.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../slash-commands/SlashCommandArgument.js';
@@ -13,14 +13,20 @@ import { enumTypes, SlashCommandEnumValue } from '../../slash-commands/SlashComm
 import { SlashCommandClosure } from '../../slash-commands/SlashCommandClosure.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommandScope } from '../../slash-commands/SlashCommandScope.js';
-import { collapseSpaces, getUniqueName, isFalseBoolean, isTrueBoolean, uuidv4, waitUntilCondition } from '../../utils.js';
+import { collapseSpaces, escapeHtml, getUniqueName, isFalseBoolean, isTrueBoolean, uuidv4, waitUntilCondition } from '../../utils.js';
 import { t, translate } from '../../i18n.js';
-import { getSecretLabelById, SECRET_KEYS, writeSecret } from '../../secrets.js';
-import { applyProxyProfileEntry, chat_completion_sources, getCurrentProxyProfileEntry, oai_settings, proxies, updateReverseProxyConflictWarning, whenChatCompletionModelListReady } from '../../openai.js';
-import { initActionableSingleSelect } from '../../select2-actionable-single.js';
-import { buildBulkDeleteConfirmBody } from '../../select2-multiselect.js';
+import { getSecretLabelById, resolveSecretKey, secret_state, SECRET_KEYS, writeSecret } from '../../secrets.js';
+import { applyProxyProfileEntry, beginCustomConnectionTransition, captureCurrentCustomConnection, commitCustomConnection, connectChatCompletion, getCurrentProxyProfileEntry, oai_settings, proxies, refreshCustomConnection, restoreCustomConnection, settingsToUpdate, updateReverseProxyConflictWarning, whenChatCompletionModelListReady } from '../../openai.js';
+import { CUSTOM_CONNECTION_FIELDS, deactivateCustomConnection, getCustomProvider, getProfileCustomConnection, resolveLegacyCustomConnection } from '../../custom-providers.js';
+import { getPresetManager } from '../../preset-manager.js';
+import { enhanceLukerSelect, syncLukerSelect } from '../../lens-shared/select.js';
+import { createVisibilityRefreshController, setElementVisible } from '../../lens-shared/deferred-ui-refresh.js';
+import { enhanceGroupedPresetSelect, syncGroupedPresetSelect } from '../../lens-shared/grouped-preset-select.js';
+import { buildPluginGroupedPresetModel } from '../../lens-shared/preset-selectors.js';
+import { BUILTIN_PRESET_IDS } from '../../lib/builtin-presets.js';
+import { buildBulkDeleteConfirmBody } from '../../lens-shared/select-actions.js';
 import { showUndoToast } from '../../undo-toast.js';
-import { performFuzzySearch } from '/scripts/power-user.js';
+import { performFuzzySearch, power_user } from '/scripts/power-user.js';
 import { StreamingDisplay } from '/scripts/streaming-display.js';
 import { ConnectionManagerRequestService } from '../shared.js';
 import { formatReasoning } from '/scripts/reasoning.js';
@@ -28,20 +34,42 @@ import { clampMaxRetries, formatRetryStatusWhitelist, parseRetryStatusWhitelist 
 import { clampRequestTimeout } from './request-timeout.js';
 import { normalizeNetworkProxyUrl } from './network-proxy.js';
 import { clampAutoContinueMaxAttempts } from './auto-continue-truncated.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../lib/binding-lifecycle.js';
+import {
+    CHAT_PROVIDER_CONNECTION_FIELD_BY_PROFILE_KEY,
+    CHAT_PROVIDER_CONNECTION_PROFILE_KEYS,
+    CHAT_SOURCE_API_URL_FIELDS,
+    resolveApiUrlSettingsOverrides,
+    resolveProviderConnectionSettingsOverrides,
+} from '../../lib/connection-field-registry.js';
 import { resolveChatSourceFromApiAlias, getChatCompletionConnectionProfiles } from './profile-resolver.js';
+import {
+    buildConnectionProfileViewModel,
+    buildSuggestedProfileName,
+} from './profile-display.js';
 import {
     ALLOW_EMPTY,
     CC_COMMANDS,
+    CC_PROFILE_DEFAULTS,
     TC_COMMANDS,
     clampPlainTextRetryAttempts,
     clampRpmLimit,
     getCommandsForMode,
+    hasAdditionalParametersValue,
     normalizeConnectionProfile as normalizeConnectionProfileCore,
-    parseProfileBoolean,
     parseProfilePositiveInteger,
+    resolveProfileAdditionalParameters,
     resolveProfileCommandExecution,
     resolveProfileMode as resolveProfileModeCore,
 } from './profile-normalization.js';
+import {
+    applyEffectiveAdvancedToProfile,
+    clearLiveAdvanced,
+    getMatchingLiveAdvancedValues,
+    hasUnsavedConnectionProfileChanges,
+    resolveEffectiveProfileAdvanced,
+    setLiveAdvancedField,
+} from './profile-draft-state.js';
 import {
     createEmbeddingProfileStub,
     deleteEmbeddingProfile,
@@ -64,9 +92,27 @@ import {
 import { getWorkbenchApi } from '../../lens-shared/workbench-api.js';
 import { createConnectionManagerWorkbenchApi, serializePublicProfile } from './workbench-api.js';
 
+const CUSTOM_CONNECTION_COMMANDS = [
+    'api',
+    'api-url',
+    'model',
+    'prompt-post-processing',
+    'additional-parameters',
+    'custom-include-body',
+    'custom-exclude-body',
+    'custom-include-headers',
+    'secret-id',
+];
+
+const ALLOW_EMPTY_COMMANDS = new Set([
+    ...ALLOW_EMPTY,
+    // A profile without additional parameters has to remove the ones of the previous connection
+    'additional-parameters',
+    'prompt-post-processing',
+]);
+
 const MODULE_NAME = 'connection-manager';
 const NONE = '<None>';
-const EMPTY = '<Empty>';
 
 const DEFAULT_SETTINGS = {
     profiles: [],
@@ -85,58 +131,6 @@ function notifyWorkbench() {
         // 静默忽略未挂载工作台时的通知异常
     }
 }
-
-const FANCY_NAMES = {
-    'gemini-enable-history-cache': 'Cache stable Gemini history',
-    'gemini-cache-keep-recent-turns': 'Uncached recent Gemini turns',
-    'api': 'API',
-    'api-url': 'Server URL',
-    'preset': 'Settings Preset',
-    'model': 'Model',
-    'proxy': 'Proxy Preset',
-    'proxy-password': 'API Key',
-    'base-url': 'Base URL',
-    'sysprompt-state': 'Use System Prompt',
-    'sysprompt': 'System Prompt Name',
-    'instruct-state': 'Instruct Mode',
-    'instruct': 'Instruct Template',
-    'context': 'Context Template',
-    'tokenizer': 'Tokenizer',
-    'stop-strings': 'Custom Stopping Strings',
-    'start-reply-with': 'Start Reply With',
-    'reasoning-template': 'Reasoning Template',
-    'prompt-post-processing': 'Prompt Post-Processing',
-    'custom-models': 'Custom Models',
-    'function-calling-plain-text': 'Plain-text Function Calling',
-    'function-calling-plain-text-error-retry': 'Retry malformed plain-text tool calls',
-    'function-calling-plain-text-error-retry-max-attempts': 'Plain-text retry attempts',
-    'custom-include-body': 'Include Body Parameters',
-    'custom-exclude-body': 'Exclude Body Parameters',
-    'custom-include-headers': 'Include Request Headers',
-    'openrouter-providers': 'OpenRouter Providers',
-    'openrouter-quantizations': 'OpenRouter Quantizations',
-    'openrouter-allow-fallbacks': 'OpenRouter Allow Fallback Providers',
-    'openrouter-use-fallback': 'OpenRouter Allow Fallback Models',
-    'openrouter-middleout': 'OpenRouter Middle-out Transform',
-    'secret-id': 'Secret',
-    'source': 'Source',
-    'jina-late-chunking': 'Jina Late Chunking',
-    'jina-dimensions': 'Jina Dimensions',
-    'jina-task': 'Jina Task',
-    'ollama-keep': 'Ollama Keep Loaded',
-    'siliconflow-endpoint': 'SiliconFlow Endpoint',
-    'workers-ai-account-id': 'Cloudflare Account ID',
-    'vertexai-region': 'Vertex AI Region',
-    'vertexai-auth-mode': 'Vertex AI Auth Mode',
-    'vertexai-express-project-id': 'Vertex AI Express Project',
-    'rpm-limit': 'Requests per minute',
-    'max-request-retries': 'Max request retries',
-    'request-timeout': 'Request timeout',
-    'retry-status-whitelist': 'Retry status whitelist',
-    'network-proxy': 'Network Proxy',
-    'auto-continue-on-truncated': 'Auto-continue on truncated',
-    'auto-continue-on-truncated-max-attempts': 'Max auto-continue attempts',
-};
 
 /**
  * A wrapper for the connection manager spinner.
@@ -218,6 +212,7 @@ const profilesProvider = () => [
  * @property {string} [api] API
  * @property {string} [preset] Settings Preset
  * @property {string} [model] Model
+ * @property {string} [openrouter-providers] JSON array of OpenRouter providers
  * @property {string} [proxy] Proxy Preset
  * @property {string} ['proxy-url'] Reverse proxy URL snapshot
  * @property {string} ['proxy-password'] Reverse proxy password snapshot
@@ -229,6 +224,7 @@ const profilesProvider = () => [
  * @property {string} [start-reply-with] Start Reply With
  * @property {string} [reasoning-template] Reasoning Template
  * @property {string} [prompt-post-processing] Prompt Post-Processing
+ * @property {string} [additional-parameters] Additional Parameters JSON
  * @property {string} [custom-models] Custom model IDs list (JSON-encoded array)
  * @property {string} [function-calling-plain-text] Plain-text Function Calling
  * @property {string} [function-calling-plain-text-error-retry] Retry malformed plain-text tool calls
@@ -245,6 +241,7 @@ const profilesProvider = () => [
  * @property {string} [retry-status-whitelist] Comma-separated HTTP status codes / ranges to retry (e.g. "429, 500-599"). Empty/missing = use built-in default set (429 + 5xx).
  * @property {boolean|string} [auto-continue-on-truncated] Auto-continue main chat when finish_reason=length. Missing/false = disabled.
  * @property {number} [auto-continue-on-truncated-max-attempts] Max successive auto-continue attempts (1-10). 0/missing = disabled.
+ * @property {import('../../custom-providers.js').CustomConnectionSnapshot | {version: 1, excluded: true}} [custom-connection] Atomic resolved Custom connection
  */
 
 /**
@@ -306,26 +303,31 @@ function normalizeConnectionProfile(profile) {
 }
 
 /**
- * Sets one command value on the connection profile.
- * @param {ConnectionProfile} profile
- * @param {string} command
- * @param {string} value
- */
-function setProfileCommandValue(profile, command, value) {
-    profile[command] = value;
-}
-
-/**
  * Reads the connection profile from the commands.
  * @param {string} mode Mode of the connection profile
  * @param {ConnectionProfile} profile Connection profile
  * @param {boolean} [cleanUp] Whether to clean up the profile
  */
 async function readProfileFromCommands(mode, profile, cleanUp = false) {
-    const commands = getCommandsForMode(mode);
+    const baseCommands = getCommandsForMode(mode);
+    const commands = mode === 'cc' && !baseCommands.includes('additional-parameters')
+        ? [...baseCommands, 'additional-parameters']
+        : baseCommands;
     const opposingCommands = mode === 'cc' ? TC_COMMANDS : CC_COMMANDS;
+    const custom = mode === 'cc' && oai_settings.chat_completion_source === 'custom';
+    const atomic = Object.hasOwn(profile, 'custom-connection') || custom;
     for (const command of commands) {
         try {
+            if (command === 'additional-parameters' && !SlashCommandParser.commands[command]) {
+                continue;
+            }
+
+            // The provider selection only belongs to OpenRouter. Other profiles must not show or overwrite it.
+            if (command === 'openrouter-providers' && oai_settings.chat_completion_source !== 'openrouter') {
+                delete profile[command];
+                continue;
+            }
+
             if (command === 'proxy') {
                 const proxyEntry = getCurrentProxyProfileEntry({ persist: true });
                 if (proxyEntry.name || proxyEntry.url || proxyEntry.password) {
@@ -350,13 +352,52 @@ async function readProfileFromCommands(mode, profile, cleanUp = false) {
                 continue;
             }
 
-            const allowEmpty = ALLOW_EMPTY.includes(command);
+            const providerFieldSpec = CHAT_PROVIDER_CONNECTION_FIELD_BY_PROFILE_KEY[command];
+            if (providerFieldSpec) {
+                const currentSource = String(oai_settings.chat_completion_source || '').trim();
+                if (currentSource === providerFieldSpec.source) {
+                    if (providerFieldSpec.type === 'boolean') {
+                        profile[command] = oai_settings[providerFieldSpec.settingKey] ? 'true' : 'false';
+                    } else {
+                        const value = String(oai_settings[providerFieldSpec.settingKey] ?? '').trim();
+                        if (value) {
+                            profile[command] = value;
+                        } else {
+                            delete profile[command];
+                        }
+                    }
+                } else {
+                    delete profile[command];
+                }
+                continue;
+            }
+
+            if (command === 'api-url' && mode === 'cc') {
+                const currentSource = String(oai_settings.chat_completion_source || '').trim();
+                if (!Object.hasOwn(CHAT_SOURCE_API_URL_FIELDS, currentSource)) {
+                    delete profile['api-url'];
+                    continue;
+                }
+            }
+
+            if (
+                mode === 'cc'
+                && !custom
+                && (command === 'custom-include-body' || command === 'custom-exclude-body' || command === 'custom-include-headers')
+            ) {
+                profile[command] = '';
+                continue;
+            }
+
+            const allowEmpty = ALLOW_EMPTY_COMMANDS.has(command);
             const args = getNamedArguments();
             const result = await SlashCommandParser.commands[command].callback(args, '');
             if (result || (allowEmpty && result === '')) {
-                profile[command] = result;
+                // The /prompt-post-processing getter reports "none" for an empty setting; store the real value.
+                profile[command] = command === 'prompt-post-processing' && result === 'none' ? '' : result;
                 continue;
             }
+            delete profile[command];
         } catch (error) {
             console.error(`Failed to execute command: ${command}`, error);
         }
@@ -376,6 +417,26 @@ async function readProfileFromCommands(mode, profile, cleanUp = false) {
             delete profile[command];
         }
     }
+
+    if (custom && atomic) {
+        profile.api = 'custom';
+        if (profile['custom-connection']?.version === 1 && profile['custom-connection']?.excluded === true) {
+            profile['custom-connection'] = { version: 1, excluded: true };
+        } else {
+            const snapshot = captureCurrentCustomConnection();
+            profile['custom-connection'] = snapshot;
+            profile['api-url'] = snapshot.settings.custom_url;
+            profile.model = snapshot.settings.custom_model;
+            profile['prompt-post-processing'] = snapshot.settings.custom_prompt_post_processing;
+            if (snapshot.credential.mode === 'legacy-custom' || snapshot.credential.mode === 'reference' && snapshot.credential.key === 'api_key_custom') {
+                profile['secret-id'] = snapshot.credential.id;
+            } else {
+                delete profile['secret-id'];
+            }
+        }
+    } else if (!custom) {
+        delete profile['custom-connection'];
+    }
 }
 
 /**
@@ -393,12 +454,16 @@ async function createConnectionProfile(forceName = null) {
     };
 
     await readProfileFromCommands(mode, profile);
+    const selectedProfileId = extension_settings.connectionManager.selectedProfile;
+    const selectedProfile = extension_settings.connectionManager.profiles.find(p => p.id === selectedProfileId) || null;
+    const effectiveAdvanced = resolveEffectiveProfileAdvanced(selectedProfile, extension_settings.connectionManager, mode);
+    applyEffectiveAdvancedToProfile(profile, effectiveAdvanced, mode, { clearLegacyBlacklist: true });
     normalizeConnectionProfile(profile);
 
-    const profileForDisplay = makeFancyProfile(profile);
-    const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'profile', { profile: profileForDisplay }));
+    const displayModel = makeProfileDisplayModel(profile);
+    const template = $(await renderExtensionTemplateAsync(MODULE_NAME, 'profile', displayModel));
     const isNameTaken = (n) => extension_settings.connectionManager.profiles.some(p => p.name === n);
-    const suggestedName = getUniqueName(collapseSpaces(`${profile.api ?? ''} ${profile.model ?? ''} - ${profile.preset ?? ''}`), isNameTaken);
+    const suggestedName = getUniqueName(collapseSpaces(buildSuggestedProfileName(profile)), isNameTaken);
     let name = forceName ?? await callGenericPopup(template, POPUP_TYPE.INPUT, suggestedName);
     // If it's cancelled, it will be false
     if (!name) {
@@ -406,12 +471,12 @@ async function createConnectionProfile(forceName = null) {
     }
     name = DOMPurify.sanitize(String(name)).trim();
     if (!name) {
-        toastr.error('Name cannot be empty.');
+        toastr.error(t`Name cannot be empty.`);
         return null;
     }
 
     if (isNameTaken(name) || name === NONE) {
-        toastr.error('A profile with the same name already exists.');
+        toastr.error(t`A profile with the same name already exists.`);
         return null;
     }
 
@@ -440,24 +505,21 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
     const name = profile.name;
     const confirm = skipConfirm === true
         ? true
-        : await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, name);
+        : await Popup.show.confirm(t`Are you sure you want to delete the selected profile?`, escapeHtml(name));
 
     const index = extension_settings.connectionManager.profiles.indexOf(profile);
     if (!confirm || index === -1) {
         return false;
     }
 
-    const removedName = String(profile.name || '').trim();
     const wasSelected = extension_settings.connectionManager.selectedProfile === selectedProfile;
-    const previousAuxiliary = extension_settings.connectionManager.auxiliaryProfile;
-    const clearedAuxiliary = Boolean(removedName)
-        && String(previousAuxiliary || '').trim() === removedName;
+    const prevLiveAdvanced = wasSelected && extension_settings.connectionManager.liveAdvanced
+        ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+        : undefined;
     extension_settings.connectionManager.profiles.splice(index, 1);
     if (wasSelected) {
         extension_settings.connectionManager.selectedProfile = null;
-    }
-    if (clearedAuxiliary) {
-        extension_settings.connectionManager.auxiliaryProfile = '';
+        clearLiveAdvanced(extension_settings.connectionManager);
     }
     let saved;
     try {
@@ -469,9 +531,9 @@ async function deleteConnectionProfile(profileId = extension_settings.connection
         extension_settings.connectionManager.profiles.splice(index, 0, profile);
         if (wasSelected) {
             extension_settings.connectionManager.selectedProfile = selectedProfile;
-        }
-        if (clearedAuxiliary) {
-            extension_settings.connectionManager.auxiliaryProfile = previousAuxiliary;
+            if (prevLiveAdvanced !== undefined) {
+                extension_settings.connectionManager.liveAdvanced = prevLiveAdvanced;
+            }
         }
         return false;
     }
@@ -502,8 +564,9 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
 
     const selectedId = extension_settings.connectionManager.selectedProfile;
     const wasSelected = removed.some((profile) => profile.id === selectedId);
-    const previousAuxiliary = String(extension_settings.connectionManager.auxiliaryProfile || '').trim();
-    const removedAuxiliary = Boolean(previousAuxiliary) && removed.some((profile) => String(profile.name || '').trim() === previousAuxiliary);
+    const prevLiveAdvanced = wasSelected && extension_settings.connectionManager.liveAdvanced
+        ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+        : undefined;
     const snapshots = structuredClone(removed);
 
     const removedEntries = [];
@@ -516,9 +579,7 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
     }
     if (wasSelected) {
         extension_settings.connectionManager.selectedProfile = null;
-    }
-    if (removedAuxiliary) {
-        extension_settings.connectionManager.auxiliaryProfile = '';
+        clearLiveAdvanced(extension_settings.connectionManager);
     }
     const saved = await saveSettings();
     if (!saved.ok) {
@@ -531,9 +592,9 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
         }
         if (wasSelected && extension_settings.connectionManager.selectedProfile === null) {
             extension_settings.connectionManager.selectedProfile = selectedId;
-        }
-        if (removedAuxiliary && !extension_settings.connectionManager.auxiliaryProfile) {
-            extension_settings.connectionManager.auxiliaryProfile = previousAuxiliary;
+            if (prevLiveAdvanced !== undefined) {
+                extension_settings.connectionManager.liveAdvanced = prevLiveAdvanced;
+            }
         }
         await refresh();
         return;
@@ -548,9 +609,6 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
             extension_settings.connectionManager.profiles.push(...snapshots);
             if (wasSelected) {
                 extension_settings.connectionManager.selectedProfile = selectedId;
-            }
-            if (removedAuxiliary && !extension_settings.connectionManager.auxiliaryProfile) {
-                extension_settings.connectionManager.auxiliaryProfile = previousAuxiliary;
             }
             await saveSettings();
             await refresh();
@@ -572,9 +630,6 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
                 }
                 await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, restored?.name || NONE);
             }
-            if (removedAuxiliary) {
-                await eventSource.emit(event_types.SETTINGS_UPDATED);
-            }
             notifyWorkbench();
         },
         onCommit: async () => {
@@ -588,49 +643,57 @@ async function deleteConnectionProfilesWithUndo(profileIds, refresh) {
             if (wasSelected && !extension_settings.connectionManager.selectedProfile) {
                 await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
             }
-            if (removedAuxiliary) {
-                await eventSource.emit(event_types.SETTINGS_UPDATED);
-            }
             notifyWorkbench();
         },
     });
 }
 
 /**
- * Formats the connection profile for display.
+ * Formats the connection profile into summary and non-default detail rows for display.
  * @param {ConnectionProfile} profile Connection profile
- * @returns {Object} Fancy profile
+ * @returns {import('./profile-display.js').ProfileDisplayViewModel}
  */
-function makeFancyProfile(profile) {
-    return Object.entries(FANCY_NAMES).reduce((acc, [key, value]) => {
-        const allowEmpty = ALLOW_EMPTY.includes(key);
-        if (!profile[key]) {
-            if (profile[key] === '' && allowEmpty) {
-                acc[value] = EMPTY;
-            }
-            return acc;
+function makeProfileDisplayModel(profile) {
+    const mode = resolveProfileMode(profile);
+    const chatSource = mode === 'cc' ? resolveChatSourceFromApiAlias(profile?.api) : '';
+    const secretLabel = profile?.['secret-id'] ? getSecretLabelById(profile['secret-id']) : '';
+    const displayModel = buildConnectionProfileViewModel(profile, {
+        mode,
+        chatSource,
+        secretLabel,
+        connectApiMap: CONNECT_API_MAP,
+        mainApi: main_api,
+    });
+    if (profile && Object.hasOwn(profile, 'custom-connection')) {
+        let customValue;
+        try {
+            const snapshot = getProfileCustomConnection(profile);
+            customValue = snapshot
+                ? `${snapshot.provider?.label ?? t`Manual`} · ${snapshot.settings.custom_url} · ${snapshot.settings.custom_model}${snapshot.provider && !getCustomProvider(snapshot.provider.id) ? ` (${t`extension unavailable`})` : ''}`
+                : t`Excluded: keep the current connection. Background requests require a complete override.`;
+        } catch (error) {
+            customValue = error.message;
         }
-
-        // UUID is not very useful in the UI, so we replace it with a label (if available)
-        if (key === 'secret-id') {
-            const label = getSecretLabelById(profile[key]);
-            if (label) {
-                acc[value] = label;
-                return acc;
-            }
-        }
-
-        acc[value] = profile[key];
-        return acc;
-    }, {});
+        const customKeys = new Set(CUSTOM_CONNECTION_COMMANDS);
+        displayModel.summary = [
+            { key: 'custom-connection', labelKey: 'Custom connection', value: customValue },
+            ...displayModel.summary.filter(row => !customKeys.has(row.key)),
+        ];
+        displayModel.details = displayModel.details.filter(row => !customKeys.has(row.key));
+    }
+    return displayModel;
 }
+
+let transactionalQueue = Promise.resolve();
 
 /**
  * Applies the connection profile.
  * @param {ConnectionProfile} profile Connection profile
+ * @param {function(): boolean} [isCurrent] Whether this selection still owns connection qualification
+ * @param {function(): Promise<void>} [qualifyConnection] Qualify the committed connection within the selection flow
  * @returns {Promise<void>}
  */
-async function applyConnectionProfile(profile) {
+async function applyConnectionProfile(profile, isCurrent = () => true, qualifyConnection = () => connectChatCompletion()) {
     if (!profile) {
         return;
     }
@@ -647,86 +710,342 @@ async function applyConnectionProfile(profile) {
         return;
     }
 
-    // Abort any ongoing profile application
-    ConnectionManagerSpinner.abort();
+    const snapshot = getProfileCustomConnection(profile);
+    const apiMap = profile.api ? (CONNECT_API_MAP?.[profile.api] ?? getContext()?.CONNECT_API_MAP?.[profile.api]) : null;
+    if (profile.api && !apiMap) {
+        throw new Error(`Unknown API: ${profile.api}`);
+    }
+    const preset = profile.preset ? (getPresetManager('openai')?.getCompletionPresetByName(profile.preset) ?? {}) : {};
+    const changesLegacyRoot = profile['api-url'] !== undefined && profile['api-url'] !== oai_settings.custom_url
+        || oai_settings.bind_preset_to_connection && CUSTOM_CONNECTION_FIELDS.some(field => field !== 'custom_model' && preset[field] !== undefined && preset[field] !== oai_settings[field]);
+    const legacy = snapshot === undefined && (profile.api === 'custom' || !profile.api && oai_settings.chat_completion_source === 'custom' && changesLegacyRoot)
+        ? resolveLegacyCustomConnection(oai_settings, profile, preset)
+        : undefined;
+    const resolvedCustomConnection = snapshot ?? legacy;
+    const compositional = snapshot === null;
+    const transactional = snapshot !== undefined || legacy !== undefined;
 
-    const commands = getCommandsForMode(mode);
-    const spinner = new ConnectionManagerSpinner();
-    spinner.start();
-    const errors = [];
+    const runApply = async () => {
+        let previous = null;
+        let previousMainApi = main_api;
+        let previousProviderId = null;
+        let previousApi = '';
 
-    try {
-        for (const command of commands) {
-            if (spinner.isAborted()) {
-                throw new Error('Profile application aborted');
+        if (transactional) {
+            const connectionFields = Object.values(settingsToUpdate).filter(([, , , connection]) => connection).map(([, field]) => field);
+            previous = {
+                ...Object.fromEntries(connectionFields.map(field => [field, structuredClone(oai_settings[field])])),
+                custom_provider_state: structuredClone(oai_settings.custom_provider_state),
+            };
+            previousMainApi = main_api;
+            previousProviderId = previous.custom_provider_state?.active?.provider?.id ?? null;
+            previousApi = await SlashCommandParser.commands.api.callback(getNamedArguments(), '');
+            // Ordinary commands own their reconnects; cancel only a confirmed atomic replacement here.
+            if (!compositional && $('.api_button.disabled').length) {
+                cancelStatusCheck('Canceled because a Custom connection Profile is being applied');
+                resultCheckStatus();
             }
-
-            if (command === 'proxy' && (Object.hasOwn(profile, 'proxy-url') || Object.hasOwn(profile, 'proxy-password'))) {
-                applyProxyProfileEntry({
-                    name: String(profile.proxy || ''),
-                    url: String(profile['proxy-url'] || ''),
-                    password: String(profile['proxy-password'] || ''),
-                });
-                continue;
-            }
-
-            if (command === 'base-url') {
-                const value = String(profile['base-url'] || '').trim();
-                oai_settings.base_url = value;
-                $('#openai_base_url').val(value);
-                $('.reverse_proxy_warning').toggle(oai_settings.reverse_proxy !== '' || oai_settings.base_url !== '');
-                updateReverseProxyConflictWarning();
-                continue;
-            }
-
-            const step = resolveProfileCommandExecution(profile, command);
-            if (step.skip) {
-                continue;
-            }
-            const argument = step.argument;
-            try {
-                // The /api command upstream of us triggers #chat_completion_source.change,
-                // which fires an async /status fetch (populates the model dropdown) that
-                // completes independently of this loop's await chain. If we let /model
-                // run before that fetch settles, modelCallback sees a stale (or
-                // datalist-only) option list and — even without Fuse fuzzy fallback —
-                // has to append the model as a custom entry when it's actually a
-                // real, remote model id. Waiting here lets exact-match win and keeps
-                // custom-entry semantics reserved for genuinely unknown ids.
-                if (command === 'model' && mode === 'cc') {
-                    try {
-                        await whenChatCompletionModelListReady();
-                    } catch (waitError) {
-                        console.warn('Model list readiness wait failed; proceeding with /model', waitError);
-                    }
-                    if (spinner.isAborted()) {
-                        throw new Error('Profile application aborted');
-                    }
-                }
-                const cmdObj = SlashCommandParser.commands[command];
-                if (!cmdObj || typeof cmdObj.callback !== 'function') {
-                    throw new Error(`Missing slash command handler: ${command}`);
-                }
-                const args = getNamedArguments(step.forceEmpty ? { force: 'true' } : {});
-                await cmdObj.callback(args, argument);
-            } catch (error) {
-                if (spinner.isAborted()) {
-                    throw error;
-                }
-                console.error(`Failed to execute command: ${command} ${argument}`, error);
-                errors.push({ command, error });
-            }
+        } else {
+            // Abort any ongoing profile application
+            ConnectionManagerSpinner.abort();
         }
-    } finally {
-        spinner.stop();
+
+        const release = transactional ? beginCustomConnectionTransition() : () => {};
+
+        const baseCommands = getCommandsForMode(mode);
+        const commands = mode === 'cc' && !baseCommands.includes('additional-parameters')
+            ? [...baseCommands, 'additional-parameters']
+            : baseCommands;
+        const spinner = new ConnectionManagerSpinner();
+        spinner.start();
+        const errors = [];
+
+        const restorePrevious = async () => {
+            if (!previous) return;
+            await SlashCommandParser.commands.api.callback(getNamedArguments(), previousApi);
+            Object.assign(oai_settings, previous);
+            if (previous.custom_provider_state === undefined) delete oai_settings.custom_provider_state;
+            for (const [selector, field, checkbox, connection] of Object.values(settingsToUpdate)) {
+                if (!connection) continue;
+                if (checkbox) $(selector).prop('checked', oai_settings[field]);
+                else $(selector).val(oai_settings[field]);
+            }
+            refreshCustomConnection();
+        };
+
+        const apiAlias = String(profile.api || '').trim().toLowerCase();
+        const targetChatSource = mode === 'cc' ? resolveChatSourceFromApiAlias(apiAlias) : '';
+        const providerFieldOverrides = mode === 'cc'
+            ? resolveProviderConnectionSettingsOverrides(profile, targetChatSource)
+            : {};
+        const connectButtonSelector = CONNECT_API_MAP?.[apiAlias]?.button
+            || (mode === 'cc' && apiAlias ? '#api_button_openai' : '');
+        const preConnectCommands = mode === 'cc'
+            ? new Set([
+                'api',
+                'proxy',
+                'base-url',
+                'custom-include-body',
+                'custom-exclude-body',
+                'custom-include-headers',
+                'additional-parameters',
+                'api-url',
+                ...CHAT_PROVIDER_CONNECTION_PROFILE_KEYS,
+                'secret-id',
+            ])
+            : new Set(['api', 'api-url', 'secret-id']);
+        let connectionTriggered = false;
+        const triggerDeferredConnectOnce = () => {
+            if (transactional || connectionTriggered || !connectButtonSelector || errors.length > 0 || spinner.isAborted()) {
+                return;
+            }
+            connectionTriggered = true;
+            $(connectButtonSelector).trigger('click');
+        };
+
+        let failed = false;
+        try {
+            if (resolvedCustomConnection) {
+                await SlashCommandParser.commands.api.callback(getNamedArguments(), 'custom');
+            } else if (mode === 'cc' && !compositional && targetChatSource && targetChatSource !== 'custom') {
+                if (deactivateCustomConnection(oai_settings)) {
+                    refreshCustomConnection();
+                }
+            }
+            for (const command of commands) {
+                if (!transactional && spinner.isAborted()) {
+                    throw new Error('Profile application aborted');
+                }
+
+                if ((snapshot !== undefined || resolvedCustomConnection) && CUSTOM_CONNECTION_COMMANDS.includes(command)) {
+                    continue;
+                }
+
+                if (command === 'additional-parameters' && !SlashCommandParser.commands[command]) {
+                    continue;
+                }
+
+                if (!preConnectCommands.has(command)) {
+                    triggerDeferredConnectOnce();
+                }
+
+                if (command === 'proxy' && (Object.hasOwn(profile, 'proxy-url') || Object.hasOwn(profile, 'proxy-password'))) {
+                    applyProxyProfileEntry({
+                        name: String(profile.proxy || ''),
+                        url: String(profile['proxy-url'] || ''),
+                        password: String(profile['proxy-password'] || ''),
+                    });
+                    continue;
+                }
+
+                if (command === 'base-url') {
+                    if (compositional) {
+                        continue;
+                    }
+                    const value = String(profile['base-url'] || '').trim();
+                    oai_settings.base_url = value;
+                    if (targetChatSource) {
+                        if (!oai_settings.base_urls_by_source || typeof oai_settings.base_urls_by_source !== 'object' || Array.isArray(oai_settings.base_urls_by_source)) {
+                            oai_settings.base_urls_by_source = {};
+                        }
+                        if (value) {
+                            oai_settings.base_urls_by_source[targetChatSource] = value;
+                        } else {
+                            delete oai_settings.base_urls_by_source[targetChatSource];
+                        }
+                    }
+                    $('#openai_base_url').val(value);
+                    setElementVisible(document.querySelectorAll('.reverse_proxy_warning'), oai_settings.reverse_proxy !== '' || oai_settings.base_url !== '');
+                    updateReverseProxyConflictWarning();
+                    continue;
+                }
+
+                const providerFieldSpec = CHAT_PROVIDER_CONNECTION_FIELD_BY_PROFILE_KEY[command];
+                if (providerFieldSpec) {
+                    if (compositional) {
+                        continue;
+                    }
+                    const resolvedValue = providerFieldOverrides[providerFieldSpec.settingKey];
+                    oai_settings[providerFieldSpec.settingKey] = resolvedValue;
+                    const $el = $(providerFieldSpec.selector);
+                    if (providerFieldSpec.type === 'boolean') {
+                        if (typeof $el.prop === 'function') {
+                            $el.prop('checked', Boolean(resolvedValue));
+                        }
+                    } else {
+                        $el.val(String(resolvedValue ?? ''));
+                        if (command === 'vertexai-auth-mode' && targetChatSource === providerFieldSpec.source) {
+                            $el.trigger('change');
+                        }
+                    }
+                    continue;
+                }
+
+                let deferredTargetApiUrlSpec = null;
+                let deferredTargetApiUrlValue = '';
+                if (command === 'api-url' && mode === 'cc') {
+                    if (!targetChatSource && (profile['api-url'] === undefined || profile['api-url'] === null)) {
+                        continue;
+                    }
+                    const apiUrlOverrides = resolveApiUrlSettingsOverrides(targetChatSource, profile['api-url']);
+                    for (const [sourceKey, spec] of Object.entries(CHAT_SOURCE_API_URL_FIELDS)) {
+                        const resetValue = apiUrlOverrides[spec.settingKey];
+                        if (sourceKey !== targetChatSource) {
+                            oai_settings[spec.settingKey] = resetValue;
+                            $(spec.selector).val(resetValue);
+                        } else {
+                            deferredTargetApiUrlSpec = spec;
+                            deferredTargetApiUrlValue = resetValue;
+                        }
+                    }
+                    if (!Object.hasOwn(CHAT_SOURCE_API_URL_FIELDS, targetChatSource)) {
+                        continue;
+                    }
+                }
+
+                let argument;
+                let forceEmpty;
+                if (command === 'additional-parameters') {
+                    if (oai_settings.additional_parameters && typeof oai_settings.additional_parameters === 'object') {
+                        for (const sourceKey of Object.keys(oai_settings.additional_parameters)) {
+                            if (sourceKey !== targetChatSource) {
+                                delete oai_settings.additional_parameters[sourceKey];
+                            }
+                        }
+                    }
+                    const rawSaved = profile['additional-parameters'];
+                    if (typeof rawSaved === 'string' && rawSaved.trim()) {
+                        argument = rawSaved;
+                    } else if (targetChatSource === 'custom') {
+                        continue;
+                    } else if (targetChatSource) {
+                        const resolved = resolveProfileAdditionalParameters(profile);
+                        argument = hasAdditionalParametersValue(resolved) ? JSON.stringify(resolved) : '';
+                    } else {
+                        argument = '';
+                    }
+                    forceEmpty = true;
+                } else if (command === 'prompt-post-processing') {
+                    // Profiles saved before the fix may hold the getter's "none" instead of an empty value.
+                    const rawValue = profile[command] !== undefined && profile[command] !== null
+                        ? profile[command]
+                        : (mode === 'cc' ? CC_PROFILE_DEFAULTS[command] : undefined);
+                    argument = rawValue === 'none' ? '' : rawValue;
+                    forceEmpty = ALLOW_EMPTY_COMMANDS.has(command);
+                    if (!argument && !(forceEmpty && argument === '')) {
+                        continue;
+                    }
+                } else {
+                    const step = resolveProfileCommandExecution(profile, command, {
+                        mode,
+                        hasApi: Boolean(targetChatSource),
+                    });
+                    if (step.skip) {
+                        continue;
+                    }
+                    argument = step.argument;
+                    forceEmpty = step.forceEmpty;
+                }
+
+                try {
+                    // Once all endpoint, header, proxy, and secret commands have
+                    // settled, the deferred connect above starts a single clean
+                    // /status fetch for the target profile. Wait for it before
+                    // /model runs so exact-match sees the target's model list.
+                    if (command === 'model' && mode === 'cc') {
+                        try {
+                            await whenChatCompletionModelListReady();
+                        } catch (waitError) {
+                            console.warn('Model list readiness wait failed; proceeding with /model', waitError);
+                        }
+                        if (!transactional && spinner.isAborted()) {
+                            throw new Error('Profile application aborted');
+                        }
+                    }
+                    const cmdObj = SlashCommandParser.commands[command];
+                    if (!cmdObj || typeof cmdObj.callback !== 'function') {
+                        throw new Error(`Missing slash command handler: ${command}`);
+                    }
+                    const extraArgs = {};
+                    if (forceEmpty) {
+                        extraArgs.force = 'true';
+                    }
+                    if (transactional) {
+                        extraArgs.connect = 'false';
+                        extraArgs.quiet = 'true';
+                    } else if (command === 'api' || command === 'api-url') {
+                        extraArgs.connect = 'false';
+                    }
+                    const args = getNamedArguments(extraArgs);
+                    await cmdObj.callback(args, argument);
+                    if (deferredTargetApiUrlSpec && (!Array.isArray(deferredTargetApiUrlSpec.allowedValues) || deferredTargetApiUrlSpec.allowedValues.includes(deferredTargetApiUrlValue))) {
+                        oai_settings[deferredTargetApiUrlSpec.settingKey] = deferredTargetApiUrlValue;
+                    }
+                } catch (error) {
+                    if (!transactional && spinner.isAborted()) {
+                        throw error;
+                    }
+                    if (transactional) {
+                        throw new Error(`Could not apply profile setting ${command}.`, { cause: error });
+                    }
+                    console.error(`Failed to execute command: ${command} ${argument}`, error);
+                    errors.push({ command, error });
+                }
+            }
+            if (resolvedCustomConnection) {
+                await SlashCommandParser.commands.api.callback(getNamedArguments(), 'custom');
+                // Save the actual outgoing tuple, never a preset's temporary connection fields.
+                Object.assign(oai_settings, Object.fromEntries(CUSTOM_CONNECTION_FIELDS.map(field => [field, previous[field]])));
+                if (previous.custom_provider_state === undefined) delete oai_settings.custom_provider_state;
+                else oai_settings.custom_provider_state = structuredClone(previous.custom_provider_state);
+                if (previous.chat_completion_source !== 'custom' && oai_settings.custom_provider_state?.active) {
+                    deactivateCustomConnection(oai_settings);
+                }
+                restoreCustomConnection(resolvedCustomConnection);
+            } else if (compositional) {
+                await restorePrevious();
+            } else {
+                triggerDeferredConnectOnce();
+            }
+        } catch (error) {
+            failed = true;
+            if (transactional) {
+                await restorePrevious();
+                if (error && typeof error === 'object') {
+                    error._customConnectionRestored = true;
+                }
+            }
+            throw error;
+        } finally {
+            spinner.stop();
+            release();
+            if (failed && transactional) resultCheckStatus();
+        }
+
+        if (transactional && !compositional) {
+            commitCustomConnection(previousProviderId);
+            if (previousMainApi !== main_api) await eventSource.emit(event_types.MAIN_API_CHANGED, { apiId: main_api });
+            if (previous.chat_completion_source !== oai_settings.chat_completion_source) await eventSource.emit(event_types.CHATCOMPLETION_SOURCE_CHANGED, oai_settings.chat_completion_source);
+            // A newer selection may have arrived while commands or final events were awaited.
+            if (isCurrent()) await qualifyConnection();
+            return;
+        }
+
+        if (errors.length > 0) {
+            const failedList = errors.map((entry) => entry.command).join(', ');
+            const applyError = new Error(`Failed to apply connection profile commands: ${failedList}`);
+            applyError.errors = errors.map((entry) => entry.error);
+            throw applyError;
+        }
+    };
+
+    if (transactional) {
+        const queued = transactionalQueue.catch(() => {}).then(runApply);
+        transactionalQueue = queued;
+        return await queued;
     }
 
-    if (errors.length > 0) {
-        const failedList = errors.map((entry) => entry.command).join(', ');
-        const applyError = new Error(`Failed to apply connection profile commands: ${failedList}`);
-        applyError.errors = errors.map((entry) => entry.error);
-        throw applyError;
-    }
+    return await runApply();
 }
 
 /**
@@ -741,8 +1060,13 @@ async function updateConnectionProfile(profile) {
     if (currentMode === 'embed' || currentMode === 'rerank') {
         return;
     }
-    profile.mode = main_api === 'openai' ? 'cc' : 'tc';
+    const nextMode = main_api === 'openai' ? 'cc' : 'tc';
+    const overrides = getMatchingLiveAdvancedValues(extension_settings.connectionManager, profile);
+    const clearLegacyBlacklist = Boolean(overrides && Object.hasOwn(overrides, 'retry-status-whitelist'));
+    const effectiveAdvanced = resolveEffectiveProfileAdvanced(profile, extension_settings.connectionManager, nextMode);
+    profile.mode = nextMode;
     await readProfileFromCommands(profile.mode, profile, true);
+    applyEffectiveAdvancedToProfile(profile, effectiveAdvanced, nextMode, { clearLegacyBlacklist });
 }
 
 /**
@@ -781,9 +1105,7 @@ function renderConnectionProfiles(profiles) {
     const persistedId = extension_settings.connectionManager.selectedProfile || '';
     const persistedVisible = visibleProfiles.some(p => p.id === persistedId);
     profiles.value = persistedVisible ? persistedId : '';
-    if ($(profiles).data('select2')) {
-        $(profiles).trigger('change.select2');
-    }
+    syncLukerSelect(profiles);
 }
 
 /**
@@ -798,8 +1120,8 @@ async function renderDetailsContent(detailsContent) {
     const selectedProfile = extension_settings.connectionManager.selectedProfile;
     const profile = extension_settings.connectionManager.profiles.find(p => p.id === selectedProfile);
     if (profile) {
-        const profileForDisplay = makeFancyProfile(profile);
-        const template = await renderExtensionTemplateAsync(MODULE_NAME, 'view', { profile: profileForDisplay });
+        const displayModel = makeProfileDisplayModel(profile);
+        const template = await renderExtensionTemplateAsync(MODULE_NAME, 'view', displayModel);
         detailsContent.innerHTML = template;
     } else {
         detailsContent.textContent = t`No profile selected`;
@@ -1022,127 +1344,6 @@ async function generateStreamCallback(args, value) {
     }
 }
 
-/**
- * Luker one-shot migration: collapse legacy proxy fields onto the unified
- * base-url + secret-store path. Safe to call repeatedly — uses a marker on
- * `extension_settings.connectionManager` to skip after the first run.
- */
-async function migrateProxyToBaseUrl() {
-    const settings = extension_settings.connectionManager;
-    if (settings._proxyToBaseUrlMigrated) {
-        return;
-    }
-    // The marker is synced with the settings, so it holds no per-device time.
-    if (settings._proxyToBaseUrlMigratedAt) {
-        delete settings._proxyToBaseUrlMigratedAt;
-        settings._proxyToBaseUrlMigrated = true;
-        saveSettingsDebounced();
-        return;
-    }
-
-    if (Array.isArray(settings.profiles)) {
-        for (const profile of settings.profiles) {
-            try {
-                const profileMode = resolveProfileMode(profile);
-                if (profileMode !== 'cc') {
-                    continue;
-                }
-
-                const proxyUrl = String(profile['proxy-url'] || '').trim();
-                const proxyPassword = String(profile['proxy-password'] || '');
-                const proxyPreset = proxies.find((preset) => preset.name === profile.proxy);
-                // Mirror the wire consumers exactly: profile-resolver and
-                // ConnectionManagerRequestService use the live preset whenever
-                // the profile names one (even when its fields are empty) and
-                // only fall back to the profile snapshot otherwise. The
-                // migration must persist the credential the profile actually
-                // sent, not a snapshot the wire never used.
-                const effectiveProxyUrl = proxyPreset ? String(proxyPreset.url || '').trim() : proxyUrl;
-                const effectiveProxyPassword = proxyPreset ? String(proxyPreset.password || '') : proxyPassword;
-
-                if (!effectiveProxyUrl && !effectiveProxyPassword) {
-                    continue;
-                }
-
-                if (effectiveProxyUrl && !profile['base-url']) {
-                    profile['base-url'] = effectiveProxyUrl;
-                }
-
-                if (effectiveProxyPassword) {
-                    const chatSource = resolveChatSourceFromApiAlias(profile.api);
-                    const sourceKey = Object.entries(chat_completion_sources)
-                        .find(([, value]) => value === chatSource)?.[0];
-                    const secretKey = sourceKey ? SECRET_KEYS[sourceKey] : null;
-
-                    if (!secretKey) {
-                        // Unresolvable API alias — keep the legacy fields so the
-                        // proxy credential is not silently dropped.
-                        continue;
-                    }
-
-                    const label = `${profile.name || 'Profile'} proxy key`;
-                    let newSecretId = null;
-                    try {
-                        newSecretId = await writeSecret(secretKey, effectiveProxyPassword, label, { allowEmpty: false });
-                    } catch (err) {
-                        console.warn('[base-url migration] failed to write secret for profile', profile?.name, err);
-                        continue;
-                    }
-                    if (!newSecretId) {
-                        // writeSecret returned null without throwing (server
-                        // error). Keep the legacy fields rather than deleting
-                        // the only copy of the credential.
-                        continue;
-                    }
-                    if (profile['secret-id'] && profile['secret-id'] !== newSecretId) {
-                        profile._luker_migration_conflict = true;
-                    }
-                    // The proxy password is the credential the profile
-                    // actually used before migration; point the profile at
-                    // it instead of any stale secret selection.
-                    profile['secret-id'] = newSecretId;
-                }
-
-                delete profile.proxy;
-                delete profile['proxy-url'];
-                delete profile['proxy-password'];
-            } catch (err) {
-                console.warn('[base-url migration] profile migration failed', profile?.name, err);
-            }
-        }
-    }
-
-    try {
-        const globalUrl = String(oai_settings.reverse_proxy || '').trim();
-        const globalPassword = String(oai_settings.proxy_password || '');
-        if (globalUrl || globalPassword) {
-            if (globalUrl && !oai_settings.base_url) {
-                oai_settings.base_url = globalUrl;
-            }
-            if (globalPassword) {
-                const currentSource = oai_settings.chat_completion_source;
-                const sourceKey = Object.entries(chat_completion_sources)
-                    .find(([, value]) => value === currentSource)?.[0];
-                const secretKey = sourceKey ? SECRET_KEYS[sourceKey] : null;
-                if (secretKey) {
-                    try {
-                        await writeSecret(secretKey, globalPassword, 'Migrated proxy key', { allowEmpty: false });
-                    } catch (err) {
-                        console.warn('[base-url migration] failed to write global proxy password to secret store', err);
-                    }
-                }
-            }
-            oai_settings.reverse_proxy = '';
-            oai_settings.proxy_password = '';
-        }
-    } catch (err) {
-        console.warn('[base-url migration] global oai_settings migration failed', err);
-    }
-
-    settings._proxyToBaseUrlMigrated = true;
-    saveSettingsDebounced();
-}
-
 export async function init() {
     extension_settings.connectionManager = extension_settings.connectionManager || structuredClone(DEFAULT_SETTINGS);
 
@@ -1155,12 +1356,16 @@ export async function init() {
     extension_settings.connectionManager.auxiliaryProfile = String(extension_settings.connectionManager.auxiliaryProfile || '').trim();
     extension_settings.connectionManager.auxiliaryPreset = String(extension_settings.connectionManager.auxiliaryPreset || '').trim();
 
+    // Remove defunct migration marker keys so pre-existing installs keep pairing cleanly over LAN Sync.
+    const cmSettings = extension_settings.connectionManager;
+    if (Object.hasOwn(cmSettings, '_proxyToBaseUrlMigratedAt') || Object.hasOwn(cmSettings, '_proxyToBaseUrlMigrated')) {
+        delete cmSettings._proxyToBaseUrlMigratedAt;
+        delete cmSettings._proxyToBaseUrlMigrated;
+        saveSettingsDebounced();
+    }
+
     // Luker: fully decouple connection profiles from chat-completion presets and regex presets.
     // Legacy profiles might still carry stale fields or invalid mode metadata.
-    // The proxy→base-url migration must run BEFORE normalization: for cc
-    // profiles `proxy-password` is a foreign-mode field (embed/rerank) and
-    // normalization would delete it before the migration could preserve it.
-    await migrateProxyToBaseUrl();
 
     let migrated = false;
     if (Array.isArray(extension_settings.connectionManager.profiles)) {
@@ -1178,6 +1383,8 @@ export async function init() {
     /** @type {HTMLSelectElement} */
     // @ts-ignore
     const profiles = document.getElementById('connection_profiles');
+    const unsavedBadge = document.getElementById('connection_profile_unsaved_badge');
+    const updateButton = document.getElementById('update_connection_profile');
     const detailsContent = document.getElementById('connection_profile_details_content');
     const viewDetails = document.getElementById('view_connection_profile');
     const plainTextFunctionCallingToggle = document.getElementById('connection_profile_function_calling_plain_text');
@@ -1198,52 +1405,59 @@ export async function init() {
     const geminiEnableHistoryCacheToggle = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_gemini_enable_history_cache'));
     const geminiCacheKeepRecentTurnsInput = /** @type {HTMLInputElement|null} */ (document.getElementById('connection_profile_gemini_cache_keep_recent_turns'));
     renderConnectionProfiles(profiles);
-    initActionableSingleSelect(profiles, {
-        searchInputPlaceholder: t`Search...`,
-        deleteButtonTitle: t`Delete a connection profile`,
-        canDelete: ({ value }) => Boolean(value),
-        onDelete: async ({ value }) => {
-            const deletedSelected = extension_settings.connectionManager.selectedProfile === value;
-            const deleted = await deleteConnectionProfile(value);
-            if (!deleted) {
-                return;
-            }
+    if (profiles instanceof HTMLSelectElement) {
+        enhanceLukerSelect(profiles, {
+            searchPlaceholder: t`Search...`,
+            translate,
+            actions: {
+                deleteButtonTitle: t`Delete a connection profile`,
+                canDelete: ({ value }) => Boolean(value),
+                onDelete: async ({ value }) => {
+                    const deletedSelected = extension_settings.connectionManager.selectedProfile === value;
+                    const deleted = await deleteConnectionProfile(value);
+                    if (!deleted) {
+                        return;
+                    }
 
-            renderConnectionProfiles(profiles);
-            await renderDetailsContent(detailsContent);
-            toggleProfileSpecificButtons();
+                    renderConnectionProfiles(profiles);
+                    renderAuxiliaryProfileSelect();
+                    await renderDetailsContent(detailsContent);
+                    toggleProfileSpecificButtons();
 
-            if (deletedSelected) {
-                await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
-            }
-        },
-        onBulkDelete: async (items) => {
-            const ids = items.map((item) => item.value).filter(Boolean);
-            if (!ids.length) {
-                return;
-            }
+                    if (deletedSelected) {
+                        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
+                    }
+                },
+                onBulkDelete: async (items) => {
+                    const ids = items.map((item) => item.value).filter(Boolean);
+                    if (!ids.length) {
+                        return;
+                    }
 
-            const names = ids.map((id) => extension_settings.connectionManager.profiles
-                .find((profile) => profile.id === id)?.name || id);
-            const confirmed = await Popup.show.confirm(
-                t`Delete the selected connection profiles?`,
-                `${buildBulkDeleteConfirmBody(names)}<br><br>${t`This action is irreversible!`}`,
-            );
-            if (!confirmed) {
-                return;
-            }
+                    const names = ids.map((id) => extension_settings.connectionManager.profiles
+                        .find((profile) => profile.id === id)?.name || id);
+                    const confirmed = await Popup.show.confirm(
+                        t`Delete the selected connection profiles?`,
+                        `${buildBulkDeleteConfirmBody(names)}<br><br>${t`This action is irreversible!`}`,
+                    );
+                    if (!confirmed) {
+                        return;
+                    }
 
-            const refreshProfileUi = async () => {
-                renderConnectionProfiles(profiles);
-                await renderDetailsContent(detailsContent);
-                toggleProfileSpecificButtons();
-            };
-            await deleteConnectionProfilesWithUndo(ids, refreshProfileUi);
-        },
-        bulkDeleteButtonTitle: t`Delete a connection profile`,
-        selectAllTitle: t`Select all`,
-        selectedLabel: t`Selected`,
-    });
+                    const refreshProfileUi = async () => {
+                        renderConnectionProfiles(profiles);
+                        renderAuxiliaryProfileSelect();
+                        await renderDetailsContent(detailsContent);
+                        toggleProfileSpecificButtons();
+                    };
+                    await deleteConnectionProfilesWithUndo(ids, refreshProfileUi);
+                },
+                bulkDeleteButtonTitle: t`Delete a connection profile`,
+                selectAllTitle: t`Select all`,
+                selectedLabel: t`Selected`,
+            },
+        });
+    }
 
     /**
      * @returns {ConnectionProfile|null}
@@ -1253,91 +1467,324 @@ export async function init() {
         return extension_settings.connectionManager.profiles.find(p => p.id === selectedProfileId) || null;
     }
 
-    function syncProfileEditorControls() {
+    function getActiveSecretId() {
+        if (main_api === 'openai' && oai_settings.chat_completion_source === 'custom') {
+            const binding = oai_settings.custom_provider_state?.active?.credential;
+            if (binding) {
+                return String(binding.id ?? '').trim();
+            }
+        }
+        const secretKey = resolveSecretKey();
+        if (!secretKey || !Array.isArray(secret_state?.[secretKey])) {
+            return '';
+        }
+        const active = secret_state[secretKey].find((entry) => entry?.active);
+        return String(active?.id ?? '').trim();
+    }
+
+    function captureCustomConnectionForDirtyCheck(profile) {
+        if (!profile || oai_settings.chat_completion_source !== 'custom') {
+            return null;
+        }
+        const rawCustom = profile['custom-connection'];
+        if (!rawCustom || typeof rawCustom !== 'object' || (rawCustom.version === 1 && rawCustom.excluded === true)) {
+            return null;
+        }
+        try {
+            return captureCurrentCustomConnection();
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Checks whether any text/number Advanced input holds a focused or un-blurred
+     * value that diverges from the currently staged live values.
+     * @param {ConnectionProfile} profile
+     * @param {string} profileMode
+     * @returns {boolean}
+     */
+    function hasPendingAdvancedInputEdits(profile, profileMode) {
+        const effective = resolveEffectiveProfileAdvanced(profile, extension_settings.connectionManager, profileMode);
+        if (profileMode === 'cc' || profileMode === 'tc') {
+            if (rpmLimitInput && !rpmLimitInput.disabled && clampRpmLimit(rpmLimitInput.value) !== effective.rpmLimit) {
+                return true;
+            }
+            if (maxRequestRetriesInput && !maxRequestRetriesInput.disabled && clampMaxRetries(maxRequestRetriesInput.value) !== effective.maxRequestRetries) {
+                return true;
+            }
+            if (requestTimeoutInput && !requestTimeoutInput.disabled && clampRequestTimeout(requestTimeoutInput.value) !== effective.requestTimeout) {
+                return true;
+            }
+            if (retryStatusWhitelistInput && !retryStatusWhitelistInput.disabled) {
+                const rawWhitelist = String(retryStatusWhitelistInput.value ?? '').trim();
+                const normalizedWhitelist = formatRetryStatusWhitelist(parseRetryStatusWhitelist(rawWhitelist));
+                if (normalizedWhitelist !== effective.retryStatusWhitelist) {
+                    return true;
+                }
+            }
+            if (autoContinueOnTruncatedMaxAttemptsInput && !autoContinueOnTruncatedMaxAttemptsInput.disabled) {
+                const liveAttempts = clampAutoContinueMaxAttempts(autoContinueOnTruncatedMaxAttemptsInput.value) || 1;
+                if (liveAttempts !== effective.autoContinueMaxAttempts) {
+                    return true;
+                }
+            }
+        }
+        if (profileMode === 'cc') {
+            if (networkProxyInput && !networkProxyInput.disabled && String(networkProxyInput.value ?? '').trim() !== effective.networkProxy) {
+                return true;
+            }
+            if (plainTextFunctionCallingRetryAttemptsInput && !plainTextFunctionCallingRetryAttemptsInput.disabled) {
+                const rawAttempts = String(plainTextFunctionCallingRetryAttemptsInput.value ?? '').trim();
+                if (rawAttempts && clampPlainTextRetryAttempts(rawAttempts) !== clampPlainTextRetryAttempts(oai_settings.function_calling_plain_text_error_retry_max_attempts)) {
+                    return true;
+                }
+            }
+            if (claudeCachingAtDepthInput && !claudeCachingAtDepthInput.disabled) {
+                const inputDepth = parseCachingAtDepth(claudeCachingAtDepthInput.value) ?? -1;
+                const liveDepth = parseCachingAtDepth(oai_settings.claude_caching_at_depth) ?? -1;
+                if (inputDepth !== liveDepth) {
+                    return true;
+                }
+            }
+            if (geminiCacheKeepRecentTurnsInput && !geminiCacheKeepRecentTurnsInput.disabled) {
+                const inputTurns = parseProfilePositiveInteger(geminiCacheKeepRecentTurnsInput.value);
+                const liveTurns = parseProfilePositiveInteger(oai_settings.gemini_cache_keep_recent_turns) ?? 2;
+                if (inputTurns === null || inputTurns !== liveTurns) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    function hasUnsavedSelectedProfileChanges() {
+        const profile = getSelectedProfile();
+        if (!profile) {
+            return false;
+        }
+        const profileMode = resolveProfileMode(profile);
+        if (profileMode === 'embed' || profileMode === 'rerank') {
+            return false;
+        }
+        if (hasUnsavedConnectionProfileChanges({
+            profile,
+            mainApi: main_api,
+            oaiSettings: oai_settings,
+            cmSettings: extension_settings.connectionManager,
+            proxies,
+            powerUser: power_user,
+            activeSecretId: getActiveSecretId(),
+            customConnectionSnapshot: captureCustomConnectionForDirtyCheck(profile),
+            connectApiMap: CONNECT_API_MAP,
+        })) {
+            return true;
+        }
+        return hasPendingAdvancedInputEdits(profile, profileMode);
+    }
+
+    function refreshUnsavedIndicator() {
+        const profile = getSelectedProfile();
+        const chatPanel = container.querySelector('.connection_profile_tab_panel[data-mode="chat"]');
+        const isChatTab = !chatPanel?.hasAttribute('hidden');
+        const dirty = Boolean(profile) && hasUnsavedSelectedProfileChanges();
+
+        if (unsavedBadge) {
+            unsavedBadge.classList.toggle('hidden', !dirty || !isChatTab);
+        }
+        if (updateButton) {
+            updateButton.classList.toggle('connection_profile_dirty', dirty);
+            updateButton.dataset.dirty = dirty ? 'true' : 'false';
+            updateButton.title = dirty
+                ? translate('Save unsaved changes to this profile')
+                : translate('Save current settings to this profile');
+        }
+    }
+
+    /**
+     * Validate and stage any currently focused or un-blurred Advanced inputs
+     * before an explicit Save or Create action.
+     * @returns {boolean} False when validation fails and save must abort
+     */
+    function commitPendingAdvancedInputs() {
+        const profile = getSelectedProfile();
+        const profileMode = profile ? resolveProfileMode(profile) : (main_api === 'openai' ? 'cc' : 'tc');
+        const ccGate = !profile || profileMode === 'cc';
+        let oaiChanged = false;
+        let liveChanged = false;
+
+        if (ccGate) {
+            if (plainTextFunctionCallingRetryAttemptsInput && !plainTextFunctionCallingRetryAttemptsInput.disabled) {
+                const value = clampPlainTextRetryAttempts(plainTextFunctionCallingRetryAttemptsInput.value);
+                plainTextFunctionCallingRetryAttemptsInput.value = String(value);
+                if (oai_settings.function_calling_plain_text_error_retry_max_attempts !== value) {
+                    oai_settings.function_calling_plain_text_error_retry_max_attempts = value;
+                    oaiChanged = true;
+                }
+            }
+            if (claudeCachingAtDepthInput && !claudeCachingAtDepthInput.disabled) {
+                const value = parseCachingAtDepth(claudeCachingAtDepthInput.value) ?? -1;
+                claudeCachingAtDepthInput.value = String(value);
+                if (oai_settings.claude_caching_at_depth !== value) {
+                    oai_settings.claude_caching_at_depth = value;
+                    oaiChanged = true;
+                }
+            }
+            if (
+                geminiCacheKeepRecentTurnsInput
+                && !geminiCacheKeepRecentTurnsInput.disabled
+                && oai_settings.chat_completion_source === 'openrouter'
+            ) {
+                const rawTurns = String(geminiCacheKeepRecentTurnsInput.value ?? '').trim();
+                const turns = Number(rawTurns);
+                if (!rawTurns || !Number.isInteger(turns) || turns < 1) {
+                    geminiCacheKeepRecentTurnsInput.reportValidity?.();
+                    return false;
+                }
+                if (oai_settings.gemini_cache_keep_recent_turns !== turns) {
+                    oai_settings.gemini_cache_keep_recent_turns = turns;
+                    oaiChanged = true;
+                }
+            }
+        }
+
+        if (profile && (profileMode === 'cc' || profileMode === 'tc')) {
+            const effective = resolveEffectiveProfileAdvanced(profile, extension_settings.connectionManager, profileMode);
+            if (profileMode === 'cc' && networkProxyInput && !networkProxyInput.disabled) {
+                let normalizedProxy;
+                try {
+                    normalizedProxy = normalizeNetworkProxyUrl(networkProxyInput.value);
+                } catch (error) {
+                    const detail = String(error?.message || '');
+                    console.warn('[connection-manager] Invalid network proxy:', detail);
+                    toastr.error(detail.startsWith('Unsupported proxy protocol')
+                        ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, SOCKS, or PAC.`
+                        : t`Invalid network proxy URL.`);
+                    return false;
+                }
+                networkProxyInput.value = normalizedProxy;
+                if (normalizedProxy !== effective.networkProxy) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'network-proxy', normalizedProxy);
+                    liveChanged = true;
+                }
+            }
+            if (rpmLimitInput && !rpmLimitInput.disabled) {
+                const value = clampRpmLimit(rpmLimitInput.value);
+                rpmLimitInput.value = String(value);
+                if (value !== effective.rpmLimit) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'rpm-limit', value);
+                    liveChanged = true;
+                }
+            }
+            if (maxRequestRetriesInput && !maxRequestRetriesInput.disabled) {
+                const value = clampMaxRetries(maxRequestRetriesInput.value);
+                maxRequestRetriesInput.value = String(value);
+                if (value !== effective.maxRequestRetries) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'max-request-retries', value);
+                    liveChanged = true;
+                }
+            }
+            if (requestTimeoutInput && !requestTimeoutInput.disabled) {
+                const value = clampRequestTimeout(requestTimeoutInput.value);
+                requestTimeoutInput.value = String(value);
+                if (value !== effective.requestTimeout) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'request-timeout', value);
+                    liveChanged = true;
+                }
+            }
+            if (retryStatusWhitelistInput && !retryStatusWhitelistInput.disabled) {
+                const normalizedWhitelist = formatRetryStatusWhitelist(parseRetryStatusWhitelist(retryStatusWhitelistInput.value));
+                retryStatusWhitelistInput.value = normalizedWhitelist;
+                if (normalizedWhitelist !== effective.retryStatusWhitelist) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'retry-status-whitelist', normalizedWhitelist);
+                    liveChanged = true;
+                }
+            }
+            if (autoContinueOnTruncatedMaxAttemptsInput && !autoContinueOnTruncatedMaxAttemptsInput.disabled) {
+                const value = clampAutoContinueMaxAttempts(autoContinueOnTruncatedMaxAttemptsInput.value) || 1;
+                autoContinueOnTruncatedMaxAttemptsInput.value = String(value);
+                if (value !== effective.autoContinueMaxAttempts) {
+                    setLiveAdvancedField(extension_settings.connectionManager, profile, profileMode, 'auto-continue-on-truncated-max-attempts', value);
+                    liveChanged = true;
+                }
+            }
+        }
+
+        if (oaiChanged || liveChanged) {
+            refreshBehaviorSummaries();
+            refreshUnsavedIndicator();
+        }
+        return true;
+    }
+
+    function syncProfileEditorControls({ forceSyncInputs = false } = {}) {
         if (!plainTextFunctionCallingToggle || !plainTextFunctionCallingErrorRetryToggle || !plainTextFunctionCallingRetryAttemptsInput) {
             return;
         }
         const profile = getSelectedProfile();
-        const globalValue = Boolean(oai_settings.function_calling_plain_text);
-        const globalRetryValue = Boolean(oai_settings.function_calling_plain_text_error_retry);
-        const globalRetryAttempts = clampPlainTextRetryAttempts(oai_settings.function_calling_plain_text_error_retry_max_attempts);
         const profileMode = profile ? resolveProfileMode(profile) : '';
         const supported = !profile || profileMode === 'cc';
-        const parsed = profileMode === 'cc' && profile
-            ? parseProfileBoolean(profile['function-calling-plain-text'])
-            : null;
-        const parsedRetry = profileMode === 'cc' && profile
-            ? parseProfileBoolean(profile['function-calling-plain-text-error-retry'])
-            : null;
-        const parsedRetryAttempts = profileMode === 'cc' && profile
-            ? parseProfilePositiveInteger(profile['function-calling-plain-text-error-retry-max-attempts'])
-            : null;
-        const plainTextEnabled = parsed ?? globalValue;
-        const retryEnabled = parsedRetry ?? globalRetryValue;
+        const plainTextEnabled = Boolean(oai_settings.function_calling_plain_text);
+        const retryEnabled = Boolean(oai_settings.function_calling_plain_text_error_retry);
+        const retryAttempts = clampPlainTextRetryAttempts(oai_settings.function_calling_plain_text_error_retry_max_attempts);
 
         plainTextFunctionCallingToggle.disabled = !supported;
         plainTextFunctionCallingToggle.checked = plainTextEnabled;
         plainTextFunctionCallingErrorRetryToggle.disabled = !supported || !plainTextEnabled;
         plainTextFunctionCallingErrorRetryToggle.checked = retryEnabled;
         plainTextFunctionCallingRetryAttemptsInput.disabled = !supported || !plainTextEnabled || !retryEnabled;
-        plainTextFunctionCallingRetryAttemptsInput.value = String(parsedRetryAttempts ?? globalRetryAttempts);
+        if (forceSyncInputs || document.activeElement !== plainTextFunctionCallingRetryAttemptsInput) {
+            plainTextFunctionCallingRetryAttemptsInput.value = String(retryAttempts);
+        }
+
+        const effectiveAdvanced = resolveEffectiveProfileAdvanced(profile, extension_settings.connectionManager, profileMode);
+        const supportedForReliability = !!profile && (profileMode === 'cc' || profileMode === 'tc');
 
         if (rpmLimitInput) {
-            const supportedForRpm = !!profile && (profileMode === 'cc' || profileMode === 'tc');
-            const rpmValue = profile ? clampRpmLimit(profile['rpm-limit']) : 0;
-            rpmLimitInput.disabled = !supportedForRpm;
-            if (document.activeElement !== rpmLimitInput) {
-                rpmLimitInput.value = String(rpmValue);
+            rpmLimitInput.disabled = !supportedForReliability;
+            if (forceSyncInputs || document.activeElement !== rpmLimitInput) {
+                rpmLimitInput.value = String(supportedForReliability ? effectiveAdvanced.rpmLimit : 0);
             }
         }
 
         if (maxRequestRetriesInput) {
-            const supportedForRetries = !!profile && (profileMode === 'cc' || profileMode === 'tc');
-            const retriesValue = profile ? clampMaxRetries(profile['max-request-retries']) : 0;
-            maxRequestRetriesInput.disabled = !supportedForRetries;
-            if (document.activeElement !== maxRequestRetriesInput) {
-                maxRequestRetriesInput.value = String(retriesValue);
+            maxRequestRetriesInput.disabled = !supportedForReliability;
+            if (forceSyncInputs || document.activeElement !== maxRequestRetriesInput) {
+                maxRequestRetriesInput.value = String(supportedForReliability ? effectiveAdvanced.maxRequestRetries : 0);
             }
         }
 
         if (requestTimeoutInput) {
-            const supportedForTimeout = !!profile && (profileMode === 'cc' || profileMode === 'tc');
-            const timeoutValue = profile ? clampRequestTimeout(profile['request-timeout']) : 0;
-            requestTimeoutInput.disabled = !supportedForTimeout;
-            if (document.activeElement !== requestTimeoutInput) {
-                requestTimeoutInput.value = String(timeoutValue);
+            requestTimeoutInput.disabled = !supportedForReliability;
+            if (forceSyncInputs || document.activeElement !== requestTimeoutInput) {
+                requestTimeoutInput.value = String(supportedForReliability ? effectiveAdvanced.requestTimeout : 0);
             }
         }
 
         if (retryStatusWhitelistInput) {
-            const supportedForWhitelist = !!profile && (profileMode === 'cc' || profileMode === 'tc');
-            const whitelistValue = profile ? parseRetryStatusWhitelist(profile['retry-status-whitelist']) : [];
-            retryStatusWhitelistInput.disabled = !supportedForWhitelist;
-            if (document.activeElement !== retryStatusWhitelistInput) {
-                retryStatusWhitelistInput.value = formatRetryStatusWhitelist(whitelistValue);
+            retryStatusWhitelistInput.disabled = !supportedForReliability;
+            if (forceSyncInputs || document.activeElement !== retryStatusWhitelistInput) {
+                retryStatusWhitelistInput.value = supportedForReliability ? effectiveAdvanced.retryStatusWhitelist : '';
             }
         }
 
         if (networkProxyInput) {
             const supportedForNetworkProxy = !!profile && profileMode === 'cc';
             networkProxyInput.disabled = !supportedForNetworkProxy;
-            if (document.activeElement !== networkProxyInput) {
-                networkProxyInput.value = supportedForNetworkProxy ? String(profile['network-proxy'] ?? '') : '';
+            if (forceSyncInputs || document.activeElement !== networkProxyInput) {
+                networkProxyInput.value = supportedForNetworkProxy ? effectiveAdvanced.networkProxy : '';
             }
         }
 
         if (autoContinueOnTruncatedToggle) {
-            const supportedForAC = !!profile && (profileMode === 'cc' || profileMode === 'tc');
-            const rawFlag = profile ? profile['auto-continue-on-truncated'] : null;
-            const enabled = rawFlag === true || rawFlag === 'true';
-            autoContinueOnTruncatedToggle.disabled = !supportedForAC;
+            const enabled = supportedForReliability && effectiveAdvanced.autoContinueOnTruncated;
+            autoContinueOnTruncatedToggle.disabled = !supportedForReliability;
             autoContinueOnTruncatedToggle.checked = enabled;
             if (autoContinueOnTruncatedMaxAttemptsInput) {
-                const rawAttempts = profile ? profile['auto-continue-on-truncated-max-attempts'] : null;
-                const attempts = clampAutoContinueMaxAttempts(rawAttempts) || 3;
+                const attempts = effectiveAdvanced.autoContinueMaxAttempts || 3;
                 autoContinueOnTruncatedMaxAttemptsInput.removeAttribute('max');
-                autoContinueOnTruncatedMaxAttemptsInput.disabled = !supportedForAC || !enabled;
-                if (document.activeElement !== autoContinueOnTruncatedMaxAttemptsInput) {
+                autoContinueOnTruncatedMaxAttemptsInput.disabled = !supportedForReliability || !enabled;
+                if (forceSyncInputs || document.activeElement !== autoContinueOnTruncatedMaxAttemptsInput) {
                     autoContinueOnTruncatedMaxAttemptsInput.value = String(attempts);
                 }
             }
@@ -1345,80 +1792,42 @@ export async function init() {
 
         const ccGate = !profile || profileMode === 'cc';
         if (claudeEnableSystemPromptCacheToggle) {
-            const fromProfile = profile && profileMode === 'cc'
-                ? parseProfileBoolean(profile['claude-enable-system-prompt-cache'])
-                : null;
             claudeEnableSystemPromptCacheToggle.disabled = !ccGate;
-            claudeEnableSystemPromptCacheToggle.checked = fromProfile ?? Boolean(oai_settings.claude_enable_system_prompt_cache);
+            claudeEnableSystemPromptCacheToggle.checked = Boolean(oai_settings.claude_enable_system_prompt_cache);
         }
         if (claudeExtendedTtlToggle) {
-            const fromProfile = profile && profileMode === 'cc'
-                ? parseProfileBoolean(profile['claude-extended-ttl'])
-                : null;
             claudeExtendedTtlToggle.disabled = !ccGate;
-            claudeExtendedTtlToggle.checked = fromProfile ?? Boolean(oai_settings.claude_extended_ttl);
+            claudeExtendedTtlToggle.checked = Boolean(oai_settings.claude_extended_ttl);
         }
         if (claudeCachingAtDepthInput) {
-            const fromProfile = profile && profileMode === 'cc'
-                ? parseCachingAtDepth(profile['claude-caching-at-depth'])
-                : null;
             claudeCachingAtDepthInput.disabled = !ccGate;
-            if (document.activeElement !== claudeCachingAtDepthInput) {
-                const fallback = parseCachingAtDepth(oai_settings.claude_caching_at_depth) ?? -1;
-                claudeCachingAtDepthInput.value = String(fromProfile ?? fallback);
+            if (forceSyncInputs || document.activeElement !== claudeCachingAtDepthInput) {
+                const liveDepth = parseCachingAtDepth(oai_settings.claude_caching_at_depth) ?? -1;
+                claudeCachingAtDepthInput.value = String(liveDepth);
             }
         }
         if (geminiEnableSystemPromptCacheToggle) {
-            const fromProfile = profile && profileMode === 'cc'
-                ? parseProfileBoolean(profile['gemini-enable-system-prompt-cache'])
-                : null;
             geminiEnableSystemPromptCacheToggle.disabled = !ccGate;
-            geminiEnableSystemPromptCacheToggle.checked = fromProfile ?? Boolean(oai_settings.gemini_enable_system_prompt_cache);
+            geminiEnableSystemPromptCacheToggle.checked = Boolean(oai_settings.gemini_enable_system_prompt_cache);
         }
         if (geminiEnableHistoryCacheToggle && geminiCacheKeepRecentTurnsInput) {
-            const fromProfile = profile && profileMode === 'cc'
-                ? parseProfileBoolean(profile['gemini-enable-history-cache']) : null;
-            const enabled = fromProfile ?? Boolean(oai_settings.gemini_enable_history_cache);
+            const enabled = Boolean(oai_settings.gemini_enable_history_cache);
             geminiEnableHistoryCacheToggle.disabled = !ccGate;
             geminiEnableHistoryCacheToggle.checked = enabled;
             geminiCacheKeepRecentTurnsInput.disabled = !ccGate || !enabled;
-            if (document.activeElement !== geminiCacheKeepRecentTurnsInput) {
-                geminiCacheKeepRecentTurnsInput.value = String(profile?.['gemini-cache-keep-recent-turns']
-                    ?? oai_settings.gemini_cache_keep_recent_turns ?? 2);
+            if (forceSyncInputs || document.activeElement !== geminiCacheKeepRecentTurnsInput) {
+                geminiCacheKeepRecentTurnsInput.value = String(oai_settings.gemini_cache_keep_recent_turns ?? 2);
             }
         }
         refreshBehaviorSummaries();
+        refreshUnsavedIndicator();
     }
 
-    async function applySelectedProfileMutation(mutator) {
-        const profile = getSelectedProfile();
-        if (!profile || resolveProfileMode(profile) !== 'cc') {
-            syncProfileEditorControls();
-            return false;
-        }
-
-        const oldProfile = structuredClone(profile);
-        mutator(profile);
-
-        try {
-            await applyConnectionProfile(profile);
-        } catch (error) {
-            console.error('Failed to apply profile after plain-text function calling change', error);
-        }
-
-        saveSettingsDebounced();
-        await renderDetailsContent(detailsContent);
-        await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
-        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
-        syncProfileEditorControls();
-        return true;
-    }
-
-    function toggleProfileSpecificButtons() {
+    function toggleProfileSpecificButtons({ forceSyncInputs = false } = {}) {
         const profileId = extension_settings.connectionManager.selectedProfile;
         const profileSpecificButtons = ['update_connection_profile', 'edit_connection_profile', 'reload_connection_profile', 'delete_connection_profile'];
         profileSpecificButtons.forEach(id => document.getElementById(id).classList.toggle('disabled', !profileId));
-        syncProfileEditorControls();
+        syncProfileEditorControls({ forceSyncInputs });
     }
     toggleProfileSpecificButtons();
 
@@ -1561,131 +1970,91 @@ export async function init() {
         };
     }
 
-    if (plainTextFunctionCallingToggle && plainTextFunctionCallingErrorRetryToggle && plainTextFunctionCallingRetryAttemptsInput) {
-        plainTextFunctionCallingToggle.addEventListener('input', async () => {
-            const profile = getSelectedProfile();
-            if (!profile) {
-                oai_settings.function_calling_plain_text = !!plainTextFunctionCallingToggle.checked;
-                saveSettingsDebounced();
-                syncProfileEditorControls();
-                return;
-            }
-            if (resolveProfileMode(profile) !== 'cc') {
-                syncProfileEditorControls();
-                return;
-            }
-
-            await applySelectedProfileMutation((selectedProfile) => {
-                setProfileCommandValue(selectedProfile, 'function-calling-plain-text', plainTextFunctionCallingToggle.checked ? 'true' : 'false');
-            });
-        });
-
-        plainTextFunctionCallingErrorRetryToggle.addEventListener('input', async () => {
-            const profile = getSelectedProfile();
-            if (!profile) {
-                oai_settings.function_calling_plain_text_error_retry = !!plainTextFunctionCallingErrorRetryToggle.checked;
-                saveSettingsDebounced();
-                syncProfileEditorControls();
-                return;
-            }
-            if (resolveProfileMode(profile) !== 'cc') {
-                syncProfileEditorControls();
-                return;
-            }
-
-            await applySelectedProfileMutation((selectedProfile) => {
-                setProfileCommandValue(selectedProfile, 'function-calling-plain-text-error-retry', plainTextFunctionCallingErrorRetryToggle.checked ? 'true' : 'false');
-            });
-        });
-
-        plainTextFunctionCallingRetryAttemptsInput.addEventListener('input', async () => {
-            const value = clampPlainTextRetryAttempts(plainTextFunctionCallingRetryAttemptsInput.value);
-            plainTextFunctionCallingRetryAttemptsInput.value = String(value);
-
-            const profile = getSelectedProfile();
-            if (!profile) {
-                oai_settings.function_calling_plain_text_error_retry_max_attempts = value;
-                saveSettingsDebounced();
-                syncProfileEditorControls();
-                return;
-            }
-            if (resolveProfileMode(profile) !== 'cc') {
-                syncProfileEditorControls();
-                return;
-            }
-
-            await applySelectedProfileMutation((selectedProfile) => {
-                setProfileCommandValue(selectedProfile, 'function-calling-plain-text-error-retry-max-attempts', String(value));
-            });
-        });
-    }
-
-    const wireProfileBoundCheckbox = (toggle, oaiKey, profileKey) => {
+    const wireLiveOaiCheckbox = (toggle, oaiKey) => {
         if (!toggle) return;
-        toggle.addEventListener('input', async () => {
+        toggle.addEventListener('input', () => {
             const profile = getSelectedProfile();
-            if (!profile) {
-                oai_settings[oaiKey] = !!toggle.checked;
-                saveSettingsDebounced();
+            if (profile && resolveProfileMode(profile) !== 'cc') {
                 syncProfileEditorControls();
                 return;
             }
-            if (resolveProfileMode(profile) !== 'cc') {
-                syncProfileEditorControls();
-                return;
-            }
-            await applySelectedProfileMutation((selectedProfile) => {
-                setProfileCommandValue(selectedProfile, profileKey, toggle.checked ? 'true' : 'false');
-            });
+            oai_settings[oaiKey] = !!toggle.checked;
+            saveSettingsDebounced();
+            syncProfileEditorControls();
         });
     };
 
-    wireProfileBoundCheckbox(claudeEnableSystemPromptCacheToggle, 'claude_enable_system_prompt_cache', 'claude-enable-system-prompt-cache');
-    wireProfileBoundCheckbox(claudeExtendedTtlToggle, 'claude_extended_ttl', 'claude-extended-ttl');
-    wireProfileBoundCheckbox(geminiEnableSystemPromptCacheToggle, 'gemini_enable_system_prompt_cache', 'gemini-enable-system-prompt-cache');
-    wireProfileBoundCheckbox(geminiEnableHistoryCacheToggle, 'gemini_enable_history_cache', 'gemini-enable-history-cache');
+    if (plainTextFunctionCallingToggle && plainTextFunctionCallingErrorRetryToggle && plainTextFunctionCallingRetryAttemptsInput) {
+        wireLiveOaiCheckbox(plainTextFunctionCallingToggle, 'function_calling_plain_text');
+        wireLiveOaiCheckbox(plainTextFunctionCallingErrorRetryToggle, 'function_calling_plain_text_error_retry');
 
-    geminiCacheKeepRecentTurnsInput?.addEventListener('change', async () => {
+        plainTextFunctionCallingRetryAttemptsInput.addEventListener('input', () => {
+            const profile = getSelectedProfile();
+            if (profile && resolveProfileMode(profile) !== 'cc') {
+                syncProfileEditorControls();
+                return;
+            }
+            const raw = String(plainTextFunctionCallingRetryAttemptsInput.value ?? '').trim();
+            if (!raw) {
+                refreshUnsavedIndicator();
+                return;
+            }
+            oai_settings.function_calling_plain_text_error_retry_max_attempts = clampPlainTextRetryAttempts(raw);
+            saveSettingsDebounced();
+            syncProfileEditorControls();
+        });
+
+        plainTextFunctionCallingRetryAttemptsInput.addEventListener('change', () => {
+            const profile = getSelectedProfile();
+            if (profile && resolveProfileMode(profile) !== 'cc') {
+                syncProfileEditorControls();
+                return;
+            }
+            const value = clampPlainTextRetryAttempts(plainTextFunctionCallingRetryAttemptsInput.value);
+            plainTextFunctionCallingRetryAttemptsInput.value = String(value);
+            oai_settings.function_calling_plain_text_error_retry_max_attempts = value;
+            saveSettingsDebounced();
+            syncProfileEditorControls();
+        });
+    }
+
+    wireLiveOaiCheckbox(claudeEnableSystemPromptCacheToggle, 'claude_enable_system_prompt_cache');
+    wireLiveOaiCheckbox(claudeExtendedTtlToggle, 'claude_extended_ttl');
+    wireLiveOaiCheckbox(geminiEnableSystemPromptCacheToggle, 'gemini_enable_system_prompt_cache');
+    wireLiveOaiCheckbox(geminiEnableHistoryCacheToggle, 'gemini_enable_history_cache');
+
+    geminiCacheKeepRecentTurnsInput?.addEventListener('change', () => {
         if (!geminiCacheKeepRecentTurnsInput.reportValidity()) return;
         const turns = geminiCacheKeepRecentTurnsInput.valueAsNumber;
         if (!Number.isInteger(turns) || turns < 1) return;
         const profile = getSelectedProfile();
-        if (!profile) {
-            oai_settings.gemini_cache_keep_recent_turns = turns;
-            saveSettingsDebounced();
+        if (profile && resolveProfileMode(profile) !== 'cc') {
             syncProfileEditorControls();
-        } else if (resolveProfileMode(profile) === 'cc') {
-            await applySelectedProfileMutation(selectedProfile => {
-                setProfileCommandValue(selectedProfile, 'gemini-cache-keep-recent-turns', String(turns));
-            });
+            return;
         }
+        oai_settings.gemini_cache_keep_recent_turns = turns;
+        saveSettingsDebounced();
+        syncProfileEditorControls();
     });
 
     if (claudeCachingAtDepthInput) {
-        claudeCachingAtDepthInput.addEventListener('change', async () => {
+        claudeCachingAtDepthInput.addEventListener('change', () => {
+            const profile = getSelectedProfile();
+            if (profile && resolveProfileMode(profile) !== 'cc') {
+                syncProfileEditorControls();
+                return;
+            }
             const parsed = parseCachingAtDepth(claudeCachingAtDepthInput.value);
             const value = parsed ?? -1;
             claudeCachingAtDepthInput.value = String(value);
-
-            const profile = getSelectedProfile();
-            if (!profile) {
-                oai_settings.claude_caching_at_depth = value;
-                saveSettingsDebounced();
-                syncProfileEditorControls();
-                return;
-            }
-            if (resolveProfileMode(profile) !== 'cc') {
-                syncProfileEditorControls();
-                return;
-            }
-            await applySelectedProfileMutation((selectedProfile) => {
-                setProfileCommandValue(selectedProfile, 'claude-caching-at-depth', String(value));
-            });
+            oai_settings.claude_caching_at_depth = value;
+            saveSettingsDebounced();
+            syncProfileEditorControls();
         });
     }
 
     if (rpmLimitInput) {
-        rpmLimitInput.addEventListener('change', async () => {
+        rpmLimitInput.addEventListener('change', () => {
             const value = clampRpmLimit(rpmLimitInput.value);
             rpmLimitInput.value = String(value);
 
@@ -1700,21 +2069,14 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
-            if (value <= 0) {
-                delete profile['rpm-limit'];
-            } else {
-                profile['rpm-limit'] = value;
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'rpm-limit', value);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (maxRequestRetriesInput) {
-        maxRequestRetriesInput.addEventListener('change', async () => {
+        maxRequestRetriesInput.addEventListener('change', () => {
             const value = clampMaxRetries(maxRequestRetriesInput.value);
             maxRequestRetriesInput.value = String(value);
 
@@ -1729,21 +2091,14 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
-            if (value <= 0) {
-                delete profile['max-request-retries'];
-            } else {
-                profile['max-request-retries'] = value;
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'max-request-retries', value);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (requestTimeoutInput) {
-        requestTimeoutInput.addEventListener('change', async () => {
+        requestTimeoutInput.addEventListener('change', () => {
             const value = clampRequestTimeout(requestTimeoutInput.value);
             requestTimeoutInput.value = String(value);
 
@@ -1758,21 +2113,14 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
-            if (value <= 0) {
-                delete profile['request-timeout'];
-            } else {
-                profile['request-timeout'] = value;
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'request-timeout', value);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (networkProxyInput) {
-        networkProxyInput.addEventListener('change', async () => {
+        networkProxyInput.addEventListener('change', () => {
             const profile = getSelectedProfile();
             if (!profile || resolveProfileMode(profile) !== 'cc') {
                 syncProfileEditorControls();
@@ -1788,26 +2136,19 @@ export async function init() {
                 toastr.error(detail.startsWith('Unsupported proxy protocol')
                     ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, SOCKS, or PAC.`
                     : t`Invalid network proxy URL.`);
-                syncProfileEditorControls();
+                syncProfileEditorControls({ forceSyncInputs: true });
                 return;
             }
 
             networkProxyInput.value = value;
-            const oldProfile = structuredClone(profile);
-            if (value) {
-                profile['network-proxy'] = value;
-            } else {
-                delete profile['network-proxy'];
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, 'cc', 'network-proxy', value);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (retryStatusWhitelistInput) {
-        retryStatusWhitelistInput.addEventListener('change', async () => {
+        retryStatusWhitelistInput.addEventListener('change', () => {
             const entries = parseRetryStatusWhitelist(retryStatusWhitelistInput.value);
             const normalized = formatRetryStatusWhitelist(entries);
             retryStatusWhitelistInput.value = normalized;
@@ -1823,27 +2164,14 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
-            if (!normalized) {
-                delete profile['retry-status-whitelist'];
-            } else {
-                profile['retry-status-whitelist'] = normalized;
-            }
-            // Any legacy blacklist field on this profile is now dead weight —
-            // drop it so future reads don't emit the deprecation warning and
-            // the persisted profile matches the new schema.
-            if ('retry-status-blacklist' in profile) {
-                delete profile['retry-status-blacklist'];
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'retry-status-whitelist', normalized);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (autoContinueOnTruncatedToggle) {
-        autoContinueOnTruncatedToggle.addEventListener('change', async () => {
+        autoContinueOnTruncatedToggle.addEventListener('change', () => {
             const profile = getSelectedProfile();
             if (!profile) {
                 syncProfileEditorControls();
@@ -1855,26 +2183,15 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
             const enabled = !!autoContinueOnTruncatedToggle.checked;
-            if (enabled) {
-                profile['auto-continue-on-truncated'] = true;
-                // Ensure a sane default attempts value on first enable.
-                if (!clampAutoContinueMaxAttempts(profile['auto-continue-on-truncated-max-attempts'])) {
-                    profile['auto-continue-on-truncated-max-attempts'] = 3;
-                }
-            } else {
-                delete profile['auto-continue-on-truncated'];
-            }
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'auto-continue-on-truncated', enabled);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     if (autoContinueOnTruncatedMaxAttemptsInput) {
-        autoContinueOnTruncatedMaxAttemptsInput.addEventListener('change', async () => {
+        autoContinueOnTruncatedMaxAttemptsInput.addEventListener('change', () => {
             const value = clampAutoContinueMaxAttempts(autoContinueOnTruncatedMaxAttemptsInput.value) || 1;
             autoContinueOnTruncatedMaxAttemptsInput.value = String(value);
 
@@ -1889,18 +2206,70 @@ export async function init() {
                 return;
             }
 
-            const oldProfile = structuredClone(profile);
-            profile['auto-continue-on-truncated-max-attempts'] = value;
+            setLiveAdvancedField(extension_settings.connectionManager, profile, mode, 'auto-continue-on-truncated-max-attempts', value);
             saveSettingsDebounced();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
             syncProfileEditorControls();
         });
     }
 
     // Refresh function calling controls when main API changes (cc <-> tc)
+    const getApiDrawerTarget = () => document.getElementById('rm_api_block');
+    const getAdvancedDrawerTarget = () => advancedDrawerContent || getApiDrawerTarget();
+    const cacheBlockRefresh = createVisibilityRefreshController({
+        getTarget: getApiDrawerTarget,
+        coalesce: 'microtask',
+        onRefresh: () => applyCacheBlockVisibility(),
+    });
+    const profileEditorRefresh = createVisibilityRefreshController({
+        getTarget: getAdvancedDrawerTarget,
+        coalesce: 'microtask',
+        onRefresh: () => syncProfileEditorControls(),
+    });
+    const unsavedIndicatorRefresh = createVisibilityRefreshController({
+        getTarget: getApiDrawerTarget,
+        coalesce: 'microtask',
+        onRefresh: () => refreshUnsavedIndicator(),
+    });
+    const AUX_REFRESH_PROFILE = 1;
+    const AUX_REFRESH_PRESET = 2;
+    let pendingAuxRefreshMask = 0;
+    const getAuxiliaryPanelTarget = () => document.querySelector('#rm_api_block .connection_profile_tab_panel[data-mode="auxiliary"]');
+    const auxiliaryTabRefresh = createVisibilityRefreshController({
+        getTarget: getAuxiliaryPanelTarget,
+        coalesce: 'sync',
+        onRefresh: () => {
+            const mask = pendingAuxRefreshMask;
+            pendingAuxRefreshMask = 0;
+            if (mask & AUX_REFRESH_PROFILE) {
+                renderAuxiliaryProfileSelect();
+            }
+            if (mask & AUX_REFRESH_PRESET) {
+                syncAuxiliaryPresetSelect();
+            }
+        },
+    });
+    const scheduleAuxiliaryRefresh = (mask) => {
+        pendingAuxRefreshMask |= mask;
+        auxiliaryTabRefresh.schedule();
+    };
+    const embedTabRefresh = createVisibilityRefreshController({
+        getTarget: () => document.querySelector('#rm_api_block .connection_profile_tab_panel[data-mode="embed"]'),
+        coalesce: 'sync',
+        onRefresh: () => {
+            if (embedSelect) renderProfileSelect(embedSelect, 'embed', editingEmbedId);
+        },
+    });
+    const rerankTabRefresh = createVisibilityRefreshController({
+        getTarget: () => document.querySelector('#rm_api_block .connection_profile_tab_panel[data-mode="rerank"]'),
+        coalesce: 'sync',
+        onRefresh: () => {
+            if (rerankSelect) renderProfileSelect(rerankSelect, 'rerank', editingRerankId);
+        },
+    });
+
     eventSource.on(event_types.MAIN_API_CHANGED, () => {
-        syncProfileEditorControls();
+        profileEditorRefresh.schedule();
+        unsavedIndicatorRefresh.schedule();
     });
 
     // The global `[data-source]` toggler in openai.js only runs on
@@ -1916,31 +2285,77 @@ export async function init() {
         const currentSource = oai_settings.chat_completion_source;
         for (const block of cacheBlocks) {
             const validSources = String(block.dataset.source || '').split(',').map(s => s.trim()).filter(Boolean);
-            block.style.display = validSources.includes(currentSource) ? '' : 'none';
+            setElementVisible(block, validSources.includes(currentSource));
         }
     };
     applyCacheBlockVisibility();
-    $('#chat_completion_source').on('change', applyCacheBlockVisibility);
-    $('#chat_completion_source').on('change', syncProfileEditorControls);
-    $('#custom_prompt_post_processing').on('input change', syncProfileEditorControls);
+    $('#chat_completion_source').on('change', () => cacheBlockRefresh.schedule());
+    $('#chat_completion_source').on('change', () => profileEditorRefresh.schedule());
+    $('#custom_prompt_post_processing').on('input change', () => profileEditorRefresh.schedule());
+    const scheduleUnsavedFromApiControl = (event) => {
+        if (event?.target === profiles) {
+            return;
+        }
+        unsavedIndicatorRefresh.schedule();
+    };
+    container?.addEventListener('input', scheduleUnsavedFromApiControl);
+    container?.addEventListener('change', scheduleUnsavedFromApiControl);
+    document.getElementById('chat_completion_custom_models_apply')?.addEventListener('click', () => {
+        unsavedIndicatorRefresh.schedule();
+    });
 
     [
         event_types.OAI_PRESET_CHANGED_AFTER,
         event_types.PRESET_CHANGED,
         event_types.SETTINGS_UPDATED,
         event_types.CONNECTION_PROFILE_LOADED,
+        event_types.CONNECTION_PROFILE_UPDATED,
+        event_types.CONNECTION_PROFILE_CREATED,
+        event_types.CHATCOMPLETION_SOURCE_CHANGED,
+        event_types.CUSTOM_CONNECTION_CHANGED,
+        event_types.SECRET_WRITTEN,
+        event_types.SECRET_DELETED,
+        event_types.SECRET_ROTATED,
+        event_types.SECRET_EDITED,
         event_types.APP_READY,
     ].forEach((evt) => {
         if (!evt) return;
         eventSource.on(evt, () => {
-            applyCacheBlockVisibility();
-            syncProfileEditorControls();
+            cacheBlockRefresh.schedule();
+            profileEditorRefresh.schedule();
+            unsavedIndicatorRefresh.schedule();
+            if (evt === event_types.SETTINGS_UPDATED) {
+                scheduleAuxiliaryRefresh(AUX_REFRESH_PROFILE | AUX_REFRESH_PRESET);
+            } else if (evt === event_types.OAI_PRESET_CHANGED_AFTER || evt === event_types.PRESET_CHANGED) {
+                scheduleAuxiliaryRefresh(AUX_REFRESH_PRESET);
+            }
+        });
+    });
+
+    [
+        event_types.PRESET_DELETED,
+        event_types.PRESET_RENAMED,
+        event_types.PRESET_GROUPS_CHANGED,
+    ].forEach((evt) => {
+        if (!evt) return;
+        eventSource.on(evt, () => {
+            scheduleAuxiliaryRefresh(AUX_REFRESH_PRESET);
         });
     });
 
     let mainSwitchSeq = 0;
     let inFlightMainSwitches = 0;
     let lastStableSelectedId = extension_settings.connectionManager.selectedProfile ?? null;
+    let qualifyingProfile = false;
+
+    async function qualifyConnection() {
+        qualifyingProfile = true;
+        try {
+            await connectChatCompletion();
+        } finally {
+            qualifyingProfile = false;
+        }
+    }
 
     /**
      * 共享主聊天连接切换逻辑（应用失败或找不到目标配置时自动回滚至最近一次稳定生效的 selectedProfile，并防止并发切换竞态误回滚）。
@@ -1956,6 +2371,12 @@ export async function init() {
         const rollbackId = lastStableSelectedId;
         const nextId = String(profileId || '').trim();
 
+        // Unblock a superseded Profile operation already awaiting qualification.
+        if (qualifyingProfile) {
+            cancelStatusCheck('Canceled because another connection Profile was selected');
+            resultCheckStatus();
+        }
+
         // 立即中断前序仍在等待中的切换任务，避免旧任务继续执行后续子命令
         ConnectionManagerSpinner.abort();
 
@@ -1964,6 +2385,7 @@ export async function init() {
             // 选择 <None> 清空绑定
             if (!nextId) {
                 extension_settings.connectionManager.selectedProfile = null;
+                clearLiveAdvanced(extension_settings.connectionManager);
                 lastStableSelectedId = null;
                 saveSettingsDebounced();
                 if (syncSelect) {
@@ -1973,7 +2395,7 @@ export async function init() {
                 if (switchSeq !== mainSwitchSeq) {
                     return null;
                 }
-                toggleProfileSpecificButtons();
+                toggleProfileSpecificButtons({ forceSyncInputs: true });
                 await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, NONE);
                 notifyWorkbench();
                 return null;
@@ -1992,7 +2414,7 @@ export async function init() {
                     renderConnectionProfiles(profiles);
                     await renderDetailsContent(detailsContent);
                     if (switchSeq === mainSwitchSeq) {
-                        toggleProfileSpecificButtons();
+                        toggleProfileSpecificButtons({ forceSyncInputs: true });
                         notifyWorkbench();
                     }
                 }
@@ -2002,7 +2424,11 @@ export async function init() {
                 return null;
             }
 
+            const prevLiveAdvanced = extension_settings.connectionManager.liveAdvanced
+                ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+                : undefined;
             extension_settings.connectionManager.selectedProfile = nextId;
+            clearLiveAdvanced(extension_settings.connectionManager);
             if (syncSelect) {
                 renderConnectionProfiles(profiles);
             }
@@ -2010,25 +2436,43 @@ export async function init() {
             if (switchSeq !== mainSwitchSeq) {
                 return null;
             }
-            toggleProfileSpecificButtons();
+            toggleProfileSpecificButtons({ forceSyncInputs: true });
 
             try {
-                await applyConnectionProfile(profile);
+                await applyConnectionProfile(profile, () => switchSeq === mainSwitchSeq, qualifyConnection);
             } catch (error) {
                 if (switchSeq === mainSwitchSeq) {
-                    const validRollbackId = rollbackId && extension_settings.connectionManager.profiles.some(p => p.id === rollbackId)
-                        ? rollbackId
+                    const rollbackProfile = rollbackId
+                        ? extension_settings.connectionManager.profiles.find(p => p.id === rollbackId) || null
                         : null;
+                    const validRollbackId = rollbackProfile ? rollbackProfile.id : null;
                     extension_settings.connectionManager.selectedProfile = validRollbackId;
                     lastStableSelectedId = validRollbackId;
-                    saveSettingsDebounced();
-                    renderConnectionProfiles(profiles);
-                    applyCacheBlockVisibility();
-                    syncProfileEditorControls();
-                    await renderDetailsContent(detailsContent);
+                    const shouldReapplyRollback = Boolean(
+                        rollbackProfile
+                        && rollbackProfile.id !== profile.id
+                        && !Object.hasOwn(profile, 'custom-connection')
+                        && !error?._customConnectionRestored,
+                    );
+                    if (shouldReapplyRollback) {
+                        try {
+                            await applyConnectionProfile(rollbackProfile, () => switchSeq === mainSwitchSeq, qualifyConnection);
+                        } catch (rollbackError) {
+                            console.error(`Failed to roll back to connection profile "${rollbackProfile.name}":`, rollbackError);
+                        }
+                    } else if (validRollbackId && prevLiveAdvanced?.profileId === validRollbackId) {
+                        extension_settings.connectionManager.liveAdvanced = prevLiveAdvanced;
+                    }
                     if (switchSeq === mainSwitchSeq) {
-                        toggleProfileSpecificButtons();
-                        notifyWorkbench();
+                        saveSettingsDebounced();
+                        renderConnectionProfiles(profiles);
+                        applyCacheBlockVisibility();
+                        syncProfileEditorControls({ forceSyncInputs: true });
+                        await renderDetailsContent(detailsContent);
+                        if (switchSeq === mainSwitchSeq) {
+                            toggleProfileSpecificButtons({ forceSyncInputs: true });
+                            notifyWorkbench();
+                        }
                     }
                 }
                 if (throwOnError) {
@@ -2036,6 +2480,7 @@ export async function init() {
                 }
                 if (switchSeq === mainSwitchSeq) {
                     console.error(`Failed to apply connection profile "${profile.name}":`, error);
+                    toastr.error(error.message, t`Could not load connection profile`);
                 }
                 return null;
             }
@@ -2047,7 +2492,7 @@ export async function init() {
             lastStableSelectedId = nextId;
             saveSettingsDebounced();
             applyCacheBlockVisibility();
-            syncProfileEditorControls();
+            syncProfileEditorControls({ forceSyncInputs: true });
             await renderDetailsContent(detailsContent);
             if (switchSeq !== mainSwitchSeq) {
                 return null;
@@ -2060,8 +2505,113 @@ export async function init() {
         }
     }
 
-    $(profiles).on('change', async function () {
-        await applySelectedMainProfile(String(profiles.value || ''), { syncSelect: false });
+    /**
+     * Explicitly persist current live connection settings and staged Advanced
+     * edits onto the currently selected Connection Profile.
+     * @param {{ quietSuccessToast?: boolean }} [options]
+     * @returns {Promise<boolean>}
+     */
+    async function saveSelectedProfile({ quietSuccessToast = false } = {}) {
+        const profile = getSelectedProfile();
+        if (!profile) {
+            console.log('No profile selected');
+            return false;
+        }
+        if (!commitPendingAdvancedInputs()) {
+            return false;
+        }
+
+        const oldProfile = structuredClone(profile);
+        const oldLiveAdvanced = extension_settings.connectionManager.liveAdvanced
+            ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+            : undefined;
+
+        try {
+            await updateConnectionProfile(profile);
+        } catch (error) {
+            for (const key of Object.keys(profile)) {
+                delete profile[key];
+            }
+            Object.assign(profile, oldProfile);
+            if (oldLiveAdvanced !== undefined) {
+                extension_settings.connectionManager.liveAdvanced = oldLiveAdvanced;
+            } else {
+                clearLiveAdvanced(extension_settings.connectionManager);
+            }
+            console.error('Failed to snapshot connection profile settings', error);
+            toastr.error(error?.message || t`Could not save connection profile`);
+            syncProfileEditorControls();
+            return false;
+        }
+
+        clearLiveAdvanced(extension_settings.connectionManager);
+
+        let saved;
+        try {
+            saved = await saveSettings();
+        } catch {
+            saved = { ok: false };
+        }
+        if (!saved?.ok) {
+            for (const key of Object.keys(profile)) {
+                delete profile[key];
+            }
+            Object.assign(profile, oldProfile);
+            if (oldLiveAdvanced !== undefined) {
+                extension_settings.connectionManager.liveAdvanced = oldLiveAdvanced;
+            }
+            await renderDetailsContent(detailsContent);
+            toggleProfileSpecificButtons();
+            return false;
+        }
+
+        await renderDetailsContent(detailsContent);
+        toggleProfileSpecificButtons({ forceSyncInputs: true });
+        await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
+        notifyWorkbench();
+        if (!quietSuccessToast) {
+            toastr.success(t`Connection profile updated`, '', { timeOut: 1500 });
+        }
+        return true;
+    }
+
+    $(profiles).on('change', async function (event) {
+        const nextId = String(profiles.value || '').trim();
+        const isUserInitiated = Boolean(event?.originalEvent);
+        const currentProfile = getSelectedProfile();
+
+        if (isUserInitiated && currentProfile && nextId !== currentProfile.id && hasUnsavedSelectedProfileChanges()) {
+            profiles.value = currentProfile.id;
+            syncLukerSelect(profiles);
+
+            const popupResult = await callGenericPopup(
+                `${t`You have unsaved changes in the current connection profile.`}\n${String(currentProfile.name || '')}`,
+                POPUP_TYPE.CONFIRM,
+                '',
+                {
+                    okButton: t`Save and switch profile`,
+                    cancelButton: t`Discard and switch profile`,
+                    customButtons: [{ text: t`Cancel`, result: POPUP_RESULT.CANCELLED, appendAtEnd: true }],
+                },
+            );
+
+            if (popupResult === POPUP_RESULT.CANCELLED || popupResult === null) {
+                return;
+            }
+
+            if (popupResult === POPUP_RESULT.AFFIRMATIVE) {
+                const savedOk = await saveSelectedProfile({ quietSuccessToast: true });
+                if (!savedOk) {
+                    return;
+                }
+            }
+
+            await applySelectedMainProfile(nextId, { syncSelect: true });
+            return;
+        }
+
+        await applySelectedMainProfile(nextId, { syncSelect: false });
     });
 
     const reloadButton = document.getElementById('reload_connection_profile');
@@ -2073,53 +2623,62 @@ export async function init() {
             return;
         }
         try {
-            await applyConnectionProfile(profile);
+            await applySelectedMainProfile(profile.id, { syncSelect: true, throwOnError: true });
         } catch (error) {
             console.error('Failed to reload connection profile', error);
-            toastr.error('Failed to reload connection profile');
+            toastr.error(error.message, t`Could not load connection profile`);
             return;
         }
-        applyCacheBlockVisibility();
-        syncProfileEditorControls();
-        await renderDetailsContent(detailsContent);
-        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
-        toastr.success('Connection profile reloaded', '', { timeOut: 1500 });
+        toastr.success(t`Connection profile reloaded`, '', { timeOut: 1500 });
     });
 
     const createButton = document.getElementById('create_connection_profile');
     createButton.addEventListener('click', async () => {
+        if (!commitPendingAdvancedInputs()) {
+            return;
+        }
         const profile = await createConnectionProfile();
         if (!profile) {
             return;
         }
+        const prevSelectedId = extension_settings.connectionManager.selectedProfile;
+        const prevLiveAdvanced = extension_settings.connectionManager.liveAdvanced
+            ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+            : undefined;
         extension_settings.connectionManager.profiles.push(profile);
         extension_settings.connectionManager.selectedProfile = profile.id;
-        await saveSettings();
-        renderConnectionProfiles(profiles);
-        await renderDetailsContent(detailsContent);
-        toggleProfileSpecificButtons();
-        await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
-        await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
-    });
-
-    const updateButton = document.getElementById('update_connection_profile');
-    updateButton.addEventListener('click', async () => {
-        const selectedProfile = extension_settings.connectionManager.selectedProfile;
-        const profile = extension_settings.connectionManager.profiles.find(p => p.id === selectedProfile);
-        if (!profile) {
-            console.log('No profile selected');
+        clearLiveAdvanced(extension_settings.connectionManager);
+        let saved;
+        try {
+            saved = await saveSettings();
+        } catch {
+            saved = { ok: false };
+        }
+        if (!saved?.ok) {
+            const idx = extension_settings.connectionManager.profiles.indexOf(profile);
+            if (idx !== -1) {
+                extension_settings.connectionManager.profiles.splice(idx, 1);
+            }
+            extension_settings.connectionManager.selectedProfile = prevSelectedId;
+            if (prevLiveAdvanced !== undefined) {
+                extension_settings.connectionManager.liveAdvanced = prevLiveAdvanced;
+            }
+            renderConnectionProfiles(profiles);
+            await renderDetailsContent(detailsContent);
+            toggleProfileSpecificButtons();
             return;
         }
-        const oldProfile = structuredClone(profile);
-        await updateConnectionProfile(profile);
-        const saved = await saveSettings();
+        lastStableSelectedId = profile.id;
+        renderConnectionProfiles(profiles);
         await renderDetailsContent(detailsContent);
-        toggleProfileSpecificButtons();
-        await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
+        toggleProfileSpecificButtons({ forceSyncInputs: true });
+        await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
         await eventSource.emit(event_types.CONNECTION_PROFILE_LOADED, profile.name);
-        if (saved.ok) {
-            toastr.success('Connection profile updated', '', { timeOut: 1500 });
-        }
+        notifyWorkbench();
+    });
+
+    updateButton.addEventListener('click', async () => {
+        await saveSelectedProfile();
     });
 
     const deleteButton = document.getElementById('delete_connection_profile');
@@ -2152,7 +2711,7 @@ export async function init() {
         }
         newName = DOMPurify.sanitize(String(newName)).trim();
         if (!newName) {
-            toastr.error('Name cannot be empty.');
+            toastr.error(t`Name cannot be empty.`);
             return;
         }
 
@@ -2161,7 +2720,7 @@ export async function init() {
         }
 
         if (extension_settings.connectionManager.profiles.some(p => p.name === newName) || newName === NONE) {
-            toastr.error('A profile with the same name already exists.');
+            toastr.error(t`A profile with the same name already exists.`);
             return;
         }
 
@@ -2186,7 +2745,7 @@ export async function init() {
             toggleProfileSpecificButtons();
             return;
         }
-        toastr.success('Connection profile renamed.');
+        toastr.success(t`Connection profile renamed.`);
         await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
         if (updatedAuxiliary) {
             await eventSource.emit(event_types.SETTINGS_UPDATED);
@@ -2202,7 +2761,7 @@ export async function init() {
         await renderDetailsContent(detailsContent);
     });
 
-    // ---- Mode tabs (Chat / Embedding / Rerank) ----
+    // ---- Mode tabs (Chat / Embedding / Rerank / Auxiliary) ----
     const tabButtons = Array.from(document.querySelectorAll('#rm_api_block .connection_profile_mode_tab'));
     const tabPanels = Array.from(document.querySelectorAll('#rm_api_block .connection_profile_tab_panel'));
     const rmApiBlock = document.getElementById('rm_api_block');
@@ -2213,14 +2772,126 @@ export async function init() {
             if (matches) panel.removeAttribute('hidden');
             else panel.setAttribute('hidden', '');
         });
-        // Embed/Rerank tabs aren't chat connections — hide the chat API panel
-        // siblings inside #rm_api_block so users don't conflate them with the
-        // currently-edited profile. CSS rule lives in style.css.
+        // Non-chat tabs (Embed / Rerank / Auxiliary) aren't the active chat connection —
+        // hide chat API siblings inside #rm_api_block so users don't conflate them.
         rmApiBlock?.classList.toggle('hide-chat-api', mode !== 'chat');
+        if (mode === 'auxiliary') {
+            auxiliaryTabRefresh.flushIfDirty();
+        } else if (mode === 'embed') {
+            embedTabRefresh.flushIfDirty();
+        } else if (mode === 'rerank') {
+            rerankTabRefresh.flushIfDirty();
+        } else if (mode === 'chat') {
+            cacheBlockRefresh.flushIfDirty();
+            profileEditorRefresh.flushIfDirty();
+            unsavedIndicatorRefresh.flushIfDirty();
+        }
+        refreshUnsavedIndicator();
     }
     tabButtons.forEach(btn => {
         btn.addEventListener('click', () => setActiveMode(btn.dataset.mode));
     });
+
+    // ---- Background auxiliary tab pickers ----
+    /** @type {HTMLSelectElement|null} */
+    // @ts-ignore
+    const auxiliaryProfileSelect = document.getElementById('connection_auxiliary_profile');
+    /** @type {HTMLSelectElement|null} */
+    // @ts-ignore
+    const auxiliaryPresetSelect = document.getElementById('connection_auxiliary_preset');
+
+    function renderAuxiliaryProfileSelect() {
+        if (!(auxiliaryProfileSelect instanceof HTMLSelectElement)) {
+            return;
+        }
+        const currentValue = String(extension_settings.connectionManager.auxiliaryProfile || '').trim();
+        auxiliaryProfileSelect.innerHTML = '';
+
+        const followOption = document.createElement('option');
+        followOption.value = '';
+        followOption.textContent = t`Follow current main chat model`;
+        auxiliaryProfileSelect.appendChild(followOption);
+
+        const chatProfiles = getChatCompletionConnectionProfiles();
+
+        let matched = !currentValue;
+        for (const profile of chatProfiles) {
+            const name = String(profile?.name || '').trim();
+            if (!name) continue;
+            const model = String(profile?.model || '').trim();
+            const option = document.createElement('option');
+            option.value = name;
+            option.textContent = model ? `${name} (${model})` : name;
+            auxiliaryProfileSelect.appendChild(option);
+            if (name === currentValue) {
+                matched = true;
+            }
+        }
+
+        if (currentValue && !matched) {
+            const missingOption = document.createElement('option');
+            missingOption.value = currentValue;
+            missingOption.textContent = `${currentValue} ${t`(missing)`}`;
+            auxiliaryProfileSelect.appendChild(missingOption);
+        }
+
+        auxiliaryProfileSelect.value = currentValue;
+        syncLukerSelect(auxiliaryProfileSelect, currentValue);
+    }
+
+    function syncAuxiliaryPresetSelect() {
+        if (!(auxiliaryPresetSelect instanceof HTMLSelectElement)) {
+            return;
+        }
+        const currentPreset = String(extension_settings.connectionManager.auxiliaryPreset || '').trim();
+        syncGroupedPresetSelect(auxiliaryPresetSelect, currentPreset);
+    }
+
+    function refreshAuxiliaryTabUi() {
+        renderAuxiliaryProfileSelect();
+        syncAuxiliaryPresetSelect();
+    }
+
+    if (auxiliaryProfileSelect instanceof HTMLSelectElement) {
+        renderAuxiliaryProfileSelect();
+        enhanceLukerSelect(auxiliaryProfileSelect, {
+            searchable: true,
+            follow: true,
+            searchPlaceholder: t`Search...`,
+            translate,
+        });
+        auxiliaryProfileSelect.addEventListener('change', () => {
+            extension_settings.connectionManager.auxiliaryProfile = String(auxiliaryProfileSelect.value || '').trim();
+            saveSettingsDebounced();
+            syncLukerSelect(auxiliaryProfileSelect);
+            notifyWorkbench();
+        });
+    }
+
+    if (auxiliaryPresetSelect instanceof HTMLSelectElement) {
+        enhanceGroupedPresetSelect(auxiliaryPresetSelect, {
+            searchable: true,
+            follow: true,
+            syncBackingOptions: true,
+            resolveModel: (val) => buildPluginGroupedPresetModel(getContext(), null, {
+                selectedName: val,
+                mode: 'inherit',
+                defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly,
+                inheritLabel: t`Official built-in default (Tools: plugin-only · Director: agent-director)`,
+                includeBuiltinOverrides: [BUILTIN_PRESET_IDS.pluginOnly, BUILTIN_PRESET_IDS.agentDirector],
+                translate: (k) => translate(k),
+            }),
+            translate: (k) => translate(k),
+        });
+        syncAuxiliaryPresetSelect();
+        auxiliaryPresetSelect.addEventListener('change', () => {
+            const nextPreset = String(auxiliaryPresetSelect.value || '').trim();
+            extension_settings.connectionManager.auxiliaryPreset = nextPreset;
+            saveSettingsDebounced();
+            syncGroupedPresetSelect(auxiliaryPresetSelect, nextPreset);
+            notifyWorkbench();
+        });
+    }
 
     // ---- Embedding & Rerank tab pickers ----
     // Selection inside these tabs is purely "which profile to edit" — it is
@@ -2318,12 +2989,30 @@ export async function init() {
     // emits CONNECTION_PROFILE_UPDATED on every field change.
     [event_types.CONNECTION_PROFILE_CREATED, event_types.CONNECTION_PROFILE_UPDATED, event_types.CONNECTION_PROFILE_DELETED].forEach(evt => {
         eventSource.on(evt, () => {
-            if (embedSelect) renderProfileSelect(embedSelect, 'embed', editingEmbedId);
-            if (rerankSelect) renderProfileSelect(rerankSelect, 'rerank', editingRerankId);
+            embedTabRefresh.schedule();
+            rerankTabRefresh.schedule();
+            scheduleAuxiliaryRefresh(AUX_REFRESH_PROFILE);
             notifyWorkbench();
         });
     });
 
+    subscribeBindingLifecycle(eventSource, event_types, {
+        onPresetRenamed: ({ oldName, newName }) => {
+            const cm = extension_settings.connectionManager;
+            const changed = syncNamedBinding(cm, 'auxiliaryPreset', oldName, newName);
+            scheduleAuxiliaryRefresh(AUX_REFRESH_PRESET);
+            if (!changed) return;
+            saveSettingsDebounced();
+            notifyWorkbench();
+            void eventSource.emit(event_types.SETTINGS_UPDATED);
+        },
+        // Intentionally preserve deleted auxiliaryPreset / auxiliaryProfile names so
+        // the UI displays "(missing)" and consumers fail fast instead of silently
+        // falling back to the main chat model or built-in default preset.
+    });
+
+    if (embedSelect) enhanceLukerSelect(embedSelect);
+    if (rerankSelect) enhanceLukerSelect(rerankSelect);
     refreshEmbedSelect();
     refreshRerankSelect();
 
@@ -2351,7 +3040,7 @@ export async function init() {
     /**
      * 展开顶栏插头抽屉（#rm_api_block）并切到指定页签（默认 Chat 页签），供高级配置直达。
      * 对于 embed / rerank 页签，如提供 profileId 则自动定位到对应配置以便直接编辑。
-     * @param {'chat' | 'embed' | 'rerank'} [mode='chat']
+     * @param {'chat' | 'embed' | 'rerank' | 'auxiliary'} [mode='chat']
      * @param {string} [profileId='']
      */
     function openPlugDrawer(mode = 'chat', profileId = '') {
@@ -2368,7 +3057,7 @@ export async function init() {
                 toggleEl.click();
             }
         }
-        const targetTab = mode === EMBEDDING_MODE_NAME || mode === RERANK_MODE_NAME ? mode : 'chat';
+        const targetTab = mode === EMBEDDING_MODE_NAME || mode === RERANK_MODE_NAME || mode === 'auxiliary' ? mode : 'chat';
         setActiveMode(targetTab);
         const targetId = String(profileId || '').trim();
         if (targetId && targetTab === EMBEDDING_MODE_NAME) {
@@ -2384,7 +3073,7 @@ export async function init() {
         } else if (targetTab === 'chat' && targetId) {
             const profilesEl = document.getElementById('connection_profiles');
             if (profilesEl && getChatCompletionConnectionProfiles().some((p) => p && p.id === targetId)) {
-                const focusTarget = profilesEl.closest?.('.connection_profile_picker')?.querySelector?.('.select2-selection[tabindex]')
+                const focusTarget = profilesEl.closest?.('.connection_profile_picker')?.querySelector?.('.luker-select-trigger')
                     || profilesEl;
                 profilesEl.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
                 focusTarget.focus?.({ preventScroll: true });
@@ -2410,11 +3099,13 @@ export async function init() {
         getRequestHeaders,
         refreshProfiles: async () => {
             renderConnectionProfiles(profiles);
+            renderAuxiliaryProfileSelect();
             await renderDetailsContent(detailsContent);
             toggleProfileSpecificButtons();
         },
         refreshEmbedSelect,
         refreshRerankSelect,
+        onAuxiliaryConfigChanged: refreshAuxiliaryTabUi,
         notifyWorkbench,
         getProxyPresets: () => proxies,
     });
@@ -2422,6 +3113,7 @@ export async function init() {
     getContext()?.registerExtensionApi?.(MODULE_NAME, {
         getState,
         openPlugDrawer,
+        hasUnsavedChanges: () => hasUnsavedSelectedProfileChanges(),
         ...workbenchApi,
     });
 
@@ -2520,20 +3212,49 @@ export async function init() {
         ],
         callback: async (_args, name) => {
             if (!name || typeof name !== 'string') {
-                toastr.warning('Please provide a name for the new connection profile.');
+                toastr.warning(t`Please provide a name for the new connection profile.`);
+                return '';
+            }
+            if (!commitPendingAdvancedInputs()) {
                 return '';
             }
             const profile = await createConnectionProfile(name);
             if (!profile) {
                 return '';
             }
+            const prevSelectedId = extension_settings.connectionManager.selectedProfile;
+            const prevLiveAdvanced = extension_settings.connectionManager.liveAdvanced
+                ? structuredClone(extension_settings.connectionManager.liveAdvanced)
+                : undefined;
             extension_settings.connectionManager.profiles.push(profile);
             extension_settings.connectionManager.selectedProfile = profile.id;
-            const saved = await saveSettings();
+            clearLiveAdvanced(extension_settings.connectionManager);
+            let saved;
+            try {
+                saved = await saveSettings();
+            } catch {
+                saved = { ok: false };
+            }
+            if (!saved?.ok) {
+                const idx = extension_settings.connectionManager.profiles.indexOf(profile);
+                if (idx !== -1) {
+                    extension_settings.connectionManager.profiles.splice(idx, 1);
+                }
+                extension_settings.connectionManager.selectedProfile = prevSelectedId;
+                if (prevLiveAdvanced !== undefined) {
+                    extension_settings.connectionManager.liveAdvanced = prevLiveAdvanced;
+                }
+                renderConnectionProfiles(profiles);
+                await renderDetailsContent(detailsContent);
+                toggleProfileSpecificButtons();
+                return '';
+            }
+            lastStableSelectedId = profile.id;
             renderConnectionProfiles(profiles);
             await renderDetailsContent(detailsContent);
+            toggleProfileSpecificButtons({ forceSyncInputs: true });
             await eventSource.emit(event_types.CONNECTION_PROFILE_CREATED, profile);
-            return saved.ok ? profile.name : '';
+            return profile.name;
         },
     }));
 
@@ -2541,18 +3262,13 @@ export async function init() {
         name: 'profile-update',
         helpString: 'Update the selected connection profile.',
         callback: async () => {
-            const selectedProfile = extension_settings.connectionManager.selectedProfile;
-            const profile = extension_settings.connectionManager.profiles.find(p => p.id === selectedProfile);
+            const profile = getSelectedProfile();
             if (!profile) {
-                toastr.warning('No profile selected.');
+                toastr.warning(t`No profile selected.`);
                 return '';
             }
-            const oldProfile = structuredClone(profile);
-            await updateConnectionProfile(profile);
-            const saved = await saveSettings();
-            await renderDetailsContent(detailsContent);
-            await eventSource.emit(event_types.CONNECTION_PROFILE_UPDATED, oldProfile, profile);
-            return saved.ok ? profile.name : '';
+            const savedOk = await saveSelectedProfile({ quietSuccessToast: true });
+            return savedOk ? profile.name : '';
         },
     }));
 

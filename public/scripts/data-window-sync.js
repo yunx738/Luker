@@ -32,10 +32,13 @@ import {
 import { backendSettingsUrl, postBackendSettings, s3SettingsPayload, syncSettingsError } from './sync-s3.js';
 import { beginSyncActivity } from './sync-activity.js';
 import {
+    acknowledgeLiveReconcileSeq,
+    categoryOfPath,
     checkSyncStatusNow,
     conflictKey,
     createPreviewCache,
     dismissSyncNotice,
+    invalidateAndRehydrateAfterSyncWrite,
     invalidateSyncStatusReads,
     loadSyncPreview,
     noticeKey,
@@ -44,58 +47,21 @@ import {
     recordUnknown,
     reportingBackends,
     submitConflictChoices,
+    syncResponseAppliedLocalChanges,
 } from './sync-status.js';
 
 /** Groups of the category picker; categories in none of them go to "Other". */
 const CATEGORY_GROUPS = [
     [() => t`Characters & chats`, ['characters', 'chats', 'worlds', 'card-apps', 'skills']],
     [() => t`Presets`, ['openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets', 'instruct', 'context', 'sysprompt', 'reasoning']],
-    [() => t`Appearance`, ['themes', 'movingUI', 'quickreplies', 'backgrounds', 'avatars']],
+    [() => t`Appearance`, ['themes', 'fonts', 'movingUI', 'quickreplies', 'backgrounds', 'avatars']],
     [() => t`Files`, ['assets', 'user-files', 'comfy-workflows', 'user-images', 'image-metadata', 'vectors', 'stats']],
     [() => t`System`, ['settings', 'global-states', 'extensions', 'secrets']],
 ];
 
-/**
- * Category of a synced path, by the user-directory layout of
- * `USER_DIRECTORY_TEMPLATE` in `src/constants.js` and the paths of
- * `src/sync/categories.js`. Longer prefixes come first.
- */
-const PATH_CATEGORIES = [
-    ['user/files/', 'user-files'],
-    ['user/workflows/', 'comfy-workflows'],
-    ['user/images/', 'user-images'],
-    ['characters/', 'characters'],
-    ['chats/', 'chats'],
-    ['groups/', 'chats'],
-    ['group chats/', 'chats'],
-    ['worlds/', 'worlds'],
-    ['card-apps/', 'card-apps'],
-    ['skills/', 'skills'],
-    ['OpenAI Settings/', 'openai-presets'],
-    ['NovelAI Settings/', 'novelai-presets'],
-    ['KoboldAI Settings/', 'koboldai-presets'],
-    ['TextGen Settings/', 'textgen-presets'],
-    ['instruct/', 'instruct'],
-    ['context/', 'context'],
-    ['sysprompt/', 'sysprompt'],
-    ['reasoning/', 'reasoning'],
-    ['themes/', 'themes'],
-    ['movingUI/', 'movingUI'],
-    ['QuickReplies/', 'quickreplies'],
-    ['assets/', 'assets'],
-    ['backgrounds/', 'backgrounds'],
-    ['User Avatars/', 'avatars'],
-    ['vectors/', 'vectors'],
-    ['extensions/', 'extensions'],
-    ['states/', 'global-states'],
-    ['image-metadata.json', 'image-metadata'],
-    ['stats.json', 'stats'],
-    ['settings.json', 'settings'],
-    ['secrets.json', 'secrets'],
-];
-
 const LOADING = Object.freeze({ kind: 'loading' });
 const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
+const isLoopbackUrl = url => /\/\/(127\.\d+\.\d+\.\d+|localhost|\[::1\]|::1)(:|\/|$)/i.test(String(url || ''));
 
 // Module-level so they survive closing and reopening the window while a
 // request is still in flight.
@@ -143,11 +109,6 @@ async function requestJson(url, init) {
 function categoryLabel(id, categories) {
     const category = categories?.find(c => c.id === id);
     return translate(englishFallbackForCategory(id), category?.displayKey || `sync.category.${id}`);
-}
-
-/** @param {string} path Synced path */
-function categoryOfPath(path) {
-    return PATH_CATEGORIES.find(([prefix]) => (prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix))?.[1] ?? null;
 }
 
 /**
@@ -346,7 +307,8 @@ export function createSyncSource(state, emit) {
             if (!running) runningSince.delete(id);
             else if (!runningSince.has(id)) runningSince.set(id, localRuns.get(id) ?? now);
             const pendingError = pendingErrors[id] ?? backend.pendingError ?? null;
-            const label = backend.label || id;
+            const labelAuto = Boolean(backend.labelAuto);
+            const label = backend.label || (labelAuto ? t`Pending device` : id);
             let backendState = 'ok';
             if (running) backendState = 'running';
             else if (pendingError) backendState = 'unknown';
@@ -359,6 +321,7 @@ export function createSyncSource(state, emit) {
                 id,
                 kind: backend.kind === 's3' ? 's3' : 'lan',
                 label,
+                labelAuto,
                 state: backendState,
                 lastSync: Number(lastSync.at) || 0,
                 startedAt: running ? runningSince.get(id) : undefined,
@@ -546,6 +509,10 @@ export function createSyncSource(state, emit) {
                     if (!response.ok || !body.ok) {
                         throw fail(describeSyncFailure({ stage: 'sync', status: response.status, code: body.code, body, kind: backend.kind }), body.code);
                     }
+                    if (syncResponseAppliedLocalChanges(body)) {
+                        acknowledgeLiveReconcileSeq(body.liveReconcileSeq);
+                        await invalidateAndRehydrateAfterSyncWrite({ categories: backend.categories });
+                    }
                     return {
                         // A run that merged nothing can still leave conflicts pending that another run recorded.
                         conflicts: Math.max(Number(body.conflicts) || 0, Number(body.pendingConflicts) || 0),
@@ -570,6 +537,8 @@ export function createSyncSource(state, emit) {
                         nothingToUndoAt.set(id, at);
                         throw fail(t`Nothing to undo — no prior sync recorded.`, 'NOTHING_TO_UNDO');
                     }
+                    acknowledgeLiveReconcileSeq(result.liveReconcileSeq);
+                    await invalidateAndRehydrateAfterSyncWrite({ categories: backend.categories });
                     return { kept: result.keptEdited };
                 } catch (error) {
                     if (!error?.code) console.error('[lan-sync] undo failed', { detail: String(error?.message || error) });
@@ -627,8 +596,31 @@ export function createSyncSource(state, emit) {
         },
 
         async createPairLink({ label, categories: selected }) {
-            const { response, body } = await requestJson(SYNC_ENDPOINTS.pairStart, { method: 'POST', body: JSON.stringify({ label, categories: selected }) });
-            if (!response.ok || !body.peerId) {
+            const { response, body } = await requestJson(SYNC_ENDPOINTS.pairStart, {
+                method: 'POST',
+                body: JSON.stringify({ label: String(label || '').trim(), categories: selected }),
+            });
+            if (!response.ok) {
+                throw fail(describeSyncFailure({ stage: 'pair start', status: response.status, code: body.code, body }), body.code);
+            }
+            const lanStatus = body.lanStatus || 'no_lan';
+            if (!body.peerId && (lanStatus === 'permission_denied' || lanStatus === 'pinned_unavailable')) {
+                return {
+                    peerId: null,
+                    label: body.label || '',
+                    labelAuto: Boolean(body.labelAuto),
+                    peerBaseUrl: body.peerBaseUrl || '',
+                    addresses: [],
+                    details: [],
+                    shortToken: null,
+                    wordCodes: {},
+                    lanStatus,
+                    pinnedAddress: body.pinnedAddress ?? null,
+                    lanListener: body.lanListener ?? null,
+                    link: () => '',
+                };
+            }
+            if (!body.peerId) {
                 throw fail(describeSyncFailure({ stage: 'pair start', status: response.status, code: body.code, body }), body.code);
             }
             listenerSelectSeq++;
@@ -642,12 +634,31 @@ export function createSyncSource(state, emit) {
             }
             await refreshBackends();
             const pairing = { peerId: body.peerId, label: body.label, categories: body.categories, pairCode: body.pairCode };
+            const addresses = pairLinkBaseUrls(body);
+            const details = Array.isArray(body.candidateDetails) ? body.candidateDetails : [];
+            const wordCodes = body.wordCodes && typeof body.wordCodes === 'object' ? body.wordCodes : {};
             return {
                 peerId: body.peerId,
-                addresses: pairLinkBaseUrls(body),
-                details: Array.isArray(body.candidateDetails) ? body.candidateDetails : [],
+                label: body.label || '',
+                labelAuto: Boolean(body.labelAuto),
+                peerBaseUrl: body.peerBaseUrl || '',
+                addresses,
+                details,
+                shortToken: body.shortToken ?? null,
+                wordCodes,
+                lanStatus,
+                pinnedAddress: body.pinnedAddress ?? null,
                 lanListener: body.lanListener ?? null,
-                link: address => buildPairLink({ ...pairing, peerBaseUrl: address }),
+                link: (address) => {
+                    const altPool = isLoopbackUrl(address)
+                        ? []
+                        : addresses.filter(candidate => candidate !== address && !isLoopbackUrl(candidate));
+                    return buildPairLink({
+                        ...pairing,
+                        peerBaseUrl: address,
+                        alternateBaseUrls: altPool,
+                    });
+                },
             };
         },
 
@@ -679,6 +690,7 @@ export function createSyncSource(state, emit) {
             const known = categories ? new Set(categories.map(category => category.id)) : null;
             return {
                 url: parsed.peerBaseUrl,
+                alternateBaseUrls: parsed.alternateBaseUrls,
                 peerId: parsed.peerId,
                 code: parsed.pairCode,
                 handle: linkHandle,
@@ -691,25 +703,33 @@ export function createSyncSource(state, emit) {
             return handle ?? '';
         },
 
-        async acceptPair({ url, peerId, code, label, user, pass, categories: selected, signal }) {
+        async acceptPair({ url, alternateBaseUrls, candidateBaseUrls, peerId, code, shortToken, pairShortToken, label, user, pass, categories: selected, signal }) {
             const remotePeerId = String(peerId || '').trim();
-            const prefix = remotePeerId.split('@')[0];
-            const localHandle = await getCurrentHandleForSync();
-            if (localHandle !== null) {
-                handle = localHandle;
-                const expected = sanitizeHandleForPeerId(localHandle);
-                if (expected !== prefix) {
-                    throw fail(t`This pairing link is for ${prefix}, but you're logged in as ${expected}. Pair from the matching account, or use the same handle on both devices.`, 'HANDLE_MISMATCH');
+            const effectiveShortToken = String(pairShortToken || shortToken || '').trim().toLowerCase();
+            if (remotePeerId) {
+                const prefix = remotePeerId.split('@')[0];
+                const localHandle = await getCurrentHandleForSync();
+                if (localHandle !== null) {
+                    handle = localHandle;
+                    const expected = sanitizeHandleForPeerId(localHandle);
+                    if (expected !== prefix) {
+                        throw fail(t`This pairing link is for ${prefix}, but you're logged in as ${expected}. Pair from the matching account, or use the same handle on both devices.`, 'HANDLE_MISMATCH');
+                    }
                 }
             }
             const username = String(user || '').trim();
             const password = String(pass || '');
+            const candidates = Array.isArray(candidateBaseUrls)
+                ? candidateBaseUrls
+                : (Array.isArray(alternateBaseUrls) ? alternateBaseUrls : []);
             const payload = {
                 peerBaseUrl: String(url || '').trim(),
-                remotePeerId,
+                ...(candidates.length ? { candidateBaseUrls: candidates.filter(Boolean) } : {}),
+                ...(remotePeerId ? { remotePeerId } : {}),
                 label: String(label || '').trim(),
-                categories: selected,
+                categories: Array.isArray(selected) ? selected : [],
                 pairCode: String(code || '').trim() || null,
+                ...(effectiveShortToken ? { pairShortToken: effectiveShortToken } : {}),
                 peerAuth: username && password ? { username, password } : null,
             };
             const { response, body } = await requestJson(SYNC_ENDPOINTS.pairAccept, {
@@ -718,9 +738,13 @@ export function createSyncSource(state, emit) {
                 ...(signal ? { signal } : {}),
             });
             if (response.ok && body.ok) {
+                if (syncResponseAppliedLocalChanges(body)) {
+                    acknowledgeLiveReconcileSeq(body.liveReconcileSeq);
+                    await invalidateAndRehydrateAfterSyncWrite({ categories: payload.categories });
+                }
                 await refreshBackends();
                 checkSyncStatusNow();
-                return find(body.backendId) ?? { id: body.backendId, kind: 'lan', label: body.label || payload.label || remotePeerId, state: 'ok', lastSync: Date.now(), categories: selected, canUndo: true, hasStoredCredentials: Boolean(payload.peerAuth), stalled: [] };
+                return find(body.backendId) ?? { id: body.backendId, kind: 'lan', label: body.label || payload.label || remotePeerId || body.backendId, state: 'ok', lastSync: Date.now(), categories: payload.categories, canUndo: true, hasStoredCredentials: Boolean(payload.peerAuth), stalled: [] };
             }
             // A `backendId` in a failed answer means the pairing was saved and
             // only the first sync failed.
@@ -890,5 +914,7 @@ export function createSyncSource(state, emit) {
             if (!notice) throw fail(t`The chat could not be found.`, 'CHAT_MISSING');
             return await openSyncNoticeTarget(notice);
         },
+
+        refreshBackends,
     };
 }

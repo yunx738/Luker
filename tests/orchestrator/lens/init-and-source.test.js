@@ -16,22 +16,17 @@ jest.unstable_mockModule('../../../public/scripts/extensions/connection-manager/
 
 jest.unstable_mockModule('../../../public/scripts/extensions/orchestrator/main.js', () => ({
     getSettings: () => globalThis.Luker.getContext().extensionSettings.orchestrator,
-    getDefaultRequestSystemPrompt: () => 'Default base',
-    ITERATION_MODE_PROMPT_DEFAULTS: { spec: '', loop: '', director: '', agenda: '' },
-    buildAiIterationToolSet: () => [],
-    buildAiIterationSystemPrompt: () => 'sys',
-    executeAiIterationToolCalls: async () => ({ toolResults: [] }),
 }));
 
 const { createLukerSource } = await import('../../../public/scripts/extensions/orchestrator/lens/source-luker.js');
-const { initOrchestraLens } = await import('../../../public/scripts/extensions/orchestrator/lens/index.js');
+const { initOrchestraLens, openRunDock } = await import('../../../public/scripts/extensions/orchestrator/lens/index.js');
+const { buildDiagnoseDraft, buildStatsDiagnoseDraft } = await import('../../../public/scripts/extensions/orchestrator/lens/app.js');
 const { createOrchAskProvider, createOrchSuggestRuleProvider } = await import('../../../public/scripts/extensions/orchestrator/lens/providers.js');
 
 function makeContext({ settings = {}, characters = [], chat = [] } = {}) {
     const workspaces = [];
     const askProviders = [];
     const suggestProviders = [];
-    const iterateTargets = [];
     const attachDockMock = jest.fn();
     const openWorkbenchMock = jest.fn();
 
@@ -73,7 +68,6 @@ function makeContext({ settings = {}, characters = [], chat = [] } = {}) {
             registerWorkspace: (def) => { workspaces.push(def); return () => {}; },
             registerAskProvider: (def) => { askProviders.push(def); return () => {}; },
             registerSuggestRuleProvider: (def) => { suggestProviders.push(def); return () => {}; },
-            registerIterateTarget: (def) => { iterateTargets.push(def); return () => {}; },
             open: openWorkbenchMock,
         },
         runPanel: {
@@ -96,7 +90,7 @@ function makeContext({ settings = {}, characters = [], chat = [] } = {}) {
             }),
         },
     });
-    return { ctx, workspaces, askProviders, suggestProviders, iterateTargets, attachDockMock, openWorkbenchMock };
+    return { ctx, workspaces, askProviders, suggestProviders, attachDockMock, openWorkbenchMock };
 }
 
 beforeEach(() => {
@@ -105,7 +99,7 @@ beforeEach(() => {
 });
 
 describe('orchestrator/lens/index.js & source-luker.js', () => {
-    test('initOrchestraLens registers workspace, providers, iterateTarget, and attaches dock', () => {
+    test('initOrchestraLens registers workspace, providers, and attaches dock', () => {
         const harness = makeContext();
         globalThis.Luker.getContext = () => harness.ctx;
 
@@ -114,17 +108,65 @@ describe('orchestrator/lens/index.js & source-luker.js', () => {
         expect(harness.workspaces.map(w => w.id)).toEqual(['orch']);
         expect(harness.askProviders.map(p => p.id)).toEqual(['orch']);
         expect(harness.suggestProviders.map(p => p.id)).toEqual(['orch']);
-        expect(harness.iterateTargets.map(t => t.id)).toEqual(['orch']);
         expect(harness.attachDockMock).toHaveBeenCalledTimes(1);
         expect(harness.attachDockMock.mock.calls[0][1].source).toBe('orchestrator');
 
-        // Diagnose from dock opens Workbench AI page on orch workspace
+        // Diagnose from dock opens Workbench AI Assistant on orch workspace
         harness.attachDockMock.mock.calls[0][1].onDiagnose('orchestrator:run_fail');
         expect(harness.openWorkbenchMock).toHaveBeenCalledWith(expect.objectContaining({
-            page: 'ai',
+            page: 'ask',
             ws: 'orch',
             draft: expect.stringContaining('orchestrator:run_fail'),
         }));
+    });
+
+    test('initOrchestraLens gates dock canDiagnose dynamically and falls back to workspace popup when Workbench is disabled', async () => {
+        const harness = makeContext();
+        const origGetExtensionApi = harness.ctx.getExtensionApi;
+        harness.ctx.getExtensionApi = () => null;
+        globalThis.Luker.getContext = () => harness.ctx;
+
+        initOrchestraLens();
+
+        expect(harness.attachDockMock).toHaveBeenCalledTimes(1);
+        const dockOpts = harness.attachDockMock.mock.calls[0][1];
+        expect(typeof dockOpts.onDiagnose).toBe('function');
+        expect(dockOpts.canDiagnose()).toBe(false);
+
+        dockOpts.onInspect('orchestrator:run_1');
+        const popupEl = document.querySelector('.lw-ws-popup[data-workspace="orch"]');
+        expect(popupEl).not.toBeNull();
+        popupEl?.querySelector('.lw-ws-popup-close')?.click();
+
+        await openRunDock({ ...harness.ctx, runPanel: null });
+        const fallbackDockPopup = document.querySelector('.lw-ws-popup[data-workspace="orch"]');
+        expect(fallbackDockPopup).not.toBeNull();
+        fallbackDockPopup?.querySelector('.lw-ws-popup-close')?.click();
+
+        // Hot-enabling Workbench makes diagnose available without re-initializing dock
+        harness.ctx.getExtensionApi = origGetExtensionApi;
+        expect(dockOpts.canDiagnose()).toBe(true);
+        dockOpts.onDiagnose('orchestrator:run_fail');
+        expect(harness.openWorkbenchMock).toHaveBeenCalledWith(expect.objectContaining({
+            page: 'ask',
+            ws: 'orch',
+            draft: expect.stringContaining('/runtime/requests/index.jsonl'),
+        }));
+
+        const runDraft = buildDiagnoseDraft({
+            runKey: 'orchestrator:run_fail',
+            runView: { runId: 'run_fail', mode: 'spec', status: 'error', duration: 1200, error: 'boom', timeline: [] },
+        });
+        expect(runDraft).toContain('/settings/extensions/orchestrator.json');
+        expect(runDraft).not.toContain('luker_orch_read_run');
+
+        const statsDraft = buildStatsDiagnoseDraft({
+            stats: { runs: 4, avgDuration: 2500, failedRuns: 1, agents: [{ agentId: 'distiller', avg: 2500, failed: 1 }] },
+            mode: 'spec',
+            focus: 'distiller',
+        });
+        expect(statsDraft).toContain('/runtime/requests/index.jsonl');
+        expect(statsDraft).not.toContain('luker_orch_read_run');
     });
 
     test('source-luker load() invokes getRuntimePresetScope for lazy character card migration', async () => {
@@ -193,9 +235,7 @@ describe('orchestrator/lens/index.js & source-luker.js', () => {
             Scope: 'global',
         });
         const uninstalledAsk = createOrchAskProvider(() => ({ extensionSettings: {} }), {});
-        expect(await uninstalledAsk.readers.wb_read_orch({ part: 'summary' })).toEqual({
-            error: 'Orchestrator is not installed',
-        });
+        expect(await uninstalledAsk.getSnapshot({ extensionSettings: {} })).toBeNull();
 
         const suggest = createOrchSuggestRuleProvider();
         const failedRule = suggest.rules.find(r => r.id === 'orch.failedRun');
@@ -204,7 +244,7 @@ describe('orchestrator/lens/index.js & source-luker.js', () => {
         expect(slowRule.check({ orch: snap })).toBeTruthy();
     });
 
-    test('ORCHESTRATOR_SETTINGS_DEF omits single preset dropdown, syncs singleAgentModeEnabled, marks requestLlmPresetName plugin-only, and leaves rpmLimit uncapped', async () => {
+    test('ORCHESTRATOR_SETTINGS_DEF omits single preset dropdown, syncs singleAgentModeEnabled, and leaves rpmLimit uncapped', async () => {
         const { registerStandardPlugins } = await import('../../workbench/_plugin-defs.js');
         const harness = makeContext({ settings: { enabled: true, executionMode: 'loop', singleAgentModeEnabled: false } });
         const prevLuker = globalThis.Luker;
@@ -223,7 +263,6 @@ describe('orchestrator/lens/index.js & source-luker.js', () => {
             expect(allFields.some(f => f.key === 'activePresetIds.single')).toBe(false);
             expect(allFields.some(f => f.key === 'activePresetIds.loop')).toBe(true);
             expect(allFields.some(f => f.key === 'singleAgentModeEnabled')).toBe(false);
-            expect(allFields.find(f => f.key === 'requestLlmPresetName')?.builtin).toBe('plugin-only');
             expect(allFields.find(f => f.key === 'rpmLimit')?.max).toBeUndefined();
 
             const singlePromptField = allFields.find(f => f.key === 'singleAgentSystemPrompt');
@@ -234,6 +273,28 @@ describe('orchestrator/lens/index.js & source-luker.js', () => {
             expect(harness.ctx.extensionSettings.orchestrator.singleAgentModeEnabled).toBe(true);
             orchDef.store.set('executionMode', 'director');
             expect(harness.ctx.extensionSettings.orchestrator.singleAgentModeEnabled).toBe(false);
+        } finally {
+            globalThis.Luker = prevLuker;
+        }
+    });
+
+    test('createLukerSource.searchRunStore resolves hyphenated search-tools extension API getRunStore', () => {
+        const fakeRunStore = { subscribe: () => () => {}, getCurrentRun: () => null };
+        const requestedNames = [];
+        const harness = makeContext();
+        const origGetExtensionApi = harness.ctx.getExtensionApi;
+        harness.ctx.getExtensionApi = (name) => {
+            requestedNames.push(name);
+            if (name === 'search-tools') return { getRunStore: () => fakeRunStore };
+            return origGetExtensionApi(name);
+        };
+        const prevLuker = globalThis.Luker;
+        globalThis.Luker = { getContext: () => harness.ctx };
+        try {
+            const source = createLukerSource();
+            expect(source.searchRunStore()).toBe(fakeRunStore);
+            expect(requestedNames).toContain('search-tools');
+            expect(requestedNames).not.toContain('search_tools');
         } finally {
             globalThis.Luker = prevLuker;
         }

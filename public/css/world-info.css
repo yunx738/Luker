@@ -832,7 +832,8 @@
         margin-left: 6px;
     }
 
-    /* PC header order: bulk selection, enabled state, then the drawer toggle. */
+    /* PC header order: drag handle (custom sort), bulk selection, enabled state, then the drawer toggle. */
+    #WorldInfo .world_entry .wi-entry-header-main > .wi-entry-drag-handle { order: 0; flex: 0 0 auto; touch-action: none; }
     #WorldInfo .world_entry .wi-entry-header-main > .wi-entry-bulk-select { order: 1; }
     #WorldInfo .world_entry .wi-entry-header-main > .wi-entry-enabled-toggle { order: 2; }
     #WorldInfo .world_entry .wi-entry-header-main > .wi-entry-toggle { order: 3; }
@@ -1008,8 +1009,9 @@
 }
 
 #world_editor_select,
-#world_editor_select~.select2-container {
+.luker-select:has(> #world_editor_select) {
     flex: 1 1 12rem;
+    width: auto;
 }
 
 #world_info_search_mode,
@@ -1151,7 +1153,8 @@
     display: none;
 }
 
-.world_entry .select2-selection--multiple,
+.world_entry .luker-select-trigger.is-multiple,
+.world_entry .luker-tag-input,
 .world_entry textarea.keyprimarytextpole,
 .world_entry textarea.keysecondarytextpole {
     max-height: 160px;
@@ -1197,13 +1200,13 @@
     opacity: 1;
 }
 
-span.select2-container .select2-selection__choice__display:has(> .regex_item),
-span.select2-container .select2-results__option:has(> .result_block .regex_item) {
+.luker-tag-chip:has(.regex_item),
+.luker-tag-suggestion:has(.regex_item) {
     background-color: #D27D2D30;
 }
 
 .regex_item .regex_icon {
-    background-color: var(--black30a);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 8%, transparent);
     color: var(--SmartThemeBodyColor);
     border: 1px solid var(--SmartThemeBorderColor);
     border-radius: 7px;
@@ -1215,16 +1218,34 @@ span.select2-container .select2-results__option:has(> .result_block .regex_item)
     margin-right: 3px;
 }
 
-.select2-results__option .regex_item .regex_icon {
+.luker-tag-suggestion .regex_item .regex_icon {
     margin-right: 6px;
 }
 
-.select2-results__option .item_count {
-    margin-left: 10px;
-    float: right;
+.luker-tag-suggestion .result_block {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-width: 0;
 }
 
-select.keyselect+span.select2-container .select2-selection--multiple {
+.luker-tag-suggestion .item {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.luker-tag-suggestion .item_count {
+    margin-left: 10px;
+    float: right;
+    flex: none;
+    opacity: 0.72;
+}
+
+.luker-tag-input:has(> select.keyselect) {
     padding-right: 30px;
 }
 
@@ -1273,7 +1294,7 @@ select.keyselect+span.select2-container .select2-selection--multiple {
     overflow: hidden;
 }
 
-#WIMultiSelector .select2-container .select2-selection--multiple {
+#WIMultiSelector .luker-select-trigger.is-multiple {
     max-height: 25vh;
     overflow-y: auto;
     overflow-x: hidden;
@@ -1353,4 +1374,64 @@ select.keyselect+span.select2-container .select2-selection--multiple {
 
 .world_bulk_matched_label {
     margin-left: 10px;
+}
+
+/* Character filter: selected items. Click one to cycle one of / required / excluded. */
+.world_entry .luker-select-chip.character_filter_oneOf .luker-select-chip__label,
+.world_entry .luker-select-chip.character_filter_required .luker-select-chip__label,
+.world_entry .luker-select-chip.character_filter_excluded .luker-select-chip__label {
+    cursor: pointer;
+}
+
+/* required (AND) */
+.world_entry .luker-select .luker-select-chip.character_filter_required {
+    border-color: var(--active);
+}
+
+/* excluded (NOT): dashed border instead of a strikethrough, which was hard to see */
+.world_entry .luker-select .luker-select-chip.character_filter_excluded {
+    border-color: var(--SmartThemeQuoteColor, #e74c3c) !important;
+    border-style: dashed;
+    opacity: 0.75;
+}
+
+/* an item whose character, tag or persona no longer exists */
+.world_entry .luker-select .luker-select-chip.character_filter_missing .luker-select-chip__label {
+    font-style: italic;
+}
+
+/* items made redundant by a required character or persona */
+.world_entry .luker-select .luker-select-chip.character_filter_redundant {
+    opacity: 0.33;
+}
+
+/* Character filter: state indicators in the dropdown list */
+.cf_option {
+    display: flex;
+    align-items: center;
+    gap: 0.4em;
+}
+
+.cf_option i {
+    width: 1.2em;
+    text-align: center;
+    opacity: 0.7;
+}
+
+.cf_state_indicator {
+    margin-left: auto;
+    font-weight: bold;
+    font-size: 0.9em;
+}
+
+.cf_state_indicator.cf_state_oneOf {
+    opacity: 0.5;
+}
+
+.cf_state_indicator.cf_state_required {
+    color: var(--active);
+}
+
+.cf_state_indicator.cf_state_excluded {
+    color: var(--SmartThemeQuoteColor, #e74c3c);
 }

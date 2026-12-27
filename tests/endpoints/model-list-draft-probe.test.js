@@ -18,7 +18,6 @@ import {
     MAX_MODEL_LIST_BYTES,
     ProbeError,
     assertNoUrlCredentials,
-    assertSavedSecretAllowedForUrl,
     createTransientProbeProxyFetch,
     mapUpstreamHttpStatusToProbeError,
     readJsonWithByteLimit,
@@ -121,7 +120,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
 
     beforeAll(async () => {
         prevAllowKeysEnv = process.env.LUKER_ALLOWKEYSEXPOSURE;
-        prevWhitelistEnv = process.env.LUKER_PRIVATEADDRESSWHITELIST_ENABLED;
+        prevWhitelistEnv = process.env.LUKER_PRIVATEADDRESSWHITELIST_MODE;
 
         tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-draft-probe-'));
         userRoot = path.join(tempRoot, handle);
@@ -187,7 +186,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         redirectTargetHits = [];
         proxyHits = [];
         process.env.LUKER_ALLOWKEYSEXPOSURE = 'false';
-        process.env.LUKER_PRIVATEADDRESSWHITELIST_ENABLED = 'false';
+        process.env.LUKER_PRIVATEADDRESSWHITELIST_MODE = 'false';
         reloadConfigCache();
         writeSettings({ extension_settings: { connectionManager: { profiles: [] } } });
         clearSecrets();
@@ -204,8 +203,8 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
     afterAll(async () => {
         if (prevAllowKeysEnv === undefined) delete process.env.LUKER_ALLOWKEYSEXPOSURE;
         else process.env.LUKER_ALLOWKEYSEXPOSURE = prevAllowKeysEnv;
-        if (prevWhitelistEnv === undefined) delete process.env.LUKER_PRIVATEADDRESSWHITELIST_ENABLED;
-        else process.env.LUKER_PRIVATEADDRESSWHITELIST_ENABLED = prevWhitelistEnv;
+        if (prevWhitelistEnv === undefined) delete process.env.LUKER_PRIVATEADDRESSWHITELIST_MODE;
+        else process.env.LUKER_PRIVATEADDRESSWHITELIST_MODE = prevWhitelistEnv;
         reloadConfigCache();
 
         await closeServer(proxyServer);
@@ -290,58 +289,33 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(upstreamHits).toHaveLength(0);
     });
 
-    test('3. Review Focus #2 (cc): allowKeysExposure=false blocks unsaved custom URLs both with secret_id and when omitted', async () => {
+    test('3. Review Focus #2 (cc): explicit secret_id and active secret resolve against custom URLs under allowKeysExposure=false', async () => {
         const manager = new SecretManager(dirs);
-        const openaiSecId = manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-active-openai', 'Active OpenAI');
+        manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-active-openai', 'Active OpenAI', { activate: true });
+        const boundOpenaiSecId = manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-bound-openai', 'Bound OpenAI', { activate: false });
         const customSecId = manager.writeSecret(SECRET_KEYS.CUSTOM, 'sk-active-custom', 'Active Custom');
         const respSecId = manager.writeSecret(SECRET_KEYS.OPENAI_RESPONSES, 'sk-active-resp', 'Active Responses');
-        const azureSecId = manager.writeSecret(SECRET_KEYS.AZURE_OPENAI, 'sk-active-azure', 'Active Azure');
-        const geminiSecId = manager.writeSecret(SECRET_KEYS.MAKERSUITE, 'sk-active-gemini', 'Active Gemini');
 
-        const cases = [
-            { chat_completion_source: 'openai', base_url: `${upstreamBaseUrl}/v1`, secret_id: openaiSecId },
-            { chat_completion_source: 'openai', base_url: `${upstreamBaseUrl}/v1` },
-            { chat_completion_source: 'openai', reverse_proxy: `${upstreamBaseUrl}/v1` },
-            { chat_completion_source: 'custom', custom_url: `${upstreamBaseUrl}/v1`, secret_id: customSecId },
-            { chat_completion_source: 'custom', custom_url: `${upstreamBaseUrl}/v1` },
-            { chat_completion_source: 'openai_responses', responses_url: `${upstreamBaseUrl}/v1`, secret_id: respSecId },
-            { chat_completion_source: 'openai_responses', responses_url: `${upstreamBaseUrl}/v1` },
-            { chat_completion_source: 'azure_openai', azure_base_url: upstreamBaseUrl, azure_deployment_name: 'dep', azure_api_version: '2024-02-01', secret_id: azureSecId },
-            { chat_completion_source: 'azure_openai', azure_base_url: upstreamBaseUrl, azure_deployment_name: 'dep', azure_api_version: '2024-02-01' },
-            { chat_completion_source: 'makersuite', base_url: upstreamBaseUrl, secret_id: geminiSecId },
-            { chat_completion_source: 'makersuite', base_url: upstreamBaseUrl },
-        ];
-
-        for (const payload of cases) {
-            const res = await request(makeApp())
-                .post('/api/backends/chat-completions/status')
-                .send({ ...payload, draft_probe: true });
-            expect(res.status).toBe(403);
-            expect(res.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-        }
-
-        // Absent settings.json (fresh user) must still return 403 secret_url_mismatch, not 500
-        fs.unlinkSync(path.join(userRoot, 'settings.json'));
-        const missingSettingsRes = await request(makeApp())
+        const boundRes = await request(makeApp())
             .post('/api/backends/chat-completions/status')
-            .send({ chat_completion_source: 'openai', base_url: `${upstreamBaseUrl}/v1`, draft_probe: true });
-        expect(missingSettingsRes.status).toBe(403);
-        expect(missingSettingsRes.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
+            .send({ chat_completion_source: 'openai', base_url: `${upstreamBaseUrl}/v1`, secret_id: boundOpenaiSecId, draft_probe: true });
+        expect(boundRes.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer sk-bound-openai');
 
-        expect(upstreamHits).toHaveLength(0);
-
-        // When allowKeysExposure=true, unsaved custom URL is permitted to use saved secret
-        process.env.LUKER_ALLOWKEYSEXPOSURE = 'true';
-        reloadConfigCache();
-        const allowedRes = await request(makeApp())
+        const customRes = await request(makeApp())
             .post('/api/backends/chat-completions/status')
-            .send({ chat_completion_source: 'openai', base_url: `${upstreamBaseUrl}/v1`, secret_id: openaiSecId, draft_probe: true });
-        expect(allowedRes.status).toBe(200);
-        expect(upstreamHits).toHaveLength(1);
-        expect(upstreamHits[0].headers.authorization).toBe('Bearer sk-active-openai');
+            .send({ chat_completion_source: 'custom', custom_url: `${upstreamBaseUrl}/v1`, secret_id: customSecId, draft_probe: true });
+        expect(customRes.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer sk-active-custom');
+
+        const respRes = await request(makeApp())
+            .post('/api/backends/chat-completions/status')
+            .send({ chat_completion_source: 'openai_responses', responses_url: `${upstreamBaseUrl}/v1`, secret_id: respSecId, draft_probe: true });
+        expect(respRes.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer sk-active-resp');
     });
 
-    test('3b. Review Focus #2 (cc): saved custom URL profile succeeds under allowKeysExposure=false, and corrupt settings returns 500 settings_read_failed', async () => {
+    test('3b. Review Focus #2 (cc): saved custom URL profile and legacy reverse_proxy draft probes use their respective credentials', async () => {
         const manager = new SecretManager(dirs);
         const secId = manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-saved-openai', 'Saved');
         writeSettings({
@@ -397,44 +371,40 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
             .send({
                 chat_completion_source: 'custom',
                 custom_url: `${upstreamBaseUrl}/unmigrated-custom/v1`,
-                proxy_password: 'inline-proxy-password',
+                draft_api_key: 'inline-proxy-password',
                 draft_probe: true,
             });
         expect(clientProxyPwRes.status).toBe(200);
         expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer inline-proxy-password');
 
-        fs.writeFileSync(path.join(userRoot, 'settings.json'), '{not-valid-json', 'utf8');
-        const corruptRes = await request(makeApp())
+        const legacyReverseProxyRes = await request(makeApp())
             .post('/api/backends/chat-completions/status')
             .send({
                 chat_completion_source: 'openai',
-                base_url: `${upstreamBaseUrl}/v1`,
-                secret_id: secId,
+                reverse_proxy: `${upstreamBaseUrl}/unsaved-legacy`,
+                proxy_password: 'legacy-proxy-password',
                 draft_probe: true,
             });
-        expect(corruptRes.status).toBe(500);
-        expect(corruptRes.body).toMatchObject({ error: true, code: 'settings_read_failed' });
+        expect(legacyReverseProxyRes.status).toBe(200);
+        expect(upstreamHits.at(-1).url).toBe('/unsaved-legacy/v1/models');
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer legacy-proxy-password');
+
+        const legacyReverseProxyEmptyRes = await request(makeApp())
+            .post('/api/backends/chat-completions/status')
+            .send({
+                chat_completion_source: 'openai',
+                reverse_proxy: `${upstreamBaseUrl}/unsaved-legacy`,
+                proxy_password: '',
+                draft_probe: true,
+            });
+        expect(legacyReverseProxyEmptyRes.status).toBe(200);
+        expect(upstreamHits.at(-1).url).toBe('/unsaved-legacy/v1/models');
+        expect(upstreamHits.at(-1).headers.authorization).toBeUndefined();
     });
 
-    test('4. Review Focus #2 (embed/rerank): saved custom api-url succeeds under allowKeysExposure=false while unsaved URL returns 403 secret_url_mismatch', async () => {
+    test('4. Review Focus #2 (embed/rerank): reverse_proxy and bound secret_id draft probes resolve cleanly under allowKeysExposure=false', async () => {
         const manager = new SecretManager(dirs);
         const savedVecSec = manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-vec-secret', 'Vec');
-
-        writeSettings({
-            extension_settings: {
-                connectionManager: {
-                    profiles: [
-                        { id: 'emb-1', mode: 'embed', name: 'Local Embed', source: 'openai', 'api-url': `${upstreamBaseUrl}/v1` },
-                    ],
-                },
-                embeddingProfiles: [
-                    { id: 'emb-legacy', source: 'openai', 'api-url': `${upstreamBaseUrl}/embed-legacy` },
-                ],
-                rerankProfiles: [
-                    { id: 'rer-1', source: 'custom', 'api-url': `${upstreamBaseUrl}/v1/rerank` },
-                ],
-            },
-        });
 
         const embedOk = await request(makeApp())
             .post('/api/vector/models')
@@ -458,6 +428,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 draft_probe: true,
             });
         expect(embedLegacyOk.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBeUndefined();
 
         const rerankOk = await request(makeApp())
             .post('/api/vector/models')
@@ -471,42 +442,17 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(rerankOk.status).toBe(200);
         expect(rerankOk.body).toEqual([{ id: 'gpt-test' }]);
 
-        const hitsBeforeUnsaved = upstreamHits.length;
-        const unsavedWithSecret = await request(makeApp())
+        const boundBaseUrlOk = await request(makeApp())
             .post('/api/vector/models')
             .send({
                 source: 'openai',
                 mode: 'embed',
-                reverse_proxy: `${upstreamBaseUrl}/unsaved`,
+                base_url: `${upstreamBaseUrl}/bound-embed/v1`,
                 secret_id: savedVecSec,
                 draft_probe: true,
             });
-        expect(unsavedWithSecret.status).toBe(403);
-        expect(unsavedWithSecret.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-
-        const unsavedFallback = await request(makeApp())
-            .post('/api/vector/models')
-            .send({
-                source: 'openai',
-                mode: 'embed',
-                reverse_proxy: `${upstreamBaseUrl}/unsaved`,
-                draft_probe: true,
-            });
-        expect(unsavedFallback.status).toBe(403);
-        expect(unsavedFallback.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-
-        const unsavedLocalVllm = await request(makeApp())
-            .post('/api/vector/models')
-            .send({
-                source: 'vllm',
-                mode: 'embed',
-                apiUrl: `${upstreamBaseUrl}/unsaved-vllm`,
-                draft_probe: true,
-            });
-        expect(unsavedLocalVllm.status).toBe(403);
-        expect(unsavedLocalVllm.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-
-        expect(upstreamHits).toHaveLength(hitsBeforeUnsaved);
+        expect(boundBaseUrlOk.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer sk-vec-secret');
     });
 
     test('5. embed and rerank draft probes with draft_api_key succeed against local fixture server', async () => {
@@ -542,9 +488,9 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(upstreamHits[1].headers.authorization).toBe('Bearer sk-rerank-draft-key');
     });
 
-    test('6. upstream 302 redirect returns 502 upstream_redirect and never follows redirect or forwards keys', async () => {
+    test('6. upstream 302 redirect is followed consistently with normal model list requests', async () => {
         upstreamHandler = (_req, res) => {
-            res.writeHead(302, { Location: `http://127.0.0.1:${redirectTargetPort}/steal` });
+            res.writeHead(302, { Location: `http://127.0.0.1:${redirectTargetPort}/models` });
             res.end();
         };
 
@@ -554,10 +500,10 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 chat_completion_source: 'custom',
                 custom_url: `${upstreamBaseUrl}/v1`,
                 draft_probe: true,
-                draft_api_key: 'sk-secret-never-forward',
+                draft_api_key: 'sk-redirect-ok',
             });
-        expect(ccOpenAi.status).toBe(502);
-        expect(ccOpenAi.body).toMatchObject({ error: true, code: 'upstream_redirect', status: 302 });
+        expect(ccOpenAi.status).toBe(200);
+        expect(ccOpenAi.body).toEqual({ data: [{ id: 'leaked' }] });
 
         const ccClaude = await request(makeApp())
             .post('/api/backends/chat-completions/status')
@@ -565,10 +511,10 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 chat_completion_source: 'claude',
                 base_url: `${upstreamBaseUrl}/v1`,
                 draft_probe: true,
-                draft_api_key: 'sk-ant-never-forward',
+                draft_api_key: 'sk-ant-redirect-ok',
             });
-        expect(ccClaude.status).toBe(502);
-        expect(ccClaude.body).toMatchObject({ error: true, code: 'upstream_redirect', status: 302 });
+        expect(ccClaude.status).toBe(200);
+        expect(ccClaude.body).toEqual({ data: [{ id: 'leaked' }] });
 
         const vecRes = await request(makeApp())
             .post('/api/vector/models')
@@ -577,11 +523,11 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 mode: 'embed',
                 reverse_proxy: `${upstreamBaseUrl}/v1`,
                 draft_probe: true,
-                draft_api_key: 'sk-vec-never-forward',
+                draft_api_key: 'sk-vec-redirect-ok',
             });
-        expect(vecRes.status).toBe(502);
-        expect(vecRes.body).toMatchObject({ error: true, code: 'upstream_redirect', status: 302 });
-        expect(redirectTargetHits).toHaveLength(0);
+        expect(vecRes.status).toBe(200);
+        expect(vecRes.body).toEqual([{ id: 'leaked' }]);
+        expect(redirectTargetHits).toHaveLength(3);
     });
 
     test('7. maps upstream 401 -> auth_failed, 404 -> endpoint_not_found, and 200 HTML -> invalid_json', async () => {
@@ -713,7 +659,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         })).rejects.toMatchObject({ code: 'response_too_large' });
     });
 
-    test('9. rejects embedded URL credentials, invalid network_proxy without echoing raw proxy, and network_proxy under privateAddressWhitelist', async () => {
+    test('9. rejects embedded URL credentials and invalid network_proxy without echoing raw proxy, and routes HTTP and PAC network_proxy via createRequestProxyAgent even with privateAddressWhitelist enabled', async () => {
         const credCc = await request(makeApp())
             .post('/api/backends/chat-completions/status')
             .send({
@@ -764,8 +710,13 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(badProxyVec.body).toMatchObject({ error: true, code: 'invalid_proxy_url' });
         expect(JSON.stringify(badProxyVec.body)).not.toContain('not-a-valid-proxy-secret');
 
-        // Valid network_proxy works when privateAddressWhitelist is disabled
-        const proxiedRes = await request(makeApp())
+        // Valid network_proxy works even when privateAddressWhitelist.mode is true,
+        // matching non-draft model-list and runtime requests, and supports pac+ URLs.
+        process.env.LUKER_PRIVATEADDRESSWHITELIST_MODE = 'true';
+        reloadConfigCache();
+        proxyHits = [];
+
+        const proxiedCc = await request(makeApp())
             .post('/api/backends/chat-completions/status')
             .send({
                 chat_completion_source: 'custom',
@@ -774,39 +725,36 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 draft_probe: true,
                 draft_api_key: 'sk-proxied',
             });
-        expect(proxiedRes.status).toBe(200);
-        expect(proxiedRes.body).toEqual({ data: [{ id: 'gpt-test' }] });
-        expect(proxyHits).toHaveLength(1);
+        expect(proxiedCc.status).toBe(200);
+        expect(proxiedCc.body).toEqual({ data: [{ id: 'gpt-test' }] });
 
-        // When privateAddressWhitelist.enabled is true, network_proxy is rejected with proxy_not_allowed
-        process.env.LUKER_PRIVATEADDRESSWHITELIST_ENABLED = 'true';
-        reloadConfigCache();
-        proxyHits = [];
-
-        const blockedCc = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({
-                chat_completion_source: 'custom',
-                custom_url: `${upstreamBaseUrl}/v1`,
-                network_proxy: proxyUrl,
-                draft_probe: true,
-                draft_api_key: 'k',
-            });
-        expect(blockedCc.status).toBe(400);
-        expect(blockedCc.body).toMatchObject({ error: true, code: 'proxy_not_allowed' });
-
-        const blockedVec = await request(makeApp())
+        const proxiedVec = await request(makeApp())
             .post('/api/vector/models')
             .send({
                 source: 'openai',
                 reverse_proxy: `${upstreamBaseUrl}/v1`,
                 network_proxy: proxyUrl,
                 draft_probe: true,
-                draft_api_key: 'k',
+                draft_api_key: 'sk-proxied-vec',
             });
-        expect(blockedVec.status).toBe(400);
-        expect(blockedVec.body).toMatchObject({ error: true, code: 'proxy_not_allowed' });
-        expect(proxyHits).toHaveLength(0);
+        expect(proxiedVec.status).toBe(200);
+        expect(proxiedVec.body).toEqual([{ id: 'gpt-test' }]);
+        expect(proxyHits).toHaveLength(2);
+
+        const proxyHostPort = new URL(proxyUrl).host;
+        const pacProxyUrl = `pac+data:application/x-ns-proxy-autoconfig,${encodeURIComponent(`function FindProxyForURL() { return "PROXY ${proxyHostPort}"; }`)}`;
+        const pacProxiedCc = await request(makeApp())
+            .post('/api/backends/chat-completions/status')
+            .send({
+                chat_completion_source: 'custom',
+                custom_url: `${upstreamBaseUrl}/v1`,
+                network_proxy: pacProxyUrl,
+                draft_probe: true,
+                draft_api_key: 'sk-pac-proxied',
+            });
+        expect(pacProxiedCc.status).toBe(200);
+        expect(pacProxiedCc.body).toEqual({ data: [{ id: 'gpt-test' }] });
+        expect(proxyHits).toHaveLength(3);
     });
 
     test('10. Review Focus #5: client disconnect aborts hanging upstream request on /status and /api/vector/models', async () => {
@@ -896,7 +844,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(res.body).toEqual({ error: true, data: { data: [] } });
     });
 
-    test('11b. openai_responses, azure_openai, vertexai, and makersuite draft_api_key probes succeed and reject redirects', async () => {
+    test('11b. openai_responses, azure_openai, vertexai, and makersuite draft_api_key probes succeed and follow redirects', async () => {
         const respRes = await request(makeApp())
             .post('/api/backends/chat-completions/status')
             .send({
@@ -948,9 +896,16 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         expect(vertexRes.status).toBe(200);
         expect(vertexRes.body).toEqual({ data: [{ id: 'gemini-2.5-pro' }] });
 
-        upstreamHandler = (_req, res) => {
-            res.writeHead(302, { Location: `http://127.0.0.1:${redirectTargetPort}/steal` });
-            res.end();
+        upstreamHandler = (req, res) => {
+            if (req.url?.startsWith('/v1beta/models')) {
+                res.writeHead(302, { Location: `${upstreamBaseUrl}/redirected/models` });
+                res.end();
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({
+                models: [{ name: 'models/gemini-redirected', supportedGenerationMethods: ['generateContent'] }],
+            }));
         };
         const googleRedirect = await request(makeApp())
             .post('/api/backends/chat-completions/status')
@@ -960,9 +915,68 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
                 draft_probe: true,
                 draft_api_key: 'AIzaRedirectDraft',
             });
-        expect(googleRedirect.status).toBe(502);
-        expect(googleRedirect.body).toMatchObject({ error: true, code: 'upstream_redirect', status: 302 });
-        expect(redirectTargetHits).toHaveLength(0);
+        expect(googleRedirect.status).toBe(200);
+        expect(googleRedirect.body.data).toEqual([expect.objectContaining({ id: 'gemini-redirected' })]);
+    });
+
+    test('draft probes reject malformed and non-http reverse_proxy URLs with 400 invalid_url', async () => {
+        for (const payload of [
+            { chat_completion_source: 'openai', reverse_proxy: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'openai', reverse_proxy: 'ftp://127.0.0.1/v1', draft_probe: true },
+            { chat_completion_source: 'vertexai', reverse_proxy: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'vertexai', reverse_proxy: 'ftp://127.0.0.1/legacy/v1', draft_probe: true },
+            { chat_completion_source: 'makersuite', reverse_proxy: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'makersuite', reverse_proxy: 'ftp://127.0.0.1/gw/v1', draft_probe: true },
+        ]) {
+            const badProxyCc = await request(makeApp()).post('/api/backends/chat-completions/status').send(payload);
+            expect(badProxyCc.status).toBe(400);
+            expect(badProxyCc.body).toMatchObject({ error: true, code: 'invalid_url' });
+        }
+
+        for (const payload of [
+            { source: 'palm', mode: 'embed', reverse_proxy: 'not-a-url', draft_probe: true },
+            { source: 'palm', mode: 'embed', reverse_proxy: 'ftp://127.0.0.1/gw/v1', draft_probe: true },
+            { source: 'vertexai', mode: 'embed', reverse_proxy: 'not-a-url', draft_probe: true },
+            { source: 'vertexai', mode: 'embed', reverse_proxy: 'ftp://127.0.0.1/legacy/v1', draft_probe: true },
+        ]) {
+            const badProxyVec = await request(makeApp()).post('/api/vector/models').send(payload);
+            expect(badProxyVec.status).toBe(400);
+            expect(badProxyVec.body).toMatchObject({ error: true, code: 'invalid_url' });
+        }
+
+        expect(upstreamHits).toHaveLength(0);
+    });
+
+    test('draft and non-draft probes reject malformed and non-http base_url values with 400 invalid_url', async () => {
+        for (const payload of [
+            { chat_completion_source: 'openai', base_url: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'openai', base_url: 'ftp://127.0.0.1/v1', draft_probe: true },
+            { chat_completion_source: 'vertexai', base_url: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'vertexai', base_url: 'ftp://127.0.0.1/gw/v1', draft_probe: true },
+            { chat_completion_source: 'makersuite', base_url: 'not-a-url', draft_probe: true },
+            { chat_completion_source: 'makersuite', base_url: 'ftp://127.0.0.1/gw/v1beta', draft_probe: true },
+        ]) {
+            const badBaseCc = await request(makeApp()).post('/api/backends/chat-completions/status').send(payload);
+            expect(badBaseCc.status).toBe(400);
+            expect(badBaseCc.body).toMatchObject({ error: true, code: 'invalid_url' });
+        }
+
+        for (const payload of [
+            { source: 'palm', mode: 'embed', base_url: 'not-a-url', draft_probe: true },
+            { source: 'palm', mode: 'embed', base_url: 'ftp://127.0.0.1/gw/v1beta', draft_probe: true },
+            { source: 'vertexai', mode: 'embed', base_url: 'not-a-url', draft_probe: true },
+            { source: 'vertexai', mode: 'embed', base_url: 'ftp://127.0.0.1/gw/v1', draft_probe: true },
+            { source: 'palm', mode: 'embed', base_url: 'not-a-url' },
+            { source: 'palm', mode: 'embed', base_url: 'ftp://127.0.0.1/gw/v1beta' },
+            { source: 'vertexai', mode: 'embed', base_url: 'not-a-url' },
+            { source: 'vertexai', mode: 'embed', base_url: 'ftp://127.0.0.1/gw/v1' },
+        ]) {
+            const badBaseVec = await request(makeApp()).post('/api/vector/models').send(payload);
+            expect(badBaseVec.status).toBe(400);
+            expect(badBaseVec.body).toMatchObject({ error: true, code: 'invalid_url' });
+        }
+
+        expect(upstreamHits).toHaveLength(0);
     });
 
     test('unit checks on model-list-probe-utils exports', async () => {
@@ -984,14 +998,6 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
 
         const webStreamResp = new Response('{"data":[{"id":"ok"}]}', { status: 200 });
         await expect(readJsonWithByteLimit(webStreamResp, { remaining: 1024 })).resolves.toEqual({ data: [{ id: 'ok' }] });
-
-        await expect(assertSavedSecretAllowedForUrl({
-            user: { profile: { handle } },
-        }, {
-            targetUrl: 'https://api.openai.com/v1/models',
-            officialOrigin: 'https://api.openai.com',
-            mode: 'cc',
-        })).resolves.toBeUndefined();
     });
 
     test('Fix 1 (Critical): rejects invalid vertexai_region bypass attempts with 400 invalid_request on both endpoints', async () => {
@@ -1144,24 +1150,40 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
             .send({
                 source: 'palm',
                 mode: 'embed',
-                reverse_proxy: `${upstreamBaseUrl}/v1beta`,
+                base_url: `${upstreamBaseUrl}/v1beta`,
                 secret_id: geminiSecId,
                 draft_probe: true,
             });
         expect(vecPalmRes.status).toBe(200);
         expect(vecPalmRes.body).toEqual([{ id: 'gemini-2.5-flash', name: 'gemini-2.5-flash' }]);
 
-        const unsavedVllm = await request(makeApp())
+        const vecPalmProxyRes = await request(makeApp())
             .post('/api/vector/models')
             .send({
-                source: 'vllm',
+                source: 'palm',
                 mode: 'embed',
-                apiUrl: `${upstreamBaseUrl}/other/v1`,
-                secret_id: vllmSecId,
+                reverse_proxy: `${upstreamBaseUrl}/legacy/v1`,
+                proxy_password: 'palm-proxy-password',
+                secret_id: geminiSecId,
                 draft_probe: true,
             });
-        expect(unsavedVllm.status).toBe(403);
-        expect(unsavedVllm.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
+        expect(vecPalmProxyRes.status).toBe(200);
+        expect(vecPalmProxyRes.body).toEqual([{ id: 'gemini-2.5-flash', name: 'gemini-2.5-flash' }]);
+        expect(upstreamHits.at(-1).url).toBe('/legacy/v1/v1beta/models?key=palm-proxy-password&pageSize=1000');
+
+        const vecPalmProxyNoPwRes = await request(makeApp())
+            .post('/api/vector/models')
+            .send({
+                source: 'palm',
+                mode: 'embed',
+                reverse_proxy: `${upstreamBaseUrl}/legacy/v1`,
+                proxy_password: '',
+                secret_id: geminiSecId,
+                draft_probe: true,
+            });
+        expect(vecPalmProxyNoPwRes.status).toBe(200);
+        expect(upstreamHits.at(-1).url).toBe('/legacy/v1/v1beta/models?pageSize=1000');
+        expect(upstreamHits.at(-1).url).not.toContain('key=');
     });
 
     test('Fix 3 (Important): WHATWG ReadableStream abort throws AbortError instead of returning partial payload', async () => {
@@ -1205,7 +1227,6 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         manager.writeSecret(SECRET_KEYS.CLAUDE, 'sk-leaked-claude', 'Claude');
         manager.writeSecret(SECRET_KEYS.MAKERSUITE, 'AIzaLeakedGemini', 'Gemini');
         manager.writeSecret(SECRET_KEYS.VERTEXAI, 'AIzaLeakedVertex', 'Vertex');
-        manager.writeSecret(SECRET_KEYS.OLLAMA, 'sk-leaked-ollama', 'Ollama');
         manager.writeSecret(SECRET_KEYS.VLLM, 'sk-leaked-vllm', 'vLLM');
         manager.writeSecret(SECRET_KEYS.LLAMACPP, 'sk-leaked-llama', 'llama');
 
@@ -1343,7 +1364,7 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
         }
     });
 
-    test('Final Fix #1b: rejects invalid draft_no_auth flag combinations with 400 invalid_request while preserving 403 secret_url_mismatch when draft_no_auth is omitted', async () => {
+    test('Final Fix #1b: rejects invalid draft_no_auth flag combinations with 400 invalid_request', async () => {
         const manager = new SecretManager(dirs);
         const customSec = manager.writeSecret(SECRET_KEYS.CUSTOM, 'sk-stored', 'Stored');
 
@@ -1375,107 +1396,15 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
             expect(res.body).toMatchObject({ error: true, code: 'invalid_request' });
         }
 
-        // Without draft_no_auth and without draft_api_key, unsaved custom URL must still return 403 secret_url_mismatch
-        const mismatchCc = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({ chat_completion_source: 'custom', custom_url: `${upstreamBaseUrl}/v1`, draft_probe: true });
-        expect(mismatchCc.status).toBe(403);
-        expect(mismatchCc.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-
         expect(upstreamHits).toHaveLength(0);
     });
 
-    test('Final Fix #2: bare-root strippedPath does not widen allowKeysExposure=false matching to arbitrary subpaths', async () => {
-        const manager = new SecretManager(dirs);
-        const secId = manager.writeSecret(SECRET_KEYS.CUSTOM, 'sk-shared-proxy', 'Shared');
-        writeSettings({
-            extension_settings: {
-                connectionManager: {
-                    profiles: [
-                        { id: 'p-models', mode: 'cc', name: 'Models Root', api: 'custom', 'api-url': `${upstreamBaseUrl}/models`, 'secret-id': secId },
-                    ],
-                },
-            },
-        });
-
-        const blockedOtherTenant = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({
-                chat_completion_source: 'custom',
-                custom_url: `${upstreamBaseUrl}/other-tenant/v1`,
-                secret_id: secId,
-                draft_probe: true,
-            });
-        expect(blockedOtherTenant.status).toBe(403);
-        expect(blockedOtherTenant.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-
-        const blockedOtherModels = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({
-                chat_completion_source: 'custom',
-                custom_url: `${upstreamBaseUrl}/other-tenant/models`,
-                secret_id: secId,
-                draft_probe: true,
-            });
-        expect(blockedOtherModels.status).toBe(403);
-        expect(blockedOtherModels.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
-        expect(upstreamHits).toHaveLength(0);
-
-        const allowedSameRoot = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({
-                chat_completion_source: 'custom',
-                custom_url: `${upstreamBaseUrl}/chat/completions`,
-                secret_id: secId,
-                draft_probe: true,
-            });
-        expect(allowedSameRoot.status).toBe(200);
-        expect(upstreamHits).toHaveLength(1);
-        expect(upstreamHits[0].headers.authorization).toBe('Bearer sk-shared-proxy');
-
-        // Genuinely saved origin root (cleanPath === '') still allows origin prefix matching
-        writeSettings({
-            extension_settings: {
-                connectionManager: {
-                    profiles: [
-                        { id: 'p-root', mode: 'cc', name: 'Origin Root', api: 'custom', 'api-url': `${upstreamBaseUrl}/`, 'secret-id': secId },
-                    ],
-                },
-            },
-        });
-        const allowedOriginSubpath = await request(makeApp())
-            .post('/api/backends/chat-completions/status')
-            .send({
-                chat_completion_source: 'custom',
-                custom_url: `${upstreamBaseUrl}/other-tenant/v1`,
-                secret_id: secId,
-                draft_probe: true,
-            });
-        expect(allowedOriginSubpath.status).toBe(200);
-    });
-
-    test('Final Fix #3: non-stripVersion providers allow endpoint-suffixed draft URLs normalizing to saved /v1 while stripVersion still refuses widening', async () => {
+    test('Final Fix #3: endpoint-suffixed draft URLs normalize cleanly to /v1/models across chat and vector probes', async () => {
         const manager = new SecretManager(dirs);
         const customSec = manager.writeSecret(SECRET_KEYS.CUSTOM, 'sk-v1-custom', 'Custom');
         const openaiSec = manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-v1-openai', 'OpenAI');
         const respSec = manager.writeSecret(SECRET_KEYS.OPENAI_RESPONSES, 'sk-v1-resp', 'Resp');
         const claudeSec = manager.writeSecret(SECRET_KEYS.CLAUDE, 'sk-v1-claude', 'Claude');
-        const vllmSec = manager.writeSecret(SECRET_KEYS.VLLM, 'sk-sub-vllm', 'vLLM');
-
-        writeSettings({
-            extension_settings: {
-                connectionManager: {
-                    profiles: [
-                        { id: 'p-c', mode: 'cc', name: 'C', api: 'custom', 'api-url': `${upstreamBaseUrl}/v1`, 'secret-id': customSec },
-                        { id: 'p-o', mode: 'cc', name: 'O', api: 'openai', 'base-url': `${upstreamBaseUrl}/v1`, 'secret-id': openaiSec },
-                        { id: 'p-r', mode: 'cc', name: 'R', api: 'openai_responses', 'api-url': `${upstreamBaseUrl}/v1`, 'secret-id': respSec },
-                        { id: 'p-cl', mode: 'cc', name: 'CL', api: 'claude', 'base-url': `${upstreamBaseUrl}/v1`, 'secret-id': claudeSec },
-                        { id: 'p-eo', mode: 'embed', name: 'EO', source: 'openai', 'api-url': `${upstreamBaseUrl}/v1`, 'secret-id': openaiSec },
-                        { id: 'p-ev', mode: 'embed', name: 'EV', source: 'vllm', 'api-url': `${upstreamBaseUrl}/sub/v1`, 'secret-id': vllmSec },
-                    ],
-                },
-            },
-        });
 
         const customSuffixed = await request(makeApp())
             .post('/api/backends/chat-completions/status')
@@ -1524,23 +1453,62 @@ describe('Draft Model-List Probing on /status and /api/vector/models', () => {
             .send({
                 source: 'openai',
                 mode: 'embed',
-                reverse_proxy: `${upstreamBaseUrl}/embeddings`,
+                base_url: `${upstreamBaseUrl}/embeddings`,
                 secret_id: openaiSec,
                 draft_probe: true,
             });
         expect(vecOpenAiSuffixed.status).toBe(200);
+        expect(upstreamHits.at(-1).headers.authorization).toBe('Bearer sk-v1-openai');
+    });
 
-        // stripVersion provider must NOT widen saved /sub/v1 to /sub/v2
-        const vllmDifferentVersion = await request(makeApp())
-            .post('/api/vector/models')
-            .send({
-                source: 'vllm',
-                mode: 'embed',
-                apiUrl: `${upstreamBaseUrl}/sub/v2`,
-                secret_id: vllmSec,
-                draft_probe: true,
-            });
-        expect(vllmDifferentVersion.status).toBe(403);
-        expect(vllmDifferentVersion.body).toMatchObject({ error: true, code: 'secret_url_mismatch' });
+    test('vector draft probes with explicit reverse_proxy use proxy_password and never leak saved secrets when proxy_password is empty', async () => {
+        const manager = new SecretManager(dirs);
+        manager.writeSecret(SECRET_KEYS.OPENAI, 'sk-saved-openai', 'Saved OpenAI');
+        manager.writeSecret(SECRET_KEYS.COHERE, 'sk-saved-cohere', 'Saved Cohere');
+        manager.writeSecret(SECRET_KEYS.VLLM, 'sk-saved-vllm', 'Saved vLLM');
+
+        upstreamHandler = (req, res) => {
+            res.setHeader('Content-Type', 'application/json');
+            if (req.url === '/api/tags') {
+                res.end(JSON.stringify({ models: [{ name: 'nomic-embed-text' }] }));
+                return;
+            }
+            if (req.url.startsWith('/v1/models?endpoint=')) {
+                res.end(JSON.stringify({ models: [{ name: 'rerank-v3.5' }] }));
+                return;
+            }
+            res.end(JSON.stringify({ data: [{ id: 'custom-embed-1' }] }));
+        };
+
+        const cases = [
+            { source: 'openai', mode: 'embed', reverse_proxy: `${upstreamBaseUrl}/v1`, proxy_password: 'pw-openai' },
+            { source: 'cohere', mode: 'rerank', reverse_proxy: `${upstreamBaseUrl}/v1`, proxy_password: 'pw-cohere' },
+            { source: 'ollama', mode: 'embed', reverse_proxy: upstreamBaseUrl, proxy_password: 'pw-ollama' },
+            { source: 'vllm', mode: 'embed', reverse_proxy: upstreamBaseUrl, proxy_password: 'pw-vllm' },
+            { source: 'custom', mode: 'rerank', reverse_proxy: `${upstreamBaseUrl}/rerank`, proxy_password: 'pw-rerank' },
+        ];
+
+        for (const payload of cases) {
+            upstreamHits = [];
+            const res = await request(makeApp())
+                .post('/api/vector/models')
+                .send({ ...payload, draft_probe: true });
+            expect(res.status).toBe(200);
+            expect(upstreamHits).toHaveLength(1);
+            expect(upstreamHits[0].headers.authorization).toBe(`Bearer ${payload.proxy_password}`);
+        }
+
+        // Without proxy_password, reverse_proxy omits Authorization and never leaks saved secrets
+        for (const payload of cases) {
+            upstreamHits = [];
+            const withoutPassword = { ...payload };
+            delete withoutPassword.proxy_password;
+            const res = await request(makeApp())
+                .post('/api/vector/models')
+                .send({ ...withoutPassword, draft_probe: true });
+            expect(res.status).toBe(200);
+            expect(upstreamHits).toHaveLength(1);
+            expect(upstreamHits[0].headers.authorization).toBeUndefined();
+        }
     });
 });

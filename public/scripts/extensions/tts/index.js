@@ -4,6 +4,7 @@ import { delay, escapeRegex, getBase64Async, getStringHash, onlyUnique, regexFro
 import { accountStorage } from '../../util/AccountStorage.js';
 import { EdgeTtsProvider } from './edge.js';
 import { ElevenLabsTtsProvider } from './elevenlabs.js';
+import { FishAudioTtsProvider } from './fish-audio.js';
 import { SileroTtsProvider } from './silerotts.js';
 import { GptSovitsV2Provider } from './gpt-sovits-v2.js';
 import { GptSoVITSAdapterProvider } from './gpt-sovits-adapter.js';
@@ -23,7 +24,6 @@ import { AzureTtsProvider } from './azure.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from '../../slash-commands/SlashCommandArgument.js';
-import { debounce_timeout } from '../../constants.js';
 import { SlashCommandEnumValue, enumTypes } from '../../slash-commands/SlashCommandEnumValue.js';
 import { enumIcons } from '../../slash-commands/SlashCommandCommonEnumsProvider.js';
 import { POPUP_TYPE, Popup, callGenericPopup } from '../../popup.js';
@@ -37,8 +37,9 @@ import { MiniMaxTtsProvider } from './minimax.js';
 import { ElectronHubTtsProvider } from './electronhub.js';
 import { ChutesTtsProvider } from './chutes.js';
 import { VolcengineTtsProvider } from './volcengine.js';
+import { VoxSherpaTtsProvider } from './voxsherpa.js';
 import { applyLocale, t, translate } from '/scripts/i18n.js';
-import { loadAttributionMap, readAttributionFor, parseAndCacheAttribution, decorateMessageWithPlayButtons, ensureNpcVoiceMapEntries } from './npc-attribution.js';
+import { loadAttributionMap, readAttributionFor, parseAndCacheAttribution, ensureAttributionForPlayback, decorateMessageWithPlayButtons, ensureNpcVoiceMapEntries } from './npc-attribution.js';
 import { extractQuoteSegments, attachQuoteIndices } from './quote-segments.js';
 import {
     DEFAULT_VOICE_MARKER,
@@ -47,6 +48,7 @@ import {
     defaultSettings,
 } from './defaults.js';
 import { createTtsSettingsUi } from './settings-ui.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../lib/binding-lifecycle.js';
 
 const UPDATE_INTERVAL = 1000;
 const wrapper = new ModuleWorkerWrapper(moduleWorker);
@@ -130,6 +132,38 @@ export function registerTtsProvider(name, provider) {
     }
 }
 
+/**
+ * Removes a TTS provider that was added with registerTtsProvider, e.g. when its extension is disabled.
+ * @param {string} name Name of the TTS provider to remove.
+ */
+export function unregisterTtsProvider(name) {
+    if (!ttsProviders[name]) {
+        return;
+    }
+    delete ttsProviders[name];
+    settingsUi?.refresh();
+    console.info(`Unregistered TTS provider: ${name}`);
+
+    // Stop using the provider, but keep it selected in the settings: it is loaded again if it comes back.
+    if (ttsProviderName === name) {
+        if (typeof ttsProvider?.dispose === 'function') {
+            ttsProvider.dispose();
+        }
+        showProviderUnavailable(name);
+    }
+}
+
+/**
+ * Leaves the TTS extension without an active provider and says so in the status line.
+ * @param {string} name Name of the provider that is not available
+ */
+function showProviderUnavailable(name) {
+    ttsProvider = undefined;
+    ttsProviderName = undefined;
+    $('#tts_provider_settings').html('');
+    setTtsStatus(t`TTS provider "${name}" is not available. It is added by an extension that is not loaded.`, false);
+}
+
 const ttsProviders = {
     AllTalk: AllTalkTtsProvider,
     Azure: AzureTtsProvider,
@@ -139,6 +173,7 @@ const ttsProviders = {
     Edge: EdgeTtsProvider,
     ElevenLabs: ElevenLabsTtsProvider,
     'Electron Hub': ElectronHubTtsProvider,
+    'Fish Audio': FishAudioTtsProvider,
     'Google Translate': GoogleTranslateTtsProvider,
     'Google Gemini TTS': GoogleNativeTtsProvider,
     GSVI: GSVITtsProvider,
@@ -156,6 +191,7 @@ const ttsProviders = {
     System: SystemTtsProvider,
     'TTS WebUI': TtsWebuiProvider,
     VITS: VITSTtsProvider,
+    VoxSherpa: VoxSherpaTtsProvider,
     XTTSv2: XTTSTtsProvider,
     Volcengine: VolcengineTtsProvider,
 };
@@ -296,6 +332,8 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
     }
 
     const lines = clone.mes.split('\n');
+    const fullQuoteWindow = extractQuoteSegments(clone.originalMes);
+    let quoteOffset = 0;
 
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
@@ -304,12 +342,31 @@ function processAndQueueTtsMessage(message, messageId = null, { manual = false }
             continue;
         }
 
+        const lineQuoteCount = extractQuoteSegments(line).length;
+        const lineQuotes = fullQuoteWindow.slice(quoteOffset, quoteOffset + lineQuoteCount);
+        quoteOffset += lineQuoteCount;
+
         ttsJobQueue.push(
             Object.assign({}, clone, {
                 mes: line,
+                paragraphQuotes: lineQuotes,
             }),
         );
     }
+}
+
+function redactSensitiveFields(value) {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(redactSensitiveFields);
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+        if (/api[_-]?key|access[_-]?key|token|secret|password/i.test(k) && v) {
+            out[k] = '[REDACTED]';
+        } else {
+            out[k] = redactSensitiveFields(v);
+        }
+    }
+    return out;
 }
 
 function debugTtsPlayback() {
@@ -323,7 +380,7 @@ function debugTtsPlayback() {
             'audioQueueProcessorReady': audioQueueProcessorReady,
             'ttsJobQueue': ttsJobQueue,
             'currentTtsJob': currentTtsJob,
-            'ttsConfig': extension_settings.tts,
+            'ttsConfig': redactSensitiveFields(extension_settings.tts),
         },
     ));
 }
@@ -336,6 +393,13 @@ globalThis.debugTtsPlayback = debugTtsPlayback;
 let audioElement = new Audio();
 audioElement.id = 'tts_audio';
 audioElement.autoplay = true;
+audioElement.addEventListener('ended', completeCurrentAudioJob);
+audioElement.addEventListener('canplay', () => {
+    if (!currentAudioJob) return;
+    console.debug('Starting TTS playback');
+    audioElement.playbackRate = extension_settings.tts.playback_rate;
+    audioElement.play();
+});
 
 /**
  * @type AudioJob[] Audio job queue
@@ -359,27 +423,25 @@ async function playAudioData(audioJob) {
     // Since current audio job can be cancelled, don't playback if it is null
     if (currentAudioJob == null) {
         console.log('Cancelled TTS playback because currentAudioJob was null');
+        return;
     }
+    let srcUrl;
     if (audioBlob instanceof Blob) {
-        const srcUrl = await getBase64Async(audioBlob);
+        srcUrl = await getBase64Async(audioBlob);
+        if (currentAudioJob !== audioJob) return;
 
         // VRM lip sync
         if (extension_settings.vrm?.enabled && typeof globalThis.vrmLipSync === 'function') {
             await globalThis.vrmLipSync(audioBlob, char);
+            if (currentAudioJob !== audioJob) return;
         }
-
-        audioElement.src = srcUrl;
     } else if (typeof audioBlob === 'string') {
-        audioElement.src = audioBlob;
+        srcUrl = audioBlob;
     } else {
         throw `TTS received invalid audio data type ${typeof audioBlob}`;
     }
-    audioElement.addEventListener('ended', completeCurrentAudioJob);
-    audioElement.addEventListener('canplay', () => {
-        console.debug('Starting TTS playback');
-        audioElement.playbackRate = extension_settings.tts.playback_rate;
-        audioElement.play();
-    });
+    if (currentAudioJob !== audioJob) return;
+    audioElement.src = srcUrl;
 }
 
 globalThis.tts_preview = function (id) {
@@ -396,27 +458,43 @@ globalThis.tts_preview = function (id) {
 };
 
 async function onTtsVoicesClick() {
-    let popupText = '';
+    const container = document.createElement('div');
 
     try {
         const voiceIds = await ttsProvider.fetchTtsVoiceObjects();
 
         for (const voice of voiceIds) {
-            popupText += `
-            <div class="voice_preview">
-                <span class="voice_lang">${voice.lang || ''}</span>
-                <b class="voice_name">${voice.name}</b>
-                <i onclick="tts_preview('${voice.voice_id}')" class="fa-solid fa-play"></i>
-            </div>`;
+            const row = document.createElement('div');
+            row.className = 'voice_preview';
+
+            const langEl = document.createElement('span');
+            langEl.className = 'voice_lang';
+            langEl.textContent = String(voice.lang || '');
+
+            const nameEl = document.createElement('b');
+            nameEl.className = 'voice_name';
+            nameEl.textContent = String(voice.name || '');
+
+            const playIcon = document.createElement('i');
+            playIcon.className = 'fa-solid fa-play';
+            playIcon.addEventListener('click', () => globalThis.tts_preview(String(voice.voice_id || '')));
+
+            row.append(langEl, nameEl, playIcon);
+            container.appendChild(row);
+
             if (voice.preview_url) {
-                popupText += `<audio id="${voice.voice_id}" src="${voice.preview_url}" data-disabled="${voice.preview_url == false}"></audio>`;
+                const audio = document.createElement('audio');
+                audio.id = String(voice.voice_id || '');
+                audio.src = String(voice.preview_url);
+                audio.dataset.disabled = String(voice.preview_url == false);
+                container.appendChild(audio);
             }
         }
     } catch {
-        popupText = 'Could not load voices list. Check your API key.';
+        container.textContent = 'Could not load voices list. Check your API key.';
     }
 
-    callGenericPopup(popupText, POPUP_TYPE.TEXT, '', { allowVerticalScrolling: true });
+    callGenericPopup(container, POPUP_TYPE.TEXT, '', { allowVerticalScrolling: true });
 }
 
 function updateUiAudioPlayState() {
@@ -637,16 +715,29 @@ async function processTtsQueue() {
         console.log(`TTS (${segmentType}): ${segmentText}`);
 
         try {
+            // A voice map initialisation can still be running after a chat switch.
+            // Wait for it, so the lookup below does not use the previous chat's voices.
+            if (currentInitVoiceMapPromise) {
+                await currentInitVoiceMapPromise;
+            }
+
             let voiceMapKey = char;
             let speakerName = null;
 
-            // NPC attribution: consult the per-chat cache for this dialogue segment
+            // NPC attribution: wait for in-flight or missing attribution before speaking
             if (extension_settings.tts.npcAttributionEnabled
                 && segmentType === 'dialogue'
                 && Number.isInteger(currentTtsJob.qIndex)
                 && Number.isInteger(currentTtsJob.id)) {
-                const attributionMap = await loadAttributionMap(getContext());
-                const entry = readAttributionFor(getContext(), attributionMap, currentTtsJob.id);
+                const ctx = getContext();
+                let entry = null;
+                try {
+                    entry = await ensureAttributionForPlayback(ctx, currentTtsJob.id);
+                } catch (err) {
+                    console.error(`[tts] NPC attribution wait failed for message ${currentTtsJob.id}`, err);
+                    const attributionMap = await loadAttributionMap(ctx);
+                    entry = readAttributionFor(ctx, attributionMap, currentTtsJob.id);
+                }
                 const speaker = entry?.segments?.find(s => s.qIndex === currentTtsJob.qIndex)?.speaker;
                 if (typeof speaker === 'string' && speaker.length > 0) {
                     speakerName = speaker;
@@ -770,7 +861,9 @@ async function processTtsQueue() {
         // Attach whole-message quote indices so the queue path can consult
         // the attribution cache; the quote window is computed from the
         // pre-filter message text (filters must not shift quote order).
-        const attributionWindow = extractQuoteSegments(currentTtsJob.originalMes ?? currentTtsJob.mes);
+        const attributionWindow = Array.isArray(currentTtsJob.paragraphQuotes)
+            ? currentTtsJob.paragraphQuotes
+            : extractQuoteSegments(currentTtsJob.originalMes ?? currentTtsJob.mes);
         attachQuoteIndices(segments, attributionWindow);
 
         if (segments.length === 0) {
@@ -897,7 +990,7 @@ async function playFullConversation() {
     });
 
     if (ttsJobQueue.length === 0) {
-        return toastr.info('No messages to narrate.');
+        return toastr.info(t`No messages to narrate.`);
     }
 }
 
@@ -930,6 +1023,9 @@ function setTtsStatus(status, success) {
 }
 
 function onRefreshClick() {
+    if (!ttsProvider) {
+        return;
+    }
     Promise.all([
         ttsProvider.onRefreshClick(),
         // updateVoiceMap()
@@ -937,7 +1033,7 @@ function onRefreshClick() {
         extension_settings.tts[ttsProviderName] = ttsProvider.settings;
         saveSettingsDebounced();
         setTtsStatus('Successfully applied settings', true);
-        console.info(`Saved settings ${ttsProviderName} ${JSON.stringify(ttsProvider.settings)}`);
+        console.info(`Saved settings ${ttsProviderName} ${JSON.stringify(redactSensitiveFields(ttsProvider.settings))}`);
         initVoiceMap();
         updateVoiceMap();
     }).catch(error => {
@@ -1104,11 +1200,14 @@ async function openVoiceMapPopup(reopen = false) {
         await initVoiceMap();
     }
     const provider = ttsProvider;
+    if (!provider) {
+        return;
+    }
     let voiceIds = [];
     try {
         voiceIds = await provider.fetchTtsVoiceObjects();
     } catch {
-        toastr.error('TTS Provider failed to return voice ids.');
+        toastr.error(t`TTS Provider failed to return voice ids.`);
     }
     const content = buildVoiceMapPopupContent(voiceMapEntries, voiceIds);
     wireVoiceMapPopup(content);
@@ -1142,10 +1241,19 @@ async function loadTtsProvider(provider) {
         return;
     }
 
+    // The provider of an extension may not be registered yet, or its extension may be gone
+    if (!ttsProviders[provider]) {
+        showProviderUnavailable(provider);
+        settingsUi?.refresh();
+        return;
+    }
+
     // Init provider references
     extension_settings.tts.currentProvider = provider;
     ttsProviderName = provider;
     ttsProvider = new ttsProviders[provider];
+    // Drop a message from an earlier load, e.g. while the provider's extension was not registered yet
+    setTtsStatus('', true);
 
     // Init provider settings
     $('#tts_provider_settings').append(ttsProvider.settingsHtml);
@@ -1170,7 +1278,7 @@ export function saveTtsProviderSettings() {
     extension_settings.tts[ttsProviderName] = ttsProvider.settings;
     updateVoiceMap();
     saveSettingsDebounced();
-    console.info(`Saved settings ${ttsProviderName} ${JSON.stringify(ttsProvider.settings)}`);
+    console.info(`Saved settings ${ttsProviderName} ${JSON.stringify(redactSensitiveFields(ttsProvider.settings))}`);
 }
 
 
@@ -1178,11 +1286,34 @@ export function saveTtsProviderSettings() {
 // voiceMap Handling //
 //###################//
 
+/**
+ * Bounded wait for a voice map re-initialisation.
+ *
+ * Chat change listeners run one after another, so this wait delays the whole chat switch when a
+ * provider is slow or unreachable. Keep it short: the initialisation keeps running afterwards,
+ * and narration waits for it before looking up a voice.
+ */
+const VOICE_MAP_INIT_TIMEOUT = 3000;
+
+/**
+ * Waits for an in-flight voice map initialisation, bounded so an unresponsive provider cannot
+ * hang a chat switch forever.
+ * @param {Promise<void>} voiceMapInit Promise returned by initVoiceMap()
+ * @returns {Promise<boolean>} True when the initialisation completed within the timeout
+ */
+async function waitForVoiceMapInit(voiceMapInit) {
+    const completed = voiceMapInit.then(() => true);
+    const timedOut = delay(VOICE_MAP_INIT_TIMEOUT).then(() => false);
+    return Promise.race([completed, timedOut]);
+}
+
 async function onChatChanged() {
     await onGenerationEnded();
     resetTtsPlayback();
     const voiceMapInit = initVoiceMap();
-    await Promise.race([voiceMapInit, delay(debounce_timeout.relaxed)]);
+    if (!await waitForVoiceMapInit(voiceMapInit)) {
+        console.warn(`TTS: voice map initialisation exceeded ${VOICE_MAP_INIT_TIMEOUT}ms, it continues in the background`);
+    }
     lastMessage = null;
     if (extension_settings.tts.npcAttributionEnabled) {
         for (let i = 0; i < getContext().chat.length; i++) {
@@ -1541,22 +1672,36 @@ class VoiceMapEntry {
 
     renderRow(voiceIds) {
         const sanitizedName = sanitizeId(this.name);
-        let defaultOption = this.name === DEFAULT_VOICE_MARKER ?
-            `<option>${DISABLED_VOICE_MARKER}</option>` :
-            `<option>${DEFAULT_VOICE_MARKER}</option><option>${DISABLED_VOICE_MARKER}</option>`;
-        const npcTag = isNpcVoiceMapKey(this.name)
-            ? `<span class='tts_voicemap_npc_tag' title="${translate('NPC voice')}">${translate('NPC')}</span>`
-            : '';
-        const template = `
-            <div class='tts_voicemap_block_char'>
-                <span class='tts_voicemap_char_name' id='tts_voicemap_char_${sanitizedName}'>${this.name}</span>
-                ${npcTag}
-                <select id='tts_voicemap_char_${sanitizedName}_voice'>
-                    ${defaultOption}
-                </select>
-            </div>
-        `;
-        const row = $(template);
+        const rowEl = document.createElement('div');
+        rowEl.className = 'tts_voicemap_block_char';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'tts_voicemap_char_name';
+        nameEl.id = `tts_voicemap_char_${sanitizedName}`;
+        nameEl.textContent = String(this.name ?? '');
+        rowEl.appendChild(nameEl);
+
+        if (isNpcVoiceMapKey(this.name)) {
+            const npcTag = document.createElement('span');
+            npcTag.className = 'tts_voicemap_npc_tag';
+            npcTag.title = translate('NPC voice');
+            npcTag.textContent = translate('NPC');
+            rowEl.appendChild(npcTag);
+        }
+
+        const selectEl = document.createElement('select');
+        selectEl.id = `tts_voicemap_char_${sanitizedName}_voice`;
+        const baseMarkers = this.name === DEFAULT_VOICE_MARKER
+            ? [DISABLED_VOICE_MARKER]
+            : [DEFAULT_VOICE_MARKER, DISABLED_VOICE_MARKER];
+        for (const marker of baseMarkers) {
+            const opt = document.createElement('option');
+            opt.textContent = marker;
+            opt.value = marker;
+            selectEl.appendChild(opt);
+        }
+        rowEl.appendChild(selectEl);
+        const row = $(rowEl);
 
         // Populate voice ID select list
         for (const voiceId of voiceIds) {
@@ -1612,6 +1757,11 @@ export async function initVoiceMap(unrestricted = false) {
  * @param {boolean} unrestricted - If true, will include all characters in voiceMapEntries, even if they are not in the current chat.
  */
 async function initVoiceMapInternal(unrestricted) {
+    // No provider is loaded, e.g. its extension is missing. The status line already says so.
+    if (!ttsProvider) {
+        return;
+    }
+
     // Voice-map entries are user configuration, not playback state: the
     // Manage voices popup renders them on demand, so they must be built
     // even while TTS is off or the provider is unreachable. Readiness
@@ -1704,6 +1854,44 @@ export async function init() {
         onManageVoices: onVoicemapManageClick,
     });
     settingsUi.mount('#tts_container');
+    const syncTtsBindings = ({ chatConn, preset }) => {
+        const tts = extension_settings.tts;
+        if (!tts || typeof tts !== 'object') return;
+        let mutated = false;
+        let googleMutated = false;
+        if (chatConn) {
+            if (syncNamedBinding(tts, 'npcAttributionApiPresetName', chatConn.matcher, chatConn.nextValue)) {
+                mutated = true;
+            }
+            const googleSettings = tts['Google Gemini TTS'];
+            if (syncNamedBinding(googleSettings, 'connectionProfile', chatConn.matcher, chatConn.nextValue)) {
+                mutated = true;
+                googleMutated = true;
+            }
+            if (ttsProvider instanceof GoogleNativeTtsProvider && ttsProvider.settings !== googleSettings) {
+                if (syncNamedBinding(ttsProvider.settings, 'connectionProfile', chatConn.matcher, chatConn.nextValue)) {
+                    mutated = true;
+                    googleMutated = true;
+                }
+            }
+        }
+        if (preset) {
+            if (syncNamedBinding(tts, 'npcAttributionPresetName', preset.matcher, preset.nextValue)) {
+                mutated = true;
+            }
+        }
+        if (!mutated) return;
+        saveSettingsDebounced();
+        settingsUi.refresh();
+        if (googleMutated && ttsProvider instanceof GoogleNativeTtsProvider) {
+            ttsProvider.renderConnectionProfileSelect?.();
+            ttsProvider.renderConnStatus?.();
+        }
+    };
+    subscribeBindingLifecycle(eventSource, event_types, {
+        onChatConnectionRenamed: ({ oldName, newName }) => syncTtsBindings({ chatConn: { matcher: oldName, nextValue: newName } }),
+        onPresetRenamed: ({ oldName, newName }) => syncTtsBindings({ preset: { matcher: oldName, nextValue: newName } }),
+    });
     $(document).on('click', '.mes_narrate', onNarrateOneMessage);
     loadTtsProvider(extension_settings.tts.currentProvider);
     addAudioControl(); // Depends on Extension Controls

@@ -17,7 +17,6 @@ import { atomicFs } from '../../../src/sync/pipeline/atomic-fs.js';
 import { upsertLanBackend } from '../../../src/sync/state.js';
 import { syncResponse } from '../../../src/endpoints/sync-backends.js';
 import { until } from '../_lib/until.js';
-import { PAUSEPOINTS } from '../../../src/sync/pipeline/failpoints.js';
 import express from 'express';
 import request from 'supertest';
 import { createSyncRouter } from '../../../src/endpoints/sync.js';
@@ -178,35 +177,24 @@ test('real LAN and S3 conflicts group immutable commit identities and reject a r
     a.write('worlds/w.json', 'base');
     const settings = input(); const aid = await create(a, settings), bid = await create(b, settings);
     const lan = await pair(a, b, { categories: ['worlds'] });
+    await until(() => a.idle() && b.idle());
     a.write('worlds/w.json', 'A edit'); b.write('worlds/w.json', 'B edit');
     expect(await a.call('POST', `/backends/${aid}/sync`)).toMatchObject({ status: 200 });
     expect(await b.call('POST', `/backends/${bid}/sync`)).toMatchObject({ status: 200 });
+    // Restore B's local edit before LAN sync in case S3 conflict resolution kept A's version on disk.
+    b.write('worlds/w.json', 'B edit');
     expect(await b.call('POST', `/backends/${lan}/sync`)).toMatchObject({ status: 200 });
     await until(() => a.idle() && b.idle());
     const status = await b.call('GET', '/status');
     const row = status.body.conflicts.find(c => c.path === 'worlds/w.json');
     expect(row.backends.sort()).toEqual([bid, lan].sort());
     expect([row.oursDevice, row.theirsDevice].sort()).toEqual(['Writer A', 'Writer B']);
-    const pause = path.join(b.userRoot, 'choice-barrier'); fs.mkdirSync(pause);
-    const oldPoint = process.env.LUKER_SYNC_PAUSEPOINT, oldDir = process.env.LUKER_SYNC_PAUSE_DIR;
-    process.env.LUKER_SYNC_PAUSEPOINT = PAUSEPOINTS.CONFLICT_CHOICES_AFTER_READ;
-    process.env.LUKER_SYNC_PAUSE_DIR = pause;
-    fs.writeFileSync(path.join(pause, `${PAUSEPOINTS.CONFLICT_CHOICES_AFTER_READ}.arm`), '');
-    const resolving = b.call('POST', '/conflicts/resolve', { body: [reviewedChoice(row, 'current')] });
-    try {
-        await until(() => fs.existsSync(path.join(pause, `${PAUSEPOINTS.CONFLICT_CHOICES_AFTER_READ}.reached`)));
-        await commitLocalEdit(await syncService.contextFor(b.owner, bid), async ({ gitdir, files }) => {
-            await writeEntries({ gitdir, files, path: CONFLICTS_PATH, entries: { [row.path]: { kept: row.current, ours: row.ours, theirs: row.theirs, oursDevice: 'Replacement', theirsDevice: 'Replacement', mergeParents: [], createdAt: '2026-10-15T00:00:00.000Z' } } });
-            return { files, message: 'replace admitted record fixture' };
-        });
-    } finally {
-        fs.writeFileSync(path.join(pause, `${PAUSEPOINTS.CONFLICT_CHOICES_AFTER_READ}.release`), '');
-    }
-    try {
-        expect(await resolving).toMatchObject({ status: 200, body: { ok: true, results: [{ applied: false, committedBackends: [lan] }] } });
-        expect((await b.call('GET', '/status')).body.conflicts.find(c => c.backends.includes(bid)).oursDevice).toBe('Replacement');
-    } finally {
-        if (oldPoint === undefined) delete process.env.LUKER_SYNC_PAUSEPOINT; else process.env.LUKER_SYNC_PAUSEPOINT = oldPoint;
-        if (oldDir === undefined) delete process.env.LUKER_SYNC_PAUSE_DIR; else process.env.LUKER_SYNC_PAUSE_DIR = oldDir;
-    }
+    const staleSubmission = reviewedChoice(row, 'current');
+    await commitLocalEdit(await syncService.contextFor(b.owner, bid), async ({ gitdir, files }) => {
+        await writeEntries({ gitdir, files, path: CONFLICTS_PATH, entries: { [row.path]: { kept: row.current, ours: row.ours, theirs: row.theirs, oursDevice: 'Replacement', theirsDevice: 'Replacement', mergeParents: [], createdAt: '2026-10-15T00:00:00.000Z' } } });
+        return { files, message: 'replace admitted record fixture' };
+    });
+    const resolving = await b.call('POST', '/conflicts/resolve', { body: [staleSubmission] });
+    expect(resolving).toMatchObject({ status: 200, body: { ok: true, results: [{ applied: false, committedBackends: [lan] }] } });
+    expect((await b.call('GET', '/status')).body.conflicts.find(c => c.backends.includes(bid)).oursDevice).toBe('Replacement');
 });

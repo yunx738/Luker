@@ -62,6 +62,49 @@ presets.save(
 
 保存预设内容。
 
+### presets.rename
+
+```ts
+presets.rename(
+  target: PresetRef | string | null,
+  newName: string,
+  options?: { collection?: string },
+): Promise<{ ok: true, oldName: string, newName: string, ref: PresetRef }>
+```
+
+通过 `POST /api/presets/rename` 原子重命名全局预设，或在目标来源为角色卡绑定预设时委托 `character.presets.rename` 重命名，并同步更新本地列表、分组引用与状态绑定。
+
+### presets.deleteBatch
+
+```ts
+presets.deleteBatch(
+  names: Array<string | PresetRef> | string | PresetRef,
+  options?: { collection?: string, undoable?: boolean, idempotencyKey?: string },
+): Promise<{
+  ok: boolean,
+  status: number,
+  isReadOnly: boolean,
+  deleted: string[],
+  failed: Array<{ name?: string, reason?: string, error?: string }>,
+  undoToken: string | null,
+  expiresAt: number | null,
+  result: any,
+}>
+```
+
+通过 `POST /api/presets/delete-batch` 原子删除一个或多个全局预设，应用服务端设置增量并从本地列表移除已删除项。`undoable` 未设为 `false` 时返回服务端回收站 `undoToken`，可交由 `context.restoreTrashToken` 或 `context.commitTrashToken` 处理。
+
+### presets.restoreDefault
+
+```ts
+presets.restoreDefault(
+  target?: PresetRef | string | null,
+  options?: { collection?: string, select?: boolean, idempotencyKey?: string },
+): Promise<{ ok: true, ref: PresetRef, name: string, preset: PresetBody }>
+```
+
+通过 `POST /api/presets/restore-default` 将内置全局预设恢复为服务端默认内容，失效预设读取缓存并刷新本地预设列表。目标为角色卡绑定预设或 `'gui'` 预设时抛出错误。
+
 ### presets.resolve
 
 ```ts
@@ -136,7 +179,7 @@ const result = await ctx.generateTask({
 
 ### presets.state
 
-绑定到预设的插件运行时/会话数据。预设状态与预设文件并排存放，**不会随预设一起导出**，仅供插件侧运行时使用（例如编排器的「按预设记忆 agent 覆盖」、预设助手的「上次使用的模板」）。不要把插件数据写入预设 body，应使用 `presets.state.*`。
+绑定到预设的插件运行时/会话数据。预设状态与预设文件并排存放，**不会随预设一起导出**，仅供插件侧运行时使用（例如编排器的按预设 agent 覆盖或扩展元数据）。不要把插件数据写入预设 body，应使用 `presets.state.*`。
 
 所有方法均接受 `options.target`（`PresetRef`）和 `options.collection` 做跨预设读写；两者默认指向当前选中的预设。
 
@@ -223,6 +266,17 @@ presets.state.delete(
 ```
 
 删除指定命名空间的预设状态。幂等 —— 状态不存在时也会成功返回。成功时返回 `{ok: true}`；失败时返回 `{ok: false, reason, hint}` —— 见下方[错误原因](#错误原因)。
+
+#### presets.state.list
+
+```ts
+presets.state.list(options?: { target?: PresetRef, collection?: string }): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+通过 `POST /api/presets/state/list` 枚举目标预设下已持久化的全部状态命名空间。成功时返回按字典序排序的 `namespaces` 数组，失败时返回 `{ ok: false, namespaces: [], reason, hint }`。
 
 #### presets.state.deleteAll
 
@@ -498,7 +552,7 @@ if (breakdown) {
 }
 ```
 
-## 推理（Reasoning）
+## 推理
 
 推理辅助函数用于解析和渲染 reasoning 模型（Claude reasoning、DeepSeek-R1、o1 等）输出的 `<thinking>...</thinking>` 风格代码块。
 
@@ -598,7 +652,7 @@ context.openai: {
 }
 ```
 
-处理 chat completion 连接状态的辅助集合。`proxies` 是用户配置的反向代理实时列表；`ZAI_ENDPOINT` 列出已知的智谱 / Z.AI 端点 URL;`stripPresetConnectionFields` 返回去掉连接相关字段（API 源、模型、proxy 等）的预设克隆——导出「不同用户环境也能用」的预设时使用。
+处理 chat completion 连接状态的辅助集合。`proxies` 是用户配置的反向代理实时列表；`ZAI_ENDPOINT` 列出已知的智谱 / Z.AI 端点 URL；`stripPresetConnectionFields` 返回去掉连接相关字段（API 源、模型、proxy 等）的预设克隆——导出「不同用户环境也能用」的预设时使用。
 
 ```js
 const ctx = Luker.getContext();

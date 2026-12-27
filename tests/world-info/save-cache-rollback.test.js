@@ -4,8 +4,11 @@ import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globa
 import { StructuredCloneMap } from '../../public/scripts/util/StructuredCloneMap.js';
 import {
     createWorldInfoPersistenceCoordinator,
+    invalidateWorldInfoResourceReads,
     normalizeEmbeddedWorldBookName,
 } from '../../public/scripts/lib/world-info-cache-coordinator.js';
+import { readWorldInfoDocument } from '../../public/scripts/named-resource-read.js';
+import { resetResourceReads } from '../../public/scripts/resource-read.js';
 import { prepareWorldInfoEntriesFromBook } from '../../public/scripts/lib/world-info-entry-prep.js';
 
 describe('world-info-cache-coordinator saveWorldInfo cache rollback and delete fencing', () => {
@@ -580,6 +583,51 @@ describe('world-info-cache-coordinator saveWorldInfo cache rollback and delete f
         await expect(saveWorldInfo('BadPayloadBook', { entries: {} }, true))
             .rejects.toThrow('Failed to save world info: 400 - Is not a valid world info file');
     });
+
+    test('deleteWorldInfoRecord flushes pending settings save, sends X-Idempotency-Key, and reconciles X-Settings-Delta operations', async () => {
+        const cache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
+        cache.set('LegacyCoordBook', { entries: {} });
+        let flushed = 0;
+        const reconciledOps = [];
+        const coord = createWorldInfoPersistenceCoordinator({
+            worldInfoCache: cache,
+            debounce: (fn) => fn,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json', 'X-Idempotency-Key': 'stale-key' }),
+            flushPendingSettingsSave: async () => {
+                flushed += 1;
+            },
+            reconcileServerSettingsDelta: (ops) => {
+                reconciledOps.push(...ops);
+            },
+        });
+
+        const serverOps = [{ op: 'remove', path: '/world_info_settings/world_info/globalSelect/0' }];
+        const encodedDelta = Buffer.from(JSON.stringify(serverOps), 'utf8').toString('base64');
+        const fetchCalls = [];
+        globalThis.fetch = jest.fn(async (url, init) => {
+            fetchCalls.push({ url, init, flushedAtFetch: flushed });
+            return {
+                ok: true,
+                status: 200,
+                headers: {
+                    get: (name) => (String(name).toLowerCase() === 'x-settings-delta' ? encodedDelta : null),
+                },
+            };
+        });
+
+        const outcome = await coord.deleteWorldInfoRecord('LegacyCoordBook');
+        expect(outcome).toEqual({
+            deleted: true,
+            resolvedName: 'LegacyCoordBook',
+            settingsDelta: { operations: serverOps },
+        });
+        expect(fetchCalls).toHaveLength(1);
+        expect(fetchCalls[0].flushedAtFetch).toBe(1);
+        expect(fetchCalls[0].init.headers['X-Idempotency-Key']).toBeDefined();
+        expect(fetchCalls[0].init.headers['X-Idempotency-Key']).not.toBe('stale-key');
+        expect(reconciledOps).toEqual(serverOps);
+        expect(cache.has('LegacyCoordBook')).toBe(false);
+    });
 });
 
 describe('normalizeEmbeddedWorldBookName', () => {
@@ -595,5 +643,256 @@ describe('normalizeEmbeddedWorldBookName', () => {
         const normalizedLong = normalizeEmbeddedWorldBookName(tooLong, fallback);
         expect(Buffer.byteLength(normalizedLong, 'utf8')).toBeLessThanOrEqual(128);
         expect(normalizedLong.length).toBeGreaterThan(0);
+    });
+});
+
+describe('world-info-cache-coordinator evictWorldInfoCache', () => {
+    let origFetch;
+
+    beforeEach(() => {
+        origFetch = globalThis.fetch;
+    });
+
+    afterEach(() => {
+        globalThis.fetch = origFetch;
+    });
+
+    test('evicts cache and snapshot so a subsequent save sends full /api/worldinfo/edit instead of diffing stale snapshot', async () => {
+        const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
+        const buildPatch = jest.fn(async () => []);
+        const onInvalidateSearch = jest.fn();
+        const coordinator = createWorldInfoPersistenceCoordinator({
+            worldInfoCache,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+            buildObjectPatchOperationsAsync: buildPatch,
+            readWorldInfoDocument: async () => null,
+            onInvalidateSearch,
+            debounce: (fn) => {
+                const wrapped = (...args) => fn(...args);
+                wrapped.cancel = () => {};
+                return wrapped;
+            },
+            cancelDebounce: () => {},
+            debounceTimeoutMs: 10,
+        });
+
+        const v1 = { entries: { 0: { uid: 0, content: 'v1' } } };
+        coordinator.cacheWorldInfoData('LoreMain', v1);
+        expect(coordinator.getWorldInfoSnapshot('LoreMain')).toEqual(v1);
+
+        const prevGen = coordinator.getWorldInfoRequestGeneration('LoreMain');
+        coordinator.evictWorldInfoCache('LoreMain');
+
+        expect(worldInfoCache.has('LoreMain')).toBe(false);
+        expect(coordinator.getWorldInfoSnapshot('LoreMain')).toBeNull();
+        expect(coordinator.getWorldInfoRequestGeneration('LoreMain')).toBeGreaterThan(prevGen);
+        expect(onInvalidateSearch).toHaveBeenCalledTimes(1);
+
+        globalThis.fetch = jest.fn(async () => ({ ok: true, status: 200 }));
+        await coordinator.saveWorldInfo('LoreMain', v1, true);
+
+        expect(buildPatch).not.toHaveBeenCalled();
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        expect(String(globalThis.fetch.mock.calls[0][0])).toContain('/api/worldinfo/edit');
+    });
+
+    test('evicting with empty name clears snapshots and bumps request generation for all books', () => {
+        const worldInfoCache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
+        const coordinator = createWorldInfoPersistenceCoordinator({
+            worldInfoCache,
+            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+            debounce: (fn) => fn,
+        });
+
+        coordinator.cacheWorldInfoData('BookOne', { entries: { 0: { uid: 0, content: 'a' } } });
+        coordinator.cacheWorldInfoData('BookTwo', { entries: { 0: { uid: 0, content: 'b' } } });
+        const genOne = coordinator.getWorldInfoRequestGeneration('BookOne');
+        const genTwo = coordinator.getWorldInfoRequestGeneration('BookTwo');
+
+        coordinator.evictWorldInfoCache('');
+
+        expect(worldInfoCache.size).toBe(0);
+        expect(coordinator.getWorldInfoSnapshot('BookOne')).toBeNull();
+        expect(coordinator.getWorldInfoSnapshot('BookTwo')).toBeNull();
+        expect(coordinator.getWorldInfoRequestGeneration('BookOne')).toBeGreaterThan(genOne);
+        expect(coordinator.getWorldInfoRequestGeneration('BookTwo')).toBeGreaterThan(genTwo);
+    });
+});
+
+describe('world-info-cache-coordinator targeted resource-read invalidation', () => {
+    let origFetch;
+
+    beforeEach(() => {
+        origFetch = globalThis.fetch;
+        resetResourceReads();
+    });
+
+    afterEach(() => {
+        resetResourceReads();
+        globalThis.fetch = origFetch;
+    });
+
+    function jsonResourceResponse(value) {
+        return {
+            ok: true,
+            status: 200,
+            headers: {
+                get: (name) => (String(name).toLowerCase() === 'content-type' ? 'application/json' : null),
+            },
+            text: async () => JSON.stringify(value),
+        };
+    }
+
+    function gateFetchForNamedReads() {
+        const started = new Map();
+        const startedWaiters = new Map();
+        const attemptsByName = new Map();
+        const attemptWaiters = new Map();
+        const readUrls = [];
+        for (const name of ['人设保持', '人设保持2', 'BookA', 'BookB']) {
+            started.set(name, new Promise((resolve) => {
+                startedWaiters.set(name, resolve);
+            }));
+            attemptsByName.set(name, []);
+        }
+        const notifyAttemptWaiters = (name, count) => {
+            const waiters = attemptWaiters.get(name);
+            if (!waiters) return;
+            const remaining = [];
+            for (const waiter of waiters) {
+                if (count >= waiter.count) waiter.resolve();
+                else remaining.push(waiter);
+            }
+            if (remaining.length) attemptWaiters.set(name, remaining);
+            else attemptWaiters.delete(name);
+        };
+        globalThis.fetch = jest.fn(async (url, init = {}) => {
+            const href = String(url);
+            if (href === '/api/bootstrap/metadata') {
+                return { ok: true, status: 200, json: async () => ({ account: 'tester' }) };
+            }
+            if (href === '/api/worldinfo/edit') {
+                return { ok: true, status: 200 };
+            }
+            if (href.startsWith('/api/worldinfo/get?')) {
+                readUrls.push(href);
+                const name = new URLSearchParams(href.slice('/api/worldinfo/get?'.length)).get('name');
+                const list = attemptsByName.get(name) || [];
+                const attemptIndex = list.length;
+                const record = { aborted: false, release: null };
+                list.push(record);
+                attemptsByName.set(name, list);
+                if (attemptIndex === 0) {
+                    startedWaiters.get(name)?.();
+                }
+                notifyAttemptWaiters(name, list.length);
+                return await new Promise((resolve, reject) => {
+                    const onAbort = () => {
+                        record.aborted = true;
+                        reject(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+                    };
+                    if (init.signal?.aborted) {
+                        onAbort();
+                        return;
+                    }
+                    init.signal?.addEventListener('abort', onAbort, { once: true });
+                    record.release = (content = `${name}-content`) => {
+                        init.signal?.removeEventListener('abort', onAbort);
+                        resolve(jsonResourceResponse({
+                            entries: { 0: { uid: 0, content } },
+                        }));
+                    };
+                });
+            }
+            throw new Error(`Unexpected fetch: ${href}`);
+        });
+        return {
+            started,
+            attempts: (name) => attemptsByName.get(name) || [],
+            waitForAttempt: (name, count) => {
+                if ((attemptsByName.get(name)?.length || 0) >= count) return Promise.resolve();
+                return new Promise((resolve) => {
+                    const waiters = attemptWaiters.get(name) || [];
+                    waiters.push({ count, resolve });
+                    attemptWaiters.set(name, waiters);
+                });
+            },
+            release: (name, content) => {
+                const list = attemptsByName.get(name) || [];
+                list[list.length - 1]?.release?.(content);
+            },
+            readUrls,
+        };
+    }
+
+    test('saving one book does not abort an in-flight load of another book', async () => {
+        const gates = gateFetchForNamedReads();
+        const onLoadError = jest.fn();
+        const cache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
+        const coordinator = createWorldInfoPersistenceCoordinator({
+            worldInfoCache: cache,
+            readWorldInfoDocument: (name) => readWorldInfoDocument(name),
+            buildObjectPatchOperationsAsync: async () => [],
+            debounce: (fn) => fn,
+            onLoadError,
+        });
+
+        const loadBookB = coordinator.loadWorldInfo('BookB');
+        await gates.started.get('BookB');
+        await coordinator.saveWorldInfo('BookA', { entries: {} }, true);
+        gates.release('BookB');
+
+        await expect(loadBookB).resolves.toEqual({
+            entries: { 0: { uid: 0, content: 'BookB-content' } },
+        });
+        expect(onLoadError).not.toHaveBeenCalled();
+        expect(gates.readUrls).toEqual([expect.stringContaining('name=BookB')]);
+    });
+
+    test('invalidates only exact matching worldinfo GET reads and leaves sibling names in flight', async () => {
+        const gates = gateFetchForNamedReads();
+
+        const pendingMain = readWorldInfoDocument('人设保持');
+        const pendingPrefixed = readWorldInfoDocument('人设保持2');
+        await Promise.all([gates.started.get('人设保持'), gates.started.get('人设保持2')]);
+
+        invalidateWorldInfoResourceReads(['人设保持']);
+        await gates.waitForAttempt('人设保持', 2);
+
+        expect(gates.attempts('人设保持')[0].aborted).toBe(true);
+        expect(gates.attempts('人设保持2')).toHaveLength(1);
+        expect(gates.attempts('人设保持2')[0].aborted).toBe(false);
+
+        gates.release('人设保持', '人设保持-fresh');
+        gates.release('人设保持2');
+        await expect(pendingMain).resolves.toEqual({
+            entries: { 0: { uid: 0, content: '人设保持-fresh' } },
+        });
+        await expect(pendingPrefixed).resolves.toEqual({
+            entries: { 0: { uid: 0, content: '人设保持2-content' } },
+        });
+    });
+
+    test('saving a book invalidates an in-flight read of that book so it retries for fresh content', async () => {
+        const gates = gateFetchForNamedReads();
+        const cache = new StructuredCloneMap({ cloneOnGet: true, cloneOnSet: true });
+        const coordinator = createWorldInfoPersistenceCoordinator({
+            worldInfoCache: cache,
+            readWorldInfoDocument: (name) => readWorldInfoDocument(name),
+            buildObjectPatchOperationsAsync: async () => [],
+            debounce: (fn) => fn,
+        });
+
+        const pendingLoad = readWorldInfoDocument('BookA');
+        await gates.started.get('BookA');
+        await coordinator.saveWorldInfo('BookA', { entries: { 0: { uid: 0, content: 'saved' } } }, true);
+        await gates.waitForAttempt('BookA', 2);
+
+        expect(gates.attempts('BookA')[0].aborted).toBe(true);
+        gates.release('BookA', 'saved');
+
+        await expect(pendingLoad).resolves.toEqual({
+            entries: { 0: { uid: 0, content: 'saved' } },
+        });
     });
 });

@@ -238,11 +238,12 @@ export function bootstrapCustomBackend({ dataRoot, handle = 'default-user', base
     // provider URL. The mirrored values live under extension_settings
     // (snake_case) — the SPA reads from there at load.
     const ext = (s.extension_settings = s.extension_settings || {});
-    for (const slot of ['orchestrator', 'completion_preset_assistant', 'memory_graph', 'character_editor_assistant']) {
+    delete ext.completion_preset_assistant;
+    delete ext.character_editor_assistant;
+    for (const slot of ['orchestrator', 'memory_graph']) {
         const m = (ext[slot] = ext[slot] || {});
         for (const key of [
             'llmNodeApiPresetName', 'llmNodePresetName',
-            'requestApiPresetName', 'requestLlmPresetName',
             'schemaIterationApiPresetName', 'schemaIterationLlmPresetName',
             'iterationApiPresetName', 'iterationLlmPresetName',
             'recallApiPresetName', 'recallLlmPresetName',
@@ -250,6 +251,11 @@ export function bootstrapCustomBackend({ dataRoot, handle = 'default-user', base
         ]) {
             m[key] = '';
         }
+        delete m.requestApiPresetName;
+        delete m.requestLlmPresetName;
+    }
+    if (ext.workbench && typeof ext.workbench === 'object') {
+        ext.workbench.ai = {};
     }
     if (Array.isArray(ext.sd?.illustration?.presets)) {
         for (const preset of ext.sd.illustration.presets) {
@@ -263,6 +269,8 @@ export function bootstrapCustomBackend({ dataRoot, handle = 'default-user', base
     // / "Gemini" profile blob.
     ext.connectionManager = ext.connectionManager || { profiles: [], selectedProfile: null };
     ext.connectionManager.selectedProfile = null;
+    ext.connectionManager.auxiliaryProfile = '';
+    ext.connectionManager.auxiliaryPreset = '';
     writeFileSync(settingsPath, JSON.stringify(s, null, 4));
 
     // Leave the active chat-completion preset as a user who saved it after
@@ -336,11 +344,12 @@ export function bootstrapResponsesBackend({ dataRoot, handle = 'default-user', b
     // provider URL. The mirrored values live under extension_settings
     // (snake_case) — the SPA reads from there at load.
     const ext = (s.extension_settings = s.extension_settings || {});
-    for (const slot of ['orchestrator', 'completion_preset_assistant', 'memory_graph', 'character_editor_assistant']) {
+    delete ext.completion_preset_assistant;
+    delete ext.character_editor_assistant;
+    for (const slot of ['orchestrator', 'memory_graph']) {
         const m = (ext[slot] = ext[slot] || {});
         for (const key of [
             'llmNodeApiPresetName', 'llmNodePresetName',
-            'requestApiPresetName', 'requestLlmPresetName',
             'schemaIterationApiPresetName', 'schemaIterationLlmPresetName',
             'iterationApiPresetName', 'iterationLlmPresetName',
             'recallApiPresetName', 'recallLlmPresetName',
@@ -348,6 +357,11 @@ export function bootstrapResponsesBackend({ dataRoot, handle = 'default-user', b
         ]) {
             m[key] = '';
         }
+        delete m.requestApiPresetName;
+        delete m.requestLlmPresetName;
+    }
+    if (ext.workbench && typeof ext.workbench === 'object') {
+        ext.workbench.ai = {};
     }
     if (Array.isArray(ext.sd?.illustration?.presets)) {
         for (const preset of ext.sd.illustration.presets) {
@@ -361,6 +375,8 @@ export function bootstrapResponsesBackend({ dataRoot, handle = 'default-user', b
     // / "Gemini" profile blob.
     ext.connectionManager = ext.connectionManager || { profiles: [], selectedProfile: null };
     ext.connectionManager.selectedProfile = null;
+    ext.connectionManager.auxiliaryProfile = '';
+    ext.connectionManager.auxiliaryPreset = '';
     writeFileSync(settingsPath, JSON.stringify(s, null, 4));
 
     // Seed the provider secret on disk in Luker's multi-secret array shape
@@ -436,11 +452,12 @@ function bootstrapMockChatBackend({ dataRoot, handle = 'default-user', baseURL, 
     s.oai_settings.pres_pen_openai = 0.4;
     // Same neutralize / clear-profile logic as the other bootstraps.
     const ext = (s.extension_settings = s.extension_settings || {});
-    for (const slot of ['orchestrator', 'completion_preset_assistant', 'memory_graph', 'character_editor_assistant']) {
+    delete ext.completion_preset_assistant;
+    delete ext.character_editor_assistant;
+    for (const slot of ['orchestrator', 'memory_graph']) {
         const m = (ext[slot] = ext[slot] || {});
         for (const key of [
             'llmNodeApiPresetName', 'llmNodePresetName',
-            'requestApiPresetName', 'requestLlmPresetName',
             'schemaIterationApiPresetName', 'schemaIterationLlmPresetName',
             'iterationApiPresetName', 'iterationLlmPresetName',
             'recallApiPresetName', 'recallLlmPresetName',
@@ -448,6 +465,11 @@ function bootstrapMockChatBackend({ dataRoot, handle = 'default-user', baseURL, 
         ]) {
             m[key] = '';
         }
+        delete m.requestApiPresetName;
+        delete m.requestLlmPresetName;
+    }
+    if (ext.workbench && typeof ext.workbench === 'object') {
+        ext.workbench.ai = {};
     }
     if (Array.isArray(ext.sd?.illustration?.presets)) {
         for (const preset of ext.sd.illustration.presets) {
@@ -458,6 +480,8 @@ function bootstrapMockChatBackend({ dataRoot, handle = 'default-user', baseURL, 
     }
     ext.connectionManager = ext.connectionManager || { profiles: [], selectedProfile: null };
     ext.connectionManager.selectedProfile = null;
+    ext.connectionManager.auxiliaryProfile = '';
+    ext.connectionManager.auxiliaryPreset = '';
     writeFileSync(settingsPath, JSON.stringify(s, null, 4));
 
     const secretsPath = resolve(userRoot(dataRoot, handle), 'secrets.json');

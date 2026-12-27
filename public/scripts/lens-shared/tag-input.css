@@ -1,0 +1,309 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/* Zero-jQuery tag input component — dual-themed for Classic ST & Workbench/Lens. */
+
+:root {
+    --luker-tag-field-bg: var(--lt-field, color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 5%, var(--SmartThemeBlurTintColor, #1c1d22)));
+    --luker-tag-chip-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 8%, transparent);
+    --luker-tag-chip-hover-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 13%, transparent);
+    --luker-tag-hover-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 10%, transparent);
+    --luker-tag-remove-hover-bg: color-mix(in srgb, var(--SmartThemeBodyColor, #e8e8ec) 16%, transparent);
+    --luker-tag-shadow: 0 10px 28px color-mix(in srgb, var(--SmartThemeShadowColor, rgba(0, 0, 0, 0.42)) 70%, rgba(0, 0, 0, 0.28));
+}
+
+html[data-theme-luminance="light"] {
+    --luker-tag-field-bg: var(--lt-field, color-mix(in srgb, var(--SmartThemeBodyColor, #1e293b) 6%, var(--SmartThemeBlurTintColor, #ffffff)));
+    --luker-tag-shadow: 0 10px 28px color-mix(in srgb, var(--SmartThemeShadowColor, rgba(15, 23, 42, 0.16)) 55%, rgba(15, 23, 42, 0.1));
+}
+
+/* Keep surface properties at single-class specificity so later theme .text_pole rules override seamlessly;
+   guard structural flex layout at higher specificity so external .text_pole margins/height cannot clip multi-line chips. */
+.luker-tag-input {
+    min-height: 32px;
+    padding: 3px 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.25));
+    border-radius: 5px;
+    background-color: var(--luker-tag-field-bg);
+    color: var(--SmartThemeBodyColor, inherit);
+    cursor: text;
+    transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.luker-tag-input[data-tag-input-enhanced="1"] {
+    position: relative;
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    min-width: 0;
+    height: auto;
+    margin: 0;
+    box-sizing: border-box;
+}
+
+.luker-tag-input[hidden],
+.luker-tag-input.hidden {
+    display: none !important;
+}
+
+.luker-tag-input.is-focused,
+.luker-tag-input.is-open {
+    border-color: var(--SmartThemeQuoteColor, #3fd0b4);
+}
+
+.luker-tag-input.is-disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}
+
+.luker-tag-input-native {
+    position: absolute !important;
+    inset: 0 !important;
+    width: 1px !important;
+    height: 1px !important;
+    min-width: 0 !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0 !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
+    overflow: hidden !important;
+    clip-path: inset(50%) !important;
+}
+
+.luker-tag-input__chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+}
+
+.luker-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    max-width: 100%;
+    padding: 2px 6px;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.22));
+    border-radius: 4px;
+    background-color: var(--luker-tag-chip-bg);
+    color: inherit;
+    font-size: 0.9em;
+    line-height: 1.3;
+    cursor: pointer;
+    box-sizing: border-box;
+}
+
+.luker-tag-chip:hover {
+    border-color: var(--SmartThemeQuoteColor, #3fd0b4);
+    background-color: var(--luker-tag-chip-hover-bg);
+}
+
+.luker-tag-chip:focus-visible {
+    outline: 1.5px solid var(--SmartThemeQuoteColor, #3fd0b4);
+    outline-offset: 1px;
+}
+
+.luker-tag-chip__label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.luker-tag-chip__remove {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    opacity: 0.7;
+    cursor: pointer;
+}
+
+.luker-tag-chip__remove:hover:not(:disabled) {
+    opacity: 1;
+    background: var(--luker-tag-remove-hover-bg);
+}
+
+.luker-tag-chip__remove:disabled {
+    cursor: not-allowed;
+}
+
+.luker-tag-input input.luker-tag-input__field {
+    flex: 1 1 80px;
+    width: auto;
+    min-width: 60px;
+    height: auto;
+    min-height: 24px;
+    padding: 1px 4px;
+    margin: 0 !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    background-color: transparent !important;
+    box-shadow: none !important;
+    color: inherit;
+    font: inherit;
+    font-size: inherit;
+    line-height: 1.3;
+    outline: none !important;
+    box-sizing: border-box;
+}
+
+.luker-tag-input__field::placeholder {
+    color: inherit;
+    opacity: 0.6;
+}
+
+/* ---- Autocomplete suggestion popover ---- */
+.luker-tag-suggestions {
+    --luker-tag-font-base: var(--popup-font-base, var(--mainFontSize, calc(var(--fontScale, 1) * 15px)));
+    inset: auto;
+    margin: 0;
+    padding: 4px 0;
+    position: fixed;
+    z-index: 2147483000;
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    box-sizing: border-box;
+    border: 1px solid var(--SmartThemeBorderColor, rgba(255, 255, 255, 0.25));
+    border-radius: 6px;
+    background-color: var(--SmartThemeBlurTintColor, #1c1d22);
+    color: var(--SmartThemeBodyColor, #e8e8ec);
+    box-shadow: var(--luker-tag-shadow);
+    font-size: var(--popup-fs, calc(var(--luker-tag-font-base) * 13 / 15));
+}
+
+.luker-tag-suggestion {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    min-height: 30px;
+    padding: 5px 10px;
+    margin: 0;
+    box-sizing: border-box;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.luker-tag-suggestion:hover,
+.luker-tag-suggestion[data-active="true"] {
+    background-color: var(--luker-tag-hover-bg);
+}
+
+.luker-tag-suggestion__text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.luker-tag-suggestion__count {
+    flex: none;
+    font-size: 0.85em;
+    opacity: 0.68;
+}
+
+/* ---- Workbench & Lens surface theme (--lw-* tokens) ---- */
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-input {
+    border-color: var(--lw-border-strong);
+    border-radius: var(--lw-r-sm);
+    background-color: var(--lw-surface);
+    color: var(--lw-text);
+    font-size: 12.5px;
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-input.is-focused,
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-input.is-open {
+    border-color: var(--lw-accent);
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-chip {
+    border-color: var(--lw-border-strong);
+    border-radius: var(--lw-r-xs, 4px);
+    background-color: var(--lw-bg);
+    color: var(--lw-text);
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-chip:hover {
+    border-color: var(--lw-accent);
+    background-color: var(--lw-hover);
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-suggestions {
+    border-color: var(--lw-border-strong);
+    border-radius: var(--lw-r, 8px);
+    background-color: var(--lw-surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    color: var(--lw-text);
+    box-shadow: var(--lw-shadow-pop, 0 12px 28px rgba(0, 0, 0, 0.35));
+    font-size: 12.5px;
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-suggestion:hover,
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-suggestion[data-active="true"] {
+    background-color: var(--lw-hover);
+    color: var(--lw-text);
+}
+
+:is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-suggestion__count {
+    color: var(--lw-faint);
+    opacity: 1;
+}
+
+/* ---- Touch target sizing & narrow viewport ---- */
+@media (hover: none) and (pointer: coarse), (max-width: 720px) {
+    .luker-tag-input {
+        min-height: 38px;
+    }
+
+    .luker-tag-chip {
+        min-height: 28px;
+        padding: 3px 8px;
+    }
+
+    .luker-tag-chip__remove {
+        width: 22px;
+        height: 22px;
+    }
+
+    .luker-tag-input input.luker-tag-input__field {
+        min-height: 28px;
+        font-size: var(--popup-fs-md, calc(var(--mainFontSize, calc(var(--fontScale, 1) * 15px)) * 14 / 15));
+    }
+
+    :is(.lw-surface, .wbench, .mlens, .olens, .rpdock) .luker-tag-input input.luker-tag-input__field {
+        font-size: 14px;
+    }
+
+    .luker-tag-suggestion {
+        min-height: 38px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .luker-tag-input {
+        transition: none;
+    }
+}

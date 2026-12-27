@@ -18,7 +18,10 @@ import { getCurrentLocale, t } from './i18n.js';
 import { importWorldInfo } from './world-info.js';
 import { transientSessionHeaders } from './lib/transient-session.js';
 import { escapeHtml } from './lib/html-escape.js';
+import { fetchWithImportHostApproval, readImportErrorPayload } from './lib/import-host-approval.js';
 import { getStringHash } from './lib/string-hash.js';
+import { listActivePersonas } from './lib/active-personas.js';
+import { ensureLegacySelect2Loaded } from './lib/legacy-select2-loader.js';
 import { normalizeSearchText, paginateSelect2Options } from './lib/search-normalize.js';
 import {
     areLookupNamesEqual,
@@ -137,8 +140,8 @@ export function isObject(item) {
 export function buildPresetNameIndexMap(presetNames) {
     if (Array.isArray(presetNames)) {
         return presetNames.reduce((acc, name, index) => {
-            const presetName = String(name ?? '').trim();
-            if (presetName) {
+            const presetName = String(name ?? '');
+            if (presetName.trim()) {
                 acc[presetName] = index;
             }
             return acc;
@@ -147,9 +150,9 @@ export function buildPresetNameIndexMap(presetNames) {
 
     if (presetNames && typeof presetNames === 'object') {
         return Object.entries(presetNames).reduce((acc, [name, index]) => {
-            const presetName = String(name ?? '').trim();
+            const presetName = String(name ?? '');
             const presetIndex = Number(index);
-            if (presetName && Number.isInteger(presetIndex) && presetIndex >= 0) {
+            if (presetName.trim() && Number.isInteger(presetIndex) && presetIndex >= 0) {
                 acc[presetName] = presetIndex;
             }
             return acc;
@@ -167,8 +170,8 @@ export function buildPresetNameIndexMap(presetNames) {
 export function getOrderedPresetNames(presetNames) {
     if (Array.isArray(presetNames)) {
         return presetNames
-            .map((name) => String(name ?? '').trim())
-            .filter((name) => name.length > 0);
+            .map((name) => String(name ?? ''))
+            .filter((name) => name.trim().length > 0);
     }
 
     return Object.entries(buildPresetNameIndexMap(presetNames))
@@ -220,6 +223,23 @@ export function ensurePlainObject(obj) {
  */
 export function sanitizeSelector(str, replacement = '_') {
     return String(str).replace(/[^a-z0-9_-]/ig, replacement);
+}
+
+/**
+ * Finds the extension that the current call comes from, by looking at the call stack.
+ * Lets a registration API name its owner without every extension working out its own folder.
+ * @returns {string|null} Extension ID as the loader knows it: 'third-party/name' for an installed extension,
+ * 'name' for a built-in one, or null if the call does not come from an extension
+ */
+export function getCallingExtensionId() {
+    const stack = new Error().stack?.split('\n') ?? [];
+    for (const line of stack) {
+        const match = line.match(/\/scripts\/extensions\/((?:third-party\/)?[^/]+)\//);
+        if (match) {
+            return decodeURIComponent(match[1]);
+        }
+    }
+    return null;
 }
 
 export function isValidUrl(value) {
@@ -1030,28 +1050,21 @@ export function trimToEndSentence(input) {
     return characters.slice(0, last + 1).join('').trimEnd();
 }
 
+/**
+ * Removes everything up to the end of the first sentence, so the text starts with the next one.
+ * A sentence ends with a line break or with `.`, `!`, `?` or their full-width forms, including closing quotes or brackets after it.
+ * @param {string} input Text to trim
+ * @returns {string} Text from the start of the second sentence, or the input if no sentence ends in it
+ */
 export function trimToStartSentence(input) {
     if (!input) {
         return '';
     }
 
-    let p1 = input.indexOf('.');
-    let p2 = input.indexOf('!');
-    let p3 = input.indexOf('?');
-    let p4 = input.indexOf('\n');
-    let first = p1;
-    let skip1 = false;
-    if (p2 > 0 && p2 < first) { first = p2; }
-    if (p3 > 0 && p3 < first) { first = p3; }
-    if (p4 > 0 && p4 < first) { first = p4; skip1 = true; }
-    if (first > 0) {
-        if (skip1) {
-            return input.substring(first + 1);
-        } else {
-            return input.substring(first + 2);
-        }
-    }
-    return input;
+    // Skip the first character, so that leading punctuation or a leading line break doesn't count as a sentence
+    const sentenceEnd = /(?:[.!?。！？]+["'*”’」)）\]】]*|\n)\s*/g;
+    sentenceEnd.lastIndex = 1;
+    return sentenceEnd.test(input) ? input.slice(sentenceEnd.lastIndex) : input;
 }
 
 /**
@@ -1404,34 +1417,13 @@ export function getVideoThumbnail(videoUrl, maxWidth = null, maxHeight = null, t
  * @returns {{ thumbnailWidth: number, thumbnailHeight: number }} Thumbnail size
  */
 export function calculateThumbnailSize(width, height, maxWidth, maxHeight) {
-    // Calculate the thumbnail dimensions while maintaining the aspect ratio
-    const aspectRatio = width / height;
-    let thumbnailWidth = maxWidth;
-    let thumbnailHeight = maxHeight;
+    // The tighter limit decides. Media that already fits is not upscaled.
+    const scale = Math.min(1, (maxWidth ?? width) / width, (maxHeight ?? height) / height);
 
-    if (maxWidth === null) {
-        thumbnailWidth = width;
-        maxWidth = width;
-    }
-
-    if (maxHeight === null) {
-        thumbnailHeight = height;
-        maxHeight = height;
-    }
-
-    // Do not upscale if image is already smaller than max dimensions
-    if (width <= maxWidth && height <= maxHeight) {
-        thumbnailWidth = width;
-        thumbnailHeight = height;
-    } else {
-        if (width > height) {
-            thumbnailHeight = maxWidth / aspectRatio;
-        } else {
-            thumbnailWidth = maxHeight * aspectRatio;
-        }
-    }
-
-    return { thumbnailWidth: Math.round(thumbnailWidth), thumbnailHeight: Math.round(thumbnailHeight) };
+    return {
+        thumbnailWidth: Math.max(1, Math.round(width * scale)),
+        thumbnailHeight: Math.max(1, Math.round(height * scale)),
+    };
 }
 
 /**
@@ -2510,26 +2502,35 @@ export function select2ChoiceClickSubscribe(control, action, { buttonStyle = fal
     control.addClass('select2_choice_clickable');
     if (buttonStyle) control.addClass('select2_choice_clickable_buttonstyle');
 
+    const bindContainerClick = (select2Container) => {
+        if (!select2Container?.length) return false;
+        select2Container.on('click', function (event) {
+            const isChoice = isSelect2ChoiceElement(event.target);
+            if (isChoice) {
+                event.preventDefault();
+
+                // select2 still bubbles the event to open the dropdown. So we close it here and remove focus if we want that
+                if (closeDrawer) {
+                    control.select2('close');
+                    setTimeout(() => select2Container.find('textarea').trigger('blur'), debounce_timeout.quick);
+                }
+                if (openDrawer) {
+                    control.select2('open');
+                }
+
+                // Now execute the actual action that was subscribed
+                action(event.target);
+            }
+        });
+        return true;
+    };
+
     // Get the real container below and create a click handler on that one
-    const select2Container = control.next('span.select2-container');
-    select2Container.on('click', function (event) {
-        const isChoice = isSelect2ChoiceElement(event.target);
-        if (isChoice) {
-            event.preventDefault();
-
-            // select2 still bubbles the event to open the dropdown. So we close it here and remove focus if we want that
-            if (closeDrawer) {
-                control.select2('close');
-                setTimeout(() => select2Container.find('textarea').trigger('blur'), debounce_timeout.quick);
-            }
-            if (openDrawer) {
-                control.select2('open');
-            }
-
-            // Now execute the actual action that was subscribed
-            action(event.target);
-        }
-    });
+    if (!bindContainerClick(control.next('span.select2-container'))) {
+        void ensureLegacySelect2Loaded().then(() => {
+            bindContainerClick(control.next('span.select2-container'));
+        });
+    }
 }
 
 /**
@@ -2787,7 +2788,12 @@ export async function showFontAwesomePicker(customList = null) {
  */
 export function findPersona({ name = null, allowAvatar = true, insensitive = true, preferCurrentPersona = true, quiet = false } = {}) {
     /** @type {PersonaViewModel[]} */
-    const personas = Object.entries(power_user.personas).map(([avatar, name]) => ({ avatar, name }));
+    const personas = listActivePersonas({
+        powerUser: power_user,
+        characters,
+        thisChid: this_chid,
+        selectedGroup: selected_group,
+    }).map(({ avatar, name: personaName }) => ({ avatar, name: personaName }));
     const matches = (/** @type {PersonaViewModel} */ persona) => !name || (allowAvatar && persona.avatar === name) || (insensitive ? equalsIgnoreCaseAndAccents(persona.name, name) : persona.name === name);
 
     // If we have a current persona and prefer it, return that if it matches
@@ -2870,7 +2876,7 @@ export function findChar({ name = null, allowAvatar = true, insensitive = true, 
     // Search for matching characters by name
     const matchingCharacters = name ? filteredCharacters.filter(matches) : filteredCharacters;
     if (matchingCharacters.length > 1) {
-        if (!quiet) toastr.warning('Multiple characters found for given conditions.');
+        if (!quiet) toastr.warning(t`Multiple characters found for given conditions.`);
         else console.warn('Multiple characters found for given conditions. Returning the first match.');
     }
 
@@ -3197,6 +3203,22 @@ export function setupScrollToTop({ scrollContainerId, buttonId, drawerId, visibi
 }
 
 /**
+ * Wraps an external import fetch with interactive admin approval when the
+ * target host (or a redirect target) is not yet in `whitelistImportDomains`.
+ * @param {(approvedHosts: string[]) => Promise<Response>} performFetch Fetch callback receiving one-time approved hosts
+ * @returns {Promise<{ response: Response, errorPayload: Record<string, any> | null, cancelled: boolean, blocked: boolean, approvalError: boolean }>}
+ */
+export async function fetchWithImportApproval(performFetch) {
+    return fetchWithImportHostApproval(performFetch, {
+        confirmPopup: (header, html, options) => Popup.show.confirm(header, html, options),
+        popupResults: POPUP_RESULT,
+        notifyError: (message, title) => toastr.error(message, title),
+        fetchImpl: fetch,
+        getRequestHeaders,
+    });
+}
+
+/**
  * Imports content from an external URL.
  * @param {string} url URL or UUID of the content to import.
  * @param {Object} [options={}] Options object.
@@ -3207,14 +3229,20 @@ export function setupScrollToTop({ scrollContainerId, buttonId, drawerId, visibi
  */
 export async function importFromExternalUrl(url, { preserveFileName = null, preserveChat = null, replaceMode = false } = {}) {
     let request;
+    let errorPayload = null;
 
     if (isValidUrl(url)) {
         console.debug('Custom content import started for URL: ', url);
-        request = await fetch('/api/content/importURL', {
+        const outcome = await fetchWithImportApproval((approvedHosts) => fetch('/api/content/importURL', {
             method: 'POST',
             headers: getRequestHeaders(),
-            body: JSON.stringify({ url }),
-        });
+            body: JSON.stringify(approvedHosts.length > 0 ? { url, approvedHosts } : { url }),
+        }));
+        if (outcome.cancelled || outcome.blocked || outcome.approvalError) {
+            return null;
+        }
+        request = outcome.response;
+        errorPayload = outcome.errorPayload;
     } else {
         console.debug('Custom content import started for Char UUID: ', url);
         request = await fetch('/api/content/importUUID', {
@@ -3222,11 +3250,15 @@ export async function importFromExternalUrl(url, { preserveFileName = null, pres
             headers: getRequestHeaders(),
             body: JSON.stringify({ url }),
         });
+        if (!request.ok) {
+            errorPayload = await readImportErrorPayload(request);
+        }
     }
 
     if (!request.ok) {
-        toastr.info(request.statusText, 'Custom content import failed');
-        console.error('Custom content import failed', request.status, request.statusText);
+        const detail = errorPayload?.message || errorPayload?.error || request.statusText;
+        toastr.info(detail, t`Custom content import failed`);
+        console.error('Custom content import failed', request.status, request.statusText, errorPayload);
         return null;
     }
 
@@ -3250,7 +3282,7 @@ export async function importFromExternalUrl(url, { preserveFileName = null, pres
             await importWorldInfo(file);
             return null;
         default:
-            toastr.warning('Unknown content type');
+            toastr.warning(t`Unknown content type`);
             console.error('Unknown content type', customContentType);
             return null;
     }

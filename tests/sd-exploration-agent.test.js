@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, test, expect } from '@jest/globals';
+import { describe, test, expect, jest } from '@jest/globals';
 
 describe('character visual exploration agent', () => {
     test('exposes selected card readers alongside archive tools without image generation', async () => {
@@ -84,6 +84,75 @@ describe('character visual exploration agent', () => {
         });
     });
 
+    test('resolveExplorationLlm delegates empty and partial pairs to context.resolveTaskAi without reading connection-manager', async () => {
+        const { resolveExplorationLlm } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
+
+        const resolveTaskAi = jest.fn(({ ownConnection, ownPreset }) => ({
+            apiPresetName: ownConnection || 'AuxFast',
+            llmPresetName: ownPreset || 'AuxPreset',
+            connectionSource: ownConnection ? 'own' : 'global',
+            presetSource: ownPreset ? 'own' : 'global',
+        }));
+        const getExtensionApi = jest.fn(() => ({
+            getState: () => ({ auxiliaryProfile: 'ShouldNotRead', auxiliaryPreset: 'ShouldNotRead' }),
+        }));
+        const context = { resolveTaskAi, getExtensionApi };
+
+        expect(resolveExplorationLlm({
+            llm: { apiPresetName: '', llmPresetName: '' },
+            explorationLlm: { apiPresetName: '', llmPresetName: '' },
+        }, context)).toEqual({
+            apiPresetName: 'AuxFast',
+            llmPresetName: 'AuxPreset',
+        });
+        expect(resolveTaskAi).toHaveBeenLastCalledWith({
+            role: 'auxiliary',
+            ownConnection: '',
+            ownPreset: '',
+        });
+
+        expect(resolveExplorationLlm({
+            llm: { apiPresetName: 'IllConn', llmPresetName: 'IllPreset' },
+            explorationLlm: { apiPresetName: '', llmPresetName: '' },
+        }, context)).toEqual({
+            apiPresetName: 'IllConn',
+            llmPresetName: 'IllPreset',
+        });
+        expect(resolveTaskAi).toHaveBeenLastCalledWith({
+            role: 'auxiliary',
+            ownConnection: 'IllConn',
+            ownPreset: 'IllPreset',
+        });
+
+        expect(resolveExplorationLlm({
+            llm: { apiPresetName: 'IllConn', llmPresetName: 'IllPreset' },
+            explorationLlm: { apiPresetName: 'ExpConn', llmPresetName: '' },
+        }, context)).toEqual({
+            apiPresetName: 'ExpConn',
+            llmPresetName: 'AuxPreset',
+        });
+        expect(resolveTaskAi).toHaveBeenLastCalledWith({
+            role: 'auxiliary',
+            ownConnection: 'ExpConn',
+            ownPreset: '',
+        });
+
+        expect(resolveExplorationLlm({
+            llm: { apiPresetName: 'IllConn', llmPresetName: 'IllPreset' },
+            explorationLlm: { apiPresetName: '', llmPresetName: 'ExpPreset' },
+        }, context)).toEqual({
+            apiPresetName: 'AuxFast',
+            llmPresetName: 'ExpPreset',
+        });
+        expect(resolveTaskAi).toHaveBeenLastCalledWith({
+            role: 'auxiliary',
+            ownConnection: '',
+            ownPreset: 'ExpPreset',
+        });
+
+        expect(getExtensionApi).not.toHaveBeenCalled();
+    });
+
     test('propagates AbortSignal cancellation before accessing dependencies', async () => {
         const { runExplorationAgent } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
         const controller = new AbortController();
@@ -96,9 +165,20 @@ describe('character visual exploration agent', () => {
 
     test('routes media, promptContext, transientSessionId, and onTrace while preserving savedProfiles/finalText contract', async () => {
         const { runExplorationAgent } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
-        const { createSandboxProfileStore } = await import('../public/scripts/extensions/stable-diffusion/lens/simulation-sandbox.js');
+        const { createCharacterProfileStore } = await import('../public/scripts/extensions/stable-diffusion/character-archive/store.js');
 
-        const sandbox = createSandboxProfileStore();
+        const state = new Map();
+        const profileStore = createCharacterProfileStore({
+            async getGlobalState(ns) {
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+            async updateGlobalState(ns, updater) {
+                const prev = state.has(ns) ? structuredClone(state.get(ns)) : {};
+                const next = await updater(prev);
+                if (next !== null && next !== undefined) state.set(ns, structuredClone(next));
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+        });
         const mediaFetchCalls = [];
         const previewCalls = [];
         const traceEvents = [];
@@ -137,7 +217,7 @@ describe('character visual exploration agent', () => {
                                 name: 'Iris',
                                 description: 'Danbooru character tag: iris\nSilver-haired archivist wearing a navy coat.',
                                 reference_images: [{
-                                    path: '/user/images/_sandbox_tmp/sess_exp_1/iris.png',
+                                    path: '/user/images/_references/iris.png',
                                     label: 'Default',
                                 }],
                             },
@@ -151,7 +231,7 @@ describe('character visual exploration agent', () => {
 
         const result = await runExplorationAgent({
             context,
-            profileStore: sandbox,
+            profileStore,
             targets: [{ name: 'Iris' }],
             sourcePolicy: { kind: 'none' },
             preset: {
@@ -162,7 +242,7 @@ describe('character visual exploration agent', () => {
             media: {
                 async fetchReferenceImage(args) {
                     mediaFetchCalls.push(args);
-                    return { imagePath: '/user/images/_sandbox_tmp/sess_exp_1/iris.png' };
+                    return { imagePath: '/user/images/_references/iris.png' };
                 },
                 async preview(imagePath) {
                     previewCalls.push(imagePath);
@@ -181,10 +261,10 @@ describe('character visual exploration agent', () => {
             id: 'char_iris',
             name: 'Iris',
             description: 'Danbooru character tag: iris\nSilver-haired archivist wearing a navy coat.',
-            referenceImages: [{ path: '/user/images/_sandbox_tmp/sess_exp_1/iris.png', label: 'Default' }],
+            referenceImages: [{ path: '/user/images/_references/iris.png', label: 'Default' }],
         });
         expect(mediaFetchCalls).toHaveLength(1);
-        expect(previewCalls).toEqual(['/user/images/_sandbox_tmp/sess_exp_1/iris.png']);
+        expect(previewCalls).toEqual(['/user/images/_references/iris.png']);
         expect(traceEvents.some(e => e.type === 'prepared_request')).toBe(true);
         expect(traceEvents.some(e => e.type === 'tool_result' && e.name === 'save_character_profile')).toBe(true);
         expect(traceEvents.some(e => e.type === 'visual_preview')).toBe(true);
@@ -192,11 +272,11 @@ describe('character visual exploration agent', () => {
 
     test('rejects empty explorationPrompt without hidden default fallback', async () => {
         const { runExplorationAgent } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
-        const { createSandboxProfileStore } = await import('../public/scripts/extensions/stable-diffusion/lens/simulation-sandbox.js');
+        const { createCharacterProfileStore } = await import('../public/scripts/extensions/stable-diffusion/character-archive/store.js');
 
         await expect(runExplorationAgent({
             context: {},
-            profileStore: createSandboxProfileStore(),
+            profileStore: createCharacterProfileStore({}),
             targets: [{ name: 'Iris' }],
             sourcePolicy: { kind: 'none' },
             preset: { explorationPrompt: '   ' },
@@ -205,7 +285,20 @@ describe('character visual exploration agent', () => {
 
     test('preserves provider-native replay fields and call signatures across exploration tool rounds', async () => {
         const { runExplorationAgent } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
-        const { createSandboxProfileStore } = await import('../public/scripts/extensions/stable-diffusion/lens/simulation-sandbox.js');
+        const { createCharacterProfileStore } = await import('../public/scripts/extensions/stable-diffusion/character-archive/store.js');
+
+        const state = new Map();
+        const profileStore = createCharacterProfileStore({
+            async getGlobalState(ns) {
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+            async updateGlobalState(ns, updater) {
+                const prev = state.has(ns) ? structuredClone(state.get(ns)) : {};
+                const next = await updater(prev);
+                if (next !== null && next !== undefined) state.set(ns, structuredClone(next));
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+        });
 
         const capturedRounds = [];
         const nativeParts = [{ functionCall: { name: 'list_character_profiles', args: {} }, thoughtSignature: 'sig-exp-g' }];
@@ -237,7 +330,7 @@ describe('character visual exploration agent', () => {
 
         await runExplorationAgent({
             context,
-            profileStore: createSandboxProfileStore(),
+            profileStore,
             targets: [{ name: 'Iris' }],
             sourcePolicy: { kind: 'none' },
             preset: { explorationPrompt: 'Inspect profiles.' },
@@ -260,7 +353,20 @@ describe('character visual exploration agent', () => {
 
     test('validates tool calls per-call: runs valid sibling and returns schema error for malformed call without aborting', async () => {
         const { runExplorationAgent } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
-        const { createSandboxProfileStore } = await import('../public/scripts/extensions/stable-diffusion/lens/simulation-sandbox.js');
+        const { createCharacterProfileStore } = await import('../public/scripts/extensions/stable-diffusion/character-archive/store.js');
+
+        const state = new Map();
+        const profileStore = createCharacterProfileStore({
+            async getGlobalState(ns) {
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+            async updateGlobalState(ns, updater) {
+                const prev = state.has(ns) ? structuredClone(state.get(ns)) : {};
+                const next = await updater(prev);
+                if (next !== null && next !== undefined) state.set(ns, structuredClone(next));
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+        });
 
         const capturedRounds = [];
         const context = {
@@ -281,7 +387,7 @@ describe('character visual exploration agent', () => {
 
         const out = await runExplorationAgent({
             context,
-            profileStore: createSandboxProfileStore(),
+            profileStore,
             targets: [{ name: 'Iris' }],
             sourcePolicy: { kind: 'none' },
             preset: { explorationPrompt: 'Inspect profiles.' },
@@ -296,5 +402,131 @@ describe('character visual exploration agent', () => {
         expect(okMsg.content).not.toContain('schema validation failed');
         expect(badMsg).toBeDefined();
         expect(JSON.parse(badMsg.content).error).toContain('expected type \'string\', got \'null\'');
+    });
+
+    test('defaultLoadVisualPreviewDataUrl preserves full original image bytes without 512px canvas downscaling', async () => {
+        const { defaultLoadVisualPreviewDataUrl } = await import('../public/scripts/extensions/stable-diffusion/exploration/agent.js');
+        const prevFetch = globalThis.fetch;
+        const prevCreateImageBitmap = globalThis.createImageBitmap;
+        const prevDocument = globalThis.document;
+        const rawBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+        const expectedBase64 = Buffer.from(rawBytes).toString('base64');
+        const createImageBitmapSpy = jest.fn(async () => ({ width: 2048, height: 2048, close: jest.fn() }));
+        try {
+            globalThis.document = {
+                createElement: jest.fn(() => {
+                    throw new Error('canvas downscaling should not run');
+                }),
+            };
+            globalThis.createImageBitmap = createImageBitmapSpy;
+            globalThis.fetch = jest.fn(async () => ({
+                ok: true,
+                status: 200,
+                blob: async () => new Blob([rawBytes], { type: 'image/png' }),
+            }));
+
+            const dataUrl = await defaultLoadVisualPreviewDataUrl('/user/images/_references/large.png', {
+                getRequestHeaders: () => ({ 'X-Test': '1' }),
+            });
+            expect(dataUrl).toBe(`data:image/png;base64,${expectedBase64}`);
+            expect(createImageBitmapSpy).not.toHaveBeenCalled();
+        } finally {
+            globalThis.fetch = prevFetch;
+            globalThis.createImageBitmap = prevCreateImageBitmap;
+            globalThis.document = prevDocument;
+        }
+    });
+
+    test('runCharacterBuilderTurn injects <backend_capabilities> and resolves character_refs for generate_image', async () => {
+        const { runCharacterBuilderTurn } = await import('../public/scripts/extensions/stable-diffusion/exploration/dialog-agent.js');
+        const { createCharacterDraft } = await import('../public/scripts/extensions/stable-diffusion/exploration/dialog-draft.js');
+        const { createCharacterProfileStore } = await import('../public/scripts/extensions/stable-diffusion/character-archive/store.js');
+
+        const state = new Map();
+        const profileStore = createCharacterProfileStore({
+            async getGlobalState(ns) {
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+            async updateGlobalState(ns, updater) {
+                const prev = state.has(ns) ? structuredClone(state.get(ns)) : {};
+                const next = await updater(prev);
+                if (next !== null && next !== undefined) state.set(ns, structuredClone(next));
+                return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+            },
+        });
+        const saved = await profileStore.upsertProfile({
+            name: 'Aria',
+            description: 'Silver hair, emerald cloak.',
+            referenceImages: [{ path: '/user/images/_references/aria_ref.png', label: 'Default' }],
+        });
+        const draft = createCharacterDraft({ name: 'Aria' });
+
+        const capturedSystems = [];
+        const generatedCalls = [];
+        let callCount = 0;
+        const context = {
+            async generateTask(opts) {
+                callCount += 1;
+                capturedSystems.push(opts.taskMessages[0].content);
+                if (callCount === 1) {
+                    return {
+                        assistantText: '',
+                        toolCalls: [{
+                            id: 'gen_1',
+                            name: 'generate_image',
+                            args: {
+                                prompt: 'Aria standing in a sunlit courtyard',
+                                aspect_ratio: '21:9',
+                                character_refs: [{ profile_id: saved.id }],
+                            },
+                        }],
+                    };
+                }
+                return { assistantText: 'Portrait generated.', toolCalls: [] };
+            },
+        };
+
+        const media = {
+            async getCapabilities() {
+                return {
+                    source: 'google',
+                    model: 'gemini-3-pro-image',
+                    characterReferenceEnabled: true,
+                    characterReferenceMode: 'text_and_image',
+                    supportsCharacterReference: true,
+                    maxCharacterReferences: null,
+                    supportsDynamicAspectRatio: true,
+                    supportsNegativePrompt: true,
+                    sizingProfile: {
+                        sizingMode: 'resolution_tier',
+                        supportedAspectRatios: ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'],
+                    },
+                    availableLoras: { names: [], includeWeight: false },
+                };
+            },
+            async generate(prompt, opts) {
+                generatedCalls.push({ prompt, opts });
+                return '/user/images/_studio/aria_gen.png';
+            },
+        };
+
+        const result = await runCharacterBuilderTurn({
+            context,
+            preset: { explorationPrompt: 'Build character portrait.' },
+            messages: [{ role: 'user', content: 'Generate a widescreen portrait of Aria.' }],
+            draft,
+            sourcePolicy: { kind: 'none' },
+            profileStore,
+            media,
+        });
+
+        expect(result.finalText).toBe('Portrait generated.');
+        expect(capturedSystems[0]).toContain('<backend_capabilities>');
+        expect(capturedSystems[0]).toContain('supported_aspect_ratios: 1:1, 2:3, 3:2, 3:4, 4:3, 4:5, 5:4, 9:16, 16:9, 21:9');
+        expect(generatedCalls).toHaveLength(1);
+        expect(generatedCalls[0].opts.aspectRatio).toBe('21:9');
+        expect(generatedCalls[0].opts.references).toEqual([
+            { imagePath: '/user/images/_references/aria_ref.png', role: 'character', label: 'Aria — Default' },
+        ]);
     });
 });

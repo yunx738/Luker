@@ -6,8 +6,12 @@ import path from 'node:path';
 
 import { copyBackendTree } from '../desktop-app/scripts/prepare-backend.mjs';
 import { stageMobileRuntime } from '../scripts/stage-mobile-runtime.mjs';
-import { getVersion, resolveBuildMetadata } from '../src/util.js';
-import { formatLukerDisplayVersion } from '../public/scripts/util/version-display.js';
+import { getVersion, resolveBuildMetadata, resolveEnvGitMetadata } from '../src/util.js';
+import {
+    formatCompactVersion,
+    formatLukerDisplayVersion,
+    parseNpmDevVersion,
+} from '../public/scripts/util/version-display.js';
 
 const tempDirs = [];
 
@@ -42,10 +46,36 @@ function createMinimalStageRepo(repoRoot, { version = '2.9.0' } = {}) {
     fs.writeFileSync(path.join(repoRoot, 'docs', 'zh-CN', 'changelog.md'), '# Changelog\n');
     fs.writeFileSync(path.join(repoRoot, 'docs', 'zh-TW', 'changelog.md'), '# Changelog\n');
 
-    fs.mkdirSync(path.join(repoRoot, 'dist'), { recursive: true });
-    for (const bundle of ['lib.core.bundle.js', 'lib.optional.bundle.js', 'codemirror.bundle.js']) {
-        fs.writeFileSync(path.join(repoRoot, 'dist', bundle), `// ${bundle}\n`);
+    const distDir = path.join(repoRoot, 'dist');
+    fs.mkdirSync(distDir, { recursive: true });
+    const legacyFiles = ['lib.core.bundle.js', 'lib.optional.bundle.js', 'codemirror.bundle.js'];
+    const hashedFiles = {
+        libCore: 'lib.core.111111111111.js',
+        libOptional: 'lib.optional.222222222222.js',
+        codemirror: 'codemirror.333333333333.js',
+        appInit: 'app.init.444444444444.js',
+        appCore: 'app.core.555555555555.js',
+        faviconTheme: 'favicon-theme.666666666666.js',
+    };
+    const fileNames = Object.values(hashedFiles).sort();
+    for (const fileName of [...legacyFiles, ...fileNames]) {
+        fs.writeFileSync(path.join(distDir, fileName), `// ${fileName}\n`);
     }
+    fs.writeFileSync(path.join(distDir, 'asset-manifest.json'), JSON.stringify({
+        schemaVersion: 1,
+        staticTreeHash: '0123456789ab',
+        bundles: {
+            libCore: `/_assets/${hashedFiles.libCore}`,
+            libOptional: `/_assets/${hashedFiles.libOptional}`,
+            codemirror: `/_assets/${hashedFiles.codemirror}`,
+            appInit: `/_assets/${hashedFiles.appInit}`,
+            appCore: `/_assets/${hashedFiles.appCore}`,
+            faviconTheme: `/_assets/${hashedFiles.faviconTheme}`,
+            extensions: {},
+        },
+        facades: {},
+        files: fileNames,
+    }, null, 2));
 
     fs.mkdirSync(path.join(repoRoot, 'node_modules'), { recursive: true });
 }
@@ -280,11 +310,39 @@ describe('build commit metadata and extended version identity', () => {
             deploymentKind: 'npm',
         });
 
-        // 4. Docker deploymentKind
-        const dockerVer = await getVersion({ baseDir: packagedDir, env: {}, isDockerRuntime: true });
-        expect(dockerVer.isDocker).toBe(true);
-        expect(dockerVer.isNpmPackage).toBe(false);
-        expect(dockerVer.deploymentKind).toBe('docker');
+        // 4. Docker deploymentKind prefers baked .luker-build-meta.json over stale container env and falls back to env when absent
+        const dockerVer = await getVersion({
+            baseDir: packagedDir,
+            env: {
+                LUKER_GIT_REVISION: '0000000000000000000000000000000000000000',
+                LUKER_GIT_BRANCH: 'stale-branch',
+            },
+            isDockerRuntime: true,
+        });
+        expect(dockerVer).toMatchObject({
+            isDocker: true,
+            isNpmPackage: false,
+            gitRevision: 'c609d9312',
+            gitBranch: 'release',
+            deploymentKind: 'docker',
+        });
+
+        const dockerNoMetaDir = makeTempDir('luker-docker-no-meta-');
+        fs.writeFileSync(path.join(dockerNoMetaDir, 'package.json'), JSON.stringify({ name: '@funnycups/luker', version: '2.9.0' }));
+        const dockerEnvFallback = await getVersion({
+            baseDir: dockerNoMetaDir,
+            env: {
+                LUKER_GIT_REVISION: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+                LUKER_GIT_BRANCH: 'release',
+            },
+            isDockerRuntime: true,
+        });
+        expect(dockerEnvFallback).toMatchObject({
+            isDocker: true,
+            gitRevision: 'a1b2c3d4e',
+            gitBranch: 'release',
+            deploymentKind: 'docker',
+        });
     });
 
     test('formatLukerDisplayVersion formats detached HEAD with and without gitTag', () => {
@@ -299,5 +357,86 @@ describe('build commit metadata and extended version identity', () => {
             gitRevision: 'c609d9312',
             gitTag: null,
         })).toBe('Luker 2.9.0 (c609d9312)');
+    });
+});
+
+describe('version info contract', () => {
+    test('pkgVersion carries the compatibility version read from /version', async () => {
+        const version = await getVersion();
+
+        expect(version.pkgVersion).toBe(version.stCompatVersion);
+        expect(version.pkgVersion).toMatch(/^\d+\.\d+\.\d+(?:[-+].*)?$/);
+    });
+
+    test('the fork version stays available as lukerVersion', async () => {
+        const version = await getVersion();
+
+        expect(version.lukerVersion).toMatch(/^\d+\.\d+\.\d+(?:[-+].*)?$/);
+        expect(version.agent).toBe(`Luker:${version.lukerVersion}:Cohee#1207`);
+        expect(version.compatAgent).toBe(`Luker:${version.stCompatVersion}:Cohee#1207`);
+    });
+
+    test('resolveEnvGitMetadata normalizes 40-char SHA to 9 chars and trims branch', () => {
+        const fullSha = 'a8bd55a9e1234567890abcdef1234567890abcde';
+        expect(resolveEnvGitMetadata({
+            LUKER_GIT_REVISION: `  ${fullSha}  `,
+            LUKER_GIT_BRANCH: ' release ',
+        })).toEqual({
+            gitRevision: 'a8bd55a9e',
+            gitBranch: 'release',
+        });
+        expect(resolveEnvGitMetadata({
+            LUKER_GIT_REVISION: 'a8bd55a9e',
+            LUKER_GIT_BRANCH: '',
+        })).toEqual({
+            gitRevision: 'a8bd55a9e',
+            gitBranch: null,
+        });
+        expect(resolveEnvGitMetadata({})).toEqual({
+            gitRevision: null,
+            gitBranch: null,
+        });
+    });
+});
+
+describe('version display formatting', () => {
+    test('parseNpmDevVersion parses prerelease-based and stable-based npm @dev versions', () => {
+        expect(parseNpmDevVersion('2.9.0-rc.6.dev.20261128.42.ga3bc0ea')).toEqual({
+            baseVersion: '2.9.0-rc.6',
+            date: '20261128',
+            runNumber: '42',
+            sha: 'a3bc0ea',
+        });
+
+        expect(parseNpmDevVersion('2.9.1-0.dev.20261128.7.g0012345')).toEqual({
+            baseVersion: '2.9.1',
+            date: '20261128',
+            runNumber: '7',
+            sha: '0012345',
+        });
+
+        expect(parseNpmDevVersion('2.9.0')).toBeNull();
+        expect(parseNpmDevVersion('2.9.0-rc.6')).toBeNull();
+    });
+
+    test('formatLukerDisplayVersion formats npm @dev versions like git builds while leaving other builds unchanged', () => {
+        expect(formatLukerDisplayVersion('2.9.0-rc.6.dev.20261128.42.ga3bc0ea'))
+            .toBe('Luker 2.9.0-rc.6 \'dev\' (a3bc0ea)');
+
+        expect(formatLukerDisplayVersion('2.9.1-0.dev.20261128.7.g0012345'))
+            .toBe('Luker 2.9.1 \'dev\' (0012345)');
+
+        expect(formatLukerDisplayVersion('2.9.0'))
+            .toBe('Luker 2.9.0');
+
+        expect(formatLukerDisplayVersion('2.9.0-rc.6', { gitBranch: 'release', gitRevision: 'a3bc0ea' }))
+            .toBe('Luker 2.9.0-rc.6 \'release\' (a3bc0ea)');
+    });
+
+    test('formatCompactVersion shortens npm @dev versions and preserves regular versions', () => {
+        expect(formatCompactVersion('2.9.0-rc.6.dev.20261128.42.ga3bc0ea')).toBe('2.9.0-rc.6-dev (a3bc0ea)');
+        expect(formatCompactVersion('2.9.1-0.dev.20261128.7.g0012345')).toBe('2.9.1-dev (0012345)');
+        expect(formatCompactVersion('2.9.0-rc.6')).toBe('2.9.0-rc.6');
+        expect(formatCompactVersion('2.9.0')).toBe('2.9.0');
     });
 });

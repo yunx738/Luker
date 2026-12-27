@@ -9,7 +9,7 @@
 .wbench .wb-api-sec-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .wbench .wb-api-plug-btn,
 .wbench .wb-api-add-toggle { flex: none; }
-.wbench .wb-api-filter-seg { align-self: flex-start; max-width: 100%; }
+.wbench .wb-api-filter-seg { align-self: flex-start; max-width: 100%; flex-wrap: wrap; }
 
 /* Section 1: Quick Assignment + Per-feature overrides */
 .wbench .wb-api-panel {
@@ -357,6 +357,17 @@ dialog.wb-fp-url-dialog[data-theme="light"] {
 }
 dialog.wb-fp-url-dialog::backdrop {
     background: rgba(15, 23, 42, 0.52);
+}
+dialog.wb-fp-url-dialog > .popup-body,
+dialog.wb-fp-url-dialog > .popup-body > .popup-content {
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    width: 100%;
+    max-width: none;
+    max-height: none;
 }
 .wb-fp-url-form { display: flex; flex-direction: column; }
 .wb-fp-url-head {

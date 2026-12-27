@@ -12,6 +12,17 @@
 //   4. explanations live in the `?` popup, never under a control;
 //   5. complex-view entries are buttons at the bottom.
 
+import { resolvePublicAssetUrl } from '../../lib/asset-url.js';
+import { BUILTIN_PRESET_IDS } from '../../lib/builtin-presets.js';
+import {
+    EXTENSION_TASK_AI_TARGETS,
+    TASK_AI_TARGET_LABELS,
+    readTaskAiAssignment,
+    writeTaskAiAssignment,
+} from '../model/task-ai-assignment.js';
+import { createVisibilityRefreshController } from '../deferred-ui-refresh.js';
+import { getWorkbenchApi } from '../workbench-api.js';
+import { buildPluginGroupedPresetModel } from '../preset-selectors.js';
 import {
     bindTextCommitControl,
     isDisabled,
@@ -26,13 +37,23 @@ import {
     writeField,
     writeMaster,
 } from './core.js';
-import { fieldChoices, fieldGroupedPresetModel } from './sources.js';
+import {
+    fieldChoices,
+    fieldGroupedPresetModel,
+    listChatPresetNames,
+    listConnectionProfileChoices,
+} from './sources.js';
 import {
     destroyGroupedPresetSelect,
     enhanceGroupedPresetSelect,
-    isGroupedPresetSelectActive,
     syncGroupedPresetSelect,
 } from '../grouped-preset-select.js';
+import {
+    destroyLukerSelect,
+    enhanceLukerSelect,
+    isLukerSelectActive,
+    syncLukerSelect,
+} from '../select.js';
 
 const STYLE_ID = 'luker-settings-schema-native-css';
 const getCtx = () => globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
@@ -59,7 +80,7 @@ export function ensureNativeSettingsStyles(doc = globalThis.document) {
     const link = doc.createElement('link');
     link.id = STYLE_ID;
     link.rel = 'stylesheet';
-    link.href = new URL('./native.css', import.meta.url).href;
+    link.href = resolvePublicAssetUrl('scripts/lens-shared/settings-schema/native.css');
     doc.head.appendChild(link);
 }
 
@@ -134,6 +155,208 @@ function helpButton(title, getLines) {
 function reportError(err) {
     console.error('[settings-schema/native] write failed', err);
     globalThis.toastr?.error?.(String(err?.message || err));
+}
+
+function resolveNativeAiTargets(def) {
+    if (!def || def.aiTargets === false) return [];
+    let rawTargets = null;
+    if (Array.isArray(def.aiTargets)) {
+        rawTargets = def.aiTargets;
+    } else {
+        const extKey = String(def.extension || def.id || '').trim();
+        rawTargets = EXTENSION_TASK_AI_TARGETS[extKey] || null;
+    }
+    if (!Array.isArray(rawTargets) || rawTargets.length === 0) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawTargets) {
+        const id = typeof item === 'string'
+            ? item.trim()
+            : (item && typeof item === 'object' && typeof item.id === 'string' ? item.id.trim() : '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const label = item && typeof item === 'object' && item.label !== undefined
+            ? item.label
+            : (TASK_AI_TARGET_LABELS[id] || id);
+        out.push({ id, label });
+    }
+    return out;
+}
+
+function buildNativeTaskAiGroup(targets, { isDestroyed, onCommitted }) {
+    const rows = [];
+    const controls = [];
+
+    for (const target of targets) {
+        const slotName = resolveText(target.label);
+        const prefix = targets.length > 1 && slotName ? `${slotName} · ` : '';
+        const connLabel = `${prefix}${t('Connection profile')}`;
+        const presetLabel = `${prefix}${t('Generation preset')}`;
+
+        const connRow = el('div', {
+            class: 'lns-field lns-type-connection-profile',
+            dataset: { fieldKey: `taskAi.${target.id}.connection` },
+        });
+        const connSelect = el('select', {
+            class: 'text_pole lns-select',
+            'aria-label': connLabel,
+            dataset: { taskAiTarget: target.id, taskAiField: 'connection' },
+        });
+        connSelect.addEventListener('change', () => {
+            if (isDestroyed()) return;
+            try {
+                writeTaskAiAssignment(target.id, { connection: connSelect.value }, getCtx());
+            } catch (err) {
+                reportError(err);
+            } finally {
+                if (!isDestroyed()) onCommitted?.();
+            }
+        });
+        connRow.append(
+            el('div', { class: 'lns-head' }, el('span', { class: 'lns-label', text: connLabel })),
+            connSelect,
+        );
+        enhanceLukerSelect(connSelect, {
+            ariaLabel: connLabel,
+            wrapperClassName: 'lns-select',
+            translate: (text) => resolveText(text),
+        });
+
+        const presetRow = el('div', {
+            class: 'lns-field lns-type-preset-ref',
+            dataset: { fieldKey: `taskAi.${target.id}.preset` },
+        });
+        const presetSelect = el('select', {
+            class: 'text_pole lns-select',
+            'aria-label': presetLabel,
+            dataset: { taskAiTarget: target.id, taskAiField: 'preset' },
+        });
+        presetSelect.addEventListener('change', () => {
+            if (isDestroyed()) return;
+            try {
+                writeTaskAiAssignment(target.id, { preset: presetSelect.value }, getCtx());
+            } catch (err) {
+                reportError(err);
+            } finally {
+                if (!isDestroyed()) onCommitted?.();
+            }
+        });
+        presetRow.append(
+            el('div', { class: 'lns-head' }, el('span', { class: 'lns-label', text: presetLabel })),
+            presetSelect,
+        );
+        enhanceGroupedPresetSelect(presetSelect, {
+            resolveModel: (val) => {
+                const ctx = getCtx();
+                const assign = readTaskAiAssignment(target.id, ctx);
+                const inheritLabel = assign.defaultPreset ? t('Follow shared settings') : '';
+                return buildPluginGroupedPresetModel(ctx, listChatPresetNames(ctx), {
+                    selectedName: String(val ?? ''),
+                    mode: inheritLabel ? 'inherit' : 'root',
+                    defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly,
+                    inheritLabel,
+                    ...(inheritLabel ? { includeBuiltinOverrides: [BUILTIN_PRESET_IDS.pluginOnly] } : {}),
+                    missingLabel: t('(missing)'),
+                    translate: (text) => resolveText(text),
+                });
+            },
+            syncBackingOptions: true,
+            follow: true,
+            ariaLabel: presetLabel,
+            translate: (text) => resolveText(text),
+        });
+
+        rows.push(connRow, presetRow);
+        controls.push({
+            refresh() {
+                const ctx = getCtx();
+                const assign = readTaskAiAssignment(target.id, ctx);
+                if (!isLukerSelectActive(connSelect)) {
+                    const emptyLabel = assign.defaultConnection ? t('Follow shared settings') : t('Use default');
+                    let choices = [{ value: '', label: emptyLabel }, ...listConnectionProfileChoices(ctx, 'chat')];
+                    if (assign.connection && !choices.some(o => String(o.value) === assign.connection)) {
+                        choices = [...choices, { value: assign.connection, label: `${assign.connection} ${t('(missing)')}` }];
+                    }
+                    const sig = JSON.stringify(choices);
+                    if (connSelect.dataset.sig !== sig) {
+                        connSelect.replaceChildren(...choices.map(o => el('option', { value: String(o.value), text: o.label })));
+                        connSelect.dataset.sig = sig;
+                    }
+                    syncLukerSelect(connSelect, assign.connection);
+                }
+                if (!isLukerSelectActive(presetSelect)) {
+                    syncGroupedPresetSelect(presetSelect, assign.preset);
+                }
+            },
+            destroy() {
+                destroyLukerSelect(connSelect);
+                destroyGroupedPresetSelect(presetSelect);
+            },
+        });
+    }
+
+    const sharedDefaultLabel = el('span', { class: 'lns-label' });
+    const sharedDefaultDesc = el('span', { class: 'lns-desc' });
+    const resetSharedBtn = el('div', {
+        class: 'menu_button lns-button',
+        role: 'button',
+        tabindex: '0',
+        dataset: { taskAiResetSharedDefault: 'true' },
+        text: t('Reset shared default'),
+    });
+    onActivate(resetSharedBtn, () => {
+        if (isDestroyed()) return;
+        try {
+            writeTaskAiAssignment('default', { connection: '', preset: '' }, getCtx());
+        } catch (err) {
+            reportError(err);
+        } finally {
+            if (!isDestroyed()) onCommitted?.();
+        }
+    });
+    const sharedDefaultRow = el('div', {
+        class: 'lns-field lns-type-button',
+        dataset: { fieldKey: 'taskAi.default.reset' },
+        hidden: true,
+    },
+    el('div', { class: 'lns-head' }, sharedDefaultLabel, sharedDefaultDesc),
+    el('div', { class: 'lns-head lns-button-row' }, resetSharedBtn));
+    rows.push(sharedDefaultRow);
+
+    const refreshSharedDefaultRow = () => {
+        const ctx = getCtx();
+        const hasWorkbench = Boolean(getWorkbenchApi(ctx)?.open);
+        const shared = readTaskAiAssignment('default', ctx);
+        const parts = [];
+        if (shared.connection) parts.push(`${t('Connection profile')}: ${shared.connection}`);
+        if (shared.preset) parts.push(`${t('Generation preset')}: ${shared.preset}`);
+        const show = !hasWorkbench && parts.length > 0;
+        sharedDefaultRow.hidden = !show;
+        if (show) {
+            sharedDefaultLabel.textContent = t('Shared default override');
+            sharedDefaultDesc.textContent = parts.join(' · ');
+        }
+    };
+
+    const groupTitle = targets.length === 1 && targets[0].id === 'card-app-studio'
+        ? resolveText(targets[0].label)
+        : t('AI model & preset');
+
+    const node = el('div', { class: 'lns-group', dataset: { groupId: 'task_ai_assignment' } },
+        el('div', { class: 'lns-group-head' },
+            el('span', { class: 'lns-group-title', text: groupTitle })),
+        el('div', { class: 'lns-group-body' }, rows));
+
+    return {
+        node,
+        refresh() {
+            for (const ctrl of controls) ctrl.refresh();
+            refreshSharedDefaultRow();
+        },
+        destroy() {
+            for (const ctrl of controls) ctrl.destroy();
+        },
+    };
 }
 
 function buildField(def, field, group, getState, { isDestroyed, onCommitted, registerLifecycle }) {
@@ -248,7 +471,7 @@ function buildField(def, field, group, getState, { isDestroyed, onCommitted, reg
         });
         update = (s, disabled) => {
             select.disabled = Boolean(disabled);
-            if (isGroupedPresetSelectActive(select)) return;
+            if (isLukerSelectActive(select)) return;
             const desired = String(s[field.key] ?? '');
             syncGroupedPresetSelect(select, desired);
         };
@@ -262,23 +485,28 @@ function buildField(def, field, group, getState, { isDestroyed, onCommitted, reg
         select.addEventListener('change', () => { void commit(select.value); });
         row.append(head(), select);
         control = select;
+        enhanceLukerSelect(select, {
+            ariaLabel: label,
+            wrapperClassName: 'lns-select',
+            translate: (text) => resolveText(text),
+        });
         update = (s, disabled) => {
+            select.disabled = Boolean(disabled);
+            if (isLukerSelectActive(select)) return;
             const choices = fieldChoices(field, s);
             const sig = JSON.stringify(choices);
             if (select.dataset.sig !== sig) {
                 select.replaceChildren(...choices.map(o => el('option', { value: String(o.value), text: o.label })));
                 select.dataset.sig = sig;
             }
-            if (document.activeElement !== select || select.value !== String(s[field.key] ?? '')) {
-                select.value = String(s[field.key] ?? '');
-            }
-            select.disabled = disabled;
+            const desired = String(s[field.key] ?? '');
+            syncLukerSelect(select, desired);
         };
         forceSyncValue = () => {
             const s = readState(def);
             update(s, isDisabled(field, s));
-            select.value = String(s[field.key] ?? '');
         };
+        destroy = () => destroyLukerSelect(select);
     } else if (field.type === 'number' || field.type === 'slider') {
         const formatNum = (val) => (
             typeof field.formatDisplay === 'function' && val !== '' && val !== null && val !== undefined && Number.isFinite(Number(val))
@@ -487,6 +715,8 @@ export function renderNativeSettings(def, host, { id = '', open = false } = {}) 
         content.append(el('label', { class: 'checkbox_label lns-master' }, masterInput, el('span', { text: resolveText(def.master.label, state) })));
     }
 
+    const aiTargets = resolveNativeAiTargets(def);
+    const showGroupHeaders = def.groups.length + (aiTargets.length > 0 ? 1 : 0) > 1;
     const groupViews = [];
     for (const group of def.groups) {
         const fields = group.fields.map(field => buildField(def, field, group, getState, {
@@ -508,11 +738,22 @@ export function renderNativeSettings(def, host, { id = '', open = false } = {}) 
                 el('div', { class: 'inline-drawer-content lns-group-body' }, fields.map(f => f.row)));
         } else {
             node = el('div', { class: 'lns-group', dataset: { groupId: group.id } },
-                def.groups.length > 1 ? el('div', { class: 'lns-group-head' }, el('span', { class: 'lns-group-title', text: groupTitle }), groupDesc, help) : null,
+                showGroupHeaders ? el('div', { class: 'lns-group-head' }, el('span', { class: 'lns-group-title', text: groupTitle }), groupDesc, help) : null,
                 el('div', { class: 'lns-group-body' }, fields.map(f => f.row)));
         }
         content.append(node);
         groupViews.push({ group, node, groupDesc, fields });
+    }
+
+    const taskAiGroup = aiTargets.length > 0
+        ? buildNativeTaskAiGroup(aiTargets, {
+            isDestroyed: () => destroyed,
+            onCommitted: () => refresh(),
+        })
+        : null;
+    if (taskAiGroup) {
+        content.append(taskAiGroup.node);
+        parts.push(taskAiGroup);
     }
 
     const usableLinks = (def.links || []).filter(link => typeof link.run === 'function');
@@ -549,18 +790,18 @@ export function renderNativeSettings(def, host, { id = '', open = false } = {}) 
     target.append(block);
     wasConnected = block.isConnected;
 
-    function refresh() {
+    function refreshHeaderNow() {
         if (destroyed) return;
-        if (block.isConnected) {
-            wasConnected = true;
-        } else if (wasConnected || !block.parentNode) {
-            return;
-        }
         state = readState(def);
         statusEl.textContent = readStatus(def, state);
         const sTone = typeof def.statusTone === 'function' ? String(def.statusTone(state) || '') : '';
         statusEl.classList.toggle('is-error', sTone === 'error');
         statusEl.classList.toggle('is-warn', sTone === 'warn');
+    }
+
+    function refreshBodyNow() {
+        if (destroyed) return;
+        state = readState(def);
         if (masterInput) masterInput.checked = Boolean(readMaster(def));
         for (const view of groupViews) {
             const visible = isVisible(view.group, state) && view.fields.some(f => f.visible(state));
@@ -569,24 +810,57 @@ export function renderNativeSettings(def, host, { id = '', open = false } = {}) 
             view.groupDesc.textContent = typeof view.group.describe === 'function' ? resolveText(view.group.describe, state) : '';
             for (const f of view.fields) f.refresh(state);
         }
+        taskAiGroup?.refresh();
+    }
+
+    const headerRefresh = createVisibilityRefreshController({
+        getTarget: () => block,
+        onRefresh: refreshHeaderNow,
+    });
+    const bodyRefresh = createVisibilityRefreshController({
+        getTarget: () => content,
+        onRefresh: refreshBodyNow,
+    });
+
+    function refresh({ force = false } = {}) {
+        if (destroyed) return;
+        if (block.isConnected) {
+            wasConnected = true;
+            if (force) {
+                headerRefresh.flush();
+                bodyRefresh.flush();
+            } else {
+                headerRefresh.schedule();
+                bodyRefresh.schedule();
+            }
+            return;
+        }
+        if (wasConnected || !block.parentNode) {
+            return;
+        }
+        refreshHeaderNow();
+        refreshBodyNow();
     }
 
     const unsubscribe = subscribeDef(def, () => {
         for (const h of lifecycleHandlers) h.onStoreUpdate?.();
         refresh();
     });
-    const unsubscribeCatalog = subscribeContextCatalogEvents(refresh, {
+    const unsubscribeCatalog = subscribeContextCatalogEvents(() => refresh(), {
         onSettingsUpdated: () => {
             for (const h of lifecycleHandlers) h.onPersisted?.();
         },
     });
-    refresh();
+    refreshHeaderNow();
+    refreshBodyNow();
     const handle = {
         el: block,
         refresh,
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            headerRefresh.destroy();
+            bodyRefresh.destroy();
             unsubscribe();
             unsubscribeCatalog();
             for (const f of parts) f.destroy();
@@ -637,28 +911,44 @@ export function renderNativeEntry(def, host, { id = '', onOpen }) {
     target.append(block);
     wasConnected = block.isConnected;
 
-    const refresh = () => {
+    const refreshNow = () => {
         if (destroyed) return;
-        if (block.isConnected) {
-            wasConnected = true;
-        } else if (wasConnected || !block.parentNode) {
-            return;
-        }
         const entryState = readState(def);
         statusEl.textContent = readStatus(def, entryState);
         const sTone = typeof def.statusTone === 'function' ? String(def.statusTone(entryState) || '') : '';
         statusEl.classList.toggle('is-error', sTone === 'error');
         statusEl.classList.toggle('is-warn', sTone === 'warn');
     };
-    const unsubscribe = subscribeDef(def, refresh);
-    const unsubscribeCatalog = subscribeContextCatalogEvents(refresh);
-    refresh();
+    const entryRefresh = createVisibilityRefreshController({
+        getTarget: () => block,
+        onRefresh: refreshNow,
+    });
+    const refresh = ({ force = false } = {}) => {
+        if (destroyed) return;
+        if (block.isConnected) {
+            wasConnected = true;
+            if (force) {
+                entryRefresh.flush();
+            } else {
+                entryRefresh.schedule();
+            }
+            return;
+        }
+        if (wasConnected || !block.parentNode) {
+            return;
+        }
+        refreshNow();
+    };
+    const unsubscribe = subscribeDef(def, () => refresh());
+    const unsubscribeCatalog = subscribeContextCatalogEvents(() => refresh());
+    refreshNow();
     const handle = {
         el: block,
         refresh,
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            entryRefresh.destroy();
             unsubscribe();
             unsubscribeCatalog();
             mountedBlocks.delete(block);

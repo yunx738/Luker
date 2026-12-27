@@ -8,6 +8,7 @@ import {
 } from '../../public/scripts/extensions/connection-manager/profile-normalization.js';
 
 const settings = { connectionManager: { profiles: [] } };
+const proxies = [];
 jest.unstable_mockModule('../../public/script.js', () => ({ CONNECT_API_MAP: {} }));
 jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({ extension_settings: settings }));
 jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
@@ -16,15 +17,15 @@ jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
         MAKERSUITE: 'makersuite',
         OPENAI: 'openai',
     },
-    proxies: [],
+    proxies,
 }));
 
 const { resolveChatCompletionRequestProfile } = await import(
     '../../public/scripts/extensions/connection-manager/profile-resolver.js'
 );
 
-describe('CC profile normalization backfills canonical defaults and removes legacy exclude', () => {
-    test('backfills all canonical CC_PROFILE_DEFAULTS on minimal cc profiles so switching clears stale values', () => {
+describe('CC profile normalization avoids in-place default backfill while command execution applies canonical resets', () => {
+    test('does not mutate undeclared CC_PROFILE_DEFAULTS fields onto minimal cc profiles while resolveProfileCommandExecution computes canonical resets', () => {
         const legacyGeminiProfile = {
             id: 'legacy-gemini',
             name: 'Legacy Gemini',
@@ -35,13 +36,10 @@ describe('CC profile normalization backfills canonical defaults and removes lega
 
         const mutated = normalizeConnectionProfile(legacyGeminiProfile);
 
-        expect(mutated).toBe(true);
-        for (const [field, expectedDefault] of Object.entries(CC_PROFILE_DEFAULTS)) {
-            expect(legacyGeminiProfile[field]).toBe(expectedDefault);
+        expect(mutated).toBe(false);
+        for (const field of Object.keys(CC_PROFILE_DEFAULTS)) {
+            expect(Object.hasOwn(legacyGeminiProfile, field)).toBe(false);
         }
-        expect(legacyGeminiProfile['function-calling-plain-text']).toBe('false');
-        expect(legacyGeminiProfile['prompt-post-processing']).toBe('none');
-        expect(legacyGeminiProfile['openrouter-middleout']).toBe('on');
         expect(Object.hasOwn(legacyGeminiProfile, 'exclude')).toBe(false);
 
         for (const command of ['custom-include-body', 'custom-exclude-body', 'custom-include-headers']) {
@@ -63,12 +61,11 @@ describe('CC profile normalization backfills canonical defaults and removes lega
         });
     });
 
-    test('backfills nullish fields while preserving explicit values', () => {
+    test('preserves explicit values and skips api-url reset on partial cc profiles without api', () => {
         const profile = {
             id: 'partial-cc',
             name: 'Partial CC',
             mode: 'cc',
-            api: 'custom',
             'custom-models': '[]',
             'custom-include-body': 'top_k: 20',
             'custom-exclude-body': null,
@@ -79,15 +76,26 @@ describe('CC profile normalization backfills canonical defaults and removes lega
 
         const mutated = normalizeConnectionProfile(profile);
 
-        expect(mutated).toBe(true);
+        expect(mutated).toBe(false);
         expect(profile['custom-include-body']).toBe('top_k: 20');
-        expect(profile['custom-exclude-body']).toBe('');
-        expect(profile['custom-include-headers']).toBe('');
+        expect(profile['custom-exclude-body']).toBeNull();
+        expect(profile['custom-include-headers']).toBeUndefined();
         expect(profile['function-calling-plain-text']).toBe('true');
         expect(profile['prompt-post-processing']).toBe('merge');
+        expect(resolveProfileCommandExecution(profile, 'custom-exclude-body')).toEqual({
+            skip: false,
+            argument: '',
+            forceEmpty: true,
+        });
+        expect(resolveProfileCommandExecution(profile, 'custom-include-headers')).toEqual({
+            skip: false,
+            argument: '',
+            forceEmpty: true,
+        });
+        expect(resolveProfileCommandExecution(profile, 'api-url')).toEqual({ skip: true });
     });
 
-    test('strips legacy profile.exclude and backfills omitted fields instead of preserving exclusions', () => {
+    test('strips legacy profile.exclude without writing undeclared fields while execution still resets them', () => {
         const legacyExcludedProfile = {
             id: 'legacy-excluded-cc',
             name: 'Legacy Excluded',
@@ -101,8 +109,8 @@ describe('CC profile normalization backfills canonical defaults and removes lega
 
         expect(mutated).toBe(true);
         expect(Object.hasOwn(legacyExcludedProfile, 'exclude')).toBe(false);
-        expect(legacyExcludedProfile['custom-include-body']).toBe('');
-        expect(legacyExcludedProfile['function-calling-plain-text']).toBe('false');
+        expect(Object.hasOwn(legacyExcludedProfile, 'custom-include-body')).toBe(false);
+        expect(Object.hasOwn(legacyExcludedProfile, 'function-calling-plain-text')).toBe(false);
         expect(resolveProfileCommandExecution(legacyExcludedProfile, 'custom-include-body')).toEqual({
             skip: false,
             argument: '',
@@ -192,6 +200,7 @@ describe('resolveChatProfileKnobs and profile-resolver isolation against main-AP
             custom_include_body: '',
             custom_exclude_body: '',
             custom_include_headers: '',
+            secret_id: '',
             reverse_proxy: '',
             proxy_password: '',
         });
@@ -277,5 +286,126 @@ describe('resolveChatProfileKnobs and profile-resolver isolation against main-AP
         expect(apiSettingsOverride.custom_include_body).toBe('');
         expect(apiSettingsOverride.custom_exclude_body).toBe('');
         expect(apiSettingsOverride.custom_include_headers).toBe('');
+    });
+
+    test('preserves inline proxy-url and proxy-password when profile.proxy is the None sentinel', () => {
+        proxies.splice(0, proxies.length, { name: 'None', url: '', password: '' });
+        settings.connectionManager.profiles = [
+            {
+                name: 'Inline Proxy With None Sentinel',
+                mode: 'cc',
+                api: 'openai',
+                proxy: 'None',
+                'proxy-url': 'https://inline-proxy.example/v1',
+                'proxy-password': 'inline-proxy-secret',
+            },
+        ];
+
+        const { apiSettingsOverride } = resolveChatCompletionRequestProfile({
+            profileName: 'Inline Proxy With None Sentinel',
+            defaultSource: 'openai',
+        });
+
+        expect(apiSettingsOverride.reverse_proxy).toBe('https://inline-proxy.example/v1');
+        expect(apiSettingsOverride.proxy_password).toBe('inline-proxy-secret');
+        proxies.splice(0, proxies.length);
+    });
+
+    test('maps legacy custom-include-* onto non-custom additional_parameters when additional-parameters is missing or empty while preserving self-supplied auth isolation and explicit additional-parameters precedence', () => {
+        settings.connectionManager.profiles = [
+            {
+                name: 'Legacy Gemini Params',
+                mode: 'cc',
+                api: 'makersuite',
+                model: 'gemini-2.5-pro',
+                'custom-include-body': 'generationConfig:\n  topK: 16\n',
+                'custom-exclude-body': '- safetySettings\n',
+                'custom-include-headers': 'X-Legacy-Header: enabled\n',
+            },
+            {
+                name: 'Legacy Self Auth Relay',
+                mode: 'cc',
+                api: 'openai',
+                model: 'gpt-4o',
+                'base-url': 'https://relay.example/v1',
+                'custom-include-body': 'service_tier: flex\n',
+                'custom-include-headers': 'Authorization: Bearer sk-self-supplied\n',
+            },
+            {
+                name: 'Modern Gemini Params',
+                mode: 'cc',
+                api: 'makersuite',
+                model: 'gemini-2.5-pro',
+                'additional-parameters': JSON.stringify({
+                    include_body: 'generationConfig:\n  topK: 32',
+                    exclude_body: '- cachedContent',
+                    include_headers: 'X-Modern: 1',
+                }),
+                'custom-include-body': 'ignored: true',
+            },
+        ];
+
+        const legacyResolved = resolveChatCompletionRequestProfile({
+            profileName: 'Legacy Gemini Params',
+            defaultSource: 'openai',
+        });
+        expect(legacyResolved.apiSettingsOverride.additional_parameters).toEqual({
+            makersuite: {
+                include_body: 'generationConfig:\n  topK: 16\n',
+                exclude_body: '- safetySettings\n',
+                include_headers: 'X-Legacy-Header: enabled\n',
+            },
+        });
+
+        const selfAuthResolved = resolveChatCompletionRequestProfile({
+            profileName: 'Legacy Self Auth Relay',
+            defaultSource: 'openai',
+        });
+        expect(selfAuthResolved.apiSettingsOverride.additional_parameters).toEqual({
+            openai: {
+                include_body: '',
+                exclude_body: '',
+                include_headers: '',
+            },
+        });
+        expect(selfAuthResolved.apiSettingsOverride.custom_include_headers).toBe('Authorization: Bearer sk-self-supplied\n');
+
+        const modernResolved = resolveChatCompletionRequestProfile({
+            profileName: 'Modern Gemini Params',
+            defaultSource: 'openai',
+        });
+        expect(modernResolved.apiSettingsOverride.additional_parameters).toEqual({
+            makersuite: {
+                include_body: 'generationConfig:\n  topK: 32',
+                exclude_body: '- cachedContent',
+                include_headers: 'X-Modern: 1',
+            },
+        });
+    });
+
+    test('request-specific profiles retain independent Gemini history cache choices', () => {
+        settings.connectionManager.profiles = [
+            { name: 'History', mode: 'cc', api: 'openrouter', 'gemini-enable-history-cache': 'true', 'gemini-cache-keep-recent-turns': '3' },
+            { name: 'System', mode: 'cc', api: 'openrouter', 'gemini-enable-history-cache': 'false', 'gemini-cache-keep-recent-turns': '2' },
+        ];
+        expect(resolveChatCompletionRequestProfile({ profileName: 'History' }).apiSettingsOverride).toMatchObject({
+            gemini_enable_history_cache: true,
+            gemini_cache_keep_recent_turns: 3,
+        });
+        expect(resolveChatCompletionRequestProfile({ profileName: 'System' }).apiSettingsOverride).toMatchObject({
+            gemini_enable_history_cache: false,
+            gemini_cache_keep_recent_turns: 2,
+        });
+    });
+
+    test('legacy profiles emit safe Gemini cache defaults; invalid explicit values fail', () => {
+        settings.connectionManager.profiles = [{ name: 'Legacy', mode: 'cc', api: 'openrouter' }];
+        const result = resolveChatCompletionRequestProfile({ profileName: 'Legacy' }).apiSettingsOverride;
+        expect(result).toMatchObject({
+            gemini_enable_history_cache: false,
+            gemini_cache_keep_recent_turns: 2,
+        });
+        settings.connectionManager.profiles[0]['gemini-cache-keep-recent-turns'] = '0';
+        expect(() => resolveChatCompletionRequestProfile({ profileName: 'Legacy' })).toThrow('positive integer');
     });
 });

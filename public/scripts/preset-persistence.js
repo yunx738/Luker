@@ -1,4 +1,9 @@
 import { getRequestHeaders } from '../script.js';
+import {
+    invalidatePresetListResourceReads,
+    invalidatePresetResourceReads,
+} from './lib/preset-resource-invalidation.js';
+import { clearPresetDeleted } from './util/preset-hydration.js';
 
 /**
  * Saves a preset to the server with a full write.
@@ -23,6 +28,15 @@ export async function persistPreset(options) {
     });
 
     const data = response.ok ? await response.json() : null;
+    if (response.ok) {
+        const savedName = data?.name || name;
+        clearPresetDeleted(apiId, savedName);
+        const namesToInvalidate = savedName && savedName !== name ? [name, savedName] : [savedName || name];
+        invalidatePresetResourceReads(apiId, namesToInvalidate);
+        if (options?.invalidateList || (savedName && savedName !== name)) {
+            invalidatePresetListResourceReads(apiId);
+        }
+    }
     return {
         ok: response.ok,
         response,

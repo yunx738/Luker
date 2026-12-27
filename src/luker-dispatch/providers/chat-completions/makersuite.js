@@ -16,7 +16,7 @@ import {
     GEMINI_SAFETY,
     VERTEX_SAFETY,
 } from '../../../constants.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { getVertexAIAuth, getProjectIdFromServiceAccount } from '../../../endpoints/google.js';
 import { getVertexApiHost } from '../../../endpoints/vertex-host.js';
 import {
@@ -28,6 +28,7 @@ import {
     buildGeminiFunctionDeclaration,
     convertGeminiToolChoice,
     getConfigValue,
+    isValidHostLabel,
 } from '../../../util.js';
 import {
     resolveModelCapabilities,
@@ -40,6 +41,8 @@ import {
     resolveSchemaPropertyAtPath,
 } from '../../../../public/scripts/lib/streaming-tool-reply.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { attachDispatchHttpStatus, createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
 import { normalizeReasoningToken } from './reasoning-params.js';
 import {
@@ -47,10 +50,14 @@ import {
     handleProviderDispatchError,
     relayUpstreamResponse,
 } from './upstream-relay.js';
-import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
+import {
+    isInvalidUrlError,
+    resolveUpstreamEndpoint,
+    resolveVertexBaseUrl,
+} from '../../../util/upstream-endpoint.js';
+import { createFetchAbortError } from '../../../util/node-fetch.js';
 
 const API_MAKERSUITE = 'https://generativelanguage.googleapis.com';
-const API_VERTEX_AI = 'https://us-central1-aiplatform.googleapis.com';
 
 /**
  * Build a minimal request shim for helpers (getVertexAIAuth) that expect
@@ -79,47 +86,97 @@ export async function dispatchMakerSuite(ctx) {
     const useVertexAi = body.chat_completion_source === CHAT_COMPLETION_SOURCES.VERTEXAI;
     const apiName = useVertexAi ? 'Google Vertex AI' : 'Google AI Studio';
 
+    const hasSelfSuppliedAuth = shouldSuppressSavedSecretForCustomHeaders(body);
     let apiUrl;
-    let apiKey;
+    let apiKey = '';
     let authHeader;
     let authType;
+    let authProjectId = '';
+    let endpointMode = 'official';
+    const vertexRegion = body.vertexai_region || 'us-central1';
 
     if (useVertexAi) {
-        try {
-            apiUrl = new URL(normalizeProviderBaseUrl('vertexai', body.reverse_proxy || body.base_url || API_VERTEX_AI));
-        } catch (parseErr) {
-            const err = new Error(`${apiName} upstream URL invalid: ${parseErr?.message || parseErr}`);
+        if (!isValidHostLabel(vertexRegion)) {
+            console.warn('Vertex AI region is not valid');
+            const err = createDispatchHttpError('Vertex AI region is not valid.', 400);
             ctx.inspection.fail(err, 400);
             ctx.emit.error(err);
             return;
         }
+        let vertexEndpoint;
         try {
-            const auth = await getVertexAIAuth(buildLegacyRequestShim(ctx));
-            authHeader = auth.authHeader;
-            authType = auth.authType;
-            console.debug(`Using Vertex AI authentication type: ${authType}`);
-        } catch (authErr) {
-            console.warn(`${apiName} authentication failed: ${authErr.message}`);
-            const err = new Error(authErr.message);
-            ctx.inspection.fail(err, 400);
-            ctx.emit.error(err);
+            vertexEndpoint = resolveVertexBaseUrl(body, vertexRegion, getVertexApiHost);
+            new URL(vertexEndpoint.origin);
+        } catch (parseErr) {
+            if (isInvalidUrlError(parseErr)) {
+                const err = createDispatchHttpError(`${apiName} upstream URL invalid: ${parseErr?.message || parseErr}`, 400);
+                ctx.inspection.fail(err, 400);
+                ctx.emit.error(err);
+                return;
+            }
+            const taggedErr = attachDispatchHttpStatus(parseErr, 400);
+            ctx.inspection.fail(taggedErr, taggedErr.status);
+            ctx.emit.error(taggedErr);
+            return;
+        }
+        apiUrl = vertexEndpoint.origin.replace(/\/$/, '');
+        endpointMode = vertexEndpoint.mode;
+        if (hasSelfSuppliedAuth && endpointMode !== 'reverse_proxy') {
+            authHeader = '';
+            authType = 'keyless';
+        } else {
+            try {
+                const auth = await getVertexAIAuth(buildLegacyRequestShim(ctx), { signal: ctx.signal });
+                authHeader = auth.authHeader;
+                authType = auth.authType;
+                apiKey = auth.apiKey || '';
+                authProjectId = auth.projectId || '';
+                console.debug(`Using Vertex AI authentication type: ${authType}`);
+            } catch (authErr) {
+                if (authErr?.name === 'AbortError' || authErr?.code === 'ABORT_ERR' || ctx.signal?.aborted) {
+                    handleProviderDispatchError(ctx, authErr, apiName);
+                    return;
+                }
+                console.warn(`${apiName} authentication failed: ${authErr.message}`);
+                const taggedAuthErr = attachDispatchHttpStatus(authErr, 400);
+                ctx.inspection.fail(taggedAuthErr, taggedAuthErr.status);
+                ctx.emit.error(taggedAuthErr);
+                return;
+            }
+        }
+        if (ctx.signal?.aborted) {
+            handleProviderDispatchError(ctx, createFetchAbortError(ctx.signal.reason), apiName);
             return;
         }
     } else {
+        let endpoint;
         try {
-            apiUrl = new URL(normalizeProviderBaseUrl('makersuite', body.reverse_proxy || body.base_url || API_MAKERSUITE));
+            endpoint = resolveUpstreamEndpoint({
+                source: 'makersuite',
+                body,
+                defaultUrl: API_MAKERSUITE,
+                readSecret: () => (hasSelfSuppliedAuth ? '' : ctx.secrets.read(SECRET_KEYS.MAKERSUITE)),
+            });
+            new URL(endpoint.url);
         } catch (parseErr) {
-            const err = new Error(`${apiName} upstream URL invalid: ${parseErr?.message || parseErr}`);
-            ctx.inspection.fail(err, 400);
-            ctx.emit.error(err);
+            if (isInvalidUrlError(parseErr)) {
+                const err = createDispatchHttpError(`${apiName} upstream URL invalid: ${parseErr?.message || parseErr}`, 400);
+                ctx.inspection.fail(err, 400);
+                ctx.emit.error(err);
+                return;
+            }
+            const taggedErr = attachDispatchHttpStatus(parseErr, 400);
+            ctx.inspection.fail(taggedErr, taggedErr.status);
+            ctx.emit.error(taggedErr);
             return;
         }
-        const bodyApiKey = typeof body.proxy_password === 'string' ? body.proxy_password : '';
-        apiKey = bodyApiKey || ctx.secrets.read(SECRET_KEYS.MAKERSUITE) || '';
+        apiUrl = endpoint.url.replace(/\/$/, '');
+        apiKey = endpoint.apiKey;
+        endpointMode = endpoint.mode;
 
-        if (!body.base_url && !body.reverse_proxy && !apiKey) {
+        if (endpointMode === 'official' && !apiKey && !hasSelfSuppliedAuth) {
             console.warn(`${apiName} API key is missing.`);
-            const err = new Error(`${apiName} API key is missing`);
+            const err = createDispatchHttpError(`${apiName} API key is missing`, 400);
             ctx.inspection.fail(err, 400);
             ctx.emit.error(err);
             return;
@@ -138,6 +195,8 @@ export async function dispatchMakerSuite(ctx) {
     const aspectRatio = typeof body.request_image_aspect_ratio === 'string' ? body.request_image_aspect_ratio.trim() : '';
     const imageSize = typeof body.request_image_resolution === 'string' ? body.request_image_resolution.trim() : '';
     const caps = resolveModelCapabilities(model, { source: useVertexAi ? 'vertexai' : 'makersuite' });
+    const normalizedModelId = String(caps.modelId || model).replace(/^.*\//, '');
+    const isUpperCaseThinkingLevel = caps.family === 'gemini-4' || caps.family === 'gemini-helium';
 
     const responseMimeType = body.responseMimeType ?? (body.json_schema ? 'application/json' : undefined);
     const responseSchema = body.responseSchema ?? (body.json_schema ? body.json_schema.value : undefined);
@@ -215,6 +274,12 @@ export async function dispatchMakerSuite(ctx) {
             delete generationConfig.seed;
         }
 
+        // Foreground segment output limit for Gemini 4 Carbon / Argon
+        const gemini4UnaryLimit = stream ? 65536 : 32768;
+        if (/^gemini-4-(?:carbon|argon)(?:-|$)/i.test(normalizedModelId) && generationConfig.maxOutputTokens > gemini4UnaryLimit) {
+            generationConfig.maxOutputTokens = gemini4UnaryLimit;
+        }
+
         const enableImageModality = requestImages && caps.media.imageOutput !== 'unsupported';
         if (enableImageModality) {
             generationConfig.responseModalities = ['text', 'image'];
@@ -255,7 +320,10 @@ export async function dispatchMakerSuite(ctx) {
             if (reasoningToken === 'off') {
                 if (caps.reasoning.canDisable) {
                     if (caps.reasoning.mode === 'thinking_level') {
-                        thinkingConfig.thinkingLevel = resolveReasoningEffort('off', caps);
+                        const offLevel = resolveReasoningEffort('off', caps);
+                        if (typeof offLevel === 'string' && offLevel.length > 0) {
+                            thinkingConfig.thinkingLevel = isUpperCaseThinkingLevel ? offLevel.toUpperCase() : offLevel;
+                        }
                     } else if (caps.reasoning.offBehavior === 'budget_zero') {
                         thinkingConfig.thinkingBudget = 0;
                     }
@@ -266,7 +334,7 @@ export async function dispatchMakerSuite(ctx) {
                     thinkingConfig.thinkingBudget = thinkingBudget;
                 }
                 if (typeof thinkingBudget === 'string' && thinkingBudget.length > 0) {
-                    thinkingConfig.thinkingLevel = thinkingBudget;
+                    thinkingConfig.thinkingLevel = isUpperCaseThinkingLevel ? thinkingBudget.toUpperCase() : thinkingBudget;
                 }
             }
 
@@ -349,48 +417,55 @@ export async function dispatchMakerSuite(ctx) {
         };
 
         if (useVertexAi) {
-            if (authType === 'express') {
-                // For Express mode (API key authentication), use the key parameter
-                const keyParam = authHeader.replace('Bearer ', '');
-                const region = body.vertexai_region || 'us-central1';
-                const projectId = body.vertexai_express_project_id;
-                const baseUrl = getVertexApiHost(region);
-                url = projectId
-                    ? `${baseUrl}/v1/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${responseType}?key=${keyParam}${stream ? '&alt=sse' : ''}`
-                    : `${baseUrl}/v1/publishers/google/models/${model}:${responseType}?key=${keyParam}${stream ? '&alt=sse' : ''}`;
+            const projectPrefix = body.vertexai_express_project_id
+                ? `/projects/${encodeURIComponent(String(body.vertexai_express_project_id).trim())}/locations/${vertexRegion}`
+                : '';
+
+            if (authType === 'proxy') {
+                // For proxy mode, use the preserved proxy URL with Authorization header
+                url = `${apiUrl}/v1/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
+                headers['Authorization'] = authHeader;
+            } else if (authType === 'keyless') {
+                url = `${apiUrl}/v1${projectPrefix}/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
+            } else if (authType === 'express') {
+                const keyParam = apiKey || authHeader.replace('Bearer ', '');
+                if (endpointMode === 'base_url') {
+                    url = `${apiUrl}/v1${projectPrefix}/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
+                    headers['x-goog-api-key'] = keyParam;
+                } else {
+                    url = `${apiUrl}/v1${projectPrefix}/publishers/google/models/${model}:${responseType}?key=${encodeURIComponent(keyParam)}${stream ? '&alt=sse' : ''}`;
+                }
             } else if (authType === 'full') {
                 // For Full mode (service account authentication), use project-specific URL
-                // Get project ID from Service Account JSON
-                const serviceAccountJson = ctx.secrets.read(SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
-                if (!serviceAccountJson) {
-                    console.warn('Vertex AI Service Account JSON is missing.');
-                    const err = new Error('Vertex AI Service Account JSON is missing');
-                    ctx.inspection.fail(err, 400);
-                    ctx.emit.error(err);
-                    return;
-                }
+                let projectId = authProjectId;
+                if (!projectId) {
+                    const serviceAccountJson = ctx.secrets.read(SECRET_KEYS.VERTEXAI_SERVICE_ACCOUNT);
+                    if (!serviceAccountJson) {
+                        console.warn('Vertex AI Service Account JSON is missing.');
+                        const err = createDispatchHttpError('Vertex AI Service Account JSON is missing', 400);
+                        ctx.inspection.fail(err, 400);
+                        ctx.emit.error(err);
+                        return;
+                    }
 
-                let projectId;
-                try {
-                    const serviceAccount = JSON.parse(serviceAccountJson);
-                    projectId = getProjectIdFromServiceAccount(serviceAccount);
-                } catch (error) {
-                    console.error('Failed to extract project ID from Service Account JSON:', error);
-                    const err = new Error('Failed to extract project ID from Service Account JSON');
-                    ctx.inspection.fail(err, 400);
-                    ctx.emit.error(err);
-                    return;
+                    try {
+                        const serviceAccount = JSON.parse(serviceAccountJson);
+                        projectId = getProjectIdFromServiceAccount(serviceAccount);
+                    } catch (error) {
+                        console.error('Failed to extract project ID from Service Account JSON:', error);
+                        const err = createDispatchHttpError('Failed to extract project ID from Service Account JSON', 400);
+                        ctx.inspection.fail(err, 400);
+                        ctx.emit.error(err);
+                        return;
+                    }
                 }
-                const region = body.vertexai_region || 'us-central1';
-                url = `${getVertexApiHost(region)}/v1/projects/${projectId}/locations/${region}/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
-                headers['Authorization'] = authHeader;
-            } else {
-                // For proxy mode, use the original URL with Authorization header
-                url = `${apiUrl.toString().replace(/\/$/, '')}/v1/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
+                url = `${apiUrl}/v1/projects/${encodeURIComponent(String(projectId).trim())}/locations/${vertexRegion}/publishers/google/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`;
                 headers['Authorization'] = authHeader;
             }
         } else {
-            url = `${apiUrl.toString().replace(/\/$/, '')}/${apiVersion}/models/${model}:${responseType}?key=${apiKey}${stream ? '&alt=sse' : ''}`;
+            url = (!apiKey && (endpointMode === 'base_url' || hasSelfSuppliedAuth))
+                ? `${apiUrl}/${apiVersion}/models/${model}:${responseType}${stream ? '?alt=sse' : ''}`
+                : `${apiUrl}/${apiVersion}/models/${model}:${responseType}?key=${encodeURIComponent(apiKey)}${stream ? '&alt=sse' : ''}`;
         }
 
         applyAdditionalParameters(requestBody, headers, body, { nestedBodyKey: 'generationConfig' });

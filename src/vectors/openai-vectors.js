@@ -1,8 +1,14 @@
-import fetch from 'node-fetch';
-import { SECRET_KEYS, readSecret } from '../endpoints/secrets.js';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
+import { SECRET_KEYS, parseRequestedSecretId, parseStrictSecretId, resolveRequestSecret, resolveSecretValue } from '../secrets/manager.js';
+import { NANOGPT_HOST } from '../nanogpt-host.js';
 import { OPENROUTER_HEADERS } from '../constants.js';
 import { attachInspectionEndpoint, getInspectionAbortSignal } from '../request-inspector.js';
-import { normalizeProviderBaseUrl } from '../util/base-url.js';
+import { buildValidatedSubdomainUrl, normalizeProviderBaseUrl } from '../util/base-url.js';
+import { resolveReverseProxyUrl } from '../util/upstream-endpoint.js';
+import { parseVectorJsonResponse, resolveVectorFetch } from './errors.js';
+
+const fetch = guardAbortedFetch(rawFetch);
 
 const SOURCES = {
     'togetherai': {
@@ -51,7 +57,7 @@ const SOURCES = {
     },
     'nanogpt': {
         secretKey: SECRET_KEYS.NANOGPT,
-        url: 'https://nano-gpt.com/api/v1',
+        url: `${NANOGPT_HOST}/api/v1`,
         model: 'text-embedding-3-small',
         headers: {},
         processBody: () => {},
@@ -95,16 +101,33 @@ export async function getOpenAIBatchVector(texts, source, directories, model = '
         ? settings.urlOverride.trim()
         : null;
     const reverseProxy = typeof settings.reverseProxy === 'string' ? settings.reverseProxy.trim() : '';
+    const rawBaseUrl = typeof settings.baseUrl === 'string' && settings.baseUrl.trim()
+        ? settings.baseUrl.trim()
+        : (typeof settings.base_url === 'string' && settings.base_url.trim()
+            ? settings.base_url.trim()
+            : (typeof request?.body?.base_url === 'string' && request.body.base_url.trim()
+                ? request.body.base_url.trim()
+                : ''));
     const proxyPassword = typeof settings.proxyPassword === 'string' ? settings.proxyPassword : '';
-    const secretId = typeof settings.secretId === 'string' && settings.secretId.trim()
-        ? settings.secretId.trim()
-        : null;
 
-    const key = reverseProxy
-        ? proxyPassword
-        : readSecret(directories, config.secretKey, secretId);
+    let key;
+    if (reverseProxy) {
+        key = proxyPassword;
+    } else {
+        const secretId = settings.secretId || (request ? parseRequestedSecretId(request) : '');
+        const strictSecretId = parseStrictSecretId(settings.strictSecretId)
+            || parseStrictSecretId(settings.strict_secret_id)
+            || parseStrictSecretId(request);
+        key = request?.user?.directories
+            ? resolveRequestSecret(request, config.secretKey, {
+                ...(secretId ? { secretId } : {}),
+                ...(strictSecretId ? { strictSecretId: true } : {}),
+            })
+            : resolveSecretValue({ directories, key: config.secretKey, secretId, strictSecretId });
+    }
 
-    if (!key) {
+    const hasCustomUrl = Boolean(reverseProxy || rawBaseUrl);
+    if (!key && !hasCustomUrl) {
         console.warn('No API key found');
         throw new Error('No API key found');
     }
@@ -113,11 +136,21 @@ export async function getOpenAIBatchVector(texts, source, directories, model = '
 
     let url;
     if (reverseProxy) {
-        url = normalizeProviderBaseUrl(source, reverseProxy);
+        url = resolveReverseProxyUrl(source, reverseProxy);
+    } else if (rawBaseUrl) {
+        url = normalizeProviderBaseUrl(source, rawBaseUrl);
     } else if (urlOverride) {
         url = normalizeProviderBaseUrl(source, urlOverride);
+    } else if (config.url?.includes('{{MODEL}}')) {
+        url = buildValidatedSubdomainUrl({
+            subdomain: modelName,
+            suffix: '.chutes.ai',
+            path: '/v1',
+            allowMultipleLabels: true,
+            fieldName: 'Chutes model',
+        });
     } else {
-        url = config.url?.replace('{{MODEL}}', modelName);
+        url = config.url;
     }
 
     if (!url) {
@@ -134,13 +167,14 @@ export async function getOpenAIBatchVector(texts, source, directories, model = '
     }
 
     const embeddingsUrl = `${url}/embeddings`;
-    if (request) attachInspectionEndpoint(request, embeddingsUrl, key, body);
+    if (request) attachInspectionEndpoint(request, embeddingsUrl, key || '', body);
 
-    const response = await fetch(embeddingsUrl, {
+    const fetchImpl = resolveVectorFetch(fetch, request);
+    const response = await fetchImpl(embeddingsUrl, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${key}`,
+            ...(key ? { 'Authorization': `Bearer ${key}` } : {}),
             ...config.headers,
         },
         body: JSON.stringify(body),
@@ -154,7 +188,7 @@ export async function getOpenAIBatchVector(texts, source, directories, model = '
     }
 
     /** @type {any} */
-    const data = await response.json();
+    const data = await parseVectorJsonResponse(response, source);
 
     if (!Array.isArray(data?.data)) {
         console.warn('API response was not an array');

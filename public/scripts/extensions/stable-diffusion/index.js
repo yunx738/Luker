@@ -1,4 +1,5 @@
 import { Popper } from '../../../lib.js';
+import * as scriptModule from '../../../script.js';
 import {
     animation_duration,
     appendMediaToMessage,
@@ -30,6 +31,7 @@ import {
     clamp,
     deepMerge,
     delay,
+    escapeHtml,
     getBase64Async,
     getCharaFilename,
     initScrollHeight,
@@ -43,6 +45,12 @@ import { getMessageTimeStamp, humanizedDateTime } from '../../RossAscends-mods.j
 import { SECRET_KEYS, secret_state } from '../../secrets.js';
 import { getNovelAnlas, getNovelUnlimitedImageGeneration, loadNovelSubscriptionData } from '../../nai-settings.js';
 import { getMultimodalCaption } from '../shared.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../lib/binding-lifecycle.js';
+import {
+    createVisibilityRefreshController,
+    isElementInHiddenContainer,
+    setElementVisible,
+} from '../../lens-shared/deferred-ui-refresh.js';
 import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { SlashCommand } from '../../slash-commands/SlashCommand.js';
 import {
@@ -58,9 +66,10 @@ import { ToolManager } from '../../tool-calling.js';
 import { macros, MacroCategory } from '../../macros/macro-system.js';
 import { t, translate } from '../../i18n.js';
 import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
-import { buildSdModeSummary } from './behavior-summary-models.js';
+import { buildSdModeSummary, buildSdPrefixTipSummary, buildSdSizingSummary } from './behavior-summary-models.js';
 import { withProfileRetry } from '../connection-manager/profile-retry.js';
 import { oai_settings } from '../../openai.js';
+import { resolvePublicAssetUrl } from '../../util/asset-url.js';
 import { power_user } from '/scripts/power-user.js';
 import { MacrosParser } from '/scripts/macros.js';
 import { initIllustration } from './illustration/index.js';
@@ -84,6 +93,15 @@ import { inspectReferenceSlots } from './reference/workflow.js';
 import { compileComfyWorkflowPromptPayload } from './comfy-workflow-graph.js';
 import { parseAspectRatio } from './aspect-ratio.js';
 import {
+    clampCfgScaleToBounds,
+    computeSyncedDimensionsForControls,
+    inferLegacySizingState,
+    isAimlapiSdLikeModel,
+    isOpenAiGptImageModel,
+    resolveBackendProfile,
+    resolveProviderSizingPayload,
+} from './size-policy.js';
+import {
     computeImageCapabilities,
     computeReferenceConfigWarnings,
     prepareGenerationExtraOptions,
@@ -95,9 +113,13 @@ import { buildLorasProperty, parseSlashLoras, validateLorasArg } from './lora/to
 import {
     CONNECTION_PROFILE_CAPABLE_SOURCES,
     DIRECT_SECRET_KEY_BY_SOURCE,
+    buildSdBindingTransportFields,
     isProfileCompatibleWithSource,
     listCompatibleConnectionProfiles,
     resolveSdConnectionBinding,
+    resolveSdMinimaxEndpoint,
+    resolveSdVertexAiFields,
+    resolveSdWorkersAiAccountId,
     validateBoundProfileForModelRefresh,
 } from './connection-binding.js';
 import { createSdGenerationTracker } from './generation-tracking.js';
@@ -167,6 +189,7 @@ const sources = {
     chutes: 'chutes',
     electronhub: 'electronhub',
     nanogpt: 'nanogpt',
+    minimax: 'minimax',
     bfl: 'bfl',
     falai: 'falai',
     xai: 'xai',
@@ -174,6 +197,7 @@ const sources = {
     zai: 'zai',
     openrouter: 'openrouter',
     workersai: 'workersai',
+    custom: 'custom',
     chat_image: 'chat_image',
 };
 const comfyTypes = {
@@ -432,6 +456,9 @@ const defaultSettings = {
     dimension_step: 64,
     width: 512,
     height: 512,
+    size_preset: '',
+    default_aspect_ratio: '',
+    resolution_tier: '',
 
     prompt_prefix: defaultPrefix,
     negative_prompt: defaultNegative,
@@ -474,6 +501,10 @@ const defaultSettings = {
 
     drawthings_url: 'http://localhost:7860',
     drawthings_auth: '',
+
+    // Custom OpenAI-compatible endpoint settings
+    custom_url: '',
+    custom_params: '',
 
     hr_upscaler: 'Latent',
     hr_scale: 1.0,
@@ -533,6 +564,11 @@ const defaultSettings = {
 
     // BFL API settings
     bfl_upsampling: false,
+
+    // MiniMax API settings
+    minimax_endpoint: 'global',
+    minimax_optimizer: false,
+    minimax_style_type: '漫画',
 
     // Google settings
     google_api: 'makersuite',
@@ -707,23 +743,8 @@ function setSdControlChecked(selector, value, { preserveFocused = false } = {}) 
     return el;
 }
 
-const sdVisibilityCache = new WeakMap();
 let lastSdConnectionProfileState = null;
 let lastSyncedSdState = null;
-
-function setSdElementVisibility(el, visible) {
-    if (!el) {
-        return;
-    }
-    const nextVisible = Boolean(visible);
-    const currentDisplay = el.style?.display ?? '';
-    const cached = sdVisibilityCache.get(el);
-    if (cached && cached.visible === nextVisible && cached.display === currentDisplay) {
-        return;
-    }
-    $(el).toggle(nextVisible);
-    sdVisibilityCache.set(el, { visible: nextVisible, display: el.style?.display ?? '' });
-}
 
 function getSdSettingsSyncKey(sd) {
     try {
@@ -774,14 +795,16 @@ function refreshSdConnectionProfileUi({ preserveFocused = false } = {}) {
     }
 
     const isDirect = !selected;
-    setSdElementVisibility(document.getElementById('sd_direct_api_key_row'), isDirect);
-    setSdElementVisibility(document.getElementById('sd_chat_image_url_row'), source === sources.chat_image && isDirect);
+    setElementVisible(document.getElementById('sd_direct_api_key_row'), isDirect);
+    setElementVisible(document.getElementById('sd_chat_image_url_row'), source === sources.chat_image && isDirect);
+    setElementVisible(document.getElementById('sd_custom_url_row'), source === sources.custom && isDirect);
+    setElementVisible(document.getElementById('sd_minimax_endpoint_row'), source === sources.minimax && isDirect);
     const secretKey = DIRECT_SECRET_KEY_BY_SOURCE(source, extension_settings.sd);
     if (secretKey) {
-        const btn = document.getElementById('sd_direct_api_key_btn');
-        if (btn && btn.getAttribute('data-key') !== secretKey) {
-            btn.setAttribute('data-key', secretKey);
-        }
+        $('#sd_direct_api_key_btn')
+            .attr('data-key', secretKey)
+            .data('key', secretKey)
+            .toggleClass('success', Boolean(secret_state[secretKey]));
     }
 }
 
@@ -812,7 +835,7 @@ function getLocalizedReferenceWarningMessage(warning) {
 
 function syncCharacterReferenceModeRowVisibility(enabled = Boolean(extension_settings.sd.character_reference_enabled)) {
     const visible = Boolean(enabled);
-    $('#sd_character_reference_mode_row').prop('hidden', !visible).toggle(visible);
+    setElementVisible(document.getElementById('sd_character_reference_mode_row'), visible, { syncHidden: true });
 }
 
 function syncStyleReferenceListDisabledState() {
@@ -820,7 +843,7 @@ function syncStyleReferenceListDisabledState() {
 }
 
 function notifySdCapabilitiesUpdated() {
-    document.getElementById('sd_container')?.dispatchEvent(new CustomEvent('sd:capabilities-updated'));
+    document.getElementById('sd_container')?.dispatchEvent(new CustomEvent('sd:capabilities-updated', { bubbles: true }));
 }
 
 function renderReferenceConfigWarnings() {
@@ -832,10 +855,11 @@ function renderReferenceConfigWarnings() {
     const warnings = computeReferenceConfigWarnings(extension_settings.sd, {
         comfyReferenceSlotCount: currentComfyReferenceSlotCount,
         comfyWorkflowError: currentComfyWorkflowError,
+        effectiveGoogleApi: getEffectiveGoogleApiForUi(),
     });
     container.empty();
     if (warnings.length === 0) {
-        container.prop('hidden', true).hide();
+        setElementVisible(container[0], false, { syncHidden: true });
         notifySdCapabilitiesUpdated();
         return;
     }
@@ -854,7 +878,7 @@ function renderReferenceConfigWarnings() {
         item.append(icon, text);
         container.append(item);
     }
-    container.prop('hidden', false).show();
+    setElementVisible(container[0], true, { syncHidden: true });
     notifySdCapabilitiesUpdated();
 }
 
@@ -917,20 +941,206 @@ function renderStyleReferencesList({ preserveFocused = false } = {}) {
     });
 }
 
-function toggleSourceControls({ preserveFocused = false, skipConnectionProfileRefresh = false } = {}) {
-    const currentSource = extension_settings.sd.source;
-    const currentComfyType = extension_settings.sd.comfy_type;
-    document.querySelectorAll('.sd_settings [data-sd-source]').forEach((el) => {
-        const sourceList = String(el.getAttribute('data-sd-source') || '').split(',');
-        setSdElementVisibility(el, sourceList.includes(currentSource));
-    });
-    document.querySelectorAll('.sd_settings [data-sd-comfy-type]').forEach((el) => {
-        const typeList = String(el.getAttribute('data-sd-comfy-type') || '').split(',');
-        setSdElementVisibility(el, typeList.includes(currentComfyType));
-    });
-    if (!skipConnectionProfileRefresh) {
-        refreshSdConnectionProfileUi({ preserveFocused });
+function getEffectiveGoogleApiForUi() {
+    try {
+        const binding = resolveSdConnectionBinding(extension_settings.sd, getContext());
+        return binding.googleApi || extension_settings.sd.google_api || 'makersuite';
+    } catch {
+        return extension_settings.sd.google_api || 'makersuite';
     }
+}
+
+function getActiveBackendProfileForUi() {
+    return resolveBackendProfile(extension_settings.sd, {
+        effectiveGoogleApi: getEffectiveGoogleApiForUi(),
+    });
+}
+
+function formatAspectRatioOptionLabel(ratio) {
+    switch (ratio) {
+        case '1:1': return translate('1:1 (Square)', 'sd_ratio_1_1');
+        case '2:3': return translate('2:3 (Portrait)', 'sd_ratio_2_3');
+        case '3:2': return translate('3:2 (Landscape)', 'sd_ratio_3_2');
+        case '3:4': return translate('3:4 (Portrait)', 'sd_ratio_3_4');
+        case '4:3': return translate('4:3 (Landscape)', 'sd_ratio_4_3');
+        case '9:16': return translate('9:16 (Tall portrait)', 'sd_ratio_9_16');
+        case '16:9': return translate('16:9 (Widescreen)', 'sd_ratio_16_9');
+        default: return ratio;
+    }
+}
+
+function populateResolutionTierSelect(tiers, currentValue, focusOpts = {}) {
+    const select = $('#sd_resolution_tier');
+    if (select.length === 0 || shouldSkipFocusedSdControl(select[0], focusOpts.preserveFocused)) {
+        return;
+    }
+    select.empty();
+    for (const tier of tiers) {
+        const option = document.createElement('option');
+        option.value = tier;
+        option.text = tier === '' ? translate('Auto', 'sd_resolution_tier_auto') : tier;
+        select.append(option);
+    }
+    select.val(tiers.includes(currentValue) ? currentValue : (tiers[0] ?? ''));
+}
+
+function populateDefaultAspectRatioSelect(ratios, currentValue, focusOpts = {}) {
+    const select = $('#sd_default_aspect_ratio');
+    if (select.length === 0 || shouldSkipFocusedSdControl(select[0], focusOpts.preserveFocused)) {
+        return;
+    }
+    select.empty();
+    for (const ratio of ratios) {
+        const option = document.createElement('option');
+        option.value = ratio;
+        option.text = formatAspectRatioOptionLabel(ratio);
+        select.append(option);
+    }
+    select.val(ratios.includes(currentValue) ? currentValue : (ratios[0] ?? ''));
+}
+
+function applyCapabilityVisibility({ preserveFocused = false } = {}) {
+    const sd = extension_settings.sd || {};
+    const profile = getActiveBackendProfileForUi();
+    const inferred = inferLegacySizingState(sd, profile);
+    const focusOpts = { preserveFocused };
+
+    // Model dropdown vs HuggingFace Model ID text input
+    setElementVisible(document.getElementById('sd_model_block'), profile.params.supportsModelSelect);
+
+    // Source-specific fine-grained toggles
+    setElementVisible(document.getElementById('sd_google_enhance_block'), profile.params.supportsGoogleEnhance);
+    setElementVisible(document.getElementById('sd_google_duration_block'), profile.params.supportsGoogleDuration);
+    if (profile.params.supportsGoogleDuration && Array.isArray(profile.params.googleDurations) && profile.params.googleDurations.length > 0) {
+        const durationSelect = $('#sd_google_duration');
+        if (durationSelect.length > 0 && !shouldSkipFocusedSdControl(durationSelect[0], focusOpts.preserveFocused)) {
+            const allowed = profile.params.googleDurations;
+            const durationLabels = {
+                4: 'Short (4 seconds)',
+                6: 'Medium (6 seconds)',
+                8: 'Long (8 seconds)',
+            };
+            durationSelect.empty();
+            for (const sec of allowed) {
+                const option = document.createElement('option');
+                option.value = String(sec);
+                const labelKey = durationLabels[sec];
+                if (labelKey) {
+                    option.dataset.i18n = labelKey;
+                    option.text = translate(labelKey);
+                } else {
+                    option.text = `${sec}s`;
+                }
+                durationSelect.append(option);
+            }
+            const currentSec = Number(sd.google_duration);
+            const nextSec = allowed.includes(currentSec) ? currentSec : allowed[0];
+            if (currentSec !== nextSec) {
+                extension_settings.sd.google_duration = nextSec;
+            }
+            durationSelect.val(String(nextSec));
+        }
+    }
+    setElementVisible(document.getElementById('sd_bfl_upsampling_block'), profile.params.supportsBflUpsampling);
+
+    // Sizing controls by backend protocol
+    const isPixelBudget = profile.sizingMode === 'pixel_budget';
+    const isTiered = profile.sizingMode === 'resolution_tier';
+    const isFixedSquare = profile.sizingMode === 'fixed_square_sizes';
+    const hasRatioSelect = profile.supportedAspectRatios.length > 0;
+
+    setElementVisible(document.getElementById('sd_size_preset_block'), isPixelBudget);
+    setElementVisible(document.getElementById('sd_resolution_tier_block'), isTiered);
+    setElementVisible(document.getElementById('sd_fixed_square_size_block'), isFixedSquare);
+    setElementVisible(document.getElementById('sd_default_aspect_ratio_block'), hasRatioSelect);
+
+    if (isPixelBudget) {
+        setSdControlValue('#sd_size_preset', inferred.sizePreset, focusOpts);
+    }
+    if (isTiered) {
+        populateResolutionTierSelect(profile.resolutionTiers, inferred.resolutionTier, focusOpts);
+    }
+    if (isFixedSquare) {
+        setSdControlValue('#sd_fixed_square_size', String(inferred.fixedSquareSize || 1024), focusOpts);
+    }
+    if (hasRatioSelect) {
+        populateDefaultAspectRatioSelect(profile.supportedAspectRatios, inferred.defaultAspectRatio, focusOpts);
+    }
+
+    const bounds = profile.pixelBounds;
+    const dimMin = bounds?.minSide ?? defaultSettings.dimension_min;
+    const dimMax = bounds?.maxSide ?? defaultSettings.dimension_max;
+    const dimStep = bounds?.align ?? defaultSettings.dimension_step;
+    for (const sel of ['#sd_width', '#sd_width_value', '#sd_height', '#sd_height_value']) {
+        const el = $(sel);
+        if (el.length > 0) {
+            el.attr('min', String(dimMin));
+            el.attr('max', String(dimMax));
+            el.attr('step', String(dimStep));
+        }
+    }
+
+    setElementVisible(document.getElementById('sd_custom_dimensions_block'), isPixelBudget && inferred.sizePreset === 'custom');
+
+    const cfgBounds = profile.params.cfgBounds;
+    const cfgMin = cfgBounds?.min ?? defaultSettings.scale_min;
+    const cfgMax = cfgBounds?.max ?? defaultSettings.scale_max;
+    const cfgStep = cfgBounds?.step ?? defaultSettings.scale_step;
+    for (const sel of ['#sd_scale', '#sd_scale_value']) {
+        const el = $(sel);
+        if (el.length > 0) {
+            el.attr('min', String(cfgMin));
+            el.attr('max', String(cfgMax));
+            el.attr('step', String(cfgStep));
+        }
+    }
+    if (profile.params.supportsCfg && cfgBounds) {
+        const currentScale = Number(sd.scale);
+        const clampedScale = clampCfgScaleToBounds(currentScale, cfgBounds);
+        if (!Number.isFinite(currentScale) || clampedScale !== currentScale) {
+            extension_settings.sd.scale = clampedScale;
+        }
+        setSdControlValue('#sd_scale', extension_settings.sd.scale, focusOpts);
+        setSdControlValue('#sd_scale_value', formatSliderReadout(extension_settings.sd.scale, 1), focusOpts);
+    }
+
+    // Sampling & negative prompt & seed visibility
+    setElementVisible(document.getElementById('sd_steps_block'), profile.params.supportsSteps);
+    setElementVisible(document.getElementById('sd_scale_block'), profile.params.supportsCfg);
+    setElementVisible(document.getElementById('sd_sampling_sliders_row'), profile.params.supportsSteps || profile.params.supportsCfg);
+    setElementVisible(document.getElementById('sd_seed_block'), profile.params.supportsSeed);
+    setElementVisible(document.getElementById('sd_negative_prompt_block'), profile.params.supportsNegativePrompt);
+    setElementVisible(document.getElementById('sd_character_negative_prompt_block'), profile.params.supportsNegativePrompt);
+
+    refreshSdSummaries();
+}
+
+function syncSourceVisibilityOnly() {
+    const activeSource = extension_settings.sd.source;
+    document.querySelectorAll('.sd_settings [data-sd-source]').forEach((el) => {
+        const source = String(el.getAttribute('data-sd-source') || '').split(',');
+        setElementVisible(el, source.includes(activeSource));
+    });
+    const activeComfyType = extension_settings.sd.comfy_type;
+    document.querySelectorAll('.sd_settings [data-sd-comfy-type]').forEach((el) => {
+        const source = String(el.getAttribute('data-sd-comfy-type') || '').split(',');
+        setElementVisible(el, source.includes(activeComfyType));
+    });
+    toggleMinimaxModelControls();
+}
+
+function toggleSourceControls({ preserveFocused = false } = {}) {
+    syncSourceVisibilityOnly();
+    refreshSdConnectionProfileUi({ preserveFocused });
+    applyCapabilityVisibility({ preserveFocused });
+}
+
+function toggleMinimaxModelControls() {
+    const currentModel = extension_settings.sd.model || '';
+    document.querySelectorAll('[data-minimax-model]').forEach((el) => {
+        const match = String(el.getAttribute('data-minimax-model') || '').split(',');
+        setElementVisible(el, match.includes(currentModel));
+    });
 }
 
 const generationPresetState = { bucket: null, suppressSync: 0 };
@@ -1034,14 +1244,17 @@ async function switchGenerationPreset(id) {
         throw new Error(`Generation preset not found: ${id}`);
     }
     applyGenerationConfig(extension_settings.sd, preset.config);
+    syncDimensionsToActiveStandardSizing();
     bucket.currentId = preset.id;
     saveSettingsDebounced();
     applySettingsToUi();
     toggleSourceControls();
     await loadSettingOptions();
+    syncDimensionsToActiveStandardSizing();
     applySettingsToUi();
     await refreshLoraCatalog();
     refreshGenerationPresetOptions();
+    notifySdUiSettingsUpdated();
 }
 
 async function onGenerationPresetNewClick() {
@@ -1083,6 +1296,7 @@ async function onGenerationPresetRenameClick() {
         renameGenerationPreset(bucket, preset.id, name, Date.now());
         refreshGenerationPresetOptions();
         saveSettingsDebounced();
+        notifySdUiSettingsUpdated();
     } catch (error) {
         toastr.error(String(error?.message || error), t`Image Generation`);
     }
@@ -1105,6 +1319,8 @@ async function onGenerationPresetDeleteClick() {
         saveSettingsDebounced();
         if (getGenerationPreset(bucket, bucket.currentId)) {
             await switchGenerationPreset(bucket.currentId);
+        } else {
+            notifySdUiSettingsUpdated();
         }
     } catch (error) {
         toastr.error(String(error?.message || error), t`Image Generation`);
@@ -1216,6 +1432,8 @@ function applySettingsToUiInner({ preserveFocused = false } = {}) {
         ['#sd_vlad_auth', sd.vlad_auth],
         ['#sd_drawthings_url', sd.drawthings_url],
         ['#sd_drawthings_auth', sd.drawthings_auth],
+        ['#sd_custom_url', sd.custom_url],
+        ['#sd_custom_params', sd.custom_params],
         ['#sd_openai_style', sd.openai_style],
         ['#sd_openai_quality', sd.openai_quality],
         ['#sd_openai_quality_gpt', sd.openai_quality_gpt],
@@ -1227,6 +1445,8 @@ function applySettingsToUiInner({ preserveFocused = false } = {}) {
         ['#sd_seed', sd.seed],
         ['#sd_stability_style_preset', sd.stability_style_preset],
         ['#sd_huggingface_model_id', sd.huggingface_model_id],
+        ['#sd_minimax_endpoint', sd.minimax_endpoint],
+        ['#sd_minimax_style_type', sd.minimax_style_type],
         ['#sd_google_api', sd.google_api],
         ['#sd_google_duration', sd.google_duration],
         ['#sd_novel_url', sd.novel_url || ''],
@@ -1278,6 +1498,7 @@ function applySettingsToUiInner({ preserveFocused = false } = {}) {
         ['#sd_tool_visible', sd.tool_visible],
         ['#sd_function_tool', sd.function_tool],
         ['#sd_bfl_upsampling', sd.bfl_upsampling],
+        ['#sd_minimax_optimizer', !!sd.minimax_optimizer],
         ['#sd_google_enhance', sd.google_enhance],
     ];
     for (const [selector, checked] of checkboxBindings) {
@@ -1314,8 +1535,9 @@ function applySettingsToUiInner({ preserveFocused = false } = {}) {
 
     const resolutionId = getClosestKnownResolution();
     setSdControlValue('#sd_resolution', resolutionId, focusOpts);
+    syncSourceVisibilityOnly();
+    applyCapabilityVisibility(focusOpts);
     void adjustElementScrollHeight({ skipFocused: preserveFocused });
-    sdModeSummary?.refresh();
 }
 
 const SD_MODE_SUMMARY_FIELDS = Object.freeze({
@@ -1328,7 +1550,41 @@ const SD_MODE_SUMMARY_FIELDS = Object.freeze({
     minimalPromptProcessing: { selector: '#sd_minimal_prompt_processing', highlight: '.checkbox_label' },
 });
 
+const SD_SIZING_SUMMARY_FIELDS = Object.freeze({
+    sizePreset: { selector: '#sd_size_preset' },
+    defaultRatio: { selector: '#sd_default_aspect_ratio' },
+    resolutionTier: { selector: '#sd_resolution_tier' },
+    fixedSquareSize: { selector: '#sd_fixed_square_size' },
+    dimensions: { selector: '#sd_width_value', highlight: '#sd_dimensions_block' },
+    novelAnlasGuard: { selector: '#sd_novel_anlas_guard', highlight: '.checkbox_label' },
+});
+
+const SD_PREFIX_TIP_FIELDS = Object.freeze({
+    promptPrefix: { selector: '#sd_prompt_prefix' },
+    style: { selector: '#sd_style' },
+});
+
 let sdModeSummary = null;
+let sdSizingSummary = null;
+let sdPrefixTipSummary = null;
+
+function notifySdUiSettingsUpdated() {
+    const container = document.getElementById('sd_container');
+    container?.dispatchEvent(new CustomEvent('sd:capabilities-updated', { bubbles: true }));
+}
+
+function refreshSdSummaries() {
+    sdSizingSummary?.refresh();
+    if (sdPrefixTipSummary) {
+        sdPrefixTipSummary.refresh();
+        const hasPrefix = Boolean(String(extension_settings.sd?.prompt_prefix ?? '').trim());
+        const tipCard = document.querySelector('#sd_container .luker-bsum[data-bsum-id="sd-prefix-tip"]');
+        if (tipCard instanceof HTMLElement) {
+            tipCard.hidden = !hasPrefix;
+        }
+    }
+    sdModeSummary?.refresh();
+}
 
 function readSdModeSummaryState(rootEl) {
     const sd = extension_settings.sd || {};
@@ -1354,9 +1610,9 @@ export function mountSdModeSummary(containerEl = document.getElementById('sd_con
     if (!sdSettingsEl) {
         return null;
     }
-    const presetHr = sdSettingsEl.querySelector('.sd_generation_preset_block + hr');
+    const modeAnchor = sdSettingsEl.querySelector('#sd_mode_summary_anchor');
     const drawerContent = sdSettingsEl.querySelector('.inline-drawer-content');
-    const anchor = presetHr || drawerContent;
+    const anchor = modeAnchor || drawerContent;
     if (!anchor) {
         return null;
     }
@@ -1364,7 +1620,7 @@ export function mountSdModeSummary(containerEl = document.getElementById('sd_con
         id: 'sd-mode-summary',
         root: sdSettingsEl,
         anchor,
-        position: presetHr ? 'after' : 'prepend',
+        position: modeAnchor ? 'after' : 'prepend',
         fields: SD_MODE_SUMMARY_FIELDS,
         ariaLabel: translate('Image generation mode summary'),
         readState: readSdModeSummaryState,
@@ -1373,22 +1629,55 @@ export function mountSdModeSummary(containerEl = document.getElementById('sd_con
     return sdModeSummary;
 }
 
+export function mountSdSizingAndPrefixSummaries(containerEl = document.getElementById('sd_container')) {
+    const sdSettingsEl = containerEl?.querySelector?.('.sd_settings');
+    if (!sdSettingsEl) {
+        return;
+    }
+    const sizingAnchor = sdSettingsEl.querySelector('#sd_sizing_summary_anchor');
+    if (sizingAnchor) {
+        sdSizingSummary = mountBehaviorSummary({
+            id: 'sd-sizing-summary',
+            root: sdSettingsEl,
+            anchor: sizingAnchor,
+            position: 'after',
+            fields: SD_SIZING_SUMMARY_FIELDS,
+            ariaLabel: translate('Image sizing summary'),
+            readState: () => ({
+                sdSettings: extension_settings.sd || {},
+                runtimeContext: { effectiveGoogleApi: getEffectiveGoogleApiForUi() },
+                novelUnlimited: Boolean(getNovelUnlimitedImageGeneration?.()),
+                translate,
+            }),
+            build: buildSdSizingSummary,
+        });
+    }
+    const prefixAnchor = sdSettingsEl.querySelector('#sd_prefix_tip_anchor');
+    if (prefixAnchor) {
+        sdPrefixTipSummary = mountBehaviorSummary({
+            id: 'sd-prefix-tip',
+            root: sdSettingsEl,
+            anchor: prefixAnchor,
+            position: 'after',
+            fields: SD_PREFIX_TIP_FIELDS,
+            ariaLabel: translate('Common prompt prefix tip'),
+            readState: () => ({
+                promptPrefix: extension_settings.sd?.prompt_prefix ?? '',
+                promptStyleKind: getActiveBackendProfileForUi().params.promptStyleKind,
+                translate,
+            }),
+            build: buildSdPrefixTipSummary,
+        });
+    }
+    refreshSdSummaries();
+}
+
 /**
  * Bridge used by the illustration modules so they never import this file.
  */
 export function createIllustrationBridge() {
     return {
         beginActivityJob: options => beginImageActivityJob(options),
-        comfyBridge: {
-            async onComfyWorkflowsCommitted() {
-                await loadComfyWorkflows();
-                await refreshLoraCatalog({ force: true });
-            },
-            async savePreviewBase64(data, format = 'png') {
-                const filename = `_studio_${humanizedDateTime()}`;
-                return await saveBase64AsFile(data, '_studio', filename, format || 'png', null);
-            },
-        },
         async getAvailableLoras() {
             const state = await loraCatalog.refresh({ force: true });
             registerFunctionTool();
@@ -1400,6 +1689,7 @@ export function createIllustrationBridge() {
                 comfyReferenceSlotCount: currentComfyReferenceSlotCount,
                 comfyWorkflowError: currentComfyWorkflowError,
                 availableLoras,
+                effectiveGoogleApi: getEffectiveGoogleApiForUi(),
             });
         },
         async getCapabilities() {
@@ -1409,6 +1699,7 @@ export function createIllustrationBridge() {
                 comfyReferenceSlotCount: currentComfyReferenceSlotCount,
                 comfyWorkflowError: currentComfyWorkflowError,
                 availableLoras,
+                effectiveGoogleApi: getEffectiveGoogleApiForUi(),
             });
         },
         async generateImage(prompt, options = {}) {
@@ -1429,6 +1720,7 @@ export function createImageGenerationService() {
                 comfyReferenceSlotCount: currentComfyReferenceSlotCount,
                 comfyWorkflowError: currentComfyWorkflowError,
                 availableLoras,
+                effectiveGoogleApi: getEffectiveGoogleApiForUi(),
             });
         },
         async getAvailableLoras() {
@@ -1587,7 +1879,7 @@ async function onDeleteStyleClick() {
         return;
     }
 
-    const confirmed = await callGenericPopup(t`Are you sure you want to delete the style "${selectedStyle}"?`, POPUP_TYPE.CONFIRM, '', { okButton: 'Delete', cancelButton: 'Cancel' });
+    const confirmed = await callGenericPopup(t`Are you sure you want to delete the style "${escapeHtml(selectedStyle)}"?`, POPUP_TYPE.CONFIRM, '', { okButton: 'Delete', cancelButton: 'Cancel' });
 
     if (!confirmed) {
         return;
@@ -1765,11 +2057,11 @@ async function refinePrompt(prompt, args = null) {
 
 async function onChatChanged() {
     if (this_chid === undefined || selected_group) {
-        $('#sd_character_prompt_block').hide();
+        setElementVisible(document.getElementById('sd_character_prompt_block'), false);
         return;
     }
 
-    $('#sd_character_prompt_block').show();
+    setElementVisible(document.getElementById('sd_character_prompt_block'), true);
 
     const key = getCharaFilename(this_chid);
     let characterPrompt = key ? (extension_settings.sd.character_prompts[key] || '') : '';
@@ -1796,7 +2088,8 @@ async function onChatChanged() {
 }
 
 async function adjustElementScrollHeight({ skipFocused = false } = {}) {
-    if ((typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) || !$('.sd_settings').is(':visible')) {
+    const contentEl = document.querySelector('#sd_container .sd_settings > .inline-drawer > .inline-drawer-content');
+    if ((typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) || isElementInHiddenContainer(contentEl)) {
         return;
     }
 
@@ -1950,6 +2243,7 @@ function onStepsInput() {
 async function onPromptPrefixInput() {
     extension_settings.sd.prompt_prefix = $('#sd_prompt_prefix').val();
     saveSettingsDebounced();
+    refreshSdSummaries();
     if (CSS.supports('field-sizing', 'content')) return;
     await resetScrollHeight($(this));
 }
@@ -2004,6 +2298,126 @@ const resolutionOptions = {
     sd_res_960x1728: { width: 960, height: 1728, name: '960x1728 (9:16, Z.AI)' },
 };
 
+function syncWidthHeightControls(width, height, focusOpts = {}) {
+    extension_settings.sd.width = width;
+    extension_settings.sd.height = height;
+    setSdControlValue('#sd_width', width, focusOpts);
+    setSdControlValue('#sd_width_value', width, focusOpts);
+    setSdControlValue('#sd_height', height, focusOpts);
+    setSdControlValue('#sd_height_value', height, focusOpts);
+    setSdControlValue('#sd_resolution', getClosestKnownResolution(), focusOpts);
+}
+
+function syncDimensionsToActiveStandardSizing(focusOpts = {}) {
+    const sd = extension_settings.sd;
+    if (!sd || typeof sd !== 'object') {
+        return;
+    }
+    const profile = getActiveBackendProfileForUi();
+    if (profile.sizingMode === 'model_controlled') {
+        return;
+    }
+    const inferred = inferLegacySizingState(sd, profile);
+    if (profile.sizingMode === 'pixel_budget' && inferred.sizePreset === 'custom') {
+        return;
+    }
+    const synced = computeSyncedDimensionsForControls({
+        sizePreset: inferred.sizePreset,
+        defaultAspectRatio: inferred.defaultAspectRatio,
+        resolutionTier: inferred.resolutionTier,
+        fixedSquareSize: inferred.fixedSquareSize,
+        currentWidth: sd.width,
+        currentHeight: sd.height,
+        profile,
+    });
+    if (synced.width !== sd.width || synced.height !== sd.height) {
+        syncWidthHeightControls(synced.width, synced.height, focusOpts);
+    }
+}
+
+function onSizePresetChange() {
+    const nextPreset = String($('#sd_size_preset').val() || 'custom');
+    const profile = getActiveBackendProfileForUi();
+    const inferred = inferLegacySizingState(extension_settings.sd, profile);
+    extension_settings.sd.size_preset = nextPreset;
+
+    if (nextPreset !== 'custom') {
+        const ratio = extension_settings.sd.default_aspect_ratio || inferred.defaultAspectRatio || '1:1';
+        extension_settings.sd.default_aspect_ratio = ratio;
+        const synced = computeSyncedDimensionsForControls({
+            sizePreset: nextPreset,
+            defaultAspectRatio: ratio,
+            currentWidth: extension_settings.sd.width,
+            currentHeight: extension_settings.sd.height,
+            profile,
+        });
+        syncWidthHeightControls(synced.width, synced.height);
+    }
+
+    applyCapabilityVisibility({ preserveFocused: true });
+    saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
+}
+
+function onDefaultAspectRatioChange() {
+    const nextRatio = String($('#sd_default_aspect_ratio').val() || '');
+    const profile = getActiveBackendProfileForUi();
+    const inferred = inferLegacySizingState(extension_settings.sd, profile);
+    extension_settings.sd.default_aspect_ratio = nextRatio;
+
+    if (profile.sizingMode === 'pixel_budget') {
+        if (inferred.sizePreset !== 'custom') {
+            const synced = computeSyncedDimensionsForControls({
+                sizePreset: inferred.sizePreset,
+                defaultAspectRatio: nextRatio,
+                currentWidth: extension_settings.sd.width,
+                currentHeight: extension_settings.sd.height,
+                profile,
+            });
+            syncWidthHeightControls(synced.width, synced.height);
+        }
+    } else if (profile.sizingMode === 'resolution_tier' || profile.sizingMode === 'aspect_only') {
+        const synced = computeSyncedDimensionsForControls({
+            defaultAspectRatio: nextRatio,
+            resolutionTier: inferred.resolutionTier,
+            currentWidth: extension_settings.sd.width,
+            currentHeight: extension_settings.sd.height,
+            profile,
+        });
+        syncWidthHeightControls(synced.width, synced.height);
+    }
+
+    refreshSdSummaries();
+    saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
+}
+
+function onResolutionTierChange() {
+    const nextTier = String($('#sd_resolution_tier').val() || '');
+    const profile = getActiveBackendProfileForUi();
+    const inferred = inferLegacySizingState(extension_settings.sd, profile);
+    extension_settings.sd.resolution_tier = nextTier;
+    const synced = computeSyncedDimensionsForControls({
+        defaultAspectRatio: inferred.defaultAspectRatio,
+        resolutionTier: nextTier,
+        currentWidth: extension_settings.sd.width,
+        currentHeight: extension_settings.sd.height,
+        profile,
+    });
+    syncWidthHeightControls(synced.width, synced.height);
+    refreshSdSummaries();
+    saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
+}
+
+function onFixedSquareSizeChange() {
+    const size = Number($('#sd_fixed_square_size').val()) <= 512 ? 512 : 1024;
+    syncWidthHeightControls(size, size);
+    refreshSdSummaries();
+    saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
+}
+
 function onResolutionChange() {
     const selectedOption = $('#sd_resolution').val();
     const selectedResolution = resolutionOptions[selectedOption];
@@ -2013,8 +2427,13 @@ function onResolutionChange() {
         return;
     }
 
-    $('#sd_height').val(selectedResolution.height).trigger('input');
-    $('#sd_width').val(selectedResolution.width).trigger('input');
+    extension_settings.sd.size_preset = 'custom';
+    $('#sd_size_preset').val('custom');
+    syncWidthHeightControls(selectedResolution.width, selectedResolution.height);
+    syncGenerationPresetFromUi();
+    saveSettingsDebounced();
+    refreshSdSummaries();
+    notifySdUiSettingsUpdated();
 }
 
 function onSchedulerChange() {
@@ -2024,24 +2443,34 @@ function onSchedulerChange() {
 
 function onWidthInput() {
     extension_settings.sd.width = Number($('#sd_width').val());
+    extension_settings.sd.size_preset = 'custom';
     $('#sd_width_value').val(extension_settings.sd.width);
+    $('#sd_size_preset').val('custom');
     saveSettingsDebounced();
+    refreshSdSummaries();
+    notifySdUiSettingsUpdated();
 }
 
 function onHeightInput() {
     extension_settings.sd.height = Number($('#sd_height').val());
+    extension_settings.sd.size_preset = 'custom';
     $('#sd_height_value').val(extension_settings.sd.height);
+    $('#sd_size_preset').val('custom');
     saveSettingsDebounced();
+    refreshSdSummaries();
+    notifySdUiSettingsUpdated();
 }
 
 function onSwapDimensionsClick() {
     const w = extension_settings.sd.height;
     const h = extension_settings.sd.width;
-    extension_settings.sd.width = w;
-    extension_settings.sd.height = h;
-    $('#sd_width').val(w).trigger('input');
-    $('#sd_height').val(h).trigger('input');
+    extension_settings.sd.size_preset = 'custom';
+    $('#sd_size_preset').val('custom');
+    syncWidthHeightControls(w, h);
+    syncGenerationPresetFromUi();
     saveSettingsDebounced();
+    refreshSdSummaries();
+    notifySdUiSettingsUpdated();
 }
 
 async function onSourceChange() {
@@ -2066,12 +2495,19 @@ async function onSourceChange() {
         await loadSettingOptions();
         await refreshLoraCatalog();
     } finally {
+        syncDimensionsToActiveStandardSizing();
         patchGenerationPresetConfig(generationPresetState.bucket, generationPresetState.bucket?.currentId, {
             source: extension_settings.sd.source,
             comfy_type: extension_settings.sd.comfy_type,
             connection_profile: extension_settings.sd.connection_profile,
+            width: extension_settings.sd.width,
+            height: extension_settings.sd.height,
+            size_preset: extension_settings.sd.size_preset,
+            default_aspect_ratio: extension_settings.sd.default_aspect_ratio,
+            resolution_tier: extension_settings.sd.resolution_tier,
         });
         saveSettingsDebounced();
+        notifySdUiSettingsUpdated();
     }
 }
 
@@ -2105,7 +2541,7 @@ async function onViewAnlasClick() {
     const result = await loadNovelSubscriptionData();
 
     if (!result) {
-        toastr.warning('Are you subscribed?', 'Could not load NovelAI subscription data');
+        toastr.warning(t`Are you subscribed?`, 'Could not load NovelAI subscription data');
         return;
     }
 
@@ -2118,6 +2554,9 @@ async function onViewAnlasClick() {
 function onNovelAnlasGuardInput() {
     extension_settings.sd.novel_anlas_guard = !!$('#sd_novel_anlas_guard').prop('checked');
     saveSettingsDebounced();
+    syncDimensionsToActiveStandardSizing({ preserveFocused: true });
+    applyCapabilityVisibility({ preserveFocused: true });
+    notifySdUiSettingsUpdated();
 }
 
 function onNovelSmInput() {
@@ -2211,6 +2650,16 @@ function onDrawthingsAuthInput() {
     saveSettingsDebounced();
 }
 
+function onCustomUrlInput() {
+    extension_settings.sd.custom_url = $('#sd_custom_url').val();
+    saveSettingsDebounced();
+}
+
+function onCustomParamsInput() {
+    extension_settings.sd.custom_params = $('#sd_custom_params').val();
+    saveSettingsDebounced();
+}
+
 function onHrUpscalerChange() {
     extension_settings.sd.hr_upscaler = $('#sd_hr_upscaler').find(':selected').val();
     saveSettingsDebounced();
@@ -2251,6 +2700,7 @@ function onComfyRunPodUrlInput() {
 function onHFModelInput() {
     extension_settings.sd.huggingface_model_id = $('#sd_huggingface_model_id').val();
     saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
 }
 
 async function onComfyWorkflowChange() {
@@ -2300,7 +2750,7 @@ async function validateAutoUrl() {
         }
 
         await loadSettingOptions();
-        toastr.success('SD WebUI API connected.');
+        toastr.success(t`SD WebUI API connected.`);
     } catch (error) {
         toastr.error(`Could not validate SD WebUI API: ${error.message}`);
     }
@@ -2323,7 +2773,7 @@ async function validateSdcppUrl() {
         }
 
         await loadSettingOptions();
-        toastr.success('stable-diffusion.cpp server connected.');
+        toastr.success(t`stable-diffusion.cpp server connected.`);
     } catch (error) {
         toastr.error(`Could not validate stable-diffusion.cpp server: ${error.message}`);
     }
@@ -2346,7 +2796,7 @@ async function validateDrawthingsUrl() {
         }
 
         await loadSettingOptions();
-        toastr.success('SD Drawthings API connected.');
+        toastr.success(t`SD Drawthings API connected.`);
     } catch (error) {
         toastr.error(`Could not validate SD Drawthings API: ${error.message}`);
     }
@@ -2369,7 +2819,7 @@ async function validateVladUrl() {
         }
 
         await loadSettingOptions();
-        toastr.success('SD.Next API connected.');
+        toastr.success(t`SD.Next API connected.`);
     } catch (error) {
         toastr.error(`Could not validate SD.Next API: ${error.message}`);
     }
@@ -2394,7 +2844,7 @@ async function validateComfyUrl() {
 
         await loadSettingOptions();
         await refreshLoraCatalog({ force: true });
-        toastr.success('ComfyUI API connected.');
+        toastr.success(t`ComfyUI API connected.`);
     } catch (error) {
         toastr.error(`Could not validate ComfyUI API: ${error.message}`);
     }
@@ -2418,7 +2868,7 @@ async function validateComfyRunPodUrl() {
         }
 
         await loadSettingOptions();
-        toastr.success('ComfyUI RunPod API connected.');
+        toastr.success(t`ComfyUI RunPod API connected.`);
     } catch (error) {
         toastr.error(`Could not validate ComfyUI RunPod API: ${error.message}`);
     }
@@ -2428,6 +2878,7 @@ async function onModelChange() {
     const selectedModel = $('#sd_model').find(':selected');
     extension_settings.sd.model = selectedModel.val();
     saveSettingsDebounced();
+    toggleMinimaxModelControls();
 
     if (extension_settings.sd.model && extension_settings.sd.source === sources.electronhub) {
         const cachedModel = selectedModel.data('model');
@@ -2436,7 +2887,12 @@ async function onModelChange() {
     }
 
     switchModelSpecificControls(extension_settings.sd.model);
+    toggleMinimaxModelControls();
+    syncDimensionsToActiveStandardSizing({ preserveFocused: true });
+    applyCapabilityVisibility({ preserveFocused: true });
     renderReferenceConfigWarnings();
+    saveSettingsDebounced();
+    notifySdUiSettingsUpdated();
 
     const updateRemoteModelSources = [
         sources.auto,
@@ -2447,11 +2903,11 @@ async function onModelChange() {
         return;
     }
 
-    toastr.info('Updating remote model...', 'Please wait');
+    toastr.info(t`Updating remote model...`, 'Please wait');
     if (extension_settings.sd.source === sources.auto || extension_settings.sd.source === sources.vlad) {
         await updateAutoRemoteModel();
     }
-    toastr.success('Model successfully loaded!', t`Image Generation`);
+    toastr.success(t`Model successfully loaded!`, t`Image Generation`);
 }
 
 async function getAutoRemoteModel() {
@@ -2667,6 +3123,8 @@ async function loadSamplers() {
             samplers = ['N/A'];
             break;
         case sources.workersai:
+        case sources.minimax:
+        case sources.custom:
         case sources.chat_image:
             samplers = ['N/A'];
             break;
@@ -2838,6 +3296,7 @@ async function loadComfySamplers() {
 let loadModelsSeq = 0;
 
 async function loadModels() {
+    await scriptModule.flushPendingSettingsSave?.();
     const seq = ++loadModelsSeq;
     let models = [];
     let profileValid = true;
@@ -2920,6 +3379,12 @@ async function loadModels() {
             case sources.workersai:
                 models = await loadWorkersAIImageModels();
                 break;
+            case sources.minimax:
+                models = await loadMinimaxModels();
+                break;
+            case sources.custom:
+                models = await loadCustomOpenAiModels();
+                break;
             case sources.chat_image:
                 models = await loadChatImageModels();
                 break;
@@ -2935,6 +3400,7 @@ async function loadModels() {
     }
 
     switchModelSpecificControls(extension_settings.sd.model);
+    toggleMinimaxModelControls();
 
     $('#sd_model').empty();
     for (const model of models) {
@@ -2952,6 +3418,7 @@ async function loadModels() {
             $('#sd_model').val(extension_settings.sd.model).trigger('change');
         });
     }
+    applyCapabilityVisibility({ preserveFocused: true });
     renderReferenceConfigWarnings();
 }
 
@@ -2960,16 +3427,15 @@ async function loadModels() {
  * @param {string} modelId Model ID
  */
 function switchModelSpecificControls(modelId) {
-    const modelControls = $('.sd_settings [data-sd-model]');
-    modelControls.hide();
-
+    const modelControls = document.querySelectorAll('.sd_settings [data-sd-model]');
     if (!modelId) {
+        setElementVisible(modelControls, false);
         return;
     }
 
-    modelControls.each(function () {
-        const models = String($(this).attr('data-sd-model') || '').split(',').map(m => m.trim());
-        $(this).toggle(models.some(m => modelId.includes(m)));
+    modelControls.forEach((el) => {
+        const models = String(el.getAttribute('data-sd-model') || '').split(',').map(m => m.trim());
+        setElementVisible(el, models.some(m => modelId.includes(m)));
     });
 }
 
@@ -2985,10 +3451,9 @@ function ensureElectronHubQualitySelect(models) {
         const model = Array.isArray(models) ? models.find(m => String(m?.id) === modelId) : undefined;
         const qualities = Array.isArray(model?.qualities) ? model.qualities : undefined;
 
-        const $qualityRow = $('#sd_electronhub_quality_row');
         const $select = $('#sd_electronhub_quality');
 
-        $qualityRow.toggle(!!qualities && qualities.length > 0);
+        setElementVisible(document.getElementById('sd_electronhub_quality_row'), !!qualities && qualities.length > 0);
         $select.empty();
 
         if (!qualities || qualities.length === 0) {
@@ -3037,6 +3502,13 @@ async function loadBflModels() {
     ];
 }
 
+async function loadMinimaxModels() {
+    return [
+        { value: 'image-01', text: 'image-01' },
+        { value: 'image-01-live', text: 'image-01-live' },
+    ];
+}
+
 async function loadFalaiModels() {
     $('#sd_falai_key').toggleClass('success', !!secret_state[SECRET_KEYS.FALAI]);
 
@@ -3060,14 +3532,15 @@ async function loadXAIModels() {
 }
 
 async function loadWorkersAIImageModels() {
-    $('#sd_cf_workers_key').toggleClass('success', !!secret_state[SECRET_KEYS.WORKERS_AI]);
-
-    if (!secret_state[SECRET_KEYS.WORKERS_AI]) {
+    if (!hasUsableConnectionOrSecret(SECRET_KEYS.WORKERS_AI)) {
         return [];
     }
 
-    if (!oai_settings.workers_ai_account_id) {
-        toastr.warning('Workers AI account ID is required. Save it in the "API Connections" panel.', t`Image Generation`);
+    const transport = getProfileTransportFields();
+    const hasCustomUrl = Boolean(transport.api_url || transport.reverse_proxy);
+    const accountId = resolveSdWorkersAiAccountId(extension_settings.sd, getContext(), oai_settings);
+    if (!accountId && !hasCustomUrl) {
+        toastr.warning(t`Workers AI account ID is required. Save it in the "API Connections" panel.`, t`Image Generation`);
         return [];
     }
 
@@ -3075,7 +3548,8 @@ async function loadWorkersAIImageModels() {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({
-            account_id: oai_settings.workers_ai_account_id,
+            ...(accountId ? { account_id: accountId } : {}),
+            ...transport,
         }),
     });
 
@@ -3088,11 +3562,7 @@ async function loadWorkersAIImageModels() {
 
 function getProfileTransportFields() {
     const binding = resolveSdConnectionBinding(extension_settings.sd, getContext());
-    return {
-        api_url: binding.apiUrl || undefined,
-        secret_id: binding.secretId || undefined,
-        network_proxy: binding.networkProxy || undefined,
-    };
+    return buildSdBindingTransportFields(binding);
 }
 
 function hasUsableConnectionOrSecret(secretKey) {
@@ -3109,8 +3579,6 @@ function hasUsableConnectionOrSecret(secretKey) {
 }
 
 async function loadPollinationsModels() {
-    $('#sd_pollinations_key').toggleClass('success', !!secret_state[SECRET_KEYS.POLLINATIONS]);
-
     let transport = {};
     if (String(extension_settings.sd.connection_profile || '').trim()) {
         try {
@@ -3340,7 +3808,6 @@ async function loadOpenAiModels() {
 }
 
 async function loadAimlapiModels() {
-    $('#sd_aimlapi_key').toggleClass('success', !!secret_state[SECRET_KEYS.AIMLAPI]);
     if (!hasUsableConnectionOrSecret(SECRET_KEYS.AIMLAPI)) {
         return [];
     }
@@ -3349,6 +3816,40 @@ async function loadAimlapiModels() {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify(getProfileTransportFields()),
+    });
+
+    if (!result.ok) {
+        return [];
+    }
+
+    const json = await result.json();
+
+    return (json.data || []);
+}
+
+async function loadCustomOpenAiModels() {
+    let transport = {};
+    if (String(extension_settings.sd.connection_profile || '').trim()) {
+        try {
+            transport = getProfileTransportFields();
+        } catch (error) {
+            toastr.error(String(error?.message || error), t`Image Generation`);
+            return [];
+        }
+    }
+
+    const targetUrl = transport.reverse_proxy || transport.api_url || extension_settings.sd.custom_url;
+    if (!targetUrl) {
+        return [];
+    }
+
+    const result = await fetch('/api/sd/custom-openai/models', {
+        method: 'POST',
+        headers: getRequestHeaders(),
+        body: JSON.stringify({
+            url: transport.api_url || extension_settings.sd.custom_url || undefined,
+            ...transport,
+        }),
     });
 
     if (!result.ok) {
@@ -3613,6 +4114,8 @@ async function loadSchedulers() {
             schedulers = ['N/A'];
             break;
         case sources.workersai:
+        case sources.minimax:
+        case sources.custom:
         case sources.chat_image:
             schedulers = ['N/A'];
             break;
@@ -3742,6 +4245,8 @@ async function loadVaes() {
             vaes = ['N/A'];
             break;
         case sources.workersai:
+        case sources.minimax:
+        case sources.custom:
         case sources.chat_image:
             vaes = ['N/A'];
             break;
@@ -3931,7 +4436,7 @@ function getRawLastMessage() {
             };
         }
 
-        toastr.warning('No usable messages found.', t`Image Generation`);
+        toastr.warning(t`No usable messages found.`, t`Image Generation`);
         throw new Error('No usable messages found.');
     };
 
@@ -4021,6 +4526,8 @@ async function generatePicture(initiator, args, trigger, message, callback) {
         return;
     }
 
+    await scriptModule.flushPendingSettingsSave?.();
+
     try {
         resolveSdConnectionBinding(extension_settings.sd, getContext());
     } catch (error) {
@@ -4029,7 +4536,7 @@ async function generatePicture(initiator, args, trigger, message, callback) {
     }
 
     if (!isValidState()) {
-        toastr.warning('Image generation is not available. Check your settings and try again.');
+        toastr.warning(t`Image generation is not available. Check your settings and try again.`);
         return;
     }
 
@@ -4103,6 +4610,16 @@ async function generatePicture(initiator, args, trigger, message, callback) {
             args._abortController.addEventListener('abort', stopListener);
         }
 
+        const hasExplicitSlashDimensions = args?.width !== undefined || args?.height !== undefined;
+        const isTypeAdjustedDimensions = generationType === generationMode.FACE
+            || generationType === generationMode.FACE_MULTIMODAL
+            || generationType === generationMode.BACKGROUND
+            || dimensions.width !== extension_settings.sd.width
+            || dimensions.height !== extension_settings.sd.height;
+        const explicitDimensions = (hasExplicitSlashDimensions || isTypeAdjustedDimensions)
+            ? { width: extension_settings.sd.width, height: extension_settings.sd.height }
+            : {};
+
         // generate the image
         imagePath = await sendGenerationRequest(
             generationType,
@@ -4118,6 +4635,8 @@ async function generatePicture(initiator, args, trigger, message, callback) {
             {
                 references: args?._parsedReferences,
                 aspectRatio: args?.ratio ? String(args.ratio).trim() : undefined,
+                resolutionTier: args?.tier ? String(args.tier).trim() : undefined,
+                ...explicitDimensions,
             },
         );
     } catch (err) {
@@ -4137,7 +4656,11 @@ async function generatePicture(initiator, args, trigger, message, callback) {
         // errors here are most likely due to text generation failure
         // sendGenerationRequest mostly deals with its own errors
         const reason = err.error?.message || err.message || 'Unknown error';
-        const isDirectBackendError = typeof err?.code === 'string' && (err.code.startsWith('lora_') || err.code.startsWith('ref_'));
+        const isDirectBackendError = typeof err?.code === 'string' && (
+            err.code.startsWith('lora_')
+            || err.code.startsWith('ref_')
+            || err.code === 'invalid_aspect_ratio'
+        );
         const errorText = isDirectBackendError ? reason : 'SD prompt text generation failed. ' + reason;
         activityJob.setError(errorText);
         activityJob.finish('failed');
@@ -4312,7 +4835,7 @@ async function generateMultimodalPrompt(generationType, quietPrompt) {
     }
 
     try {
-        const toast = toastr.info('Generating multimodal caption...', t`Image Generation`);
+        const toast = toastr.info(t`Generating multimodal caption...`, t`Image Generation`);
         const response = await fetch(avatarUrl);
 
         if (!response.ok) {
@@ -4332,7 +4855,7 @@ async function generateMultimodalPrompt(generationType, quietPrompt) {
         return caption;
     } catch (error) {
         console.error(error);
-        toastr.error('Multimodal captioning failed. Please try again.', t`Image Generation`);
+        toastr.error(t`Multimodal captioning failed. Please try again.`, t`Image Generation`);
         throw new Error('Multimodal captioning failed.');
     }
 }
@@ -4365,7 +4888,7 @@ async function generatePrompt(quietPrompt) {
     const processedReply = processReply(reply);
 
     if (!processedReply) {
-        toastr.error('Prompt generation produced no text. Make sure you\'re using a valid instruct template and try again', t`Image Generation`);
+        toastr.error(t`Prompt generation produced no text. Make sure you\'re using a valid instruct template and try again`, t`Image Generation`);
         throw new Error('Prompt generation failed.');
     }
 
@@ -4411,6 +4934,7 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
             comfyWorkflowError: currentComfyWorkflowError,
             availableLoras: loraCatalog.getCached(),
             novelUnlimited: Boolean(getNovelUnlimitedImageGeneration?.()),
+            effectiveGoogleApi: getEffectiveGoogleApiForUi(),
         },
     );
     extraOptions.transientSessionId = structuredOptions.transientSessionId;
@@ -4501,6 +5025,9 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
                 case sources.bfl:
                     inner = await generateBflImage(prefixedPrompt, signal, extraOptions);
                     break;
+                case sources.minimax:
+                    inner = await generateMinimaxImage(prefixedPrompt, signal, extraOptions);
+                    break;
                 case sources.falai:
                     inner = await generateFalaiImage(prefixedPrompt, negativePrompt, signal, extraOptions);
                     break;
@@ -4518,6 +5045,9 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
                     break;
                 case sources.workersai:
                     inner = await generateWorkersAIImage(prefixedPrompt, negativePrompt, signal, extraOptions);
+                    break;
+                case sources.custom:
+                    inner = await generateCustomImage(prefixedPrompt, signal, extraOptions);
                     break;
                 case sources.chat_image:
                     inner = await generateChatImage(prefixedPrompt, negativePrompt, signal, extraOptions);
@@ -4553,7 +5083,7 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
             onError(err);
         }
         activity?.setError(String(err?.message || err));
-        toastr.error('Image generation failed. Please try again.' + '\n\n' + String(err), t`Image Generation`);
+        toastr.error(t`Image generation failed. Please try again.` + '\n\n' + String(err), t`Image Generation`);
         return;
     }
 
@@ -4563,7 +5093,7 @@ async function sendGenerationRequest(generationType, prompt, additionalNegativeP
             onError(new Error('Chat changed, generated image discarded.'));
         }
         activity?.setError('Chat changed, generated image discarded.');
-        toastr.warning('Chat changed, generated image discarded.', t`Image Generation`);
+        toastr.warning(t`Chat changed, generated image discarded.`, t`Image Generation`);
         return;
     }
 
@@ -4592,6 +5122,7 @@ function generationRequestHeaders(extraOptions) {
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateTogetherAIImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/sd/together/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -4601,9 +5132,9 @@ async function generateTogetherAIImage(prompt, negativePrompt, signal, extraOpti
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
             steps: extension_settings.sd.steps,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+            width: sizing.width,
+            height: sizing.height,
+            seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
         }),
     });
 
@@ -4624,6 +5155,7 @@ async function generateTogetherAIImage(prompt, negativePrompt, signal, extraOpti
  */
 async function generatePollinationsImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/sd/pollinations/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -4632,8 +5164,8 @@ async function generatePollinationsImage(prompt, negativePrompt, signal, extraOp
             prompt: prompt,
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
-            width: extraOptions.width ?? extension_settings.sd.width,
-            height: extraOptions.height ?? extension_settings.sd.height,
+            width: sizing.width,
+            height: sizing.height,
             enhance: extension_settings.sd.pollinations_enhance,
             seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
             references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
@@ -4654,7 +5186,7 @@ async function generatePollinationsImage(prompt, negativePrompt, signal, extraOp
  * Gets an aspect ratio for Stability that is the closest to the given width and height.
  * @param {number} width Target width
  * @param {number} height Target height
- * @param {'google'|'stability'|'zai'|'xai'} source Source of the request, used to determine aspect ratio
+ * @param {'google'|'stability'|'zai'|'xai'|'minimax'} source Source of the request, used to determine aspect ratio
  * @returns {string} Closest aspect ratio as a string
  */
 function getClosestAspectRatio(width, height, source) {
@@ -4701,6 +5233,17 @@ function getClosestAspectRatio(width, height, source) {
                     '20:9': 20 / 9,
                     '1:2': 1 / 2,
                     '2:1': 2 / 1,
+                };
+            case 'minimax':
+                return {
+                    '1:1': 1,
+                    '16:9': 16 / 9,
+                    '4:3': 4 / 3,
+                    '3:2': 3 / 2,
+                    '2:3': 2 / 3,
+                    '3:4': 3 / 4,
+                    '9:16': 9 / 16,
+                    '21:9': 21 / 9,
                 };
             default:
                 console.warn(`Unknown source "${source}" for aspect ratio calculation.`);
@@ -4803,7 +5346,7 @@ async function getClosestSize(width, height, sizes = []) {
  */
 async function generateStabilityImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const IMAGE_FORMAT = 'png';
-    const PROMPT_LIMIT = 10000;
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
 
     try {
         const response = await fetch('/api/sd/stability/generate', {
@@ -4813,10 +5356,10 @@ async function generateStabilityImage(prompt, negativePrompt, signal, extraOptio
             body: JSON.stringify({
                 model: extension_settings.sd.model,
                 payload: {
-                    prompt: prompt.slice(0, PROMPT_LIMIT),
-                    negative_prompt: negativePrompt.slice(0, PROMPT_LIMIT),
-                    aspect_ratio: getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'stability'),
-                    seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+                    prompt: prompt,
+                    negative_prompt: negativePrompt,
+                    aspect_ratio: sizing.aspectRatio || getClosestAspectRatio(sizing.width, sizing.height, 'stability'),
+                    seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
                     style_preset: extension_settings.sd.stability_style_preset,
                     output_format: IMAGE_FORMAT,
                 },
@@ -4848,6 +5391,7 @@ async function generateStabilityImage(prompt, negativePrompt, signal, extraOptio
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateHordeImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/horde/generate-image', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -4857,16 +5401,17 @@ async function generateHordeImage(prompt, negativePrompt, signal, extraOptions =
             sampler: extension_settings.sd.sampler,
             steps: extension_settings.sd.steps,
             scale: extension_settings.sd.scale,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
+            width: sizing.width,
+            height: sizing.height,
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
             nsfw: extension_settings.sd.horde_nsfw,
+            karras: Boolean(extension_settings.sd.horde_karras),
             restore_faces: !!extension_settings.sd.restore_faces,
             enable_hr: !!extension_settings.sd.enable_hr,
             sanitize: !!extension_settings.sd.horde_sanitize,
             clip_skip: extension_settings.sd.clip_skip,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+            seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
         }),
     });
 
@@ -4889,6 +5434,7 @@ async function generateHordeImage(prompt, negativePrompt, signal, extraOptions =
  */
 async function generateAutoImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const isValidVae = extension_settings.sd.vae && !['N/A', placeholderVae].includes(extension_settings.sd.vae);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     let payload = {
         ...getSdRequestBody(),
         prompt: prompt,
@@ -4897,8 +5443,8 @@ async function generateAutoImage(prompt, negativePrompt, signal, extraOptions = 
         scheduler: extension_settings.sd.scheduler,
         steps: extension_settings.sd.steps,
         cfg_scale: extension_settings.sd.scale,
-        width: extraOptions.width ?? extension_settings.sd.width,
-        height: extraOptions.height ?? extension_settings.sd.height,
+        width: sizing.width,
+        height: sizing.height,
         restore_faces: !!extension_settings.sd.restore_faces,
         enable_hr: !!extension_settings.sd.enable_hr,
         hr_upscaler: extension_settings.sd.hr_upscaler,
@@ -4964,6 +5510,7 @@ async function generateAutoImage(prompt, negativePrompt, signal, extraOptions = 
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateSdcppImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const payload = {
         url: extension_settings.sd.sdcpp_url,
         model: extension_settings.sd.model || undefined,
@@ -4971,10 +5518,10 @@ async function generateSdcppImage(prompt, negativePrompt, signal, extraOptions =
         negative_prompt: negativePrompt,
         steps: extension_settings.sd.steps,
         cfg_scale: extension_settings.sd.scale,
-        width: extension_settings.sd.width,
-        height: extension_settings.sd.height,
+        width: sizing.width,
+        height: sizing.height,
         batch_size: 1,
-        seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+        seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
     };
 
     if (extension_settings.sd.sampler && extension_settings.sd.sampler !== 'N/A') {
@@ -5014,6 +5561,7 @@ async function generateSdcppImage(prompt, negativePrompt, signal, extraOptions =
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateDrawthingsImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/sd/drawthings/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5025,14 +5573,14 @@ async function generateDrawthingsImage(prompt, negativePrompt, signal, extraOpti
             sampler_name: extension_settings.sd.sampler,
             steps: extension_settings.sd.steps,
             cfg_scale: extension_settings.sd.scale,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
+            width: sizing.width,
+            height: sizing.height,
             restore_faces: !!extension_settings.sd.restore_faces,
             enable_hr: !!extension_settings.sd.enable_hr,
             denoising_strength: extension_settings.sd.denoising_strength,
             clip_skip: extension_settings.sd.clip_skip,
             upscaler_scale: extension_settings.sd.hr_scale,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+            seed: extraOptions.seed ?? (extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined),
             // TODO: advanced API parameters: hr, upscaler
         }),
     });
@@ -5099,8 +5647,9 @@ async function generateNovelImage(prompt, negativePrompt, signal, extraOptions =
  */
 function getNovelParams(extraOptions = {}) {
     let steps = Math.min(extension_settings.sd.steps, 50);
-    let width = extraOptions.width ?? extension_settings.sd.width;
-    let height = extraOptions.height ?? extension_settings.sd.height;
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const width = sizing.width;
+    const height = sizing.height;
     let sm = extension_settings.sd.novel_sm;
     let sm_dyn = extension_settings.sd.novel_sm_dyn;
 
@@ -5124,38 +5673,6 @@ function getNovelParams(extraOptions = {}) {
     }
 
     const MAX_STEPS = 28;
-    const MAX_PIXELS = 1024 * 1024;
-
-    if (width * height > MAX_PIXELS) {
-        const ratio = Math.sqrt(MAX_PIXELS / (width * height));
-
-        // Calculate new width and height while maintaining aspect ratio.
-        let newWidth = Math.round(width * ratio);
-        let newHeight = Math.round(height * ratio);
-
-        // Ensure new dimensions are multiples of 64. If not, reduce accordingly.
-        if (newWidth % 64 !== 0) {
-            newWidth = newWidth - newWidth % 64;
-        }
-
-        if (newHeight % 64 !== 0) {
-            newHeight = newHeight - newHeight % 64;
-        }
-
-        // If total pixel count after rounding still exceeds MAX_PIXELS, decrease dimension size by 64 accordingly.
-        while (newWidth * newHeight > MAX_PIXELS) {
-            if (newWidth > newHeight) {
-                newWidth -= 64;
-            } else {
-                newHeight -= 64;
-            }
-        }
-
-        console.log(`Anlas Guard: Image size (${width}x${height}) > ${MAX_PIXELS}, reducing size to ${newWidth}x${newHeight}`);
-        width = newWidth;
-        height = newHeight;
-    }
-
     if (steps > MAX_STEPS) {
         console.log(`Anlas Guard: Steps (${steps}) > ${MAX_STEPS}, reducing steps to ${MAX_STEPS}`);
         steps = MAX_STEPS;
@@ -5178,7 +5695,7 @@ async function generateOpenAiImage(prompt, signal, extraOptions = {}) {
 
     const isDalle2 = /dall-e-2/.test(extension_settings.sd.model);
     const isDalle3 = /dall-e-3/.test(extension_settings.sd.model);
-    const isGptImg = /gpt-image-(1|2|latest)/.test(extension_settings.sd.model);
+    const isGptImg = isOpenAiGptImageModel(extension_settings.sd.model);
     const isSora2 = /sora-2/.test(extension_settings.sd.model);
 
     if (isDalle2 && prompt.length > dalle2PromptLimit) {
@@ -5193,37 +5710,11 @@ async function generateOpenAiImage(prompt, signal, extraOptions = {}) {
         prompt = prompt.substring(0, gptImgPromptLimit);
     }
 
-    const baseWidth = extraOptions.width ?? extension_settings.sd.width;
-    const baseHeight = extraOptions.height ?? extension_settings.sd.height;
-    let width = 1024;
-    let height = 1024;
-    let aspectRatio = baseWidth / baseHeight;
-
-    if (isDalle3 && aspectRatio < 1) {
-        height = 1792;
-    }
-
-    if (isDalle3 && aspectRatio > 1) {
-        width = 1792;
-    }
-
-    if (isGptImg && aspectRatio < 1) {
-        height = 1536;
-    }
-
-    if (isGptImg && aspectRatio > 1) {
-        width = 1536;
-    }
-
-    if (isDalle2 && (baseWidth <= 512 && baseHeight <= 512)) {
-        width = 512;
-        height = 512;
-    }
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const width = sizing.width;
+    const height = sizing.height;
 
     if (isSora2) {
-        width = aspectRatio >= 1 ? 1280 : 720;
-        height = aspectRatio >= 1 ? 720 : 1280;
-
         const videoResult = await fetch('/api/openai/generate-video', {
             method: 'POST',
             headers: generationRequestHeaders(extraOptions),
@@ -5231,7 +5722,7 @@ async function generateOpenAiImage(prompt, signal, extraOptions = {}) {
             body: JSON.stringify({
                 prompt: prompt,
                 model: extension_settings.sd.model,
-                size: `${width}x${height}`,
+                size: sizing.openaiSize,
                 seconds: extension_settings.sd.openai_duration,
                 ...transport,
             }),
@@ -5282,35 +5773,64 @@ async function generateOpenAiImage(prompt, signal, extraOptions = {}) {
 async function generateAimlapiImage(prompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
     const model = extension_settings.sd.model.toLowerCase();
-    const isSdLike =
-        model.startsWith('flux/') ||
-        model.startsWith('stable') ||
-        model === 'recraft-v3' ||
-        model === 'triposr';
+    const isSdLike = isAimlapiSdLikeModel(model);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
 
-    const targetWidth = extraOptions.width ?? extension_settings.sd.width;
-    const targetHeight = extraOptions.height ?? extension_settings.sd.height;
     const body = {
         prompt,
         model,
         references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
         ...transport,
     };
+    const isGptImg = isOpenAiGptImageModel(model);
     if (isSdLike) {
         body.steps = clamp(extension_settings.sd.steps, 1, 50);
-        body.guidance = clamp(extension_settings.sd.scale, 1.5, 5);
-        body.width = clamp(targetWidth, 256, 1440);
-        body.height = clamp(targetHeight, 256, 1440);
+        body.guidance = clampCfgScaleToBounds(extension_settings.sd.scale, sizing.profile?.params?.cfgBounds);
+        body.width = sizing.width;
+        body.height = sizing.height;
         const seed = extraOptions.seed ?? extension_settings.sd.seed;
         if (seed >= 0) body.seed = seed;
+    } else if (isGptImg) {
+        body.n = 1;
+        body.size = sizing.openaiSize || `${sizing.width}x${sizing.height}`;
+        body.quality = extension_settings.sd.openai_quality_gpt;
     } else {
         body.n = 1;
-        body.size = `${targetWidth}x${targetHeight}`;
+        body.size = `${sizing.width}x${sizing.height}`;
         body.quality = extension_settings.sd.openai_quality;
         body.style = extension_settings.sd.openai_style;
     }
 
     const res = await fetch('/api/sd/aimlapi/generate-image', {
+        method: 'POST',
+        headers: generationRequestHeaders(extraOptions),
+        signal,
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await res.text());
+
+    const { format, data } = await res.json();
+    return { format, data };
+}
+
+/**
+ * Generates an image via a user-configured OpenAI-compatible endpoint.
+ */
+async function generateCustomImage(prompt, signal, extraOptions = {}) {
+    const transport = getProfileTransportFields();
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const body = {
+        url: transport.api_url || extension_settings.sd.custom_url || undefined,
+        prompt,
+        model: extension_settings.sd.model,
+        n: 1,
+        size: `${sizing.width}x${sizing.height}`,
+        response_format: 'b64_json',
+        custom_params: extension_settings.sd.custom_params,
+        ...transport,
+    };
+
+    const res = await fetch('/api/sd/custom-openai/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
         signal,
@@ -5405,6 +5925,7 @@ async function generateComfyImageCommon(prompt, negativePrompt, signal, basePath
         uploadedFilenames = Array.isArray(uploadData?.filenames) ? uploadData.filenames : [];
     }
 
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const { promptPayload: workflowPrompt } = compileComfyWorkflowPromptPayload({
         workflowText: workflowRaw,
         prompt,
@@ -5415,7 +5936,11 @@ async function generateComfyImageCommon(prompt, negativePrompt, signal, basePath
         substituteFn: substituteParams,
         uploadedFilenames,
         loras,
-        extraOptions,
+        extraOptions: {
+            ...extraOptions,
+            width: sizing.width,
+            height: sizing.height,
+        },
         userAvatarBase64,
         charAvatarBase64,
     });
@@ -5515,6 +6040,7 @@ async function generateHuggingFaceImage(prompt, signal, extraOptions = {}) {
  */
 async function generateChutesImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/sd/chutes/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5523,8 +6049,8 @@ async function generateChutesImage(prompt, negativePrompt, signal, extraOptions 
             model: extension_settings.sd.model,
             prompt: prompt,
             negative_prompt: negativePrompt,
-            width: extraOptions.width ?? extension_settings.sd.width,
-            height: extraOptions.height ?? extension_settings.sd.height,
+            width: sizing.width,
+            height: sizing.height,
             steps: extension_settings.sd.steps,
             guidance_scale: extension_settings.sd.scale,
             references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
@@ -5549,9 +6075,8 @@ async function generateChutesImage(prompt, negativePrompt, signal, extraOptions 
  */
 async function generateElectronHubImage(prompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
-    const targetWidth = extraOptions.width ?? extension_settings.sd.width;
-    const targetHeight = extraOptions.height ?? extension_settings.sd.height;
-    const size = await getClosestSize(targetWidth, targetHeight);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const size = await getClosestSize(sizing.width, sizing.height);
 
     const result = await fetch('/api/sd/electronhub/generate', {
         method: 'POST',
@@ -5585,8 +6110,9 @@ async function generateElectronHubImage(prompt, signal, extraOptions = {}) {
  */
 async function generateNanoGPTImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
-    const targetWidth = parseInt(extraOptions.width ?? extension_settings.sd.width);
-    const targetHeight = parseInt(extraOptions.height ?? extension_settings.sd.height);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const targetWidth = sizing.width;
+    const targetHeight = sizing.height;
     const result = await fetch('/api/sd/nanogpt/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5623,6 +6149,8 @@ async function generateNanoGPTImage(prompt, negativePrompt, signal, extraOptions
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateBflImage(prompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const seed = extraOptions.seed ?? extension_settings.sd.seed;
     const result = await fetch('/api/sd/bfl/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5631,17 +6159,63 @@ async function generateBflImage(prompt, signal, extraOptions = {}) {
             prompt: prompt,
             model: extension_settings.sd.model,
             steps: clamp(extension_settings.sd.steps, 1, 50),
-            guidance: clamp(extension_settings.sd.scale, 1.5, 5),
-            width: clamp(extension_settings.sd.width, 256, 1440),
-            height: clamp(extension_settings.sd.height, 256, 1440),
+            guidance: clampCfgScaleToBounds(extension_settings.sd.scale, sizing.profile?.params?.cfgBounds),
+            width: sizing.width,
+            height: sizing.height,
+            aspect_ratio: String(extension_settings.sd.model || '').endsWith('-ultra') ? (sizing.aspectRatio || undefined) : undefined,
             prompt_upsampling: !!extension_settings.sd.bfl_upsampling,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+            seed: seed >= 0 ? seed : undefined,
         }),
     });
 
     if (result.ok) {
         const data = await result.json();
         return { format: 'jpg', data: data.image };
+    } else {
+        const text = await result.text();
+        throw new Error(text);
+    }
+}
+
+/**
+ * Generates an image using the MiniMax API.
+ * @param {string} prompt - The main instruction used to guide the image generation.
+ * @param {AbortSignal} signal - An AbortSignal object that can be used to cancel the request.
+ * @returns {Promise<{format: string, data: string}>} - A promise that resolves with the generated image.
+ */
+async function generateMinimaxImage(prompt, signal, extraOptions = {}) {
+    const context = getContext();
+    const transport = getProfileTransportFields();
+    const minimaxEndpoint = resolveSdMinimaxEndpoint(extension_settings.sd, context);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const seed = extraOptions.seed ?? extension_settings.sd.seed;
+    const body = {
+        prompt: prompt,
+        model: extension_settings.sd.model,
+        aspect_ratio: sizing.aspectRatio || getClosestAspectRatio(sizing.width, sizing.height, 'minimax'),
+        prompt_optimizer: !!extension_settings.sd.minimax_optimizer,
+        minimax_endpoint: minimaxEndpoint,
+        ...transport,
+    };
+
+    if (Number.isInteger(seed) && seed >= 0) {
+        body.seed = seed;
+    }
+
+    if (extension_settings.sd.model === 'image-01-live') {
+        body.style_type = extension_settings.sd.minimax_style_type;
+    }
+
+    const result = await fetch('/api/sd/minimax/generate', {
+        method: 'POST',
+        headers: generationRequestHeaders(extraOptions),
+        signal: signal,
+        body: JSON.stringify(body),
+    });
+
+    if (result.ok) {
+        const data = await result.json();
+        return { format: data.format || 'jpeg', data: data.image };
     } else {
         const text = await result.text();
         throw new Error(text);
@@ -5657,17 +6231,10 @@ async function generateBflImage(prompt, signal, extraOptions = {}) {
  */
 async function generateXAIImage(prompt, _negativePrompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
-    let aspectRatio = extraOptions.aspectRatio;
-    let resolution;
-    const targetWidth = extraOptions.width ?? extension_settings.sd.width;
-    const targetHeight = extraOptions.height ?? extension_settings.sd.height;
-
-    if (/grok-imagine/.test(extension_settings.sd.model)) {
-        const resolutionThreshold = 1296 * 864;
-        const use2kResolution = (targetWidth * targetHeight) > resolutionThreshold;
-        aspectRatio = aspectRatio || getClosestAspectRatio(targetWidth, targetHeight, 'xai');
-        resolution = use2kResolution ? '2k' : '1k';
-    }
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const isGrokImagine = /grok-imagine/i.test(String(extension_settings.sd.model || ''));
+    const aspectRatio = isGrokImagine ? (sizing.aspectRatio || getClosestAspectRatio(sizing.width, sizing.height, 'xai')) : undefined;
+    const resolution = isGrokImagine ? (sizing.xaiResolution || undefined) : undefined;
 
     const result = await fetch('/api/sd/xai/generate', {
         method: 'POST',
@@ -5700,6 +6267,8 @@ async function generateXAIImage(prompt, _negativePrompt, signal, extraOptions = 
  * @returns {Promise<{format: string, data: string}>} - A promise that resolves when the image generation and processing are complete.
  */
 async function generateFalaiImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const seed = extraOptions.seed ?? extension_settings.sd.seed;
     const result = await fetch('/api/sd/falai/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5709,10 +6278,10 @@ async function generateFalaiImage(prompt, negativePrompt, signal, extraOptions =
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
             steps: clamp(extension_settings.sd.steps, 1, 50),
-            guidance: clamp(extension_settings.sd.scale, 1.5, 5),
-            width: clamp(extension_settings.sd.width, 256, 1440),
-            height: clamp(extension_settings.sd.height, 256, 1440),
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
+            guidance: clampCfgScaleToBounds(extension_settings.sd.scale, sizing.profile?.params?.cfgBounds),
+            width: sizing.width,
+            height: sizing.height,
+            seed: seed >= 0 ? seed : undefined,
         }),
     });
 
@@ -5733,31 +6302,30 @@ async function generateFalaiImage(prompt, negativePrompt, signal, extraOptions =
  * @returns {Promise<{format: string, data: string}>} A promise that resolves when the image generation and processing are complete.
  */
 async function generateGoogleImage(prompt, negativePrompt, signal, extraOptions = {}) {
-    const binding = resolveSdConnectionBinding(extension_settings.sd, getContext());
+    const context = getContext();
+    const binding = resolveSdConnectionBinding(extension_settings.sd, context);
+    const transport = buildSdBindingTransportFields(binding);
+    const vertexAiFields = resolveSdVertexAiFields(extension_settings.sd, context, oai_settings);
     const effectiveGoogleApi = binding.googleApi || extension_settings.sd.google_api || 'makersuite';
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions, { effectiveGoogleApi });
+    const seed = extraOptions.seed ?? extension_settings.sd.seed;
     const isVeo = /^veo-/.test(extension_settings.sd.model);
 
     if (isVeo) {
-        const aspectRatio = extension_settings.sd.width / extension_settings.sd.height;
-        const maxPromptLength = 3000; // 1024 tokens approx.
         const videoResult = await fetch('/api/google/generate-video', {
             method: 'POST',
             headers: generationRequestHeaders(extraOptions),
             signal: signal,
             body: JSON.stringify({
-                prompt: prompt.slice(0, maxPromptLength),
-                aspect_ratio: extraOptions.aspectRatio || (aspectRatio >= 1 ? '16:9' : '9:16'),
+                prompt: prompt,
+                aspect_ratio: sizing.aspectRatio || (sizing.width >= sizing.height ? '16:9' : '9:16'),
                 seconds: extension_settings.sd.google_duration,
                 negative_prompt: negativePrompt,
                 model: extension_settings.sd.model,
                 api: effectiveGoogleApi,
-                api_url: binding.apiUrl || undefined,
-                secret_id: binding.secretId || undefined,
-                network_proxy: binding.networkProxy || undefined,
-                seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-                vertexai_auth_mode: oai_settings.vertexai_auth_mode,
-                vertexai_region: oai_settings.vertexai_region,
-                vertexai_express_project_id: oai_settings.vertexai_express_project_id,
+                ...transport,
+                seed: seed >= 0 ? seed : undefined,
+                ...vertexAiFields,
             }),
         });
 
@@ -5776,19 +6344,16 @@ async function generateGoogleImage(prompt, negativePrompt, signal, extraOptions 
         signal: signal,
         body: JSON.stringify({
             prompt: prompt,
-            aspect_ratio: extraOptions.aspectRatio || getClosestAspectRatio(extension_settings.sd.width, extension_settings.sd.height, 'google'),
+            aspect_ratio: sizing.aspectRatio || getClosestAspectRatio(sizing.width, sizing.height, 'google'),
+            image_size: sizing.imageSize || undefined,
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
             enhance: extension_settings.sd.google_enhance,
             api: effectiveGoogleApi,
-            api_url: binding.apiUrl || undefined,
-            secret_id: binding.secretId || undefined,
-            network_proxy: binding.networkProxy || undefined,
+            ...transport,
             references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-            vertexai_auth_mode: oai_settings.vertexai_auth_mode,
-            vertexai_region: oai_settings.vertexai_region,
-            vertexai_express_project_id: oai_settings.vertexai_express_project_id,
+            seed: seed >= 0 ? seed : undefined,
+            ...vertexAiFields,
         }),
     });
 
@@ -5803,7 +6368,11 @@ async function generateGoogleImage(prompt, negativePrompt, signal, extraOptions 
 
 async function generateChatImage(prompt, negativePrompt, signal, extraOptions = {}) {
     const binding = resolveSdConnectionBinding(extension_settings.sd, getContext());
-    const apiUrl = binding.mode === 'profile' ? binding.apiUrl : String(extension_settings.sd.chat_image_url || '').trim();
+    const transport = buildSdBindingTransportFields(binding);
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const apiUrl = binding.mode === 'profile'
+        ? (binding.reverseProxy || binding.apiUrl)
+        : String(extension_settings.sd.chat_image_url || '').trim();
     const result = await fetch('/api/sd/chat-image/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5812,10 +6381,9 @@ async function generateChatImage(prompt, negativePrompt, signal, extraOptions = 
             prompt,
             negative_prompt: negativePrompt || undefined,
             model: extension_settings.sd.model,
-            api_url: apiUrl || undefined,
-            secret_id: binding.secretId || undefined,
-            network_proxy: binding.networkProxy || undefined,
-            aspect_ratio: extraOptions.aspectRatio || undefined,
+            ...transport,
+            api_url: binding.reverseProxy ? undefined : (apiUrl || undefined),
+            aspect_ratio: sizing.aspectRatio || undefined,
             references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
         }),
     });
@@ -5834,18 +6402,18 @@ async function generateChatImage(prompt, negativePrompt, signal, extraOptions = 
  */
 async function generateZaiImage(prompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
-    const targetWidth = extraOptions.width ?? extension_settings.sd.width;
-    const targetHeight = extraOptions.height ?? extension_settings.sd.height;
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const targetWidth = sizing.width;
+    const targetHeight = sizing.height;
     // Video generation models (CogVideoX, Viduq1)
     if (/(cogvideox|vidu)/.test(extension_settings.sd.model)) {
         const videoParams = {};
         if (/cogvideox/.test(extension_settings.sd.model)) {
-            const cogVideoSizes = ['1280x720', '720x1280', '1024x1024', '1080x1920', '2048x1080', '3840x2160'];
             videoParams.quality = extension_settings.sd.openai_quality === 'hd' ? 'quality' : 'speed';
-            videoParams.size = await getClosestSize(targetWidth, targetHeight, cogVideoSizes);
+            videoParams.size = sizing.openaiSize || `${targetWidth}x${targetHeight}`;
         }
         if (/vidu/.test(extension_settings.sd.model)) {
-            videoParams.aspect_ratio = extraOptions.aspectRatio || getClosestAspectRatio(targetWidth, targetHeight, 'zai');
+            videoParams.aspect_ratio = sizing.aspectRatio || getClosestAspectRatio(targetWidth, targetHeight, 'zai');
         }
 
         const videoResult = await fetch('/api/sd/zai/generate-video', {
@@ -5868,26 +6436,6 @@ async function generateZaiImage(prompt, signal, extraOptions = {}) {
         const text = await videoResult.text();
         throw new Error(text);
     } else {
-        // Image generation models (GLM-Image, CogView)
-        // GLM-Image requires multiples of 32, CogView requires multiples of 16
-        const isGlmImage = /glm-image/.test(extension_settings.sd.model);
-        const multiple = isGlmImage ? 32 : 16;
-
-        // Round width and height to nearest multiple and clamp to 512-2048 range
-        let width = clamp(Math.round(targetWidth / multiple) * multiple, 512, 2048);
-        let height = clamp(Math.round(targetHeight / multiple) * multiple, 512, 2048);
-
-        // CogView has a 2^21px pixel count limit, GLM-Image does not
-        if (!isGlmImage) {
-            while ((width * height) > Math.pow(2, 21)) {
-                if (width >= height) {
-                    width -= multiple;
-                } else {
-                    height -= multiple;
-                }
-            }
-        }
-
         const result = await fetch('/api/sd/zai/generate', {
             method: 'POST',
             headers: generationRequestHeaders(extraOptions),
@@ -5896,7 +6444,7 @@ async function generateZaiImage(prompt, signal, extraOptions = {}) {
                 prompt: prompt,
                 model: extension_settings.sd.model,
                 quality: extension_settings.sd.openai_quality,
-                size: `${width}x${height}`,
+                size: `${sizing.width}x${sizing.height}`,
                 references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
                 ...transport,
             }),
@@ -5920,8 +6468,7 @@ async function generateZaiImage(prompt, signal, extraOptions = {}) {
  */
 async function generateOpenRouterImage(prompt, signal, extraOptions = {}) {
     const transport = getProfileTransportFields();
-    const targetWidth = extraOptions.width ?? extension_settings.sd.width;
-    const targetHeight = extraOptions.height ?? extension_settings.sd.height;
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
     const result = await fetch('/api/openrouter/image/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5929,7 +6476,8 @@ async function generateOpenRouterImage(prompt, signal, extraOptions = {}) {
         body: JSON.stringify({
             model: extension_settings.sd.model,
             prompt: prompt,
-            aspect_ratio: extraOptions.aspectRatio || getClosestAspectRatio(targetWidth, targetHeight, 'stability'),
+            aspect_ratio: sizing.aspectRatio || getClosestAspectRatio(sizing.width, sizing.height, 'stability'),
+            image_size: sizing.imageSize || undefined,
             references: Array.isArray(extraOptions.references) && extraOptions.references.length > 0 ? extraOptions.references : undefined,
             ...transport,
         }),
@@ -5945,6 +6493,10 @@ async function generateOpenRouterImage(prompt, signal, extraOptions = {}) {
 }
 
 async function generateWorkersAIImage(prompt, negativePrompt, signal, extraOptions = {}) {
+    const transport = getProfileTransportFields();
+    const sizing = resolveProviderSizingPayload(extension_settings.sd, extraOptions);
+    const seed = extraOptions.seed ?? extension_settings.sd.seed;
+    const accountId = resolveSdWorkersAiAccountId(extension_settings.sd, getContext(), oai_settings);
     const result = await fetch('/api/sd/workersai/generate', {
         method: 'POST',
         headers: generationRequestHeaders(extraOptions),
@@ -5953,12 +6505,13 @@ async function generateWorkersAIImage(prompt, negativePrompt, signal, extraOptio
             prompt: prompt,
             negative_prompt: negativePrompt,
             model: extension_settings.sd.model,
-            width: extension_settings.sd.width,
-            height: extension_settings.sd.height,
+            width: sizing.width,
+            height: sizing.height,
             steps: extension_settings.sd.steps,
             scale: extension_settings.sd.scale,
-            seed: extension_settings.sd.seed >= 0 ? extension_settings.sd.seed : undefined,
-            account_id: oai_settings.workers_ai_account_id,
+            seed: seed >= 0 ? seed : undefined,
+            account_id: accountId,
+            ...transport,
         }),
     });
 
@@ -5979,7 +6532,7 @@ async function onComfyOpenWorkflowEditorClick() {
             file_name: extension_settings.sd.comfy_workflow,
         }),
     })).json();
-    const editorHtml = $(await $.get('scripts/extensions/stable-diffusion/comfyWorkflowEditor.html'));
+    const editorHtml = $(await $.get(resolvePublicAssetUrl('scripts/extensions/stable-diffusion/comfyWorkflowEditor.html')));
     const saveValue = (/** @type {Popup} */ _popup) => {
         workflow = $('#sd_comfy_workflow_editor_workflow').val().toString();
         return true;
@@ -6074,7 +6627,7 @@ function onComfyIterateWorkflowClick() {
     const context = getContext();
     const wfName = String(extension_settings.sd.comfy_workflow || 'Default_Comfy_Workflow.json');
     void getWorkbenchApi(context)?.open?.({
-        page: 'ai',
+        page: 'ask',
         ws: 'sd',
         draft: t`Inspect ComfyUI workflow "${wfName}" and help me update it: `,
     });
@@ -6321,20 +6874,23 @@ async function loadChatImageModels() {
             ? [{ value: extension_settings.sd.model, text: extension_settings.sd.model }]
             : [];
     }
-    const apiUrl = binding.mode === 'profile' ? binding.apiUrl : String(extension_settings.sd.chat_image_url || '').trim();
+    const apiUrl = binding.mode === 'profile'
+        ? (binding.reverseProxy || binding.apiUrl)
+        : String(extension_settings.sd.chat_image_url || '').trim();
     if (!apiUrl) {
         return extension_settings.sd.model
             ? [{ value: extension_settings.sd.model, text: extension_settings.sd.model }]
             : [];
     }
     try {
+        const transport = buildSdBindingTransportFields(binding);
+        await scriptModule.flushPendingSettingsSave?.();
         const response = await fetch('/api/sd/chat-image/models', {
             method: 'POST',
             headers: getRequestHeaders(),
             body: JSON.stringify({
-                api_url: apiUrl,
-                secret_id: binding.secretId || undefined,
-                network_proxy: binding.networkProxy || undefined,
+                ...transport,
+                api_url: binding.reverseProxy ? undefined : apiUrl,
             }),
         });
         if (!response.ok) {
@@ -6359,7 +6915,17 @@ function isValidState() {
     const source = extension_settings.sd.source;
     if (CONNECTION_PROFILE_CAPABLE_SOURCES.has(source) && String(extension_settings.sd.connection_profile || '').trim()) {
         try {
-            resolveSdConnectionBinding(extension_settings.sd, getContext());
+            const binding = resolveSdConnectionBinding(extension_settings.sd, getContext());
+            if (source === sources.workersai) {
+                return Boolean(
+                    binding.reverseProxy
+                    || binding.apiUrl
+                    || resolveSdWorkersAiAccountId(extension_settings.sd, getContext(), oai_settings),
+                );
+            }
+            if (source === sources.custom) {
+                return Boolean(binding.reverseProxy || binding.apiUrl || extension_settings.sd.custom_url);
+            }
             return true;
         } catch {
             return false;
@@ -6408,6 +6974,8 @@ function isValidState() {
             return secret_state[SECRET_KEYS.NANOGPT];
         case sources.bfl:
             return secret_state[SECRET_KEYS.BFL];
+        case sources.minimax:
+            return secret_state[SECRET_KEYS.MINIMAX];
         case sources.falai:
             return secret_state[SECRET_KEYS.FALAI];
         case sources.xai:
@@ -6419,9 +6987,11 @@ function isValidState() {
         case sources.openrouter:
             return secret_state[SECRET_KEYS.OPENROUTER];
         case sources.workersai:
-            return !!oai_settings.workers_ai_account_id && secret_state[SECRET_KEYS.WORKERS_AI];
+            return !!resolveSdWorkersAiAccountId(extension_settings.sd, getContext(), oai_settings) && secret_state[SECRET_KEYS.WORKERS_AI];
+        case sources.custom:
+            return !!extension_settings.sd.custom_url;
         case sources.chat_image:
-            return !!String(extension_settings.sd.chat_image_url || '').trim() && !!secret_state[SECRET_KEYS.CUSTOM];
+            return !!String(extension_settings.sd.chat_image_url || '').trim();
         default:
             return false;
     }
@@ -6706,6 +7276,8 @@ function registerFunctionTool() {
             const loras = validateLorasArg(args.loras, { available: names, includeWeight });
             if (!loras.ok) throw new Error(loras.error);
             const url = await generatePicture(initiators.tool, { loras: loras.value }, args.prompt);
+            // Most failures are only shown to the user, so the model has to be told
+            if (!url) throw new Error('No image was generated. The generation failed or was stopped.');
             return encodeURI(url);
         },
     });
@@ -6865,6 +7437,13 @@ export async function init() {
             SlashCommandNamedArgument.fromProps({
                 name: 'ratio',
                 description: 'target aspect ratio override (e.g. 1:1, 2:3, 3:2, 3:4, 4:3, 9:16, 16:9)',
+                typeList: [ARGUMENT_TYPE.STRING],
+                isRequired: false,
+                acceptsMultiple: false,
+            }),
+            SlashCommandNamedArgument.fromProps({
+                name: 'tier',
+                description: 'resolution tier override (e.g. 1K, 2K, 4K)',
                 typeList: [ARGUMENT_TYPE.STRING],
                 isRequired: false,
                 acceptsMultiple: false,
@@ -7167,6 +7746,10 @@ export async function init() {
     $('#sd_vae').on('change', onVaeChange);
     $('#sd_sampler').on('change', onSamplerChange);
     $('#sd_resolution').on('change', onResolutionChange);
+    $('#sd_size_preset').on('change', onSizePresetChange);
+    $('#sd_default_aspect_ratio').on('change', onDefaultAspectRatioChange);
+    $('#sd_resolution_tier').on('change', onResolutionTierChange);
+    $('#sd_fixed_square_size').on('change', onFixedSquareSizeChange);
     $('#sd_scheduler').on('change', onSchedulerChange);
     $('#sd_prompt_prefix').on('input', onPromptPrefixInput);
     $('#sd_negative_prompt').on('input', onNegativePromptInput);
@@ -7189,6 +7772,8 @@ export async function init() {
     $('#sd_drawthings_validate').on('click', validateDrawthingsUrl);
     $('#sd_drawthings_url').on('input', onDrawthingsUrlInput);
     $('#sd_drawthings_auth').on('input', onDrawthingsAuthInput);
+    $('#sd_custom_url').on('input', onCustomUrlInput);
+    $('#sd_custom_params').on('input', onCustomParamsInput);
     $('#sd_vlad_validate').on('click', validateVladUrl);
     $('#sd_vlad_url').on('input', onVladUrlInput);
     $('#sd_vlad_auth').on('input', onVladAuthInput);
@@ -7219,7 +7804,7 @@ export async function init() {
     $('#sd_save_style').on('click', onSaveStyleClick);
     $('#sd_rename_style').on('click', onRenameStyleClick);
     $('#sd_delete_style').on('click', onDeleteStyleClick);
-    $('#sd_character_prompt_block').hide();
+    setElementVisible(document.getElementById('sd_character_prompt_block'), false);
     $('#sd_interactive_mode').on('input', onInteractiveModeInput);
     $('#sd_openai_style').on('change', onOpenAiStyleSelect);
     $('#sd_openai_quality').on('change', onOpenAiQualitySelect);
@@ -7241,17 +7826,36 @@ export async function init() {
     $('#sd_function_tool').on('input', onFunctionToolInput);
     $('#sd_bfl_upsampling').on('input', onBflUpsamplingInput);
 
+    $('#sd_minimax_endpoint').on('change', function () {
+        extension_settings.sd.minimax_endpoint = String($(this).val() || 'global');
+        saveSettingsDebounced();
+    });
+
+    $('#sd_minimax_optimizer').on('input', function () {
+        extension_settings.sd.minimax_optimizer = !!$(this).prop('checked');
+        saveSettingsDebounced();
+    });
+
+    $('#sd_minimax_style_type').on('change', function () {
+        extension_settings.sd.minimax_style_type = String($(this).val() || '漫画');
+        saveSettingsDebounced();
+    });
+
     $('#sd_google_api').on('input', function () {
         extension_settings.sd.google_api = String($(this).val());
         refreshSdConnectionProfileUi();
+        applyCapabilityVisibility({ preserveFocused: true });
         saveSettingsDebounced();
+        notifySdUiSettingsUpdated();
     });
     $('#sd_connection_profile').on('change', async function () {
         extension_settings.sd.connection_profile = String($(this).val() || '');
         refreshSdConnectionProfileUi();
+        applyCapabilityVisibility({ preserveFocused: true });
         syncGenerationPresetFromUi('connection_profile');
         saveSettingsDebounced();
         await loadSettingOptions();
+        notifySdUiSettingsUpdated();
     });
     $('#sd_novel_url').on('input', function () {
         extension_settings.sd.novel_url = String($(this).val() || '').trim();
@@ -7274,7 +7878,9 @@ export async function init() {
             $('#sd_model').val(value);
             syncGenerationPresetFromUi('model');
             saveSettingsDebounced();
+            applyCapabilityVisibility({ preserveFocused: true });
             renderReferenceConfigWarnings();
+            notifySdUiSettingsUpdated();
         }
     });
     $('#sd_character_reference_enabled').on('input change', function () {
@@ -7420,13 +8026,76 @@ export async function init() {
             if (!expectedKey || expectedKey !== key) {
                 return;
             }
+            refreshSdConnectionProfileUi({ preserveFocused: true });
             await loadSettingOptions();
         });
     });
 
+    const syncSdConnectionBindings = (matcher, nextValue) => {
+        const sd = extension_settings.sd;
+        if (!sd || typeof sd !== 'object') return;
+        let mutated = syncNamedBinding(sd, 'connection_profile', matcher, nextValue);
+        const buckets = [sd.generationPresets, generationPresetState.bucket].filter(
+            (b) => b && Array.isArray(b.presets),
+        );
+        const seenPresets = new Set();
+        for (const bucket of buckets) {
+            for (const preset of bucket.presets) {
+                if (!preset || seenPresets.has(preset)) continue;
+                seenPresets.add(preset);
+                if (syncNamedBinding(preset.config, 'connection_profile', matcher, nextValue)) {
+                    mutated = true;
+                }
+            }
+        }
+        if (mutated) {
+            saveSettingsDebounced();
+        }
+    };
+
+    subscribeBindingLifecycle(eventSource, event_types, {
+        onChatConnectionRenamed: ({ oldName, newName }) => syncSdConnectionBindings(oldName, newName),
+        // Intentionally keep deleted connection_profile names so the UI shows "(missing)"
+        // and generation fails fast instead of silently falling back to Direct API Key.
+    });
+
+    const SD_REFRESH_SUMMARIES = 1;
+    const SD_REFRESH_CONNECTION = 2;
+    const SD_REFRESH_FULL = 4;
+    let pendingSdRefreshMask = 0;
+    const getSdSettingsContent = () => document.querySelector('#sd_container .sd_settings > .inline-drawer > .inline-drawer-content');
+    const sdUiRefreshController = createVisibilityRefreshController({
+        getTarget: getSdSettingsContent,
+        coalesce: 'microtask',
+        onRefresh: () => {
+            const mask = pendingSdRefreshMask;
+            pendingSdRefreshMask = 0;
+            if (!mask) return;
+            if (mask & SD_REFRESH_FULL) {
+                syncDimensionsToActiveStandardSizing({ preserveFocused: true });
+                applySettingsToUi({ preserveFocused: true });
+                refreshGenerationPresetOptions({ preserveFocused: true });
+                return;
+            }
+            if (mask & SD_REFRESH_CONNECTION) {
+                refreshSdConnectionProfileUi({ preserveFocused: true });
+            }
+            if (mask & SD_REFRESH_SUMMARIES) {
+                refreshSdSummaries();
+            }
+        },
+    });
+    const scheduleSdUiRefresh = (mask, { notifyCapabilitiesWhenDeferred = false } = {}) => {
+        pendingSdRefreshMask |= mask;
+        const active = sdUiRefreshController.schedule();
+        if (!active && notifyCapabilitiesWhenDeferred) {
+            notifySdCapabilitiesUpdated();
+        }
+    };
+
     [event_types.CONNECTION_PROFILE_CREATED, event_types.CONNECTION_PROFILE_UPDATED, event_types.CONNECTION_PROFILE_DELETED].forEach(event => {
         eventSource.on(event, () => {
-            refreshSdConnectionProfileUi();
+            scheduleSdUiRefresh(SD_REFRESH_CONNECTION);
         });
     });
 
@@ -7435,6 +8104,7 @@ export async function init() {
     refreshGenerationPresetOptions();
     bindGenerationPresetControls();
     mountSdModeSummary();
+    mountSdSizingAndPrefixSummaries();
     [
         event_types.MAIN_API_CHANGED,
         event_types.CHATCOMPLETION_SOURCE_CHANGED,
@@ -7449,28 +8119,32 @@ export async function init() {
                 const sd = extension_settings.sd || {};
                 const sdRootEl = document.querySelector('.sd_settings');
                 const nextKey = getSdSettingsSyncKey(sd);
-                if (nextKey !== null && lastSyncedSdState && lastSyncedSdState.rootEl === sdRootEl && lastSyncedSdState.key === nextKey) {
-                    return;
-                }
-                const rawBucket = sd.generationPresets;
-                generationPresetState.bucket = rawBucket && typeof rawBucket === 'object'
-                    ? normalizeGenerationPresets(rawBucket, {
-                        currentConfig: pickGenerationConfig(sd),
-                        defaultName: t`Default`,
-                        now: 0,
-                    })
-                    : null;
-                applySettingsToUi({ preserveFocused: true });
-                toggleSourceControls({ preserveFocused: true, skipConnectionProfileRefresh: true });
-                refreshGenerationPresetOptions({ preserveFocused: true });
-                const syncedKey = getSdSettingsSyncKey(extension_settings.sd || {});
+                if (nextKey !== null && lastSyncedSdState?.rootEl === sdRootEl && lastSyncedSdState.key === nextKey) return;
+                const rawBucket = sd.generationPresets && typeof sd.generationPresets === 'object'
+                    ? sd.generationPresets
+                    : undefined;
+                generationPresetState.bucket = normalizeGenerationPresets(rawBucket, {
+                    currentConfig: pickGenerationConfig(sd),
+                    defaultName: t`Default`,
+                    now: 0,
+                });
+                sd.generationPresets = generationPresetState.bucket;
+                scheduleSdUiRefresh(SD_REFRESH_FULL, { notifyCapabilitiesWhenDeferred: true });
+                const syncedKey = getSdSettingsSyncKey(sd);
                 lastSyncedSdState = syncedKey !== null ? { rootEl: sdRootEl, key: syncedKey } : null;
                 return;
             }
-            sdModeSummary?.refresh();
+            scheduleSdUiRefresh(SD_REFRESH_SUMMARIES);
         });
     });
     $('.sd_settings .inline-drawer-toggle').on('click', () => {
+        if (sdUiRefreshController.isDirty()) {
+            sdUiRefreshController.flushIfDirty();
+        } else if (!isElementInHiddenContainer(getSdSettingsContent())) {
+            refreshSdSummaries();
+        }
+    });
+    $('#sd_legacy_triggers_drawer').on('toggle', () => {
         sdModeSummary?.refresh();
     });
     $('#openai_function_calling').on('input', () => {

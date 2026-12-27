@@ -2,9 +2,13 @@
  * CardApp Context - builds the ctx object passed to CardApp's init() function.
  */
 
+import {
+    listCharacterStateNamespaces as listCharacterStateNamespacesClient,
+    listChatStateNamespaces as listChatStateNamespacesClient,
+} from '../../lib/state-list-client.js';
+
 const __ctx = Luker.getContext();
 const eventSource = __ctx.eventSource;
-const chat = __ctx.chat;
 const openCharacterChat = __ctx.openCharacterChat;
 const doNewChat = __ctx.doNewChat;
 const closeCurrentChat = __ctx.closeCurrentChat;
@@ -227,7 +231,7 @@ export function buildContext(container, charId, config) {
         /** @type {string} The character ID */
         charId,
 
-        /** @type {import('../../extensions.js').SillyTavernContext} Luker event bus (direct reference) */
+        /** @type {ReturnType<typeof getContext>['eventSource']} Luker event bus (direct reference) */
         eventSource,
 
         /**
@@ -361,15 +365,11 @@ export function buildContext(container, charId, config) {
          *   response text; non-silent mode resolves to undefined.
          */
         async sendMessage(text, options = {}) {
+            const { lukerCtx } = requireActiveWriteTarget('sendMessage');
             if (options.silent) {
-                return await __ctx.generateQuietPrompt({ quietPrompt: String(text ?? '') });
+                return await lukerCtx.generateQuietPrompt({ quietPrompt: String(text ?? '') });
             }
-            const textarea = document.getElementById('send_textarea');
-            if (textarea) {
-                textarea.value = text;
-                textarea.dispatchEvent(new Event('input', { bubbles: true }));
-            }
-            await __ctx.sendTextareaMessage();
+            return await lukerCtx.chatInput.send(String(text ?? ''));
         },
 
         /**
@@ -379,7 +379,7 @@ export function buildContext(container, charId, config) {
          * @returns {Array} Chat messages
          */
         getHistory(limit, offset = 0) {
-            const messages = chat || [];
+            const messages = __ctx.chat || [];
             if (limit) {
                 const start = Math.max(0, messages.length - offset - limit);
                 const end = messages.length - offset;
@@ -395,10 +395,21 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async editMessage(messageId, newText) {
-            const context = getContext();
-            if (messageId >= 0 && messageId < chat.length) {
-                chat[messageId].mes = newText;
-                await context.saveChat();
+            const { lukerCtx: context } = requireActiveWriteTarget('editMessage');
+            const activeChat = Array.isArray(context?.chat) ? context.chat : (__ctx.chat || []);
+            if (!Number.isInteger(messageId) || messageId < 0 || messageId >= activeChat.length || !activeChat[messageId]) {
+                return;
+            }
+            const targetMessage = activeChat[messageId];
+            const patch = { mes: newText };
+            if (Array.isArray(targetMessage.swipes) && Number.isInteger(targetMessage.swipe_id) && targetMessage.swipe_id >= 0) {
+                const nextSwipes = [...targetMessage.swipes];
+                nextSwipes[targetMessage.swipe_id] = newText;
+                patch.swipes = nextSwipes;
+            }
+            await context.updateMessages([{ index: messageId, patch }]);
+            if (context?.eventSource && context?.eventTypes?.MESSAGE_EDITED) {
+                await context.eventSource.emit(context.eventTypes.MESSAGE_EDITED, messageId);
             }
         },
 
@@ -408,7 +419,9 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async deleteMessage(messageId) {
-            if (messageId >= 0 && messageId < chat.length) {
+            requireActiveWriteTarget('deleteMessage');
+            const activeChat = __ctx.chat || [];
+            if (messageId >= 0 && messageId < activeChat.length) {
                 await lukerDeleteMessage(messageId);
             }
         },
@@ -418,6 +431,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async deleteLastMessage() {
+            requireActiveWriteTarget('deleteLastMessage');
             await deleteLastMessage();
         },
 
@@ -426,6 +440,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async swipe() {
+            requireActiveWriteTarget('swipe');
             await swipe_right();
         },
 
@@ -434,17 +449,24 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async regenerate() {
+            requireActiveWriteTarget('regenerate');
             await __ctx.generate('regenerate');
+        },
+
+        /**
+         * Return whether a generation is currently in progress.
+         * @returns {boolean}
+         */
+        isGenerating() {
+            return Boolean((getContext?.() || __ctx).isGenerating?.());
         },
 
         /**
          * Stop the current generation.
          */
         stopGeneration() {
-            const context = getContext();
-            if (typeof context.abortController?.abort === 'function') {
-                context.abortController.abort();
-            }
+            requireActiveWriteTarget('stopGeneration');
+            return getContext().stopGeneration();
         },
 
         /**
@@ -452,6 +474,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async continueGeneration() {
+            requireActiveWriteTarget('continueGeneration');
             await __ctx.generate('continue');
         },
 
@@ -478,102 +501,13 @@ export function buildContext(container, charId, config) {
          * @throws {Error} If disposed or bound character is unavailable
          */
         async updateCharacterFields(fields) {
-            const { lukerCtx, characterId, character } = requireActiveWriteTarget('update character fields');
-
-            // Form-level fields go through updateCharacterData (which feeds
-            // /api/characters/edit and respects the form's deep-merge).
-            const FORM_FIELD_TO_PATH = {
-                name: 'name',
-                description: 'description',
-                personality: 'personality',
-                scenario: 'scenario',
-                first_mes: 'first_mes',
-                mes_example: 'mes_example',
-                system_prompt: 'system_prompt',
-                post_history_instructions: 'post_history_instructions',
-                creator_notes: 'creator_notes',
-                creator: 'creator',
-                character_version: 'character_version',
-            };
-
-            // Extension-level fields live under data.extensions.<topKey>.<rest...>.
-            // We group by topKey, read the previous blob, overlay the new
-            // values, and writeExtensionField the merged blob — preserving
-            // the per-extension replace contract.
-            const EXT_FIELD_TO_PATH = {
-                talkativeness: ['talkativeness'],
-                depth_prompt_prompt: ['depth_prompt', 'prompt'],
-                depth_prompt_depth: ['depth_prompt', 'depth'],
-                depth_prompt_role: ['depth_prompt', 'role'],
-            };
-
-            const prevExt = (character?.data?.extensions && typeof character.data.extensions === 'object')
-                ? character.data.extensions
-                : {};
-
-            const formPatch = {};
-            /** @type {Record<string, any>} */
-            const extPatchesByTopKey = {};
-
-            for (const [key, value] of Object.entries(fields)) {
-                if (key === 'tags') {
-                    formPatch.tags = typeof value === 'string'
-                        ? value.split(',').map(x => x.trim()).filter(Boolean)
-                        : (Array.isArray(value) ? value : []);
-                    continue;
-                }
-                if (FORM_FIELD_TO_PATH[key]) {
-                    formPatch[FORM_FIELD_TO_PATH[key]] = value;
-                    continue;
-                }
-                const extPath = EXT_FIELD_TO_PATH[key];
-                if (extPath) {
-                    const [topKey, ...rest] = extPath;
-                    if (!Object.prototype.hasOwnProperty.call(extPatchesByTopKey, topKey)) {
-                        // Clone the previous top-level extension value so we
-                        // can mutate without touching live state. writeExtensionField
-                        // will replace this whole key wholesale, so we MUST
-                        // carry over previous sibling subkeys.
-                        const prev = prevExt[topKey];
-                        if (rest.length === 0) {
-                            // scalar/leaf at the top — initialize with prev (may be replaced)
-                            extPatchesByTopKey[topKey] = prev;
-                        } else {
-                            extPatchesByTopKey[topKey] = (prev && typeof prev === 'object' && !Array.isArray(prev))
-                                ? { ...prev }
-                                : {};
-                        }
-                    }
-                    if (rest.length === 0) {
-                        // Top-level scalar (e.g. extensions.talkativeness).
-                        extPatchesByTopKey[topKey] = value;
-                    } else {
-                        let cursor = extPatchesByTopKey[topKey];
-                        for (let i = 0; i < rest.length - 1; i++) {
-                            const seg = rest[i];
-                            if (!cursor[seg] || typeof cursor[seg] !== 'object' || Array.isArray(cursor[seg])) {
-                                cursor[seg] = {};
-                            }
-                            cursor = cursor[seg];
-                        }
-                        cursor[rest[rest.length - 1]] = value;
-                    }
-                    continue;
-                }
-                console.warn(`[CardApp] updateCharacterFields: unknown field "${key}", skipping`);
-            }
-
-            // Apply form-level changes (deep-merge path) first so they're
-            // in memory before the extension writes flush.
-            if (Object.keys(formPatch).length > 0) {
-                await lukerCtx.updateCharacterData(characterId, formPatch);
-            }
-            // Apply each extension blob via writeExtensionField (replace semantics).
-            for (const [topKey, value] of Object.entries(extPatchesByTopKey)) {
-                if (await lukerCtx.writeExtensionField(characterId, topKey, value) === false) {
-                    throw new Error(`Failed to save character extension: ${topKey}`);
-                }
-            }
+            const { lukerCtx, characterId } = requireActiveWriteTarget('update character fields');
+            await lukerCtx.character.updateFields(characterId, fields, {
+                characters: lukerCtx.characters,
+                unshallowCharacter: lukerCtx.unshallowCharacter,
+                updateCharacterData: lukerCtx.updateCharacterData,
+                writeExtensionField: lukerCtx.writeExtensionField,
+            });
         },
 
         /**
@@ -609,11 +543,12 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<*>} the value written
          */
         async setVariable(key, value, options = {}) {
+            requireActiveWriteTarget('setVariable');
             return await lukerSetVariable(key, value, options);
         },
 
         /**
-         * Read chat-bound sidecar state for a namespace. Same data the rest
+         * Read chat-bound state for a namespace. Same data the rest
          * of Luker reads via `getContext().getChatState` — chat-state is
          * persisted server-side under `/api/chats/state/`, NOT in
          * `chat_metadata`. Use `updateChatState` / `patchChatState` to write.
@@ -640,7 +575,7 @@ export function buildContext(container, charId, config) {
         },
 
         /**
-         * Update chat-bound sidecar state via reducer. The reducer receives
+         * Update chat-bound state via reducer. The reducer receives
          * the current namespace value and returns the next one; the diff is
          * computed and patched server-side.
          *
@@ -659,12 +594,13 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true, state: object|null, updated: boolean} | {ok: false, reason: string, hint: string}>}
          */
         async updateChatState(namespace, updater, options = {}) {
+            requireActiveWriteTarget('updateChatState');
             return await lukerUpdateChatState(namespace, updater, options);
         },
 
         /**
-         * Apply incremental JSON patch operations to chat-bound sidecar
-         * state. Use `updateChatState` for the common read-modify-write
+         * Apply incremental JSON patch operations to chat-bound state.
+         * Use `updateChatState` for the common read-modify-write
          * case — `patchChatState` is here for when you've already computed
          * patch ops yourself.
          *
@@ -680,11 +616,12 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
          */
         async patchChatState(namespace, operations, options = {}) {
+            requireActiveWriteTarget('patchChatState');
             return await lukerPatchChatState(namespace, operations, options);
         },
 
         /**
-         * Delete the entire chat-bound sidecar namespace. Idempotent at the
+         * Delete the entire chat-bound state namespace. Idempotent at the
          * envelope level — succeeds even when the namespace was empty.
          *
          * Returns an envelope: `{ok: true}` on success;
@@ -696,11 +633,26 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<{ok: true} | {ok: false, reason: string, hint: string}>}
          */
         async deleteChatState(namespace, options = {}) {
+            requireActiveWriteTarget('deleteChatState');
             return await lukerDeleteChatState(namespace, options);
         },
 
         /**
-         * Read character-bound sidecar state for the active character.
+         * List all chat-bound state namespaces for the active or specified chat.
+         *
+         * @param {object} [options] Optional `target` for cross-chat listing.
+         * @returns {Promise<{ok: true, namespaces: string[]} | {ok: false, namespaces: [], reason: string, hint: string}>}
+         */
+        async listChatStateNamespaces(options = {}) {
+            const hostCtx = getContext?.() || __ctx;
+            return await listChatStateNamespacesClient(options, {
+                resolveTarget: hostCtx?.resolveChatStateTarget,
+                getHeaders: hostCtx?.getRequestHeaders,
+            });
+        },
+
+        /**
+         * Read character-bound state for the active character.
          * Avatar is resolved automatically from the active character; CardApp code
          * never has to pass it. Same storage as `getContext().getCharacterState(avatar, ns)`.
          *
@@ -724,7 +676,7 @@ export function buildContext(container, charId, config) {
         },
 
         /**
-         * Write character-bound sidecar state for the active character.
+         * Write character-bound state for the active character.
          * Pass `null` as `data` to delete the namespace. Whole-object write —
          * prefer `updateCharacterState` for non-trivial payloads so only the
          * changed slice crosses the wire.
@@ -745,7 +697,7 @@ export function buildContext(container, charId, config) {
         },
 
         /**
-         * Reducer-style write of character-bound sidecar state. The `updater`
+         * Reducer-style write of character-bound state. The `updater`
          * receives the current state (`{}` when none exists) and returns the
          * next state; the diff is computed and shipped, so only changed
          * fields cross the wire. Recommended for any non-trivial payload.
@@ -753,7 +705,7 @@ export function buildContext(container, charId, config) {
          * Returns an envelope: `{ok: true, state, updated, created?}` on
          * success (`updated` is `false` when the reducer returns
          * `null`/`undefined` or produces no net change; `created` is `true`
-         * the first time the sidecar is written); `{ok: false, reason, hint}`
+         * the first time the state is written); `{ok: false, reason, hint}`
          * on validation/transport/HTTP/conflict failure. The wrapper never
          * throws for state failures — only when no character is active.
          *
@@ -769,8 +721,8 @@ export function buildContext(container, charId, config) {
         },
 
         /**
-         * Remove the character-state sidecar for this namespace. Idempotent
-         * at the envelope level — succeeds when the sidecar does not exist.
+         * Remove the character state for this namespace. Idempotent
+         * at the envelope level — succeeds when the state does not exist.
          *
          * Returns an envelope: `{ok: true}` on success;
          * `{ok: false, reason, hint}` on validation/transport/HTTP failure.
@@ -784,6 +736,20 @@ export function buildContext(container, charId, config) {
             const { avatar } = requireActiveWriteTarget('delete character state');
             if (!avatar) throw new Error('[CardApp] No active character');
             return await lukerDeleteCharacterState(avatar, namespace);
+        },
+
+        /**
+         * List all character-bound state namespaces for the active character.
+         *
+         * @returns {Promise<{ok: true, namespaces: string[]} | {ok: false, namespaces: [], reason: string, hint: string}>}
+         */
+        async listCharacterStateNamespaces() {
+            const target = resolveBoundCharacter();
+            if (!target?.avatar) throw new Error('[CardApp] No active character');
+            const hostCtx = getContext?.() || __ctx;
+            return await listCharacterStateNamespacesClient(target.avatar, {
+                getHeaders: hostCtx?.getRequestHeaders,
+            });
         },
 
         // ==================== Chat Management ====================
@@ -822,6 +788,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async switchChat(chatId) {
+            requireActiveWriteTarget('switchChat');
             const id = String(chatId || '').replace(/\.jsonl$/i, '');
             if (!id) return;
             await openCharacterChat(id);
@@ -832,6 +799,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async newChat() {
+            requireActiveWriteTarget('newChat');
             await doNewChat();
         },
 
@@ -840,6 +808,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async closeChat() {
+            requireActiveWriteTarget('closeChat');
             await closeCurrentChat();
         },
 
@@ -865,6 +834,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async renameChat(oldChatId, newChatId) {
+            requireActiveWriteTarget('renameChat');
             const oldId = String(oldChatId || '').replace(/\.jsonl$/i, '');
             const newId = String(newChatId || '').replace(/\.jsonl$/i, '');
             if (!oldId || !newId) return;
@@ -879,6 +849,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<*>}
          */
         async executeSlashCommand(command) {
+            requireActiveWriteTarget('executeSlashCommand');
             return await executeSlashCommandsWithOptions(command);
         },
 
@@ -891,6 +862,9 @@ export function buildContext(container, charId, config) {
          * @returns {number} Interval ID
          */
         setInterval(fn, ms) {
+            if (disposed) {
+                throw new Error('[CardApp] Cannot call setInterval after CardApp was disposed');
+            }
             const id = window.setInterval(fn, ms);
             intervals.push(id);
             return id;
@@ -903,6 +877,9 @@ export function buildContext(container, charId, config) {
          * @returns {number} Timeout ID
          */
         setTimeout(fn, ms) {
+            if (disposed) {
+                throw new Error('[CardApp] Cannot call setTimeout after CardApp was disposed');
+            }
             const id = window.setTimeout(fn, ms);
             timeouts.push(id);
             return id;
@@ -916,6 +893,9 @@ export function buildContext(container, charId, config) {
          * @param {object} [options]
          */
         addEventListener(target, event, handler, options) {
+            if (disposed) {
+                throw new Error('[CardApp] Cannot call addEventListener after CardApp was disposed');
+            }
             target.addEventListener(event, handler, options);
             eventListeners.push({ target, event, handler, options });
         },
@@ -927,9 +907,12 @@ export function buildContext(container, charId, config) {
          * @param {Function} fn
          */
         onDispose(fn) {
-            if (typeof fn === 'function') {
-                disposeCallbacks.push(fn);
+            if (typeof fn !== 'function') return;
+            if (disposed) {
+                fn();
+                return;
             }
+            disposeCallbacks.push(fn);
         },
 
         // ==================== World Info ====================
@@ -1023,6 +1006,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<string[]>} the resolved list actually written
          */
         async setChatWorldBooks(names = []) {
+            requireActiveWriteTarget('setChatWorldBooks');
             const list = Array.isArray(names) ? names : [names];
             const written = setChatWorldInfoSelection(list, __ctx.chatMetadata);
             await saveMetadata();
@@ -1068,6 +1052,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<string>} the resolved book name
          */
         async createChatWorldBook(name) {
+            requireActiveWriteTarget('createChatWorldBook');
             const target = String(name || '').trim();
             if (!target) throw new Error('[CardApp] createChatWorldBook: name required');
             if (!__ctx.getWorldInfoNames().includes(target)) {
@@ -1095,6 +1080,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<Object|null>} The new entry object (with uid), or null on failure
          */
         async createWorldBookEntry(bookName, fields = {}) {
+            requireActiveWriteTarget('createWorldBookEntry');
             const data = await loadWorldInfo(bookName);
             if (!data) throw new Error(`[CardApp] World book "${bookName}" not found`);
             const newEntry = createWorldInfoEntry(bookName, data);
@@ -1114,6 +1100,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async updateWorldBookEntry(bookName, uid, patch) {
+            requireActiveWriteTarget('updateWorldBookEntry');
             const data = await loadWorldInfo(bookName);
             if (!data) throw new Error(`[CardApp] World book "${bookName}" not found`);
             const entry = data.entries?.[uid];
@@ -1131,6 +1118,7 @@ export function buildContext(container, charId, config) {
          * @returns {Promise<void>}
          */
         async deleteWorldBookEntry(bookName, uid) {
+            requireActiveWriteTarget('deleteWorldBookEntry');
             const data = await loadWorldInfo(bookName);
             if (!data) throw new Error(`[CardApp] World book "${bookName}" not found`);
             await deleteWorldInfoEntry(data, uid, { silent: true });
@@ -1156,22 +1144,8 @@ export function buildContext(container, charId, config) {
          *   their newly-assigned uids
          */
         async replaceWorldBookEntries(bookName, entries) {
-            const data = await loadWorldInfo(bookName);
-            if (!data) throw new Error(`[CardApp] World book "${bookName}" not found`);
-            const list = Array.isArray(entries) ? entries : [];
-            data.entries = {};
-            const created = [];
-            for (const partial of list) {
-                const newEntry = createWorldInfoEntry(bookName, data);
-                if (!newEntry) continue;
-                if (partial && typeof partial === 'object') {
-                    const { uid: _ignoredUid, ...fields } = partial;
-                    Object.assign(newEntry, fields);
-                }
-                created.push(newEntry);
-            }
-            await saveWorldInfo(bookName, data, true, { refreshEditor: true });
-            return created;
+            requireActiveWriteTarget('replaceWorldBookEntries');
+            return await getContext().replaceWorldBookEntries(bookName, entries, { refreshEditor: true });
         },
 
         // ==================== Regex Scripts ====================
@@ -1199,8 +1173,13 @@ export function buildContext(container, charId, config) {
          * @returns {Array<object>}
          */
         getRegexScripts(scope = 'character') {
-            const { getScriptsByType, normalizePluginScriptRecord } = getRegexApi();
+            const { SCRIPT_TYPES, getScriptsByType, normalizePluginScriptRecord } = getRegexApi();
             const scriptType = regexScopeToScriptType(scope);
+            if (scriptType === SCRIPT_TYPES.SCOPED) {
+                const bound = resolveBoundCharacter();
+                if (!bound) return [];
+                return getScriptsByType(scriptType, { target: { scriptType, characterId: bound.characterId, character: bound.character, avatar: bound.avatar } }).map(normalizePluginScriptRecord);
+            }
             return getScriptsByType(scriptType).map(normalizePluginScriptRecord);
         },
 
@@ -1239,7 +1218,9 @@ export function buildContext(container, charId, config) {
         async createRegexScript(fields = {}) {
             const { SCRIPT_TYPES, getScriptsByType, omitLegacyPluginScope, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
-            const current = getScriptsByType(scriptType);
+            const bound = requireActiveWriteTarget('createRegexScript');
+            const scopedOpts = { target: { scriptType, characterId: bound.characterId, character: bound.character, avatar: bound.avatar } };
+            const current = getScriptsByType(scriptType, scopedOpts);
             const source = (fields && typeof fields === 'object') ? fields : {};
             const { id: _ignoredId, ...userFields } = omitLegacyPluginScope(source);
             const newScript = {
@@ -1260,7 +1241,7 @@ export function buildContext(container, charId, config) {
                 id: uuidv4(),
             };
             const next = [...current, newScript];
-            await saveScriptsByType(next, scriptType);
+            await saveScriptsByType(next, scriptType, scopedOpts);
             return newScript;
         },
 
@@ -1278,16 +1259,18 @@ export function buildContext(container, charId, config) {
         async updateRegexScript(id, patch) {
             const { SCRIPT_TYPES, getScriptsByType, omitLegacyPluginScope, normalizePluginScriptRecord, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
+            const bound = requireActiveWriteTarget('updateRegexScript');
+            const scopedOpts = { target: { scriptType, characterId: bound.characterId, character: bound.character, avatar: bound.avatar } };
             const idStr = String(id || '').trim();
             if (!idStr) throw new Error('[CardApp] updateRegexScript requires a script id');
-            const current = getScriptsByType(scriptType);
+            const current = getScriptsByType(scriptType, scopedOpts);
             const idx = current.findIndex((s) => String(s?.id || '') === idStr);
             if (idx < 0) throw new Error(`[CardApp] Regex script "${idStr}" not found on this character`);
             const safePatch = (patch && typeof patch === 'object') ? omitLegacyPluginScope(patch) : {};
             const updated = { ...normalizePluginScriptRecord(current[idx]), ...safePatch, id: idStr };
             const next = current.slice();
             next[idx] = updated;
-            await saveScriptsByType(next, scriptType);
+            await saveScriptsByType(next, scriptType, scopedOpts);
             return normalizePluginScriptRecord(updated);
         },
 
@@ -1302,15 +1285,45 @@ export function buildContext(container, charId, config) {
         async deleteRegexScript(id) {
             const { SCRIPT_TYPES, getScriptsByType, saveScriptsByType } = getRegexApi();
             const scriptType = SCRIPT_TYPES.SCOPED;
+            const bound = requireActiveWriteTarget('deleteRegexScript');
+            const scopedOpts = { target: { scriptType, characterId: bound.characterId, character: bound.character, avatar: bound.avatar } };
             const idStr = String(id || '').trim();
             if (!idStr) throw new Error('[CardApp] deleteRegexScript requires a script id');
-            const current = getScriptsByType(scriptType);
+            const current = getScriptsByType(scriptType, scopedOpts);
             const next = current.filter((s) => String(s?.id || '') !== idStr);
             if (next.length === current.length) {
                 throw new Error(`[CardApp] Regex script "${idStr}" not found on this character`);
             }
-            await saveScriptsByType(next, scriptType);
+            await saveScriptsByType(next, scriptType, scopedOpts);
         },
+
+        regex: Object.freeze({
+            isScopedAllowed: () => {
+                const avatar = resolveBoundCharacter()?.avatar || '';
+                if (!avatar) return false;
+                return getRegexApi().isScopedAllowed(avatar);
+            },
+            setScopedAllowed: (allowed) => {
+                const { avatar } = requireActiveWriteTarget('setScopedAllowed');
+                return getRegexApi().setScopedAllowed(avatar, Boolean(allowed));
+            },
+            isPresetAllowed: (...args) => getRegexApi().isPresetAllowed(...args),
+            setPresetAllowed: (...args) => {
+                if (disposed) {
+                    throw new Error('[CardApp] Cannot setPresetAllowed after CardApp was disposed');
+                }
+                return getRegexApi().setPresetAllowed(...args);
+            },
+            isScriptPaused: (...args) => getRegexApi().isScriptPaused(...args),
+            testScript: (...args) => getRegexApi().testScript(...args),
+        }),
+
+        aiBridge: Object.freeze({
+            getTabId: () => (getContext?.() || __ctx)?.aiBridge?.getTabId?.() ?? '',
+            isConnected: () => Boolean((getContext?.() || __ctx)?.aiBridge?.isConnected?.()),
+            flushPendingWrites: () => (getContext?.() || __ctx)?.aiBridge?.flushPendingWrites?.(),
+            connect: () => (getContext?.() || __ctx)?.aiBridge?.connect?.(),
+        }),
 
         // ==================== Orchestrator (per-character preset) ====================
 
@@ -1421,9 +1434,11 @@ export function buildContext(container, charId, config) {
          */
         getMemoryGraphSchema() {
             const lukerCtx = getContext();
+            const bound = resolveBoundCharacter(lukerCtx);
+            const scopedCtx = bound ? { ...lukerCtx, characterId: bound.characterId } : lukerCtx;
             const mg = requireExtensionApi('memory-graph');
-            const schemaInfo = mg.getSchemaScopeInfo(lukerCtx);
-            const advancedInfo = mg.getAdvancedScopeInfo(lukerCtx);
+            const schemaInfo = mg.getSchemaScopeInfo(scopedCtx);
+            const advancedInfo = mg.getAdvancedScopeInfo(scopedCtx);
             return {
                 schema: {
                     scope: schemaInfo.scope,

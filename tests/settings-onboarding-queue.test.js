@@ -2,10 +2,10 @@
  * @jest-environment jsdom
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import { TextDecoder, TextEncoder } from 'node:util';
 import { afterEach, describe, expect, jest, test } from '@jest/globals';
+import { SCRIPT_EXPORT_NAMES } from './bookmarks/_mocks/script-exports.js';
 
 import {
     persistOnboardingCompleted,
@@ -13,8 +13,96 @@ import {
 } from '../public/scripts/lib/settings-onboarding-state.js';
 import { createSettingsOnboardingController } from '../public/scripts/settings-onboarding.js';
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+Object.assign(globalThis, { TextEncoder, TextDecoder });
+globalThis.CSS ??= { supports: () => false, escape: (s) => String(s).replace(/([^\w-])/g, '\\$1') };
+const require = createRequire(import.meta.url);
+jest.unstable_mockModule('fflate', () => require('fflate'));
 
+const EXTRA_SCRIPT_EXPORTS = [
+    'completeOnboardingPrompt',
+    'getPerformanceWatchdog',
+    'handleBeforeUnload',
+    'isChatTransitionInProgress',
+    'isRunningInLukerAndroidApp',
+    'isRunningInLukerHarmonyApp',
+    'listPresetDocuments',
+    'maybeApplyCharacterBoundPreset',
+    'readPresetDocument',
+    'registerStartupOnboardingPrompt',
+    'shouldWarnBeforeUnload',
+    'syncAfterBatchLorebooksMutated',
+    'wasFirstRunAtBoot',
+    'whenFirstRunOnboardingDone',
+];
+
+let firstRunAtBootFlag = false;
+const wasFirstRunAtBootSpy = jest.fn(() => firstRunAtBootFlag);
+const registerStartupOnboardingPromptSpy = jest.fn((spec) => () => spec);
+const completeOnboardingPromptSpy = jest.fn(async (id) => ({ ok: true, persisted: true, id }));
+
+function installJQuery() {
+    function jQuery(target) {
+        if (typeof target === 'function') return undefined;
+        const api = {
+            length: 0,
+            on: () => api,
+            off: () => api,
+            prop: () => api,
+            toggle: () => api,
+            toggleClass: () => api,
+            children: () => ({ filter: () => ({ length: 0 }) }),
+        };
+        return api;
+    }
+    jQuery.fn = {};
+    jQuery.escapeSelector = (s) => String(s ?? '');
+    globalThis.$ = jQuery;
+    globalThis.jQuery = jQuery;
+}
+installJQuery();
+
+jest.unstable_mockModule('../public/script.js', () => ({
+    ...Object.fromEntries([...SCRIPT_EXPORT_NAMES, ...EXTRA_SCRIPT_EXPORTS].map((name) => [name, () => {}])),
+    CONNECT_API_MAP: {},
+    EXTENSIONS_CLIENT_VERSION: 'SillyTavern:1.12.0',
+    animation_duration: 0,
+    characters: [{ avatar: 'Alice.png', data: { extensions: {} } }],
+    this_chid: 0,
+    chat: [],
+    chat_metadata: {},
+    event_types: {},
+    eventSource: { on: () => {}, off: () => {}, once: () => {}, emit: async () => {}, makeFirst: () => {} },
+    extension_prompt_roles: { SYSTEM: 0, USER: 1, ASSISTANT: 2 },
+    extension_prompt_types: { NONE: 0, IN_PROMPT: 1, IN_CHAT: 2 },
+    extension_prompts: {},
+    getRequestHeaders: () => ({}),
+    main_api: 'openai',
+    max_context: 4096,
+    online_status: 'no_connection',
+    saveSettings: async () => ({ ok: true }),
+    saveSettingsDebounced: () => {},
+    wasFirstRunAtBoot: wasFirstRunAtBootSpy,
+    registerStartupOnboardingPrompt: registerStartupOnboardingPromptSpy,
+    completeOnboardingPrompt: completeOnboardingPromptSpy,
+}));
+
+const trackedIntervals = [];
+const realSetInterval = globalThis.setInterval;
+globalThis.setInterval = (...args) => {
+    const handle = realSetInterval(...args);
+    trackedIntervals.push(handle);
+    return handle;
+};
+
+await import('../public/scripts/RossAscends-mods.js');
+const { getContext } = await import('../public/scripts/st-context.js');
+await import('../public/scripts/lukerContext.js');
+
+globalThis.setInterval = realSetInterval;
+for (const handle of trackedIntervals) {
+    handle?.unref?.();
+    clearInterval(handle);
+}
 function flushMicrotasks() {
     return new Promise((resolve) => setTimeout(resolve, 0));
 }
@@ -219,7 +307,7 @@ describe('controller.registerPrompt before runStartupOnboarding()', () => {
             id: 'ext_first',
             shouldPrompt: () => true,
             run: async () => {
-                expect(document.querySelector('.lw-onb-backdrop')).toBeNull();
+                expect(document.querySelector('dialog.popup.lw-onb-dialog')).toBeNull();
                 activePrompts += 1;
                 maxConcurrent = Math.max(maxConcurrent, activePrompts);
                 events.push('ext_first:start');
@@ -244,9 +332,9 @@ describe('controller.registerPrompt before runStartupOnboarding()', () => {
 
         const runPromise = controller.runStartupOnboarding();
 
-        const dialog = await waitForSelector('.lw-dialog.lw-onb-dialog');
+        const dialog = await waitForSelector('dialog.popup.lw-onb-dialog');
         expect(events).toEqual([]);
-        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.lw-btn.is-ghost')).click();
+        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.popup-btn.is-ghost')).click();
 
         const result = await runPromise;
         expect(maxConcurrent).toBe(1);
@@ -363,7 +451,7 @@ describe('controller.registerPrompt while in-flight or after completion', () => 
             shouldPrompt: () => true,
             run: async () => {
                 events.push('workbench:start');
-                expect(document.querySelector('.lw-onb-backdrop')).toBeNull();
+                expect(document.querySelector('dialog.popup.lw-onb-dialog')).toBeNull();
                 events.push('workbench:end');
             },
         });
@@ -372,9 +460,9 @@ describe('controller.registerPrompt while in-flight or after completion', () => 
         expect(events).toEqual([]);
 
         releaseGate();
-        const dialog = await waitForSelector('.lw-dialog.lw-onb-dialog');
+        const dialog = await waitForSelector('dialog.popup.lw-onb-dialog');
         expect(events).toEqual([]);
-        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.lw-btn.is-ghost')).click();
+        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.popup-btn.is-ghost')).click();
 
         const result = await runPromise;
         expect(events).toEqual(['workbench:start', 'workbench:end']);
@@ -388,21 +476,21 @@ describe('controller.registerPrompt while in-flight or after completion', () => 
         });
 
         const runPromise = controller.runStartupOnboarding();
-        const dialog = await waitForSelector('.lw-dialog.lw-onb-dialog');
+        const dialog = await waitForSelector('dialog.popup.lw-onb-dialog');
 
         controller.registerPrompt({
             id: 'late_during_builtin',
             shouldPrompt: () => true,
             run: async () => {
                 events.push('late:run');
-                expect(document.querySelector('.lw-onb-backdrop')).toBeNull();
+                expect(document.querySelector('dialog.popup.lw-onb-dialog')).toBeNull();
             },
         });
 
         await flushMicrotasks();
         expect(events).toEqual([]);
 
-        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.lw-btn.is-ghost')).click();
+        /** @type {HTMLButtonElement} */ (dialog.querySelector('button.popup-btn.is-ghost')).click();
         const result = await runPromise;
         expect(events).toEqual(['late:run']);
         expect(result.shown).toEqual(['message_notification', 'late_during_builtin']);
@@ -534,18 +622,33 @@ describe('controller.registerPrompt while in-flight or after completion', () => 
     });
 });
 
-describe('Layer 1 (script.js) and Layer 2 (st-context.js) onboarding API wiring', () => {
-    test('exposes wasFirstRunAtBoot, registerStartupOnboardingPrompt, and completeOnboardingPrompt across core and getContext()', () => {
-        const scriptSrc = fs.readFileSync(path.join(REPO_ROOT, 'public/script.js'), 'utf8');
-        const stContextSrc = fs.readFileSync(path.join(REPO_ROOT, 'public/scripts/st-context.js'), 'utf8');
+describe('Layer 2 (lukerContext) and Layer 3 (getContext()) onboarding API wiring', () => {
+    test('exposes wasFirstRunAtBoot, registerStartupOnboardingPrompt, and completeOnboardingPrompt identically across lukerContext and getContext()', async () => {
+        const ctx = getContext();
+        const l2 = globalThis.lukerContext;
 
-        expect(scriptSrc).toMatch(/\blet\s+firstRunAtBoot\s*=\s*false\s*;/);
-        expect(scriptSrc).toMatch(/export\s+function\s+wasFirstRunAtBoot\s*\(/);
-        expect(scriptSrc).toMatch(/export\s+function\s+registerStartupOnboardingPrompt\s*\(/);
-        expect(scriptSrc).toMatch(/export\s+(?:async\s+)?function\s+completeOnboardingPrompt\s*\(/);
+        expect(ctx.wasFirstRunAtBoot).toBe(wasFirstRunAtBootSpy);
+        expect(ctx.registerStartupOnboardingPrompt).toBe(registerStartupOnboardingPromptSpy);
+        expect(ctx.completeOnboardingPrompt).toBe(completeOnboardingPromptSpy);
 
-        expect(stContextSrc).toMatch(/\bwasFirstRunAtBoot\b/);
-        expect(stContextSrc).toMatch(/\bregisterStartupOnboardingPrompt\b/);
-        expect(stContextSrc).toMatch(/\bcompleteOnboardingPrompt\b/);
+        expect(l2.wasFirstRunAtBoot).toBe(ctx.wasFirstRunAtBoot);
+        expect(l2.registerStartupOnboardingPrompt).toBe(ctx.registerStartupOnboardingPrompt);
+        expect(l2.completeOnboardingPrompt).toBe(ctx.completeOnboardingPrompt);
+
+        firstRunAtBootFlag = false;
+        expect(ctx.wasFirstRunAtBoot()).toBe(false);
+        firstRunAtBootFlag = true;
+        expect(l2.wasFirstRunAtBoot()).toBe(true);
+
+        const spec = { id: 'plugin_welcome', shouldPrompt: () => true, run: async () => {} };
+        const unregister = ctx.registerStartupOnboardingPrompt(spec);
+        expect(registerStartupOnboardingPromptSpy).toHaveBeenCalledWith(spec);
+        expect(typeof unregister).toBe('function');
+
+        await expect(ctx.completeOnboardingPrompt('plugin_welcome')).resolves.toEqual({
+            ok: true,
+            persisted: true,
+            id: 'plugin_welcome',
+        });
     });
 });

@@ -3,20 +3,27 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, describe, expect, test } from '@jest/globals';
+import { describe, expect, test } from '@jest/globals';
 import {
-    accumulateChunkTextIntoJob,
-    acknowledgeGenerationJobsForRequest,
-    appendGenerationEvent,
-    completeGenerationJobFromText,
-    createGenerationJob,
-    getGenerationJobByteBudgetStats,
-    getGenerationJobForRequest,
-    persistGenerationJobIfUnacked,
-    releaseTransientGenerationJobs,
-    setGenerationJobByteBudgetForTest,
-    subscribeToJob,
-} from '../src/endpoints/backends/luker-generation.js';
+    acknowledgeDeliveredTask,
+    appendDeliveryEvent,
+    completeDeliveryTask,
+    createDeliveryTask,
+    createDeliveryTaskStore,
+    releaseTaskPayloadBuffers,
+    subscribeToTask,
+} from '../src/ws-delivery/task-store.js';
+import {
+    createTextStreamState,
+    feedTextStreamChunk,
+} from '../src/luker-dispatch/text-stream-parser.js';
+import {
+    acknowledgePersistedTasksById,
+    attachChatPersistence,
+    completePersistedTask,
+    getChatPersistenceState,
+    persistTaskIfUnacked,
+} from '../src/luker-dispatch/chat-persistence.js';
 import {
     TRANSIENT_SESSION_HEADER,
     closeTransientSession,
@@ -33,146 +40,177 @@ function baseReq(overrides = {}) {
     };
 }
 
-describe('Task B1: generationJobs memory bounds and buffer release', () => {
-    afterEach(() => {
-        setGenerationJobByteBudgetForTest(null);
+describe('delivery task memory bounds and buffer release', () => {
+    test('text-stream-parser clears sseBuffer on complete non-text JSON payloads', () => {
+        const payload = JSON.stringify({ image: 'A'.repeat(256 * 1024) });
+        const state = createTextStreamState({ api: '', isStream: false });
+        feedTextStreamChunk(state, Buffer.from(payload, 'utf8'));
+        expect(state.sseBuffer).toBe('');
+        expect(state.text).toBe('');
     });
 
-    test('accumulateChunkTextIntoJob skips sd/* image jobs and clears _sseBuffer on non-text JSON payloads', () => {
-        const imagePayload = JSON.stringify({ image: 'A'.repeat(256 * 1024) });
-
-        const sdJob = createGenerationJob(baseReq(), {
-            job_id: `sd-job-${randomUUID()}`,
-            endpoint: 'sd/openai',
-        });
-        accumulateChunkTextIntoJob(sdJob, Buffer.from(imagePayload, 'utf8'));
-        expect(sdJob._sseBuffer || '').toBe('');
-        expect(sdJob.text).toBe('');
-
-        const genericJob = createGenerationJob(baseReq(), {
-            job_id: `generic-json-${randomUUID()}`,
-        });
-        accumulateChunkTextIntoJob(genericJob, Buffer.from(imagePayload, 'utf8'));
-        expect(genericJob._sseBuffer).toBe('');
-        expect(genericJob.text).toBe('');
-    });
-
-    test('acknowledgeGenerationJobsForRequest releases chunk buffers while keeping completed metadata', async () => {
+    test('acknowledgePersistedTasksById releases chunk buffers and parsedTurn while keeping completed metadata', async () => {
         const req = baseReq();
-        const jobId = `ack-release-${randomUUID()}`;
-        const job = createGenerationJob(req, { job_id: jobId });
-        appendGenerationEvent(job, { kind: 'chunk', data: Buffer.alloc(128 * 1024, 65) });
-        job._sseBuffer = 'leftover-buffer';
-        job._parsedRawNonStreamPayload = { large: 'x'.repeat(1024) };
-        job.parsedTurn = { text: 'hello' };
-        job._toolCallPreview = 'stale preview';
+        const taskId = `ack-release-${randomUUID()}`;
+        const task = createDeliveryTask(req, { taskId, endpoint: 'chat-completions' });
+        attachChatPersistence(task, {
+            request: req,
+            persistTarget: { kind: 'group', id: 'mem-group-1' },
+        });
+        appendDeliveryEvent(task, { kind: 'chunk', data: Buffer.alloc(128 * 1024, 65) });
         const statusUpdates = [];
-        const unsub = subscribeToJob(jobId, (payload) => {
+        const unsub = subscribeToTask(taskId, (payload) => {
             if (payload?.type === 'status') statusUpdates.push(payload.status);
         });
 
-        await completeGenerationJobFromText(req, job, 'hello');
-        const beforeBytes = getGenerationJobByteBudgetStats().totalBytes;
-        expect(beforeBytes).toBeGreaterThanOrEqual(128 * 1024);
+        await completePersistedTask(task, {
+            text: 'hello',
+            parsedTurn: { text: 'hello' },
+            toolCallPreview: 'stale preview',
+        });
+        const replayedBeforeAck = [];
+        subscribeToTask(taskId, (payload) => {
+            if (payload?.type === 'event') replayedBeforeAck.push(payload.entry);
+        }, { fromSeq: 1 })();
+        expect(replayedBeforeAck).toHaveLength(1);
 
-        const acked = acknowledgeGenerationJobsForRequest(req, [jobId]);
+        const acked = acknowledgePersistedTasksById(req, [taskId]);
         unsub();
-        expect(acked).toEqual([jobId]);
-        expect(job.status).toBe('completed');
-        expect(job.acked).toBe(true);
-        expect(job.events).toEqual([]);
-        expect(job._sseBuffer).toBe('');
-        expect(job._toolCallPreview).toBe('');
-        expect(job._parsedRawNonStreamPayload).toBeNull();
-        expect(job.parsedTurn).toBeNull();
+        expect(acked).toEqual([taskId]);
+        expect(task.status).toBe('completed');
+        expect(task.acked).toBe(true);
+        expect(task.events).toEqual([]);
+        expect(getChatPersistenceState(task).parsedTurn).toBeNull();
         expect(statusUpdates).toContain('completed');
-        expect(getGenerationJobByteBudgetStats().totalBytes).toBeLessThan(beforeBytes);
+        const replayedAfterAck = [];
+        subscribeToTask(taskId, (payload) => {
+            if (payload?.type === 'event') replayedAfterAck.push(payload.entry);
+        }, { fromSeq: 1 })();
+        expect(replayedAfterAck).toEqual([]);
     });
 
-    test('persistGenerationJobIfUnacked releases payload buffers when completing without persistable text', async () => {
+    test('non-persisted image and LLM tasks retain bounded WS replay events until WS ack or byte-budget eviction', () => {
         const req = baseReq();
-        const jobId = `sd-complete-${randomUUID()}`;
-        const job = createGenerationJob(req, { job_id: jobId, endpoint: 'sd/google' });
-        appendGenerationEvent(job, { kind: 'chunk', data: Buffer.alloc(64 * 1024, 66) });
-        await completeGenerationJobFromText(req, job, '');
+        const taskId = `sd-complete-${randomUUID()}`;
+        const task = createDeliveryTask(req, { taskId, endpoint: 'sd/google' });
+        appendDeliveryEvent(task, { kind: 'head', data: { status: 200, headers: {} } });
+        appendDeliveryEvent(task, { kind: 'chunk', data: Buffer.alloc(64 * 1024, 66) });
+        appendDeliveryEvent(task, { kind: 'end', data: null });
+        completeDeliveryTask(task);
 
-        const persisted = await persistGenerationJobIfUnacked(job);
-        expect(persisted).toBe(false);
-        expect(job.status).toBe('completed');
-        expect(job.events).toEqual([]);
+        expect(task.status).toBe('completed');
+        expect(task.events).toHaveLength(3);
+        const replayedBeforeAck = [];
+        subscribeToTask(taskId, (payload) => {
+            if (payload?.type === 'event') replayedBeforeAck.push(payload.entry);
+        }, { fromSeq: 1 })();
+        expect(replayedBeforeAck).toHaveLength(3);
+
+        expect(acknowledgeDeliveredTask(task, 3, 1)).toBe(true);
+        expect(task.events).toEqual([]);
+        const replayedAfterAck = [];
+        subscribeToTask(taskId, (payload) => {
+            if (payload?.type === 'event') replayedAfterAck.push(payload.entry);
+        }, { fromSeq: 1 })();
+        expect(replayedAfterAck).toEqual([]);
     });
 
-    test('persistGenerationJobIfUnacked retains bounded WS replay events for non-image jobs while releasing parser buffers and parsedTurn', async () => {
-        setGenerationJobByteBudgetForTest(64 * 1024);
+    test('persistTaskIfUnacked retains bounded WS replay events for tool-only persisted tasks while releasing parsedTurn', async () => {
+        const store = createDeliveryTaskStore({ byteBudgetBytes: 64 * 1024 });
         const req = baseReq();
-        const jobId = `chat-tool-retain-${randomUUID()}`;
-        const job = createGenerationJob(req, { job_id: jobId, endpoint: 'chat-completions' });
-        appendGenerationEvent(job, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 67) });
-        job._sseBuffer = 'leftover-parser-buf';
-        job.parsedTurn = { text: '', images: ['data:image/png;base64,' + 'A'.repeat(1024)] };
-        await completeGenerationJobFromText(req, job, '');
+        const taskId = `chat-tool-retain-${randomUUID()}`;
+        const task = store.createDeliveryTask(req, { taskId, endpoint: 'chat-completions' });
+        attachChatPersistence(task, {
+            request: req,
+            persistTarget: { kind: 'group', id: 'mem-group-2' },
+        });
+        store.appendDeliveryEvent(task, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 67) });
+        await completePersistedTask(task, {
+            text: '',
+            parsedTurn: { text: '', images: ['data:image/png;base64,' + 'A'.repeat(1024)] },
+        });
 
-        const persisted = await persistGenerationJobIfUnacked(job);
+        const persisted = await persistTaskIfUnacked(task);
         expect(persisted).toBe(false);
-        expect(job.status).toBe('completed');
-        expect(job._sseBuffer).toBe('');
-        expect(job.parsedTurn).toBeNull();
-        expect(job.events).toHaveLength(1);
+        expect(task.status).toBe('completed');
+        expect(getChatPersistenceState(task).parsedTurn).toBeNull();
+        expect(task.events).toHaveLength(1);
 
-        // Once global byte budget is exceeded by newer jobs, this completed job is evicted cleanly.
+        // Once store byte budget is exceeded by newer tasks, this completed task is evicted cleanly.
         const activeId = `active-push-${randomUUID()}`;
-        const activeJob = createGenerationJob(req, { job_id: activeId, endpoint: 'chat-completions' });
-        appendGenerationEvent(activeJob, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 68) });
-        expect(getGenerationJobForRequest(req, jobId)).toBeNull();
-        expect(getGenerationJobForRequest(req, activeId)?.id).toBe(activeId);
+        const activeTask = store.createDeliveryTask(req, { taskId: activeId, endpoint: 'chat-completions' });
+        store.appendDeliveryEvent(activeTask, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 68) });
+        expect(store.getDeliveryTaskForRequest(req, taskId)).toBeNull();
+        expect(store.getDeliveryTaskForRequest(req, activeId)?.id).toBe(activeId);
 
-        await completeGenerationJobFromText(req, activeJob, 'done');
-        acknowledgeGenerationJobsForRequest(req, [activeId]);
+        store.completeDeliveryTask(activeTask);
+        store.acknowledgeDeliveredTask(activeTask, activeTask.lastSeq, activeTask.attempt);
     });
 
-    test('byte budget evicts oldest terminal jobs including completed transient-session jobs while protecting active jobs', async () => {
+    test('byte budget evicts oldest terminal tasks including completed transient-session tasks while protecting active tasks', async () => {
+        const store = createDeliveryTaskStore({ byteBudgetBytes: 64 * 1024 });
         const tempRoot = (await currentScopeForResources().directory('luker-gen-budget')).path;
         const directories = { userImages: path.join(tempRoot, 'images') };
         await fs.mkdir(directories.userImages, { recursive: true });
         let session;
         try {
             session = await createTransientSession({ userHandle: 'mem-alice', directories, owner: {} });
-            setGenerationJobByteBudgetForTest(64 * 1024);
 
             const transientReq = baseReq({
                 headers: { [TRANSIENT_SESSION_HEADER.toLowerCase()]: session.id },
             });
             const oldTransientId = `transient-old-${randomUUID()}`;
-            const oldTransient = createGenerationJob(transientReq, { job_id: oldTransientId, endpoint: 'sd/google' });
-            appendGenerationEvent(oldTransient, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 67) });
-            await completeGenerationJobFromText(transientReq, oldTransient, '');
+            const oldTransient = store.createDeliveryTask(transientReq, { taskId: oldTransientId, endpoint: 'sd/google' });
+            store.appendDeliveryEvent(oldTransient, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 67) });
+            store.completeDeliveryTask(oldTransient);
             expect(oldTransient.status).toBe('completed');
 
             const activeReq = baseReq();
             const activeId = `active-keep-${randomUUID()}`;
-            const activeJob = createGenerationJob(activeReq, { job_id: activeId });
-            appendGenerationEvent(activeJob, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 68) });
-            expect(activeJob.status).toBe('running');
+            const activeTask = store.createDeliveryTask(activeReq, { taskId: activeId });
+            store.appendDeliveryEvent(activeTask, { kind: 'chunk', data: Buffer.alloc(48 * 1024, 68) });
+            expect(activeTask.status).toBe('running');
 
-            // Triggering prune via another job pushes total bytes over 64 KB.
-            // The oldest completed transient job must be evicted; the active running job must stay.
+            // Triggering prune via another task pushes total bytes over 64 KB.
             const newestId = `newest-${randomUUID()}`;
-            const newest = createGenerationJob(activeReq, { job_id: newestId });
-            appendGenerationEvent(newest, { kind: 'chunk', data: Buffer.alloc(8 * 1024, 69) });
+            const newest = store.createDeliveryTask(activeReq, { taskId: newestId });
+            store.appendDeliveryEvent(newest, { kind: 'chunk', data: Buffer.alloc(8 * 1024, 69) });
 
-            expect(getGenerationJobForRequest(transientReq, oldTransientId)).toBeNull();
-            expect(getGenerationJobForRequest(activeReq, activeId)?.id).toBe(activeId);
+            expect(store.getDeliveryTaskForRequest(transientReq, oldTransientId)).toBeNull();
+            expect(store.getDeliveryTaskForRequest(activeReq, activeId)?.id).toBe(activeId);
 
-            // Clean up active jobs created by this test so module state stays tidy.
-            await completeGenerationJobFromText(activeReq, activeJob, 'done');
-            acknowledgeGenerationJobsForRequest(activeReq, [activeId]);
-            await completeGenerationJobFromText(activeReq, newest, 'done');
-            acknowledgeGenerationJobsForRequest(activeReq, [newestId]);
+            store.completeDeliveryTask(activeTask);
+            store.acknowledgeDeliveredTask(activeTask, activeTask.lastSeq, activeTask.attempt);
+            store.completeDeliveryTask(newest);
+            store.acknowledgeDeliveredTask(newest, newest.lastSeq, newest.attempt);
         } finally {
             if (session) {
-                releaseTransientGenerationJobs(session);
+                store.releaseTransientDeliveryTasks(session);
                 await closeTransientSession(session).catch(() => {});
             }
+        }
+    });
+});
+
+describe('delivery event retention', () => {
+    test.each([false, true])('private=%s retains full in-flight event stream without head truncation', isPrivate => {
+        const task = {
+            id: 'event-retention',
+            events: [],
+            lastSeq: 0,
+            _payloadBytes: 0,
+            ...(isPrivate ? { transientSessionId: 'owned-attempt' } : {}),
+        };
+        try {
+            for (let sequence = 1; sequence <= 8001; sequence++) {
+                appendDeliveryEvent(task, { kind: 'chunk', data: `event-${sequence}` });
+            }
+            expect(task.lastSeq).toBe(8001);
+            expect(task.events).toHaveLength(8001);
+            expect(task.events[0]).toMatchObject({ seq: 1 });
+            expect(task.events.at(-1)).toMatchObject({ seq: 8001, data: { kind: 'chunk', data: 'event-8001' } });
+        } finally {
+            releaseTaskPayloadBuffers(task);
         }
     });
 });

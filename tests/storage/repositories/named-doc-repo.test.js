@@ -1,6 +1,6 @@
 import { CONTRACT_HARNESSES, makeTempFsEngineHarness } from '../harness/contract-harness.js';
 import { NamedDocRepo } from '../../../src/storage/repositories/named-doc-repo.js';
-import { NotFoundError, InvalidArgumentError } from '../../../src/storage/errors.js';
+import { NotFoundError, InvalidArgumentError, UnreadableResourceError } from '../../../src/storage/errors.js';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -56,6 +56,84 @@ describe.each(CONTRACT_HARNESSES)('NamedDocRepo on $name', ({ make }) => {
 
     test('list throws on invalid bucket', async () => {
         await expect(repo.list(h.handle, 'invalid')).rejects.toThrow(/invalid bucket/);
+    });
+
+    test('listWithDocs returns empty array when nothing saved', async () => {
+        expect(await repo.listWithDocs(h.handle, 'themes')).toEqual([]);
+    });
+
+    test('listWithDocs returns name + doc sorted ASC and scoped to bucket', async () => {
+        await repo.save(h.handle, 'themes', 'Dark', { bg: '#000' });
+        await repo.save(h.handle, 'themes', 'Aqua', { bg: '#0ff' });
+        await repo.save(h.handle, 'themes', 'Sand', { bg: '#fc0' });
+        await repo.save(h.handle, 'movingUI', 'Dark', { bg: '#fff' });
+
+        const themes = await repo.listWithDocs(h.handle, 'themes');
+        expect(themes.map((e) => e.name)).toEqual(['Aqua', 'Dark', 'Sand']);
+        expect(themes[0].doc.bg).toBe('#0ff');
+        expect(themes[1].doc.bg).toBe('#000');
+
+        const moving = await repo.listWithDocs(h.handle, 'movingUI');
+        expect(moving).toHaveLength(1);
+        expect(moving[0].doc.bg).toBe('#fff');
+    });
+
+    test('listWithDocs throws on invalid bucket', async () => {
+        await expect(repo.listWithDocs(h.handle, 'bogus')).rejects.toThrow(/invalid bucket/);
+    });
+
+    test.each(['', '.', '..', 'foo/bar', 'foo\\bar', 'foo\0bar'])('rejects unsafe name %j on get/delete consistently across engines', async (badName) => {
+        await repo.save(h.handle, 'themes', 'foobar', { bg: '#111' });
+        await expect(repo.get(h.handle, 'themes', badName)).rejects.toBeInstanceOf(InvalidArgumentError);
+        await expect(repo.delete(h.handle, 'themes', badName)).rejects.toBeInstanceOf(InvalidArgumentError);
+        expect(await repo.get(h.handle, 'themes', 'foobar')).toEqual({ bg: '#111' });
+    });
+
+    test('patch refuses to overwrite an existing corrupt named document with an empty seed', async () => {
+        const rawCorrupt = '{not valid json, preserve me';
+        const nonObjectJson = '["corrupt","preserve me"]';
+        if (h.engine.kind === 'fs') {
+            fs.writeFileSync(path.join(h.dirs.themes, 'BrokenTheme.json'), rawCorrupt, 'utf8');
+        } else if (h.engine.kind === 'sqlite') {
+            h.engine._dbFor(h.handle);
+            const db = h.engine._dbs.get(h.handle);
+            db.prepare('INSERT INTO named_docs (handle, bucket, name, doc, updated_at) VALUES (?, ?, ?, ?, ?)')
+                .run(h.handle, 'themes', 'BrokenTheme', rawCorrupt, Date.now());
+        } else if (h.engine.kind === 'mysql') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._conn.execute(
+                'INSERT INTO named_docs (handle, bucket, name, doc, updated_at) VALUES (?, ?, ?, ?, ?)',
+                [h.handle, 'themes', 'BrokenTheme', nonObjectJson, Date.now()],
+            ));
+        } else if (h.engine.kind === 'postgres') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._client.query(
+                'INSERT INTO named_docs (handle, bucket, name, doc, updated_at) VALUES ($1, $2, $3, $4::jsonb, $5)',
+                [h.handle, 'themes', 'BrokenTheme', nonObjectJson, Date.now()],
+            ));
+        }
+        await expect(repo.patch(h.handle, 'themes', 'BrokenTheme', [
+            { op: 'add', path: '/bg', value: '#000' },
+        ])).rejects.toBeInstanceOf(UnreadableResourceError);
+        let persisted;
+        if (h.engine.kind === 'fs') {
+            persisted = fs.readFileSync(path.join(h.dirs.themes, 'BrokenTheme.json'), 'utf8');
+        } else if (h.engine.kind === 'sqlite') {
+            persisted = h.engine._dbs.get(h.handle)
+                .prepare('SELECT doc FROM named_docs WHERE handle=? AND bucket=? AND name=?')
+                .get(h.handle, 'themes', 'BrokenTheme').doc;
+        } else if (h.engine.kind === 'mysql') {
+            const [rows] = await h.engine.withTransaction(h.handle, (tx) => tx._conn.execute(
+                'SELECT CAST(doc AS CHAR) AS doc FROM named_docs WHERE handle=? AND bucket=? AND name=?',
+                [h.handle, 'themes', 'BrokenTheme'],
+            ));
+            persisted = JSON.stringify(JSON.parse(rows[0].doc));
+        } else if (h.engine.kind === 'postgres') {
+            const { rows } = await h.engine.withTransaction(h.handle, (tx) => tx._client.query(
+                'SELECT doc::text AS doc FROM named_docs WHERE handle=$1 AND bucket=$2 AND name=$3',
+                [h.handle, 'themes', 'BrokenTheme'],
+            ));
+            persisted = JSON.stringify(JSON.parse(rows[0].doc));
+        }
+        expect(persisted).toBe(h.engine.kind === 'fs' || h.engine.kind === 'sqlite' ? rawCorrupt : nonObjectJson);
     });
 });
 

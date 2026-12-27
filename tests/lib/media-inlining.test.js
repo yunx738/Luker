@@ -1,10 +1,18 @@
 import { describe, test, expect } from '@jest/globals';
 import {
+    BUILT_IN_EXTRACTABLE_DOCUMENT_MIMES,
+    DOCUMENT_EXTENSION_TO_MIME,
+    SERVER_DOCUMENT_EXTENSIONS,
     encodeRelativeMediaUrl,
+    hasBuiltInDocumentExtractor,
     isAudioInliningAllowed,
+    isBinaryDocumentAttachment,
+    isFileInliningAllowed,
     isImageInliningAllowed,
     isVideoInliningAllowed,
+    resolveAttachmentDocument,
     resolveAttachmentMedia,
+    resolvePersistedDocumentMime,
 } from '../../public/scripts/lib/media-inlining.js';
 import { chat_completion_sources } from '../../public/scripts/lib/openai-streaming-reply.js';
 
@@ -12,31 +20,6 @@ function makeSettings(overrides = {}) {
     return {
         media_inlining: true,
         chat_completion_source: chat_completion_sources.OPENAI,
-        openai_model: 'gpt-4o',
-        azure_openai_model: 'gpt-4o',
-        claude_model: 'claude-sonnet-4-6',
-        google_model: 'gemini-4-pro',
-        vertexai_model: 'gemini-4-pro',
-        openrouter_model: 'OR_WEBSITE',
-        mistralai_model: 'mistral-medium-latest',
-        cohere_model: 'command-a-vision-07-2025',
-        xai_model: 'grok-4',
-        aimlapi_model: 'gpt-4o',
-        chutes_model: 'Qwen/Qwen3-VL-32B-Instruct',
-        electronhub_model: 'gemini-4-pro',
-        pollinations_model: 'openai',
-        moonshot_model: 'kimi-k2.5',
-        nanogpt_model: 'gemini-4-pro',
-        zai_model: 'glm-4.6v',
-        siliconflow_model: 'Qwen/Qwen3-VL-32B-Instruct',
-        deepseek_model: 'deepseek-v4-flash',
-        workers_ai_model: '@cf/meta/llama-3.2-11b-vision-instruct',
-        fireworks_model: 'accounts/fireworks/models/kimi-k2p5',
-        groq_model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-        perplexity_model: 'sonar-pro',
-        ai21_model: 'jamba-large',
-        base_url: '',
-        reverse_proxy: '',
         ...overrides,
     };
 }
@@ -46,7 +29,6 @@ describe('isImageInliningAllowed', () => {
         expect(isImageInliningAllowed({
             mainApi: 'textgenerationwebui',
             settings: makeSettings({ chat_completion_source: chat_completion_sources.CUSTOM }),
-            modelList: [],
         })).toBe(false);
 
         expect(isImageInliningAllowed({
@@ -55,364 +37,70 @@ describe('isImageInliningAllowed', () => {
                 chat_completion_source: chat_completion_sources.CUSTOM,
                 media_inlining: false,
             }),
-            modelList: [],
         })).toBe(false);
     });
 
-    test('always allows custom, openai_responses, and cometapi sources', () => {
-        for (const source of [
-            chat_completion_sources.CUSTOM,
-            chat_completion_sources.OPENAI_RESPONSES,
-            chat_completion_sources.COMETAPI,
-        ]) {
-            expect(isImageInliningAllowed({
-                mainApi: 'openai',
-                settings: makeSettings({ chat_completion_source: source }),
-                modelList: [],
-            })).toBe(true);
-        }
-    });
+    test('allows every image-capable chat completion source regardless of model id or endpoint', () => {
+        const supportedSources = Object.values(chat_completion_sources)
+            .filter(source => source !== chat_completion_sources.AI21);
 
-    test('handles openai source case-insensitively and excludes known text-only models when direct', () => {
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({ openai_model: 'Gemini-4-Pro' }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({ openai_model: 'GPT-4O-2024-11-20' }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({ openai_model: 'gpt-6-preview' }),
-            modelList: [],
-        })).toBe(true);
-
-        for (const textOnlyModel of ['gpt-3.5-turbo', 'o1-mini', 'o3-mini', 'gpt-4-turbo-preview', 'gpt-4-0613']) {
-            expect(isImageInliningAllowed({
-                mainApi: 'openai',
-                settings: makeSettings({ openai_model: textOnlyModel }),
-                modelList: [],
-            })).toBe(false);
-        }
-    });
-
-    test('allows custom proxy aliases when base_url or reverse_proxy is configured on proxy-capable sources', () => {
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENAI,
-                openai_model: '[relay]my-custom-vision-model',
-                base_url: 'https://proxy.example.com/v1',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.DEEPSEEK,
-                deepseek_model: 'custom-gemini-4-alias',
-                reverse_proxy: 'https://proxy.example.com/v1',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        // Even behind a proxy, explicitly known text-only legacy models stay blocked
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENAI,
-                openai_model: 'gpt-3.5-turbo',
-                base_url: 'https://proxy.example.com/v1',
-            }),
-            modelList: [],
-        })).toBe(false);
-    });
-
-    test('supports claude modern families including mythos and proxy-style numbering', () => {
-        for (const model of ['claude-mythos-5', 'Claude-Opus-4-6', 'claude-4.5-sonnet', 'claude-sonnet-5']) {
+        for (const source of supportedSources) {
             expect(isImageInliningAllowed({
                 mainApi: 'openai',
                 settings: makeSettings({
-                    chat_completion_source: chat_completion_sources.CLAUDE,
-                    claude_model: model,
+                    chat_completion_source: source,
+                    openai_model: 'unknown-custom-model',
+                    google_model: 'pg-unlisted-model-xhigh',
+                    openrouter_model: 'vendor/unknown-model',
                 }),
-                modelList: [],
             })).toBe(true);
         }
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.CLAUDE,
-                claude_model: 'claude-2.1',
-            }),
-            modelList: [],
-        })).toBe(false);
     });
 
-    test('supports google makersuite and vertexai models including gemma-3n and gemini-1.5 while blocking gemma-3-1b', () => {
-        for (const model of ['Gemini-4-Argon', 'gemma-3n-e4b-it', 'gemini-1.5-pro', 'gemini-flash-latest']) {
-            expect(isImageInliningAllowed({
-                mainApi: 'openai',
-                settings: makeSettings({
-                    chat_completion_source: chat_completion_sources.MAKERSUITE,
-                    google_model: model,
-                }),
-                modelList: [],
-            })).toBe(true);
-        }
-
+    test('rejects sources whose API protocol does not support image attachments', () => {
         expect(isImageInliningAllowed({
             mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.VERTEXAI,
-                vertexai_model: 'gemma-3-1b-it',
-            }),
-            modelList: [],
-        })).toBe(false);
-    });
-
-    test('respects explicit provider metadata on openrouter and allows custom, OR_WEBSITE, or unloaded list', () => {
-        const modelList = [
-            { id: 'google/gemini-4-pro', architecture: { input_modalities: ['text', 'image', 'video', 'audio'] } },
-            { id: 'deepseek/deepseek-chat', architecture: { input_modalities: ['text'] } },
-            { id: 'custom/my-gemini-4', name: 'custom/my-gemini-4', isCustom: true },
-        ];
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'google/gemini-4-pro',
-            }),
-            modelList,
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'deepseek/deepseek-chat',
-            }),
-            modelList,
+            settings: makeSettings({ chat_completion_source: chat_completion_sources.AI21 }),
         })).toBe(false);
 
         expect(isImageInliningAllowed({
             mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'OR_WEBSITE',
-            }),
-            modelList,
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'custom/my-gemini-4',
-            }),
-            modelList,
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'google/gemini-4-pro',
-            }),
-            modelList: [],
-        })).toBe(true);
-    });
-
-    test('handles moonshot, mistralai, fireworks, and other metadata sources with and without metadata', () => {
-        // Explicit metadata says false -> blocked
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.MOONSHOT,
-                moonshot_model: 'moonshot-v1-8k',
-            }),
-            modelList: [{ id: 'moonshot-v1-8k', supports_image_in: false }],
-        })).toBe(false);
-
-        // Missing model_list falls back to vision pattern for moonshot/mistralai
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.MOONSHOT,
-                moonshot_model: 'kimi-k2.5',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.MISTRALAI,
-                mistralai_model: 'pixtral-large-latest',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        // Fireworks custom model without supports_image_input metadata is allowed
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.FIREWORKS,
-                fireworks_model: 'accounts/custom/models/my-vl',
-            }),
-            modelList: [{ id: 'accounts/custom/models/my-vl', isCustom: true }],
-        })).toBe(true);
-
-        // Fireworks explicit false blocks
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.FIREWORKS,
-                fireworks_model: 'accounts/fireworks/models/text-only',
-            }),
-            modelList: [{ id: 'accounts/fireworks/models/text-only', supports_image_input: false }],
-        })).toBe(false);
-    });
-
-    test('supports groq, perplexity, zai, and siliconflow vision models and rejects ai21', () => {
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.GROQ,
-                groq_model: 'meta-llama/llama-4-scout-17b-16e-instruct',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.GROQ,
-                groq_model: 'llama-3.1-8b-instant',
-            }),
-            modelList: [],
-        })).toBe(false);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.PERPLEXITY,
-                perplexity_model: 'sonar-pro',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.PERPLEXITY,
-                perplexity_model: 'r1-1776',
-            }),
-            modelList: [],
-        })).toBe(false);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.ZAI,
-                zai_model: 'GLM-4V-Plus',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.SILICONFLOW,
-                siliconflow_model: 'Qwen/Qwen2.5-VL-72B-Instruct',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isImageInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.AI21,
-                ai21_model: 'jamba-large',
-            }),
-            modelList: [],
+            settings: makeSettings({ chat_completion_source: 'unknown_source' }),
         })).toBe(false);
     });
 });
 
 describe('isVideoInliningAllowed and isAudioInliningAllowed', () => {
-    test('matches video and audio models case-insensitively and allows custom source', () => {
+    test('allows video and audio inlining for all Gemini and openai-chat sources when enabled', () => {
+        const unsupportedSources = new Set([
+            chat_completion_sources.CLAUDE,
+            chat_completion_sources.COHERE,
+            chat_completion_sources.OPENAI_RESPONSES,
+        ]);
+
+        for (const source of Object.values(chat_completion_sources)) {
+            const expected = !unsupportedSources.has(source);
+            expect(isVideoInliningAllowed({
+                mainApi: 'openai',
+                settings: makeSettings({ chat_completion_source: source }),
+            })).toBe(expected);
+            expect(isAudioInliningAllowed({
+                mainApi: 'openai',
+                settings: makeSettings({ chat_completion_source: source }),
+            })).toBe(expected);
+        }
+
         expect(isVideoInliningAllowed({
             mainApi: 'openai',
             settings: makeSettings({
                 chat_completion_source: chat_completion_sources.MAKERSUITE,
-                google_model: 'Gemini-4-Pro',
+                media_inlining: false,
             }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isVideoInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.CUSTOM,
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isAudioInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENAI,
-                openai_model: 'Gemini-4-Flash',
-            }),
-            modelList: [],
-        })).toBe(true);
-    });
-
-    test('falls back to model-name pattern on openrouter when metadata is absent', () => {
-        expect(isVideoInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'google/gemini-4-pro',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        expect(isVideoInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'openai/gpt-4o',
-            }),
-            modelList: [],
         })).toBe(false);
 
         expect(isAudioInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'google/gemini-4-pro',
-            }),
-            modelList: [],
-        })).toBe(true);
-
-        // Explicit metadata false still wins
-        expect(isAudioInliningAllowed({
-            mainApi: 'openai',
-            settings: makeSettings({
-                chat_completion_source: chat_completion_sources.OPENROUTER,
-                openrouter_model: 'google/gemini-4-pro',
-            }),
-            modelList: [{ id: 'google/gemini-4-pro', architecture: { input_modalities: ['text', 'image'] } }],
+            mainApi: 'textgenerationwebui',
+            settings: makeSettings({ chat_completion_source: chat_completion_sources.OPENAI }),
         })).toBe(false);
     });
 });
@@ -505,6 +193,24 @@ describe('resolveAttachmentMedia', () => {
             extension: 'mp3',
             needsImageConversion: false,
         });
+
+        const audioMimeAliases = [
+            ['audio/x-aac', 'aac'],
+            ['audio/aacp', 'aac'],
+            ['audio/vnd.wave', 'wav'],
+            ['audio/x-pn-wav', 'wav'],
+            ['audio/x-mpeg', 'mp3'],
+            ['audio/x-mp3', 'mp3'],
+            ['audio/mpeg3', 'mp3'],
+            ['audio/x-mpeg-3', 'mp3'],
+        ];
+        for (const [mime, expectedExtension] of audioMimeAliases) {
+            expect(resolveAttachmentMedia({ name: 'clip', type: mime })).toEqual({
+                mediaType: 'audio',
+                extension: expectedExtension,
+                needsImageConversion: false,
+            });
+        }
     });
 
     test('marks unsupported server image formats for PNG conversion', () => {
@@ -531,5 +237,249 @@ describe('resolveAttachmentMedia', () => {
             extension: 'pdf',
             needsImageConversion: false,
         });
+    });
+});
+
+describe('isFileInliningAllowed', () => {
+    test('returns false when mainApi is not openai or media_inlining is disabled', () => {
+        expect(isFileInliningAllowed({
+            mainApi: 'textgenerationwebui',
+            settings: makeSettings({ chat_completion_source: chat_completion_sources.OPENAI }),
+        })).toBe(false);
+
+        expect(isFileInliningAllowed({
+            mainApi: 'openai',
+            settings: makeSettings({
+                chat_completion_source: chat_completion_sources.CLAUDE,
+                media_inlining: false,
+            }),
+        })).toBe(false);
+
+        expect(isFileInliningAllowed({
+            mainApi: 'openai',
+            settings: null,
+        })).toBe(false);
+    });
+
+    test('allows all multimodal openai-chat, openai-responses, claude, and gemini sources regardless of model id', () => {
+        const unsupportedSources = new Set([
+            chat_completion_sources.COHERE,
+            chat_completion_sources.AI21,
+        ]);
+
+        for (const source of Object.values(chat_completion_sources)) {
+            const expected = !unsupportedSources.has(source);
+            expect(isFileInliningAllowed({
+                mainApi: 'openai',
+                settings: makeSettings({
+                    chat_completion_source: source,
+                    openai_model: 'unknown-custom-model',
+                    claude_model: 'claude-unlisted-model',
+                    google_model: 'gemini-unlisted-model',
+                }),
+            })).toBe(expected);
+        }
+    });
+
+    test('rejects unknown or empty chat completion sources', () => {
+        expect(isFileInliningAllowed({
+            mainApi: 'openai',
+            settings: makeSettings({ chat_completion_source: 'unknown_source' }),
+        })).toBe(false);
+
+        expect(isFileInliningAllowed({
+            mainApi: 'openai',
+            settings: makeSettings({ chat_completion_source: '' }),
+        })).toBe(false);
+    });
+});
+
+describe('resolveAttachmentDocument', () => {
+    test('exports frozen whitelist constants covering all supported document formats', () => {
+        expect(Object.isFrozen(SERVER_DOCUMENT_EXTENSIONS)).toBe(true);
+        expect(Object.isFrozen(DOCUMENT_EXTENSION_TO_MIME)).toBe(true);
+        expect(SERVER_DOCUMENT_EXTENSIONS).toEqual([
+            'pdf',
+            'pptx',
+            'ppt',
+            'docx',
+            'doc',
+            'xlsx',
+            'xls',
+            'odt',
+            'odp',
+            'ods',
+            'rtf',
+            'epub',
+        ]);
+        for (const ext of SERVER_DOCUMENT_EXTENSIONS) {
+            expect(typeof DOCUMENT_EXTENSION_TO_MIME[ext]).toBe('string');
+            expect(DOCUMENT_EXTENSION_TO_MIME[ext].length).toBeGreaterThan(0);
+        }
+    });
+
+    test('classifies documents by exact canonical MIME type including extensionless names', () => {
+        for (const [ext, mimeType] of Object.entries(DOCUMENT_EXTENSION_TO_MIME)) {
+            expect(resolveAttachmentDocument({ name: `sample.${ext}`, type: mimeType })).toEqual({
+                isDocument: true,
+                mimeType,
+                extension: ext,
+            });
+            expect(resolveAttachmentDocument({ name: 'untitled', type: mimeType })).toEqual({
+                isDocument: true,
+                mimeType,
+                extension: ext,
+            });
+        }
+    });
+
+    test('normalizes common MIME aliases and charset parameters', () => {
+        expect(resolveAttachmentDocument({ name: 'notes.rtf', type: 'text/rtf; charset=utf-8' })).toEqual({
+            isDocument: true,
+            mimeType: 'application/rtf',
+            extension: 'rtf',
+        });
+        expect(resolveAttachmentDocument({ name: 'deck.ppt', type: 'application/mspowerpoint' })).toEqual({
+            isDocument: true,
+            mimeType: 'application/vnd.ms-powerpoint',
+            extension: 'ppt',
+        });
+    });
+
+    test('infers document MIME and extension when browser MIME is empty or application/octet-stream', () => {
+        for (const [ext, mimeType] of Object.entries(DOCUMENT_EXTENSION_TO_MIME)) {
+            expect(resolveAttachmentDocument({ name: `deck.${ext.toUpperCase()}`, type: '' })).toEqual({
+                isDocument: true,
+                mimeType,
+                extension: ext,
+            });
+            expect(resolveAttachmentDocument({ name: `report.${ext}`, type: 'application/octet-stream' })).toEqual({
+                isDocument: true,
+                mimeType,
+                extension: ext,
+            });
+        }
+    });
+
+    test('rejects plain text, images, archives, and unknown binaries', () => {
+        expect(resolveAttachmentDocument({ name: 'notes.txt', type: 'text/plain' })).toEqual({
+            isDocument: false,
+            mimeType: 'text/plain',
+            extension: 'txt',
+        });
+        expect(resolveAttachmentDocument({ name: 'archive.zip', type: 'application/zip' })).toEqual({
+            isDocument: false,
+            mimeType: 'application/zip',
+            extension: 'zip',
+        });
+        expect(resolveAttachmentDocument({ name: 'archive.zip', type: '' })).toEqual({
+            isDocument: false,
+            mimeType: '',
+            extension: 'zip',
+        });
+        expect(resolveAttachmentDocument({ name: 'photo.png', type: 'image/png' })).toEqual({
+            isDocument: false,
+            mimeType: 'image/png',
+            extension: 'png',
+        });
+        expect(resolveAttachmentDocument({ name: 'macro.docm', type: 'application/octet-stream' })).toEqual({
+            isDocument: false,
+            mimeType: 'application/octet-stream',
+            extension: 'docm',
+        });
+    });
+});
+
+describe('isBinaryDocumentAttachment', () => {
+    test('returns true for explicit binary: true entries', () => {
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc.pdf',
+            name: 'manual.pdf',
+            mimeType: 'application/pdf',
+            binary: true,
+        })).toBe(true);
+    });
+
+    test('returns false for legacy pre-converted .txt entries even when original name ends in .pdf', () => {
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc.txt',
+            name: 'manual.pdf',
+        })).toBe(false);
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc.txt',
+            name: 'notes.txt',
+            binary: false,
+        })).toBe(false);
+    });
+
+    test('returns true when persisted URL or mimeType indicates a whitelisted binary document', () => {
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc.pptx',
+            name: 'slides.pptx',
+        })).toBe(true);
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc.pdf?v=1',
+            name: 'manual.pdf',
+        })).toBe(true);
+        expect(isBinaryDocumentAttachment({
+            url: '/user/files/123_abc',
+            name: 'book.epub',
+            mimeType: 'application/epub+zip',
+        })).toBe(true);
+    });
+
+    test('handles null and empty metadata safely', () => {
+        expect(isBinaryDocumentAttachment(null)).toBe(false);
+        expect(isBinaryDocumentAttachment(undefined)).toBe(false);
+        expect(isBinaryDocumentAttachment({})).toBe(false);
+    });
+});
+
+describe('resolvePersistedDocumentMime', () => {
+    test('restores canonical MIME from recorded mimeType, URL extension, or original filename', () => {
+        expect(resolvePersistedDocumentMime({
+            url: '/user/files/1_a.pptx',
+            name: 'deck.pptx',
+            mimeType: 'application/octet-stream',
+        }, 'application/octet-stream')).toBe('application/vnd.openxmlformats-officedocument.presentationml.presentation');
+
+        expect(resolvePersistedDocumentMime({
+            url: '/user/files/1_a',
+            name: 'notes.docx',
+        }, '')).toBe('application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+
+        expect(resolvePersistedDocumentMime({
+            url: '/user/files/1_a.pdf?v=2',
+            name: 'manual.pdf',
+            mimeType: 'application/pdf',
+        }, 'application/octet-stream')).toBe('application/pdf');
+    });
+});
+
+describe('hasBuiltInDocumentExtractor', () => {
+    test('returns true only for persisted binary PDF and EPUB attachments', () => {
+        expect(Object.isFrozen(BUILT_IN_EXTRACTABLE_DOCUMENT_MIMES)).toBe(true);
+        expect(hasBuiltInDocumentExtractor({
+            url: '/user/files/1_a.pdf',
+            name: 'manual.pdf',
+            mimeType: 'application/pdf',
+            binary: true,
+        })).toBe(true);
+        expect(hasBuiltInDocumentExtractor({
+            url: '/user/files/1_a.epub',
+            name: 'book.epub',
+            mimeType: 'application/epub+zip',
+            binary: true,
+        })).toBe(true);
+        expect(hasBuiltInDocumentExtractor({
+            url: '/user/files/1_a.pptx',
+            name: 'slides.pptx',
+            mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            binary: true,
+        })).toBe(false);
+        expect(hasBuiltInDocumentExtractor({
+            url: '/user/files/1_a.txt',
+            name: 'legacy.pdf',
+        })).toBe(false);
     });
 });

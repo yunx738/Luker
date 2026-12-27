@@ -20,7 +20,7 @@
 
 ## 在插件请求中读取聊天楼层
 
-自行驱动 LLM 请求的插件（多智能体编排、记忆图整理、迭代重建等）需要把聊天历史变成 prompt 消息。不要自行遍历 `context.chat`：
+自行驱动 LLM 请求的插件（多 agent 编排、记忆图整理、迭代重建等）需要把聊天历史变成 prompt 消息。不要自行遍历 `context.chat`：
 
 - **深度计算很容易出错。** 带 `minDepth` / `maxDepth` 的正则脚本期望的深度是从可用聊天的末尾起算（跳过系统楼层）。自行编写的遍历通常用数组位置当深度——那是另一个数字。
 - **裸 `.mes` 会漏掉正则。** 主聊天在文本进入模型前会把每个楼层均过一遍用户的正则脚本。自行编写的遍历会把原始文本提供给 agent，而界面上看到的是改写后的文本。
@@ -91,7 +91,7 @@ const result = await ctx.generateTask({ taskMessages });
 
 ### tool 载荷豁免
 
-派发层的正则 pass 只处理 `role: 'user'` 或 `'assistant'` 且 content 为字符串的消息。工具流量（`tool_result` 等）一律不动。因此嵌入 tool JSON 的楼层文本保持 `readPluginFloors` 读取时完成正则处理后的样子——不会被二次套用，历史经工具重放时也不会有重复处理的风险。
+派发层的正则 pass 只处理 `role: 'user'` 或 `'assistant'` 且 content 为字符串的消息。工具流量（`tool_result` 等）一律不动。因此嵌入 tool JSON 的楼层文本保持 `readPluginFloors` 读取时完成正则处理后的样子——不会被二次套用，历史经工具回放时也不会有重复处理的风险。
 
 响应方向同样无需任何操作：插件请求返回的助手正文由核心在 `generateTask` 内完成正则处理后才会 resolve，子代理输出经工具结果重新进入 LLM 上下文时也走同一套处理。插件侧代码永远不需要自行套用正则。
 
@@ -114,7 +114,7 @@ const result = await ctx.generateTask({ taskMessages });
 
 插件应用点、`promptOnly` 与 `markdownOnly` 互相独立，每个已选择的选项仅增加自己对应的处理。
 
-面向用户的说明见[正则规则作用范围](/zh-CN/features/regex-scope)。
+面向用户的说明见[正则规则作用范围](/zh-CN/extensions/regex/scope)。
 
 ## 消息 API
 
@@ -322,6 +322,29 @@ deleteChatState(
 
 删除指定命名空间的聊天状态。成功时返回 `{ok: true}`；失败时返回 `{ok: false, reason, hint}` —— 见下方[错误原因](#错误原因)。
 
+### listChatStateNamespaces
+
+```ts
+listChatStateNamespaces(
+  options?: { target?: ChatTarget }
+): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+通过 `POST /api/chats/state/list` 枚举当前聊天（或指定聊天）已持久化的全部状态命名空间。成功时返回按字典序排序的 `namespaces` 数组，失败时返回 `{ ok: false, namespaces: [], reason, hint }`。
+
+### invalidateChatStateCache
+
+```ts
+invalidateChatStateCache(
+  options?: { target?: ChatTarget | null, namespaces?: string[] | null }
+): Promise<void>
+```
+
+清除聊天状态的客户端读取缓存并递增在途请求代次，使后续 `getChatState()` 与 `getChatStateBatch()` 从 `/api/chats/state/get` 重新获取最新数据。省略 `target` 时作用于当前活跃聊天；同时省略 `target` 与 `namespaces` 时清空全部聊天状态缓存。
+
 ### 最佳实践
 
 - 使用 `updateChatState()` 进行读-改-写，而非手动链式调用 `getChatState()` + `patchChatState()`
@@ -343,7 +366,7 @@ deleteChatState(
 | `CONFLICT` | 重试后仍是 HTTP 409 | 重新读取当前状态后再试 |
 | `HTTP_ERROR` | 其他非 2xx 响应 | 检查 `hint` 中的状态码，可以面向用户弹 toast |
 | `TRANSPORT_ERROR` | fetch 抛错（网络、CORS、abort） | 重试或向用户展示网络错误 |
-| `REPLAY_BROKEN` | 仅楼层状态：日志重放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
+| `REPLAY_BROKEN` | 仅楼层状态：日志回放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
 | `LOG_WRITE_FAILED` | 仅楼层状态：私有日志写入被拒 | 与 `hint` 中嵌入的底层聊天状态失败原因相同 |
 
 `hint` 字段是英文、不超过 120 字符的可操作诊断信息。它不会被本地化 —— 面向用户的本地化文案请根据 `reason` 切换，而不是翻译 `hint`。
@@ -373,7 +396,7 @@ if (!result.ok) {
 
 ## 楼层状态
 
-楼层状态在聊天状态之上加了一层薄封装：每次写入均会附带聊天尾部的位置（楼层索引 + swipe 编号）记到日志里，聊天结构变化时自动重放幸存提交。需要让状态跟着 swipe、删消息、切换聊天而无需手动对账的插件或 CardApp，应该使用这套 API 而不是直接调用 `updateChatState`。
+楼层状态在聊天状态之上加了一层薄封装：每次写入均会附带聊天尾部的位置（楼层索引 + swipe 编号）记到日志里，聊天结构变化时自动回放幸存提交。需要让状态跟着 swipe、删消息、切换聊天而无需手动对账的插件或 CardApp，应该使用这套 API 而不是直接调用 `updateChatState`。
 
 ### 工作方式
 
@@ -397,7 +420,7 @@ createFloorState(options: { namespace: string }): Promise<FloorStateInstance>
 所有执行写入的实例方法（`update`、`patch`、`reset`、`destroy({ purge: true })`）和读取方法（`get`）均返回一个结果对象 —— 它们永不抛出。检查 `result.ok` 并根据 `result.reason` 切换处理失败模式，见[错误原因](#错误原因-1)。
 
 ```js
-const ctx = SillyTavern.getContext();
+const ctx = Luker.getContext();
 const fs = await ctx.createFloorState({ namespace: 'my-plugin' });
 
 // 推荐：reducer 风格写入。reducer 收到当前状态、返回下一份状态，差异自动算完并提交。
@@ -476,7 +499,7 @@ if (!result.ok) {
 await fs.reset([]);
 ```
 
-每条提交均按 `patch` 同样的结构校验（`floor` 与 `swipeId` 是非负整数、`patches` 是非空数组），外加 `floor < chat.length` 的范围检查。任意一条不合规就整批拒绝——日志绝不会落到「半合规」状态。没有独立的 data 命名空间要同步：下一次 `get()` 会按新日志重新重放，进程内 cache 自动失效。
+每条提交均按 `patch` 同样的结构校验（`floor` 与 `swipeId` 是非负整数、`patches` 是非空数组），外加 `floor < chat.length` 的范围检查。任意一条不合规就整批拒绝——日志绝不会落到「半合规」状态。没有独立的 data 命名空间要同步：下一次 `get()` 会按新日志重新回放，进程内 cache 自动失效。
 
 ### 把状态挂到非尾部的楼层
 
@@ -535,9 +558,10 @@ context.buildObjectPatchOperationsAsync(
 - `instance.update(reducer, options?): Promise<{ok: true, updated: boolean} | {ok: false, reason, hint}>`——读—改—写；reducer 收到当前状态、返回下一份状态，差异自动计算并提交。可选的 `options = { floor, swipeId? }` 把提交挂到指定楼层而非聊天尾部。**这是推荐的写入 API。**
 - `instance.patch(operations, options?): Promise<{ok: true, updated: boolean} | {ok: false, reason, hint}>`——进阶：追加一条「已自行计算好 patch」的提交。operations 必须是相对 `await instance.get()` 的增量 RFC 6902 diff（`buildObjectPatchOperationsAsync(prev, next)`），不能是整盘覆写式 snapshot。`options` 与 `update` 相同。
 - `instance.reset(commits): Promise<{ok: true} | {ok: false, reason, hint}>`——原子性整盘替换日志为给定提交列表。用于导入 / 重建 / 重置类工作流。每条提交均会被校验，任意一条结构非法或 `floor` 越界，整批拒绝。
-- `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>`——读取当前 materialized 状态。按需对日志做重放（以当前 swipe map 为准），不读独立的 data 命名空间。
+- `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>`——读取当前 materialized 状态。按需对日志做回放（以当前 swipe map 为准），不读独立的 data 命名空间。
 - `instance.ready(): Promise<void>`——所有在飞写入完成时解决。
 - `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>`——从注册表移除实例。传 `{ purge: true }` 时同时把该命名空间的状态从磁盘抹除（用于永久重置 / 抹除场景）。不带 `purge` 调用时，同步的注销路径也返回结果对象以保持一致。
+- `invalidateFloorStateCache(namespace?)`——无损清空指定命名空间的内存回放缓存与对应聊天状态读取缓存，省略时清空全部活跃楼层状态实例，下次调用 `instance.get()` 时从服务端重新读取并回放。
 
 ### 错误原因
 
@@ -552,7 +576,7 @@ context.buildObjectPatchOperationsAsync(
 | `CONFLICT` | 重试后仍是 HTTP 409 | 重新读取当前状态后再试 |
 | `HTTP_ERROR` | 其他非 2xx 响应 | 检查 `hint` 中的状态码，可以面向用户弹 toast |
 | `TRANSPORT_ERROR` | fetch 抛错（网络、CORS、abort） | 重试或向用户展示网络错误 |
-| `REPLAY_BROKEN` | 仅楼层状态：日志重放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
+| `REPLAY_BROKEN` | 仅楼层状态：日志回放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
 | `LOG_WRITE_FAILED` | 仅楼层状态：私有日志写入被拒 | 与 `hint` 中嵌入的底层聊天状态失败原因相同 |
 
 `hint` 字段是英文、不超过 120 字符的可操作诊断信息。它不会被本地化 —— 面向用户的本地化文案请根据 `reason` 切换，而不是翻译 `hint`。
@@ -691,6 +715,19 @@ deleteCharacterState(
 
 删除指定命名空间的角色状态。幂等 —— 状态不存在时也会成功返回。语义等价于 `setCharacterState(avatar, namespace, null)`，提供给希望使用显式删除动词的调用方。成功时返回 `{ok: true}`，失败时返回 `{ok: false, reason, hint}`。
 
+### listCharacterStateNamespaces
+
+```ts
+listCharacterStateNamespaces(
+  avatar: string,
+): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+通过 `POST /api/characters/state/list` 枚举指定角色卡已持久化的全部状态命名空间。成功时返回按字典序排序的 `namespaces` 数组，失败时返回 `{ ok: false, namespaces: [], reason, hint }`。
+
 ### 最佳实践
 
 - 优先用 `updateCharacterState()`，不要手动串 `getCharacterState()` + `setCharacterState()` —— helper 只发 diff，并替你处理 409 重试。
@@ -711,7 +748,7 @@ deleteCharacterState(
 | `CONFLICT` | 重试后仍是 HTTP 409 | 重新读取当前状态后再试 |
 | `HTTP_ERROR` | 其他非 2xx 响应 | 检查 `hint` 中的状态码，可以面向用户弹 toast |
 | `TRANSPORT_ERROR` | fetch 抛错（网络、CORS、abort） | 重试或向用户展示网络错误 |
-| `REPLAY_BROKEN` | 仅楼层状态：日志重放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
+| `REPLAY_BROKEN` | 仅楼层状态：日志回放失败且恢复也失败 | 数据无法恢复，建议用户重置后重建 |
 | `LOG_WRITE_FAILED` | 仅楼层状态：私有日志写入被拒 | 与 `hint` 中嵌入的底层聊天状态失败原因相同 |
 
 `hint` 字段是英文、不超过 120 字符的可操作诊断信息。它不会被本地化 —— 面向用户的本地化文案请根据 `reason` 切换，而不是翻译 `hint`。
@@ -864,6 +901,17 @@ deleteGlobalState(
 
 通过 `POST /api/state/delete` 删除指定命名空间的全局状态，并使读取缓存失效。该操作具有幂等性，状态不存在时同样返回成功。成功时返回 `{ok: true}`；失败时返回 `{ok: false, reason, hint}`。
 
+### listGlobalStateNamespaces
+
+```ts
+listGlobalStateNamespaces(): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+通过 `POST /api/state/list` 枚举当前用户已持久化的全部全局状态命名空间。成功时返回按字典序排序的 `namespaces` 数组，失败时返回 `{ ok: false, namespaces: [], reason, hint }`。
+
 ### 最佳实践
 
 - 优先使用 `updateGlobalState()` 进行读—改—写，不要手动串联 `getGlobalState()` 与 `setGlobalState()` 或 `patchGlobalState()`。
@@ -919,6 +967,7 @@ if (!result.ok) {
 | `POST` | `/api/state/set` | 请求体：`{ namespace, data }` | `{ ok: true }`，`data` 必须为普通对象 |
 | `POST` | `/api/state/patch` | 请求体：`{ namespace, operations }` 或 `{ namespace, operation }` | `{ ok: true, applied: number, created: boolean }`，冲突返回 `409` `{ error, code }`，非法操作返回 `400` |
 | `POST` | `/api/state/delete` | 请求体：`{ namespace }` | `{ ok: true, deleted: boolean }`，幂等 |
+| `GET` / `POST` | `/api/state/list` | — | `{ ok: true, namespaces: string[] }`，按字典序升序 |
 
 ## 聊天生命周期
 
@@ -999,6 +1048,35 @@ openGroupChat(groupId: string, chatId: string): Promise<void>
 ```
 
 切换到群组中的特定聊天。
+
+### context.chats
+
+在 `lukerContext` 与 `getContext()` 上统一暴露单人与群组聊天生命周期操作：
+
+```ts
+context.chats: {
+    rename(oldFileName: string, newName: string): Promise<void>,
+    openCharacter(fileName: string): Promise<void>,
+    openGroup(groupId: string, chatId: string, options?: { skipSwitchGuard?: boolean }): Promise<boolean>,
+    close(): Promise<boolean>,
+    createNew(options?: { deleteCurrentChat?: boolean }): Promise<void>,
+    createNewGroup(groupId: string): Promise<void>,
+    getPastCharacter(characterId?: number): Promise<ChatInfo[]>,
+    getPastGroup(groupId: string): Promise<ChatInfo[]>,
+    deleteCharacter(characterId: string, fileName: string, options?: object): Promise<void>,
+    renameGroup(groupId: string, oldChatId: string, newChatId: string, updatedGroup?: object | null): Promise<void>,
+    deleteGroup(groupId: string, chatId: string, options?: { jumpToNewChat?: boolean, mediaPrompt?: boolean, skipSwitchGuard?: boolean }): Promise<void>,
+    deleteGroupByName(groupId: string, chatName: string, options?: { mediaPrompt?: boolean, skipSwitchGuard?: boolean }): Promise<void>,
+    branch(mesId: number, options?: { swipeId?: number | null }): Promise<string | null>,
+    convertSoloToGroup(): Promise<void>,
+    merge(params: { isGroup: boolean, avatarUrl?: string, groupId?: string, segments: object[], targetName: string }): Promise<string>,
+    split(params: { isGroup: boolean, avatarUrl?: string, groupId?: string, sourceFileName: string, splitPoints: number[], targetNames: string[] }): Promise<string[]>,
+}
+```
+
+- `branch` 从指定消息 `mesId` 创建分支聊天并切换打开。
+- `convertSoloToGroup` 将当前单人聊天转换为群组聊天。
+- `merge` 与 `split` 调用 `/api/chats/merge`、`/api/chats/group/merge`、`/api/chats/split` 与 `/api/chats/group/split` 原子接口并返回新创建的聊天名称。
 
 ### saveChat
 

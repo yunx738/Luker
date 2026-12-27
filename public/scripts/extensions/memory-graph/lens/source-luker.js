@@ -5,7 +5,6 @@
 import { executeToolTurn, requestToolTurn } from '../../../iteration-library/runner.js';
 import { normalizeToolCallRetryMax } from '../../../lib/iter-tool-calling.js';
 import { isExtractableAssistantMessage } from '../primitives.js';
-import { resolveMgPresetRef } from '../preset-ref.js';
 import { getEffectiveNodeTypeSchema, getEffectiveSettings } from '../character-overrides.js';
 import { buildSchemaExportPayload, getSchemaExportFileName, parseSchemaImportPayload } from '../import-export.js';
 import {
@@ -55,7 +54,7 @@ import { subscribeMemorySettings } from '../settings-events.js';
 import { FILTER_CHANGED_EVENT, readFilterSettings, writeFilterSettings, previewFloor, filterStatus } from './filter/filter-runtime.js';
 import { SUBMIT_FILTER, diagnoseSystemPrompt, diagnoseUserPrompt, readDiagnosis } from './filter/filter-ai.js';
 import { countTokens, readEntries, clearEntries, TOKENS_EVENT, META_KEY as TOKENS_META_KEY } from './token-stats.js';
-import { getWorkbenchApi } from '../../../lens-shared/workbench-api.js';
+import { resolveTaskAiForRole } from '../../../lens-shared/model/task-ai-assignment.js';
 
 const CHAT_EVENTS = ['CHAT_CHANGED', 'CHAT_DELETED'];
 const MESSAGE_EVENTS = ['MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_EDITED'];
@@ -255,20 +254,8 @@ function createFilterAiAccess(resolveApi) {
         async diagnoseFilter(sample) {
             const { ctx } = resolveApi();
             const settings = getSettings();
-            const wbAi = getWorkbenchApi(ctx)?.getAiAssignment?.('memory') || null;
-            const ownConnection = String(wbAi?.connection || settings?.requestApiPresetName || wbAi?.defaultConnection || '').trim();
-            const ownPreset = String(wbAi?.preset || settings?.requestLlmPresetName || wbAi?.defaultPreset || '').trim();
-            // 优先经由全局 resolveTaskAi 继承后台打杂模型与官方内置 plugin-only 预设，兼容无该 helper 的单测环境
-            const resolved = typeof ctx.resolveTaskAi === 'function'
-                ? ctx.resolveTaskAi({ role: 'auxiliary', ownConnection, ownPreset })
-                : null;
-            const cm = ctx?.getExtensionApi?.('connection-manager')?.getState?.() || {};
-            const apiPresetName = resolved
-                ? String(resolved.apiPresetName || '').trim()
-                : (ownConnection || String(cm?.auxiliaryProfile || '').trim());
-            const llmPresetName = resolved
-                ? String(resolved.llmPresetName || '').trim()
-                : resolveMgPresetRef(ctx, ownPreset || String(cm?.auxiliaryPreset || '').trim());
+            // Resolve via shared Workbench default -> global auxiliary model -> built-in plugin-only.
+            const { apiPresetName, llmPresetName } = resolveTaskAiForRole('default', {}, ctx);
             const maxRetries = normalizeToolCallRetryMax(settings?.toolCallRetryMax, 0);
             const activeMessages = [
                 { role: 'system', content: diagnoseSystemPrompt() },

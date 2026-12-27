@@ -63,20 +63,27 @@ function chunkToStr(c) {
 describe('dispatchTextCompletions', () => {
     describe('URL suffix per api_type', () => {
         const cases = [
-            [TEXTGEN_TYPES.OOBA, 'http://127.0.0.1:5000/v1/completions'],
-            [TEXTGEN_TYPES.TOGETHERAI, 'http://127.0.0.1:5000/v1/completions'],
-            [TEXTGEN_TYPES.DREAMGEN, 'http://127.0.0.1:5000/api/openai/v1/completions'],
-            [TEXTGEN_TYPES.MANCER, 'http://127.0.0.1:5000/oai/v1/completions'],
-            [TEXTGEN_TYPES.LLAMACPP, 'http://127.0.0.1:5000/completion'],
-            [TEXTGEN_TYPES.OLLAMA, 'http://127.0.0.1:5000/api/generate'],
-            [TEXTGEN_TYPES.OPENROUTER, 'http://127.0.0.1:5000/v1/chat/completions'],
+            [TEXTGEN_TYPES.OOBA, undefined, 'http://127.0.0.1:5000/v1/completions'],
+            [TEXTGEN_TYPES.TOGETHERAI, undefined, 'https://api.together.xyz/v1/completions'],
+            [TEXTGEN_TYPES.DREAMGEN, undefined, 'https://dreamgen.com/api/openai/v1/completions'],
+            [TEXTGEN_TYPES.MANCER, 'https://neuro.mancer.tech', 'https://neuro.mancer.tech/oai/v1/completions'],
+            [TEXTGEN_TYPES.LLAMACPP, undefined, 'http://127.0.0.1:5000/completion'],
+            [TEXTGEN_TYPES.OLLAMA, undefined, 'http://127.0.0.1:5000/api/generate'],
+            [TEXTGEN_TYPES.OPENROUTER, undefined, 'https://openrouter.ai/api/v1/chat/completions'],
         ];
-        test.each(cases)('%s → %s', async (apiType, expectedUrl) => {
-            const ctx = fakeCtx({ body: { api_type: apiType } });
+        test.each(cases)('%s → %s', async (apiType, apiServer, expectedUrl) => {
+            const ctx = fakeCtx({ body: { api_type: apiType, ...(apiServer ? { api_server: apiServer } : {}) } });
             await dispatchTextCompletions(ctx);
             expect(ctx.fetch).toHaveBeenCalledTimes(1);
             const [url] = ctx.fetch.mock.calls[0];
             expect(String(url)).toBe(expectedUrl);
+        });
+
+        test('MANCER rejects non-mancer.tech host', async () => {
+            const ctx = fakeCtx({ body: { api_type: TEXTGEN_TYPES.MANCER, api_server: 'http://127.0.0.1:5000' } });
+            await dispatchTextCompletions(ctx);
+            expect(ctx.fetch).not.toHaveBeenCalled();
+            expect(ctx._emitted.some(e => e.kind === 'error')).toBe(true);
         });
     });
 
@@ -279,105 +286,25 @@ describe('dispatchTextCompletions', () => {
         void upstreamPromise;
     });
 
-    test('KOBOLDCPP opts into ctx.onRequestClose so client disconnect fires /api/extra/abort', async () => {
-        // The runner does NOT default-bind client-close → ctx.signal.abort
-        // (generation-jobs survive disconnect). KoboldCpp has no resume
-        // channel — once the client drops, the GPU keeps generating until
-        // it finishes on its own. So the dispatch must opt in to
-        // ctx.onRequestClose to release GPU cycles on tab close/cancel.
-        const fetchMock = jest.fn((url, init) => {
-            if (String(url).includes('/api/extra/abort')) {
-                return Promise.resolve(new Response('{}', { status: 200 }));
-            }
-            return new Promise((_resolve, reject) => {
-                init.signal?.addEventListener?.('abort', () => {
-                    const err = new Error('aborted');
-                    err.name = 'AbortError';
-                    reject(err);
-                });
-            });
-        });
-        // Fake ctx.onRequestClose the way runner exposes it: register cb,
-        // return disposer; a simulated `req.emit('close')` fires every
-        // handler.
-        const closeHandlers = new Set();
-        const ctx = fakeCtx({
-            body: {
-                api_type: TEXTGEN_TYPES.KOBOLDCPP,
-                api_server: 'http://127.0.0.1:5001',
-                stream: true,
-            },
-            onFetch: fetchMock,
-        });
-        ctx.onRequestClose = (cb) => {
-            closeHandlers.add(cb);
-            return () => { closeHandlers.delete(cb); };
-        };
-        const p = dispatchTextCompletions(ctx);
-        // Let the dispatch reach the point where the hook is registered.
-        await new Promise(r => setImmediate(r));
-        expect(closeHandlers.size).toBe(1);
-        // Simulate client TCP-close → runner would iterate the handler set.
-        for (const cb of closeHandlers) cb();
-        await p;
-        await new Promise(r => setImmediate(r));
-
-        const abortCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/extra/abort'));
-        // At least one abort POST from the close hook. In production the
-        // hook also calls ctx.abort() which flips ctx.signal — the
-        // pre-existing signal listener then fires a second abort POST.
-        // Both paths are correct; assertion is >= 1 to allow the double.
-        expect(abortCalls.length).toBeGreaterThanOrEqual(1);
-        // ctx.abort() was called by the close hook so the parked upstream
-        // fetch unwinds via ctx.signal → AbortError (dispatch returns
-        // without hanging the test).
-        expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
-    });
-
-    test('KOBOLDCPP close hook disposed after successful settle (no /api/extra/abort on clean end)', async () => {
-        // A normal response tail races the request 'close' event on some
-        // Express teardowns. Without disposing the hook we'd fire abort
-        // on every successful completion.
-        const closeHandlers = new Set();
+    test('KOBOLDCPP abort listener is removed after successful settle (no /api/extra/abort on late abort)', async () => {
+        const ac = new AbortController();
+        const fetchMock = jest.fn(async () => new Response(JSON.stringify({
+            choices: [{ text: 'ok' }],
+        }), { status: 200, headers: { 'content-type': 'application/json' } }));
         const ctx = fakeCtx({
             body: {
                 api_type: TEXTGEN_TYPES.KOBOLDCPP,
                 api_server: 'http://127.0.0.1:5001',
                 stream: false,
             },
-            onFetch: jest.fn(async () => new Response(JSON.stringify({
-                choices: [{ text: 'ok' }],
-            }), { status: 200, headers: { 'content-type': 'application/json' } })),
+            onFetch: fetchMock,
+            signal: ac.signal,
         });
-        ctx.onRequestClose = (cb) => {
-            closeHandlers.add(cb);
-            return () => { closeHandlers.delete(cb); };
-        };
         await dispatchTextCompletions(ctx);
-        // Dispatch finished; disposer must have removed the handler.
-        expect(closeHandlers.size).toBe(0);
-    });
-
-    test('non-KOBOLDCPP text-completions api_types do NOT register onRequestClose (persist-through-disconnect)', async () => {
-        // Only KOBOLDCPP has a no-resume upstream. The other 14
-        // text-completions providers preserve the survives-disconnect
-        // contract — a browser tab close must not abort the upstream so
-        // GET /api/generation/active can hand the job back.
-        for (const apiType of [
-            TEXTGEN_TYPES.OOBA, TEXTGEN_TYPES.OPENROUTER, TEXTGEN_TYPES.OLLAMA,
-            TEXTGEN_TYPES.LLAMACPP, TEXTGEN_TYPES.TOGETHERAI, TEXTGEN_TYPES.MANCER,
-        ]) {
-            const closeHandlers = new Set();
-            const ctx = fakeCtx({
-                body: { api_type: apiType, api_server: 'http://127.0.0.1:5000' },
-            });
-            ctx.onRequestClose = (cb) => {
-                closeHandlers.add(cb);
-                return () => { closeHandlers.delete(cb); };
-            };
-            await dispatchTextCompletions(ctx);
-            expect(closeHandlers.size).toBe(0);
-        }
+        ac.abort();
+        await new Promise(r => setImmediate(r));
+        const abortCalls = fetchMock.mock.calls.filter(([u]) => String(u).includes('/api/extra/abort'));
+        expect(abortCalls).toHaveLength(0);
     });
 
     test('OLLAMA stream: NDJSON → SSE data: frames + trailing [DONE]', async () => {
@@ -452,5 +379,40 @@ describe('dispatchTextCompletions', () => {
         const parsed = JSON.parse(chunkToStr(chunk));
         expect(parsed.choices[0].text).toBe('hi from infermatic');
         expect(parsed.choices[0].index).toBe(0);
+    });
+
+    test('strips internal routing and proxy credential fields from upstream body', async () => {
+        const ctx = fakeCtx({
+            body: {
+                api_type: TEXTGEN_TYPES.OOBA,
+                api_server: 'http://127.0.0.1:5000/v1',
+                model: 'test-model',
+                prompt: 'hello',
+                stream: false,
+                secret_id: 'sec-123',
+                strict_secret_id: true,
+                network_proxy: 'http://user:pass@127.0.0.1:8080',
+                reverse_proxy: 'https://proxy.example/v1',
+                proxy_password: 'super-secret-proxy-password',
+                base_url: 'https://gw.example/v1',
+                luker_generation: { job_id: 'job-1' },
+            },
+        });
+        await dispatchTextCompletions(ctx);
+        const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(sent.prompt).toBe('hello');
+        for (const forbidden of [
+            'secret_id',
+            'strict_secret_id',
+            'network_proxy',
+            'api_server',
+            'api_type',
+            'reverse_proxy',
+            'proxy_password',
+            'base_url',
+            'luker_generation',
+        ]) {
+            expect(Object.hasOwn(sent, forbidden)).toBe(false);
+        }
     });
 });

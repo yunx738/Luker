@@ -4,7 +4,7 @@
 // separately, a shared block plus per-target overrides with resolved sources),
 // Ask sources, window, and suggestions rules (core + SuggestRuleProviders).
 
-import { i18n, i18nFormat } from '../i18n.js';
+import { i18n, i18nFormat, translate } from '../i18n.js';
 import { h, put, clear, prefersReducedMotion, scrollChildIntoView } from '../../../lens-shared/util.js';
 import { createBehaviorSummary } from '../../../lens-shared/behavior-summary.js';
 import { button, link, dot, checkRow, segmented, select, sectionTitle, loading } from '../ui/components.js';
@@ -13,32 +13,17 @@ import { resolveAiRow } from '../model/ai-source.js';
 import { buildWorkbenchAiSummary, buildWorkbenchQaSummary } from '../model/behavior-summary-models.js';
 import { BUILTIN_PRESET_IDS, BUILTIN_PRESET_REFS, parseBuiltinPresetId } from '../../../lib/builtin-presets.js';
 import { buildPluginGroupedPresetModel, formatPluginPresetDisplayName } from '../../../lens-shared/preset-selectors.js';
-import { createGroupedPresetSelect, isGroupedPresetSelectActive } from '../../../lens-shared/grouped-preset-select.js';
+import { createGroupedPresetSelect } from '../../../lens-shared/grouped-preset-select.js';
+import { destroyLukerSelectsIn, isLukerSelectActive } from '../../../lens-shared/select.js';
 import { openBuiltinPresetViewer, openPresetDerivation } from '../../../lens-shared/preset-examples.js';
+import { saveSettingsChecked } from '../../../lens-shared/model/patch.js';
 import { getRunDockPrefs, setRunDockPrefs, resetRunDockPosition, subscribeRunDockPrefs } from '../../../run-panel/index.js';
-
-const SECRET_PATTERNS = [
-    /(https?:\/\/)[^/\s:@]+:[^/\s@]+@/gi,
-    /([?&](?:api[_-]?key|key|token|access[_-]?token|secret|auth)=)[^&\s"'<>]+/gi,
-    /((?:x-api-key|api[_-]?key|authorization|access[_-]?token|secret)\s*[:=]\s*)(?:(?:Bearer|Basic)\s+)?[^\s"',;}{]+/gi,
-    /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+/gi,
-    /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g,
-    /\bAIza[0-9A-Za-z_-]{35}\b/g,
-    /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
-    /\b(?:sk|tvly|pk|rk|ak|gsk|pplx|xai|fw|r8|hf|ghp|gho|ghu|ghs|ghr|glpat|key|api[_-]?key)[-_][A-Za-z0-9._-]{8,}/gi,
-    /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g,
-    /\b[a-f0-9]{40,}\b/gi,
-    /\b(?=[A-Za-z0-9]{32,}\b)(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{32,}\b/g,
-];
-
-function redactSecrets(text) {
-    let out = String(text ?? '');
-    out = out.replace(SECRET_PATTERNS[0], '$1***@');
-    out = out.replace(SECRET_PATTERNS[1], '$1***');
-    out = out.replace(SECRET_PATTERNS[2], '$1***');
-    for (const re of SECRET_PATTERNS.slice(3)) out = out.replace(re, '***');
-    return out;
-}
+import { restoreDefaultCustomTools, sanitizeCustomTools } from '../model/custom-tools.js';
+import { normalizeWorkbenchSkillsConfig } from '../model/ask.js';
+import { openCustomToolEditor } from '../ui/custom-tool-editor.js';
+import { defaultRegistry } from '../registry.js';
+import { mountSkillChips } from '../../../skills/skill-chips.js';
+import { openSkillManagerPanel } from '../../../skills/skill-manager-panel.js';
 
 function fieldKey(key, node) {
     if (node instanceof Element) node.dataset.fieldKey = key;
@@ -47,45 +32,7 @@ function fieldKey(key, node) {
 
 export function knownRoles() {
     return [
-        { key: 'ask', label: i18n('Q&A'), tone: 'other' },
-        { key: 'memory', label: i18n('Memory graph config'), tone: 'memory' },
-        { key: 'memory_graph', label: i18n('Memory graph content'), tone: 'memory' },
-        { key: 'orch', label: i18n('Orchestration'), tone: 'orch' },
-        { key: 'preset', label: i18n('Preset'), tone: 'preset' },
-        { key: 'card', label: i18n('Character card'), tone: 'card' },
-        { key: 'world', label: i18n('World book'), tone: 'world' },
-        { key: 'sd', label: i18n('Image Generation'), tone: 'sd' },
-    ];
-}
-
-const AI_ROLE_LABELS = {
-    ask: 'Q&A',
-    memory: 'Edit memory graph config',
-    memory_graph: 'Edit memory graph content',
-    orch: 'Edit orchestration settings',
-    preset: 'Edit preset',
-    card: 'Edit character card',
-    world: 'Edit world book',
-    sd: 'Generate images',
-};
-
-const PLUGIN_LABELS = {
-    memory: 'Memory graph settings',
-    memory_graph: 'Memory graph settings',
-    orch: 'Orchestration settings',
-    preset: 'Preset Assistant settings',
-    card: 'Character Assistant settings',
-    world: 'Character Assistant settings',
-    sd: 'Image Generation settings',
-};
-
-export function sourceDefs() {
-    return [
-        { key: 'inspector', name: i18n('Request inspector'), note: i18n('Full content, duration and status of the last 200 requests') },
-        { key: 'frontLogs', name: i18n('Frontend logs'), note: i18n('Browser console output, cleared on reload') },
-        { key: 'serverLogs', name: i18n('Server logs'), note: i18n('Only admins can read these in multi-user mode') },
-        { key: 'content', name: i18n('Current content'), note: i18n('Chat, character card, world books, preset, variables (including optional global), regex, connection profile, skills') },
-        { key: 'plugins', name: i18n('Installed extensions'), note: i18n('Memory graph, orchestration, image generation, environment & extensions, suggestions') },
+        { key: 'ask', label: translate('AI Assistant', 'wb_ai_assistant'), tone: 'other' },
     ];
 }
 
@@ -96,6 +43,8 @@ export function createSettingsPage(app) {
     let testing = '';
     let prompts = null;
     let promptsVersion = 0;
+    let availableSkills = null;
+    let skillsVersion = 0;
     let targetsOpen = false;
     let liveSettings = null;
     const currentSettings = () => liveSettings ?? app.settings() ?? {};
@@ -109,18 +58,21 @@ export function createSettingsPage(app) {
     const unsubDockPrefs = subscribeRunDockPrefs(() => {
         if (el.isConnected) paint();
     });
+    let lastGlobalNotifEnabled = null;
+    const readGlobalNotif = () => app.globalNotificationSettings?.() ?? { enabled: false, detailMode: 'content' };
+    const onGlobalNotificationControlEvent = (event) => {
+        if (event?.target?.id !== 'message_complete_notification') return;
+        queueMicrotask(() => {
+            if (!el.isConnected || isLukerSelectActive(el)) return;
+            paint();
+        });
+    };
+    const hostDoc = globalThis.document;
+    hostDoc?.addEventListener?.('change', onGlobalNotificationControlEvent);
+    hostDoc?.addEventListener?.('input', onGlobalNotificationControlEvent);
 
     function activeRows() {
-        const targets = app.iterateTargets?.() || [];
-        if (!targets.length) return knownRoles();
-        const rows = [{ key: 'ask', label: i18n('Q&A'), tone: 'other' }];
-        const seen = new Set(['ask']);
-        for (const t of targets) {
-            if (!t?.id || seen.has(t.id)) continue;
-            seen.add(t.id);
-            rows.push({ key: t.id, label: typeof t.label === 'function' ? t.label() : (t.label || t.id), tone: t.tone || t.id });
-        }
-        return rows;
+        return knownRoles();
     }
 
     const aiSummary = createBehaviorSummary({
@@ -155,7 +107,6 @@ export function createSettingsPage(app) {
                 sharedConnection,
                 sharedPreset,
                 userPresets: choices ? (choices.presets || []) : null,
-                reviewChanges: s.reviewChanges !== false,
                 targetOverrideCount,
             });
         },
@@ -163,18 +114,11 @@ export function createSettingsPage(app) {
 
     const qaSummary = createBehaviorSummary({
         id: 'wb-qa-settings',
-        ariaLabel: i18n('Q&A context & privacy summary'),
+        ariaLabel: i18n('Workbench Assistant summary'),
         build: () => {
             const s = currentSettings();
-            const askCfg = s.ask || {};
-            const askSources = askCfg.sources || {};
-            const defs = sourceDefs();
             return buildWorkbenchQaSummary({
-                enabledSources: defs.filter(src => askSources[src.key] !== false).map(src => src.name),
-                allSources: defs.map(src => src.name),
-                floors: askCfg.floors ?? 2,
-                previewBeforeSend: Boolean(askCfg.previewBeforeSend),
-                redact: askCfg.redact !== false,
+                hasCustomPrompt: Boolean(String(s.ask?.systemPrompt || '').trim()),
             });
         },
     });
@@ -193,7 +137,7 @@ export function createSettingsPage(app) {
         } catch (err) {
             if (ver !== choicesVersion) return;
             const msg = String(err?.message || err);
-            choices = { connections: [], presets: [], native: {}, errors: { load: msg } };
+            choices = { connections: [], presets: [], errors: { load: msg } };
             app.toast(msg, { error: true, duration: 5000 });
         }
         paint();
@@ -205,6 +149,238 @@ export function createSettingsPage(app) {
         liveSettings = next;
         app.saveSettings(next);
         summary?.update();
+    }
+
+    async function loadAvailableSkills({ force = false } = {}) {
+        if (!force && availableSkills !== null) return;
+        const ver = ++skillsVersion;
+        const ctx = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+        if (!ctx?.skills || typeof ctx.skills.list !== 'function') {
+            if (ver !== skillsVersion) return;
+            availableSkills = [];
+            return;
+        }
+        try {
+            const list = await ctx.skills.list({ scope: 'all' });
+            if (ver !== skillsVersion) return;
+            const byName = new Map();
+            for (const entry of Array.isArray(list) ? list : []) {
+                if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) continue;
+                const kind = entry.scope?.kind;
+                if (kind === 'workbench') {
+                    byName.set(entry.name, { name: entry.name, description: String(entry.description || '') });
+                } else if (kind === 'global' && !byName.has(entry.name)) {
+                    byName.set(entry.name, { name: entry.name, description: String(entry.description || '') });
+                }
+            }
+            availableSkills = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+        } catch (err) {
+            if (ver !== skillsVersion) return;
+            availableSkills = [];
+            app.toast?.(String(err?.message || err), { error: true, duration: 5000 });
+        }
+        if (el.isConnected) paint();
+    }
+
+    async function persistSkillsEdit(nextValue) {
+        const prev = JSON.parse(JSON.stringify(currentSettings()));
+        const next = JSON.parse(JSON.stringify(prev));
+        next.skills = normalizeWorkbenchSkillsConfig(nextValue);
+        liveSettings = next;
+        app.saveSettings(next);
+        const ctx = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+        if (typeof ctx?.saveSettings === 'function') {
+            try {
+                await saveSettingsChecked(ctx);
+            } catch (err) {
+                liveSettings = prev;
+                app.saveSettings(prev);
+                paint();
+                app.toast?.(String(err?.message || err), { error: true, duration: 5000 });
+                return false;
+            }
+        }
+        prompts = null;
+        void loadPrompts();
+        return true;
+    }
+
+    function skillsSection() {
+        const s = currentSettings();
+        const skillsValue = normalizeWorkbenchSkillsConfig(s.skills);
+        const manageBtn = button(i18n('Manage skills...'), async () => {
+            const ctx = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+            if (!ctx?.skills) {
+                app.toast?.(i18n('Skill manager is unavailable.'), { error: true });
+                return;
+            }
+            try {
+                await openSkillManagerPanel({
+                    context: ctx,
+                    initialScope: { kind: 'workbench' },
+                    t: i18n,
+                });
+            } catch (err) {
+                app.toast?.(String(err?.message || err), { error: true, duration: 5000 });
+                return;
+            }
+            await loadAvailableSkills({ force: true });
+            prompts = null;
+            void loadPrompts();
+        }, { ghost: true, small: true });
+        manageBtn.dataset.wbManageSkills = 'true';
+
+        const chipsHost = h('div', { class: 'wb-skills-chips-host', dataset: { wbSkillsChips: 'true' } });
+        const chipInventory = [
+            { name: '*', description: i18n('All workbench-scoped skills') },
+            ...(Array.isArray(availableSkills) ? availableSkills : []),
+        ];
+        mountSkillChips(chipsHost, {
+            value: skillsValue,
+            availableSkills: chipInventory,
+            t: i18n,
+            onChange: (nextVal) => {
+                void persistSkillsEdit(nextVal);
+            },
+        });
+
+        return h('section', { class: 'wb-skills-section', dataset: { wbSkillsSection: 'true' } },
+            sectionTitle(i18n('Skills'), manageBtn),
+            h('p', {
+                class: 'wb-sub wb-rules-intro',
+                text: i18n('Wildcard "*" loads all workbench-scoped skills by default. Add global skills explicitly or click a chip to deny it.'),
+            }),
+            chipsHost);
+    }
+
+    async function persistCustomToolsEdit(mutate, { toastMessage = '' } = {}) {
+        const prev = JSON.parse(JSON.stringify(currentSettings()));
+        const next = JSON.parse(JSON.stringify(prev));
+        mutate(next);
+        next.customTools = sanitizeCustomTools(next.customTools);
+        next.seededDefaultCustomTools = true;
+        liveSettings = next;
+        app.saveSettings(next);
+        const ctx = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+        if (typeof ctx?.saveSettings === 'function') {
+            try {
+                await saveSettingsChecked(ctx);
+            } catch (err) {
+                liveSettings = prev;
+                app.saveSettings(prev);
+                paint();
+                app.toast?.(String(err?.message || err), { error: true, duration: 5000 });
+                return false;
+            }
+        }
+        paint();
+        if (toastMessage) {
+            app.toast?.(toastMessage);
+        }
+        return true;
+    }
+
+    function customToolsSection() {
+        const s = currentSettings();
+        const tools = sanitizeCustomTools(s.customTools);
+        const extTools = typeof app.listAgentTools === 'function'
+            ? app.listAgentTools()
+            : defaultRegistry.listAgentTools();
+
+        const openEditorFor = async (existing = null) => {
+            const ctx = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+            const currentNames = new Set(tools.map(t => t.name));
+            if (existing?.name) currentNames.delete(existing.name);
+            try {
+                const saved = await openCustomToolEditor({
+                    initial: existing,
+                    nameInUse: (name) => currentNames.has(name),
+                    context: ctx,
+                });
+                if (!saved) return;
+                await persistCustomToolsEdit((n) => {
+                    const list = sanitizeCustomTools(n.customTools);
+                    if (existing?.name) {
+                        const idx = list.findIndex(item => item.name === existing.name);
+                        if (idx >= 0) list[idx] = saved;
+                        else list.push(saved);
+                    } else {
+                        list.push(saved);
+                    }
+                    n.customTools = list;
+                }, { toastMessage: i18nFormat('Saved custom tool "${0}"', saved.name) });
+            } catch (err) {
+                app.toast?.(String(err?.message || err), { error: true, duration: 5000 });
+            }
+        };
+
+        const addBtn = button(i18n('Add custom tool'), () => { void openEditorFor(null); }, { primary: true, small: true });
+        addBtn.dataset.wbCtAdd = 'true';
+        const restoreBtn = button(i18n('Restore built-in example tools'), () => {
+            void persistCustomToolsEdit((n) => {
+                const outcome = restoreDefaultCustomTools(n.customTools, { overwrite: true });
+                n.customTools = outcome.customTools;
+            }, { toastMessage: i18n('Restored built-in example tools') });
+        }, { ghost: true, small: true });
+        restoreBtn.dataset.wbCtRestore = 'true';
+
+        const headerActions = h('div', { class: 'wb-ct-head-acts' }, restoreBtn, addBtn);
+
+        const rows = tools.map((tool) => {
+            const toggle = checkRow({
+                checked: tool.enabled !== false,
+                ariaLabel: i18nFormat('Toggle ${0}', tool.name),
+                className: 'wb-ct-toggle',
+                onChange: (checked) => {
+                    void persistCustomToolsEdit((n) => {
+                        const list = sanitizeCustomTools(n.customTools);
+                        const idx = list.findIndex(item => item.name === tool.name);
+                        if (idx >= 0) list[idx].enabled = Boolean(checked);
+                        n.customTools = list;
+                    });
+                },
+            });
+            toggle.dataset.wbCtToggle = tool.name;
+
+            const editBtn = button(i18n('Edit'), () => { void openEditorFor(tool); }, { ghost: true, small: true });
+            editBtn.dataset.wbCtEdit = tool.name;
+
+            const delBtn = button(i18n('Delete'), () => {
+                void persistCustomToolsEdit((n) => {
+                    n.customTools = sanitizeCustomTools(n.customTools).filter(item => item.name !== tool.name);
+                }, { toastMessage: i18nFormat('Deleted custom tool "${0}"', tool.name) });
+            }, { ghost: true, danger: true, small: true });
+            delBtn.dataset.wbCtDelete = tool.name;
+
+            return h('div', { class: 'wb-ct-row', dataset: { wbCtRow: tool.name } },
+                toggle,
+                h('div', { class: 'wb-ct-main' },
+                    h('div', { class: 'wb-ct-name-line' },
+                        h('code', { class: 'wb-ct-code', text: tool.name }),
+                        tool.displayName ? h('span', { class: 'wb-ct-display', text: tool.displayName }) : null),
+                    tool.description ? h('div', { class: 'wb-note wb-ct-desc', text: tool.description }) : null),
+                h('div', { class: 'wb-ct-acts' }, editBtn, delBtn));
+        });
+
+        const extBlock = extTools.length > 0
+            ? h('div', { class: 'wb-ct-ext-list' },
+                h('div', { class: 'wb-ct-ext-title', text: i18n('Extension-registered tools') }),
+                h('div', { class: 'wb-list' }, extTools.map(tool => h('div', { class: 'wb-ct-row is-ext' },
+                    h('div', { class: 'wb-ct-main' },
+                        h('div', { class: 'wb-ct-name-line' },
+                            h('code', { class: 'wb-ct-code', text: tool.name }),
+                            tool.displayName ? h('span', { class: 'wb-ct-display', text: tool.displayName }) : null,
+                            h('span', { class: 'wb-note', text: i18n('Registered by extension') })),
+                        tool.description ? h('div', { class: 'wb-note wb-ct-desc', text: tool.description }) : null)))))
+            : null;
+
+        return h('section', { class: 'wb-ct-section', dataset: { wbCustomToolsSection: 'true' } },
+            sectionTitle(i18n('Custom tools'), headerActions),
+            h('p', { class: 'wb-sub wb-rules-intro', text: i18n('Enabled custom tools are mounted alongside built-in Workbench Assistant tools.') }),
+            tools.length > 0
+                ? h('div', { class: 'wb-list wb-ct-list' }, rows)
+                : h('div', { class: 'wb-note wb-ct-empty', text: i18n('No custom tools configured. Add one or restore built-in example tools.') }),
+            extBlock);
     }
 
     async function viewBuiltinPluginOnly() {
@@ -235,10 +411,11 @@ export function createSettingsPage(app) {
     }
 
     function aiLabel(row) {
-        return i18n(AI_ROLE_LABELS[row.key] || row.label || row.key);
+        if (row.key === 'ask') return translate('AI Assistant', 'wb_ai_assistant');
+        return i18n(row.label || row.key);
     }
 
-    function inheritLabelFor(key, field, isShared) {
+    function inheritLabelFor(field, isShared) {
         if (isShared) {
             if (field === 'connection') {
                 return choices.auxiliary?.connection
@@ -250,9 +427,7 @@ export function createSettingsPage(app) {
             }
             return '';
         }
-        return choices.native?.[key]
-            ? i18n('Follow plugin setting')
-            : i18n('Follow shared settings');
+        return i18n('Follow shared settings');
     }
 
     function formatPresetSourceValue(rawValue) {
@@ -263,7 +438,7 @@ export function createSettingsPage(app) {
         }).text;
     }
 
-    function sourceDetail(source, field, key) {
+    function sourceDetail(source, field) {
         if (!source) return i18n('Not set');
         if (source.scope === 'current') {
             return field === 'connection'
@@ -283,16 +458,13 @@ export function createSettingsPage(app) {
         }
         const displayValue = field === 'preset' ? formatPresetSourceValue(source.value) : source.value;
         if (source.scope === 'target') return i18nFormat('Set for this target · ${0}', displayValue);
-        const scope = source.scope === 'plugin'
-            ? i18n(PLUGIN_LABELS[key] || 'Plugin settings')
-            : i18n('Shared settings');
-        return i18nFormat('${0} · ${1}', scope, displayValue);
+        return i18nFormat('${0} · ${1}', i18n('Shared settings'), displayValue);
     }
 
-    function sourceLines(sources, key) {
+    function sourceLines(sources) {
         const line = (field, label) => h('div', { class: 'wb-api-source-line' },
             h('span', { class: 'wb-api-source-key', text: label }),
-            h('span', { text: sourceDetail(sources[field], field, key) }));
+            h('span', { text: sourceDetail(sources[field], field) }));
         return [line('connection', i18n('Connection')), line('preset', i18n('Preset slot'))];
     }
 
@@ -305,7 +477,7 @@ export function createSettingsPage(app) {
             n.ai[key][field] = v;
         }, aiSummary);
         if (field === 'connection') {
-            const options = [{ value: '', label: inheritLabelFor(key, field, isShared) }, ...(choices.connections || []).map(name => ({ value: name, label: name }))];
+            const options = [{ value: '', label: inheritLabelFor(field, isShared) }, ...(choices.connections || []).map(name => ({ value: name, label: name }))];
             return select(options, selected, commitChoice, { ariaLabel, follow: true });
         }
         return createGroupedPresetSelect({
@@ -316,7 +488,7 @@ export function createSettingsPage(app) {
                     selectedName: val,
                     mode: isShared ? 'root' : 'inherit',
                     defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly,
-                    inheritLabel: inheritLabelFor(key, field, isShared),
+                    inheritLabel: inheritLabelFor(field, isShared),
                     ...(isShared ? {} : { includeBuiltinOverrides: [BUILTIN_PRESET_IDS.pluginOnly] }),
                     translate: i18n,
                 },
@@ -353,11 +525,9 @@ export function createSettingsPage(app) {
         const s = currentSettings();
         const own = s.ai?.[row.key] || {};
         const shared = s.ai?.default || {};
-        const native = choices.native?.[row.key] || {};
         const auxiliary = choices.auxiliary || {};
         const sources = resolveAiRow({
             own,
-            native,
             shared,
             auxiliary,
             fallbackConnection: { scope: 'current' },
@@ -368,10 +538,10 @@ export function createSettingsPage(app) {
             h('td', null,
                 dot(row.tone),
                 h('span', { text: label }),
-                h('div', { class: 'wb-api-source-inline' }, sourceLines(sources, row.key))),
+                h('div', { class: 'wb-api-source-inline' }, sourceLines(sources))),
             h('td', null, aiSelect(row.key, 'connection', false, i18nFormat('${0} connection profile', label))),
             h('td', null, aiSelect(row.key, 'preset', false, i18nFormat('${0} generation preset', label))),
-            h('td', { class: 'wb-api-source' }, sourceLines(sources, row.key)));
+            h('td', { class: 'wb-api-source' }, sourceLines(sources)));
     }
 
     function targetsBlock() {
@@ -428,9 +598,7 @@ export function createSettingsPage(app) {
             errs.length ? h('p', { class: 'wb-msg-error', text: errs.join(' · ') }) : null,
             !choices
                 ? loading(i18n('Reading connection profiles…'))
-                : h('div', null, auxiliaryCard(), sharedBlock(), targetsBlock()),
-            h('div', { class: 'wb-checks' },
-                fieldKey('reviewChanges', checkRow({ checked: currentSettings().reviewChanges !== false, label: i18n('Show me the changes first — do not apply them directly'), onChange: (v) => edit(n => { n.reviewChanges = v; }, aiSummary) }))));
+                : h('div', null, auxiliaryCard(), sharedBlock(), targetsBlock()));
     }
 
     async function test() {
@@ -440,7 +608,7 @@ export function createSettingsPage(app) {
             const ms = await app.source.aiTest('ask');
             app.toast(i18nFormat('Connection OK, took ${0}s', (ms / 1000).toFixed(1)));
         } catch (err) {
-            app.toast(i18nFormat('Connection failed: ${0}', redactSecrets(err?.message || err)), { error: true, duration: 6000 });
+            app.toast(i18nFormat('Connection failed: ${0}', String(err?.message || err)), { error: true, duration: 6000 });
         }
         testing = '';
         paint();
@@ -448,23 +616,33 @@ export function createSettingsPage(app) {
 
     function qaSection() {
         const s = currentSettings();
-        const askCfg = s.ask || {};
-        const askSources = askCfg.sources || {};
+        const customPrompt = String(s.ask?.systemPrompt || '');
+        const promptInput = h('textarea', {
+            class: 'wb-input',
+            rows: 3,
+            value: customPrompt,
+            placeholder: i18n('Leave blank to use the built-in Workbench Assistant prompt'),
+            'aria-label': i18n('Custom system prompt override'),
+            onChange: (event) => {
+                const nextVal = String(event.target.value || '');
+                edit(n => {
+                    n.ask = n.ask || {};
+                    n.ask.systemPrompt = nextVal;
+                }, qaSummary);
+                prompts = null;
+                void loadPrompts();
+            },
+        });
+        promptInput.value = customPrompt;
         return h('section', null,
-            sectionTitle(i18n('Q&A')),
+            sectionTitle(translate('AI Assistant', 'wb_ai_assistant')),
             qaSummary.el,
             h('div', { class: 'wb-list' },
-                sourceDefs().map(src => fieldKey('qaSources', setRow(src.name, src.note, checkRow({ checked: askSources[src.key] !== false, label: i18n('Read'), onChange: (v) => edit(n => { n.ask = n.ask || {}; n.ask.sources = n.ask.sources || {}; n.ask.sources[src.key] = v; }, qaSummary) })))),
-                fieldKey('qaFloors', setRow(i18n('Chat text floors to include'), i18n('When asking about a reply, also send the floors around it to the AI'),
-                    select([
-                        { value: '2', label: i18n('2 floors each side') },
-                        { value: '0', label: i18n('That floor only') },
-                        { value: '5', label: i18n('5 floors each side') },
-                        { value: 'all', label: i18n('No limit') },
-                    ], String(askCfg.floors ?? 2), (v) => edit(n => { n.ask = n.ask || {}; n.ask.floors = v === 'all' ? 'all' : Number(v); }, qaSummary), { ariaLabel: i18n('Chat text floors') })))),
-            h('div', { class: 'wb-checks' },
-                fieldKey('qaPreviewBeforeSend', checkRow({ checked: Boolean(askCfg.previewBeforeSend), label: i18n('Show me before sending to the AI'), onChange: (v) => edit(n => { n.ask = n.ask || {}; n.ask.previewBeforeSend = v; }, qaSummary) })),
-                fieldKey('qaRedact', checkRow({ checked: askCfg.redact !== false, label: i18n('Remove API keys and addresses before sending'), onChange: (v) => edit(n => { n.ask = n.ask || {}; n.ask.redact = v; }, qaSummary) }))));
+                fieldKey('qaSystemPrompt', setRow(
+                    i18n('Custom system prompt override'),
+                    i18n('Leave empty to always use the live built-in system prompt.'),
+                    promptInput,
+                ))));
     }
 
     function modeAndEntrySection() {
@@ -522,6 +700,7 @@ export function createSettingsPage(app) {
     }
 
     function paint() {
+        destroyLukerSelectsIn(el);
         clear(el);
         liveSettings = JSON.parse(JSON.stringify(app.settings() || {}));
         const s = currentSettings();
@@ -542,12 +721,42 @@ export function createSettingsPage(app) {
             aiSec,
             promptSection(),
             qaSec,
+            skillsSection(),
+            customToolsSection(),
             h('section', null,
                 sectionTitle(i18n('Window')),
                 h('div', { class: 'wb-list' },
                     setRow(i18n('Workbench default size'), null, select([{ value: 'small', label: i18n('Small window') }, { value: 'large', label: i18n('Large window') }], s.defaultSize === 'large' ? 'large' : 'small', (v) => { const next = v === 'large' ? 'large' : 'small'; edit(n => { n.defaultSize = next; }); app.setWindowSize?.(next); paint(); }, { ariaLabel: i18n('Workbench default size') })),
                     setRow(i18n('Run panel'), null, checkRow({ checked: getRunDockPrefs().autoOpen !== false, label: i18n('Open automatically on run'), onChange: (v) => { setRunDockPrefs({ autoOpen: Boolean(v) }); paint(); } })),
                     setRow(i18n('Run panel default size'), null, select([{ value: 'small', label: i18n('Small window') }, { value: 'large', label: i18n('Large window') }], getRunDockPrefs().defaultSize === 'large' ? 'large' : 'small', (v) => { setRunDockPrefs({ defaultSize: v === 'large' ? 'large' : 'small' }); paint(); }, { ariaLabel: i18n('Run panel default size') })),
+                    (() => {
+                        const globalNotif = readGlobalNotif();
+                        lastGlobalNotifEnabled = Boolean(globalNotif.enabled);
+                        const checked = s.backgroundSystemNotification !== false;
+                        const toggle = checkRow({
+                            checked,
+                            disabled: !globalNotif.enabled,
+                            label: i18n('Notify in background'),
+                            onChange: (v) => {
+                                edit(n => { n.backgroundSystemNotification = Boolean(v); });
+                                paint();
+                            },
+                        });
+                        toggle.dataset.wbSetting = 'background-system-notification';
+                        const noteContent = globalNotif.enabled
+                            ? i18n('Send a system notification when AI Assistant or Image Studio finishes while Luker is in the background. In-app notices always remain active.')
+                            : (() => {
+                                const guideLink = link(i18n('Open User Settings'), () => {
+                                    app.openUserSettingsNotifications?.();
+                                });
+                                guideLink.dataset.wbAction = 'open-user-settings-notifications';
+                                return h('span', null,
+                                    i18n('Enable "Generation Complete Notification" in User Settings first to allow system notifications. In-app notices always remain active.'),
+                                    ' ',
+                                    guideLink);
+                            })();
+                        return setRow(i18n('Background system notifications'), noteContent, toggle);
+                    })(),
                     setRow(i18n('Shortcut'), i18n('Can also be opened from the wand menu'), select([{ value: 'alt+w', label: 'Alt + W' }, { value: '', label: i18n('No shortcut') }], s.hotkey ?? 'alt+w', (v) => edit(n => { n.hotkey = v; }), { ariaLabel: i18n('Shortcut') })),
                     setRow(i18n('Window and entry position'), i18n('Drag the title bar to move, the bottom-right corner to resize, double-click the title bar to maximize'), button(i18n('Reset position'), () => { app.resetWindowPosition?.(); resetRunDockPosition(); app.toast(i18n('Window position restored')); }, { className: 'is-sm' })))),
             rulesSection());
@@ -590,7 +799,6 @@ export function createSettingsPage(app) {
     }
 
     function promptSection() {
-        const s = app.settings();
         const rows = activeRows().map(r => {
             const p = prompts?.[r.key];
             return h('details', { class: 'wb-prompt' },
@@ -602,22 +810,24 @@ export function createSettingsPage(app) {
         });
         return h('section', null,
             sectionTitle(i18n('Prompts')),
-            h('p', { class: 'wb-sub wb-rules-intro', text: i18n('Ask uses the workbench\'s built-in prompt, while the workbenches use Luker\'s own iteration prompts (your edited versions if you changed them in the extension settings). Open one to read it in full.') }),
-            h('div', { class: 'wb-list' }, rows),
-            h('div', { class: 'wb-checks' },
-                checkRow({ checked: s.builtinPrompt !== false, label: i18n('Add workbench instructions in front'), note: i18n('Tells the AI that edits go to a list first, to reply in short sentences in your language, and that this is editing, not storytelling. Luker\'s own prompts are not affected'), onChange: (v) => edit(n => { n.builtinPrompt = v; }) })));
+            h('div', { class: 'wb-list' }, rows));
     }
 
     function setRow(name, note, control) {
-        return h('div', { class: 'wb-setrow' }, h('div', null, h('div', { class: 'wb-setrow-name', text: name }), note ? h('div', { class: 'wb-note', text: note }) : null), control);
+        const noteEl = note instanceof Node
+            ? h('div', { class: 'wb-note' }, note)
+            : (note ? h('div', { class: 'wb-note', text: note }) : null);
+        return h('div', { class: 'wb-setrow' }, h('div', null, h('div', { class: 'wb-setrow-name', text: name }), noteEl), control);
     }
 
     return {
         el,
         show(opts = {}) {
+            liveSettings = null;
             paint();
             ensureChoices();
-            if (!prompts) loadPrompts();
+            void loadAvailableSkills({ force: true });
+            void loadPrompts();
             if (opts.scrollTo === 'rules') {
                 requestAnimationFrame(() => {
                     scrollChildIntoView(el.closest('.wb-main'), el.querySelector('#wb-rules'), {
@@ -628,22 +838,34 @@ export function createSettingsPage(app) {
             }
         },
         onSnapshot() {
-            if (isGroupedPresetSelectActive(el)) {
+            if (isLukerSelectActive(el)) {
                 return;
             }
+            liveSettings = null;
             choicesVersion++;
             choices = null;
             if (el.isConnected) {
+                const nextGlobalNotifEnabled = Boolean(readGlobalNotif().enabled);
+                if (lastGlobalNotifEnabled !== nextGlobalNotifEnabled) {
+                    paint();
+                }
                 void ensureChoices();
             }
         },
         onRegistryUpdate() {
+            if (isLukerSelectActive(el)) {
+                return;
+            }
+            liveSettings = null;
             promptsVersion++;
             choicesVersion++;
+            skillsVersion++;
             prompts = null;
             choices = null;
+            availableSkills = null;
             if (el.isConnected) {
                 ensureChoices();
+                void loadAvailableSkills();
                 loadPrompts();
                 paint();
             }
@@ -654,6 +876,9 @@ export function createSettingsPage(app) {
             paint();
         },
         destroy() {
+            hostDoc?.removeEventListener?.('change', onGlobalNotificationControlEvent);
+            hostDoc?.removeEventListener?.('input', onGlobalNotificationControlEvent);
+            destroyLukerSelectsIn(el);
             unsubDockPrefs?.();
             aiSummary.destroy();
             qaSummary.destroy();

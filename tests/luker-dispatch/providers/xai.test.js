@@ -95,6 +95,55 @@ describe('dispatchXai', () => {
         expect(ctx.fetch).not.toHaveBeenCalled();
     });
 
+    test('keyless reverse_proxy preserves /custom/v2 verbatim and never falls back to stored secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'official-secret',
+            body: {
+                reverse_proxy: 'https://proxy.example/custom/v2',
+                proxy_password: '',
+            },
+        });
+        await dispatchXai(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://proxy.example/custom/v2/chat/completions');
+        expect(ctx.secrets.read).not.toHaveBeenCalled();
+        expect(JSON.stringify(init.headers)).not.toContain('official-secret');
+    });
+
+    test('base_url normalizes /v1/chat/completions, ignores stale proxy_password, and uses saved secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'saved-key',
+            body: {
+                base_url: 'https://gw.example/v1/chat/completions',
+                proxy_password: 'stale-pw',
+            },
+        });
+        await dispatchXai(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://gw.example/v1/chat/completions');
+        expect(init.headers['Authorization']).toBe('Bearer saved-key');
+    });
+
+    test('keyless base_url succeeds without 400 and omits Authorization header', async () => {
+        const ctx = fakeCtx({
+            secret: '',
+            body: {
+                base_url: 'https://local-gw.example',
+            },
+        });
+        await dispatchXai(ctx);
+
+        expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://local-gw.example/v1/chat/completions');
+        expect('Authorization' in init.headers).toBe(false);
+    });
+
     test('streaming: forwards upstream SSE chunks verbatim then end', async () => {
         const sseBody =
             'data: {"choices":[{"delta":{"content":"he"}}]}\n\n' +
@@ -305,6 +354,58 @@ describe('dispatchXai', () => {
             expect(g2Sent.stop).toEqual(['STOP']);
             expect(g2Sent.logprobs).toBe(true);
             expect(g2Sent.top_logprobs).toBe(3);
+        });
+
+        test('isCustomEndpoint (base_url / reverse_proxy) serializes messages once and preserves tool_calls[].extra_content, reasoning_content, reasoning_details, cache_control, and extension fields', async () => {
+            const ctx = fakeCtx({
+                secret: 'proxy-saved-key',
+                body: {
+                    model: 'grok-4.5',
+                    base_url: 'https://xai-proxy.example/v1',
+                    messages: [
+                        { role: 'user', content: 'search', cache_control: { type: 'ephemeral' } },
+                        {
+                            role: 'assistant',
+                            name: 'Grok',
+                            content: 'looking up',
+                            reasoning: 'xai proxy thought',
+                            reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd-x', data: 'enc-x' }],
+                            x_custom: 'keep-xai-ext',
+                            signature: 'strip-sig',
+                            native_parts: [{ text: 'strip-native' }],
+                            tool_calls: [{
+                                id: 'call_x1',
+                                index: 0,
+                                type: 'function',
+                                function: { name: 'lookup', arguments: '{}' },
+                                signature: 'strip-tc-sig',
+                                extra_content: { google: { thought_signature: 'keep-g-sig' } },
+                                x_tc_ext: 'keep-tc-ext',
+                            }],
+                        },
+                        { role: 'tool', tool_call_id: 'call_x1', content: 'done' },
+                    ],
+                },
+            });
+            await dispatchXai(ctx);
+
+            const sent = wireBody(ctx);
+            expect(sent.messages[0].cache_control).toEqual({ type: 'ephemeral' });
+            const assistant = sent.messages[1];
+            expect(assistant.reasoning).toBeUndefined();
+            expect(assistant.reasoning_content).toBe('xai proxy thought');
+            expect(assistant.reasoning_details).toEqual([{ type: 'reasoning.encrypted', id: 'rd-x', data: 'enc-x' }]);
+            expect(assistant.x_custom).toBe('keep-xai-ext');
+            expect(assistant.signature).toBeUndefined();
+            expect(assistant.native_parts).toBeUndefined();
+            expect(assistant.tool_calls[0]).toEqual({
+                id: 'call_x1',
+                index: 0,
+                type: 'function',
+                function: { name: 'lookup', arguments: '{}' },
+                extra_content: { google: { thought_signature: 'keep-g-sig' } },
+                x_tc_ext: 'keep-tc-ext',
+            });
         });
     });
 });

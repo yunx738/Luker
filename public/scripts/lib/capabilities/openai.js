@@ -10,6 +10,7 @@
 //   - https://developers.openai.com/api/reference/resources/responses/methods/create
 
 import { createCapabilityConflictError, resolveFromTable } from './schema.js';
+import { resolveReasoningEffort } from './normalizer.js';
 
 const REASONING_NO_SAMPLING = Object.freeze({
     temperature: 'unsupported',
@@ -60,9 +61,9 @@ const OPENAI_TABLE = {
         crossSourceModelRestrictions: false,
     },
     rules: [
-        // --- GPT-6 Astra / Sol (Responses-only tools, rejects `reasoning_effort: "none"`) ---
+        // --- GPT-6 Astra / GPT-6.x Sol (Responses-only tools, rejects `reasoning_effort: "none"`) ---
         {
-            match: /^gpt-6(?:\.\d+)?-(?:astra|sol)/i,
+            match: /^gpt-6(?:\.\d+)?-astra|^gpt-6\.\d+-sol/i,
             family: 'gpt-6',
             contextWindow: 1050000,
             maxTokensParam: 'max_completion_tokens',
@@ -76,6 +77,40 @@ const OPENAI_TABLE = {
                 offBehavior: 'low',
             },
             tools: { functionCalling: 'supported', chatCompletions: 'unsupported', responsesApiOnly: true },
+            crossSourceModelRestrictions: true,
+        },
+        // --- GPT-6.1 Terra (Responses-only tools, supports `reasoning_effort: "none"` with conditional sampling) ---
+        {
+            match: /^gpt-6\.1-terra/i,
+            family: 'gpt-6',
+            contextWindow: 1050000,
+            maxTokensParam: 'max_completion_tokens',
+            params: { ...REASONING_CONDITIONAL_SAMPLING, logprobs: 'when_reasoning_off', verbosity: 'supported' },
+            reasoning: {
+                mode: 'effort',
+                canDisable: true,
+                effortLevels: ['none', 'low', 'medium', 'high', 'xhigh'],
+                responsesEffortLevels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+                offBehavior: 'none',
+            },
+            tools: { functionCalling: 'supported', chatCompletions: 'unsupported', responsesApiOnly: true },
+            crossSourceModelRestrictions: true,
+        },
+        // --- GPT-6 Sol / Luna (supports `reasoning_effort: "none"`, conditional sampling, Chat Completions tools without reasoning) ---
+        {
+            match: /^gpt-6-(?:sol|luna)/i,
+            family: 'gpt-6',
+            contextWindow: 1050000,
+            maxTokensParam: 'max_completion_tokens',
+            params: { ...REASONING_CONDITIONAL_SAMPLING, logprobs: 'when_reasoning_off', verbosity: 'supported' },
+            reasoning: {
+                mode: 'effort',
+                canDisable: true,
+                effortLevels: ['none', 'low', 'medium', 'high', 'xhigh'],
+                responsesEffortLevels: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
+                offBehavior: 'none',
+            },
+            tools: { functionCalling: 'supported', chatCompletions: 'when_reasoning_off', responsesApiOnly: false },
             crossSourceModelRestrictions: true,
         },
         {
@@ -369,9 +404,9 @@ export function resolveOpenAICapabilities(model) {
 
 /**
  * Validate OpenAI / Azure OpenAI Chat Completions request compatibility before fetch.
- * @param {{ model: unknown, hasTools?: boolean }} params
+ * @param {{ model: unknown, hasTools?: boolean, reasoningEffort?: unknown }} params
  */
-export function validateOpenAIChatRequest({ model, hasTools = false }) {
+export function validateOpenAIChatRequest({ model, hasTools = false, reasoningEffort }) {
     const caps = resolveOpenAICapabilities(model);
     const modelLabel = caps.modelId || String(model || 'unknown');
 
@@ -386,6 +421,15 @@ export function validateOpenAIChatRequest({ model, hasTools = false }) {
             `Model "${modelLabel}" does not support function calling on Chat Completions.`,
             { provider: 'openai', model: modelLabel, conflictCode: 'openai_chat_tools_unsupported' },
         );
+    }
+
+    if (hasTools && caps.tools.chatCompletions === 'when_reasoning_off') {
+        if (resolveReasoningEffort(reasoningEffort, caps) !== 'none') {
+            return createCapabilityConflictError(
+                `Model "${modelLabel}" only supports function calling on Chat Completions when reasoning effort is Off ("none"). Set Reasoning Effort to Off or switch to OpenAI Responses API.`,
+                { provider: 'openai', model: modelLabel, conflictCode: 'openai_chat_tools_require_reasoning_off' },
+            );
+        }
     }
 
     return null;

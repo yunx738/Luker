@@ -193,6 +193,21 @@ function getPlaceholderImage(expression, isCustom = false) {
     };
 }
 
+/**
+ * Tells listeners which sprite a character shows now, so other views can follow the expression.
+ * @param {string} spriteFolderName - The sprite folder, the character name optionally followed by a subfolder
+ * @param {string?} expression - The expression that was set, empty when there was none to set
+ * @param {ExpressionImage?} spriteFile - The sprite shown, or null if the character has none for it
+ */
+async function emitExpressionUpdated(spriteFolderName, expression, spriteFile) {
+    await eventSource.emit(event_types.EXPRESSION_UPDATED, {
+        name: spriteFolderName.split('/')[0],
+        spriteFolderName,
+        expression: spriteFile?.expression ?? expression ?? '',
+        imageSrc: spriteFile?.imageSrc ?? null,
+    });
+}
+
 function isVisualNovelMode() {
     return Boolean(!isMobile() && power_user.waifuMode && getContext().groupId);
 }
@@ -234,7 +249,7 @@ async function visualNovelRemoveInactive(container) {
             const element = $(current);
             const avatar = element.data('avatar');
 
-            if (!group.members.includes(avatar) || group.disabled_members.includes(avatar)) {
+            if (!group.members.includes(avatar) || (group.disabled_members.includes(avatar) && hideMutedSprites)) {
                 element.fadeOut(250, () => {
                     element.remove();
                     resolve();
@@ -303,6 +318,7 @@ async function visualNovelSetCharacterSprites(vnContainer, spriteFolderName, exp
                 const path = spriteFile?.imageSrc || '';
                 img = expressionImage.find('img');
                 await setImage(img, path);
+                await emitExpressionUpdated(memberSpriteFolderName, expression, spriteFile);
             }
             expressionImage.toggleClass('hidden', !spriteFile);
         } else {
@@ -315,6 +331,7 @@ async function visualNovelSetCharacterSprites(vnContainer, spriteFolderName, exp
             template.toggleClass('hidden', !spriteFile);
             img = template.find('img');
             await setImage(img, spriteFile?.imageSrc || '');
+            await emitExpressionUpdated(memberSpriteFolderName, expression, spriteFile);
             const fadeInPromise = new Promise(resolve => {
                 template.fadeIn(250, () => resolve());
             });
@@ -808,7 +825,7 @@ async function setSpriteFolderCommand({ name }, folder) {
     if (folder.startsWith('/') || folder.startsWith('\\')) {
         const currentLastMessage = getLastCharacterMessage();
         if (currentLastMessage.name === null && !name) {
-            toastr.error('At least one character message is required to set a sprites subfolder.', 'Provide the name with "name=" argument.');
+            toastr.error(t`At least one character message is required to set a sprites subfolder.`, 'Provide the name with "name=" argument.');
             return '';
         }
         folder = folder.slice(1);
@@ -824,11 +841,11 @@ async function setSpriteFolderCommand({ name }, folder) {
 
 async function classifyCallback(/** @type {{api: string?, filter: string?, prompt: string?}} */ { api = null, filter = null, prompt = null }, text) {
     if (!text) {
-        toastr.error('No text provided');
+        toastr.error(t`No text provided`);
         return '';
     }
     if (api && !Object.keys(EXPRESSION_API).includes(api)) {
-        toastr.error('Invalid API provided');
+        toastr.error(t`Invalid API provided`);
         return '';
     }
 
@@ -836,7 +853,7 @@ async function classifyCallback(/** @type {{api: string?, filter: string?, promp
     const filterAvailable = !isFalseBoolean(filter);
 
     if (expressionApi === EXPRESSION_API.none) {
-        toastr.warning('No classifier API selected');
+        toastr.warning(t`No classifier API selected`);
         return '';
     }
 
@@ -1049,6 +1066,9 @@ async function uploadSpriteCommand({ name, label, folder = null, spriteName = nu
 
     try {
         const response = await fetch(imageUrl);
+        if (!response.ok) {
+            throw new Error(`Failed to fetch image (${response.status}): ${imageUrl}`);
+        }
         const blob = await response.blob();
         const file = new File([blob], 'image.png', { type: 'image/png' });
 
@@ -1175,10 +1195,10 @@ function getJsonSchema(emotions) {
     };
 }
 
-function onTextGenSettingsReady(args) {
+function onTextGenSettingsReady(args, expressionsList = null) {
     // Only call if inside an API call
     if (inApiCall && extension_settings.expressions.api === EXPRESSION_API.llm && isJsonSchemaSupported()) {
-        const emotions = DEFAULT_EXPRESSIONS;
+        const emotions = Array.isArray(expressionsList) && expressionsList.length > 0 ? expressionsList : DEFAULT_EXPRESSIONS;
         Object.assign(args, {
             top_k: 1,
             stop: [],
@@ -1205,7 +1225,10 @@ export async function getExpressionLabel(text, expressionsApi = extension_settin
     }
 
     if (extension_settings.expressions.translate && typeof globalThis.translate === 'function') {
-        text = await globalThis.translate(text, 'en');
+        const translated = await globalThis.translate(text, 'en');
+        if (typeof translated === 'string' && translated.length > 0) {
+            text = translated;
+        }
     }
 
     text = sampleClassifyText(text);
@@ -1246,7 +1269,11 @@ export async function getExpressionLabel(text, expressionsApi = extension_settin
 
                 const expressionsList = await getExpressionsList({ filterAvailable: filterAvailable });
                 const prompt = substituteParamsExtended(customPrompt, { labels: expressionsList }) || await getLlmPrompt(expressionsList);
-                eventSource.once(event_types.TEXT_COMPLETION_SETTINGS_READY, onTextGenSettingsReady);
+                const applySettings = args => {
+                    eventSource.removeListener(event_types.TEXT_COMPLETION_SETTINGS_READY, applySettings);
+                    onTextGenSettingsReady(args, expressionsList);
+                };
+                eventSource.on(event_types.TEXT_COMPLETION_SETTINGS_READY, applySettings);
 
                 let emotionResponse;
                 try {
@@ -1260,6 +1287,7 @@ export async function getExpressionLabel(text, expressionsApi = extension_settin
                             break;
                     }
                 } finally {
+                    eventSource.removeListener(event_types.TEXT_COMPLETION_SETTINGS_READY, applySettings);
                     inApiCall = false;
                 }
                 return parseLlmResponse(emotionResponse, expressionsList);
@@ -1286,12 +1314,12 @@ export async function getExpressionLabel(text, expressionsApi = extension_settin
                 return '';
             }
             default: {
-                toastr.error('Invalid API selected');
+                toastr.error(t`Invalid API selected`);
                 return '';
             }
         }
     } catch (error) {
-        toastr.error('Could not classify expression. Check the console or your backend for more information.');
+        toastr.error(t`Could not classify expression. Check the console or your backend for more information.`);
         console.error(error);
         return extension_settings.expressions.fallback_expression;
     }
@@ -1378,7 +1406,8 @@ async function validateImages(spriteFolderName, forceRedrawCached = false) {
  * @returns {ExpressionImage}
  */
 function getExpressionImageData(sprite) {
-    const fileName = sprite.path.split('/').pop().split('?')[0];
+    // The server encodes '#' and '?' in the path; the file name keeps them as they are on disk
+    const fileName = sprite.path.split('/').pop().split('?')[0].replace(/%23|%3F/g, decodeURIComponent);
     const fileNameWithoutExtension = fileName.replace(/\.[^/.]+$/, '');
     return {
         expression: sprite.label,
@@ -1717,6 +1746,7 @@ async function setExpression(spriteFolderName, expression, { force = false, over
                 .find(groupMember => groupMember && groupMember.name === memberName);
             if (groupMember) {
                 await setImage($(`.expression-holder[data-avatar="${groupMember.avatar}"] img`), spriteFile.imageSrc);
+                await emitExpressionUpdated(spriteFolderName, expression, spriteFile);
                 return;
             }
         }
@@ -1789,6 +1819,8 @@ async function setExpression(spriteFolderName, expression, { force = false, over
                     setDefaultEmojiForImage(img, expression);
                 }
             });
+
+            await emitExpressionUpdated(spriteFolderName, expression, spriteFile);
         }
 
         console.info('Expression set', { expression: spriteFile.expression, file: spriteFile.fileName });
@@ -1803,6 +1835,7 @@ async function setExpression(spriteFolderName, expression, { force = false, over
             setNoneForImage(img, expression);
         }
         console.debug('Expression unset - No sprite found', { expression: expression });
+        await emitExpressionUpdated(spriteFolderName, expression, null);
     }
 
     document.getElementById('expression-holder').style.display = '';
@@ -1867,15 +1900,15 @@ async function onClickExpressionAddCustom() {
 
     // a-z, 0-9, dashes and underscores only
     if (!/^[a-z0-9-_]+$/.test(expressionName)) {
-        toastr.warning('Invalid custom expression name provided', 'Add Custom Expression');
+        toastr.warning(t`Invalid custom expression name provided`, 'Add Custom Expression');
         return;
     }
     if (DEFAULT_EXPRESSIONS.includes(expressionName) || DEFAULT_EXPRESSIONS.some(x => expressionName.startsWith(x))) {
-        toastr.warning('Expression name already exists', 'Add Custom Expression');
+        toastr.warning(t`Expression name already exists`, 'Add Custom Expression');
         return;
     }
     if (extension_settings.expressions.custom.includes(expressionName)) {
-        toastr.warning('Custom expression already exists', 'Add Custom Expression');
+        toastr.warning(t`Custom expression already exists`, 'Add Custom Expression');
         return;
     }
 
@@ -1999,7 +2032,7 @@ async function handleFileUpload(url, formData) {
         return data ?? {};
     } catch (error) {
         console.error('Error uploading image:', error);
-        toastr.error('Failed to upload image');
+        toastr.error(t`Failed to upload image`);
         return {};
     }
 }
@@ -2212,7 +2245,7 @@ async function onClickExpressionUploadPackButton() {
         formData.append('name', name);
         formData.append('avatar', file);
 
-        const uploadToast = toastr.info('Please wait...', 'Upload is processing', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
+        const uploadToast = toastr.info(t`Please wait...`, 'Upload is processing', { timeOut: 0, extendedTimeOut: 0, tapToDismiss: false });
         const { count } = await handleFileUpload('/api/sprites/upload-zip', formData);
         toastr.clear(uploadToast);
 
@@ -2253,13 +2286,18 @@ async function onClickExpressionDelete(event) {
     const name = $('#image_list').data('name');
 
     try {
-        await fetch('/api/sprites/delete', {
+        const response = await fetch('/api/sprites/delete', {
             method: 'POST',
             headers: getRequestHeaders(),
             body: JSON.stringify({ name, label: expression, spriteName: fileName }),
         });
+        if (!response.ok) {
+            const detail = await response.text().catch(() => '');
+            throw new Error(detail ? `HTTP ${response.status}: ${detail}` : `HTTP ${response.status}`);
+        }
     } catch (error) {
-        toastr.error('Failed to delete image. Try again later.');
+        console.error(`[${MODULE_NAME}] Failed to delete sprite:`, error);
+        toastr.error(t`Failed to delete image. Try again later.`);
     }
 
     // Refresh sprites list
@@ -2282,7 +2320,11 @@ function setExpressionOverrideHtml(forceClear = false) {
     if (expressionOverride && expressionOverride.path) {
         $('#expression_override').val(expressionOverride.path);
     } else if (expressionOverride) {
-        delete extension_settings.expressionOverrides[expressionOverride.name];
+        const overrideIdx = extension_settings.expressionOverrides.indexOf(expressionOverride);
+        if (overrideIdx !== -1) {
+            extension_settings.expressionOverrides.splice(overrideIdx, 1);
+            saveSettingsDebounced();
+        }
     }
 
     if (forceClear && !expressionOverride) {
@@ -2473,6 +2515,27 @@ export async function init() {
     });
     eventSource.on(event_types.MOVABLE_PANELS_RESET, updateVisualNovelModeDebounced);
     eventSource.on(event_types.GROUP_UPDATED, updateVisualNovelModeDebounced);
+    if (event_types.CHARACTER_RENAMED) {
+        eventSource.on(event_types.CHARACTER_RENAMED, (oldAvatar, newAvatar) => {
+            if (!oldAvatar || !newAvatar || !Array.isArray(extension_settings.expressionOverrides)) return;
+            const entry = extension_settings.expressionOverrides.find(e => e?.name === oldAvatar);
+            if (entry) {
+                entry.name = newAvatar;
+                saveSettingsDebounced();
+            }
+        });
+    }
+    if (event_types.CHARACTER_DELETED) {
+        eventSource.on(event_types.CHARACTER_DELETED, (data) => {
+            const avatar = data?.character?.avatar;
+            if (!avatar || !Array.isArray(extension_settings.expressionOverrides)) return;
+            const prevLen = extension_settings.expressionOverrides.length;
+            extension_settings.expressionOverrides = extension_settings.expressionOverrides.filter(e => e?.name !== avatar);
+            if (extension_settings.expressionOverrides.length !== prevLen) {
+                saveSettingsDebounced();
+            }
+        });
+    }
 
     const localEnumProviders = {
         expressions: () => {

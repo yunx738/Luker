@@ -25,11 +25,14 @@ import { dispatchLog as console } from '../../logging.js';
 //     legacy handler only wired abort to a custom cancel POST, not the
 //     upstream fetches themselves.
 
+import { createDispatchHttpError } from '../../context.js';
 import path from 'node:path';
 import urlJoin from 'url-join';
-import { delay, tryParse } from '../../../util.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { tryParse } from '../../../util.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { abortableDelay } from '../../../endpoints/backends/model-list-probe-utils.js';
+import { handleSdDispatchError } from './sd-auth.js';
 
 /**
  * @param {object} ctx DispatchContext
@@ -42,7 +45,7 @@ export async function dispatchSdComfyRunPod(ctx) {
     const key = ctx.secrets.read(SECRET_KEYS.COMFY_RUNPOD);
     if (!key) {
         console.warn('RunPod key not found.');
-        const err = new Error('RunPod key not found');
+        const err = createDispatchHttpError('RunPod key not found', 400);
         ctx.inspection.failImage(err, 400);
         ctx.emit.error(err);
         return;
@@ -133,7 +136,7 @@ export async function dispatchSdComfyRunPod(ctx) {
                 item = status.output.images[0];
             }
             if (item) break;
-            await delay(500);
+            await abortableDelay(500, ctx.signal);
         }
 
         const format = path.extname(item.filename).slice(1).toLowerCase() || 'png';
@@ -145,8 +148,8 @@ export async function dispatchSdComfyRunPod(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify(payload)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error('ComfyUI error:', error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error, 'ComfyUI error');
+    } finally {
+        ctx.signal?.removeEventListener?.('abort', onAbort);
     }
 }

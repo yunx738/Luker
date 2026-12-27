@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import Database from 'better-sqlite3';
 import { SqliteEngine } from '../../../src/storage/engines/sqlite-engine.js';
+import { initSchema } from '../../../src/storage/engines/sqlite-schema.js';
 
 describe('SqliteEngine scaffolding', () => {
     let tmpDir, dbPath, engine;
@@ -45,6 +47,24 @@ describe('SqliteEngine scaffolding', () => {
         });
         expect(() => engine2._dbFor(handle)).not.toThrow();
         engine2.close();
+    });
+
+    test('closed engine rejects all operations instead of silently reopening the sqlite file', async () => {
+        const { Readable } = await import('node:stream');
+        engine._dbFor(handle);
+        engine.close();
+        expect(() => engine.close()).not.toThrow();
+        fs.rmSync(dbPath, { force: true });
+
+        expect(() => engine._dbFor(handle)).toThrow(/SqliteEngine is closed/);
+        await expect(engine.ping()).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.ping(handle)).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.withTransaction(handle, async () => 'nope')).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.getUserStorageUsage(handle)).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.dumpUser(handle)).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.restoreUser(handle, Readable.from([]))).rejects.toThrow(/SqliteEngine is closed/);
+        await expect(engine.deleteUser(handle)).rejects.toThrow(/SqliteEngine is closed/);
+        expect(fs.existsSync(dbPath)).toBe(false);
     });
 
     test('schema is initialized on first open', () => {
@@ -193,5 +213,114 @@ describe('SqliteEngine scaffolding', () => {
         // Subsequent transaction opens a fresh handle cleanly instead of hitting nested BEGIN error.
         const recovered = await engine.withTransaction(handle, async (tx) => tx.getResource({ kind: 'settings', handle }));
         expect(recovered).toEqual({ marker: 'before-wedge' });
+    });
+
+    test('getUserStorageUsage evicts and closes a wedged handle when ROLLBACK fails with inTransaction true', async () => {
+        const { TransactionOutcomeUnknownError } = await import('../../../src/storage/transaction-outcome.js');
+        await engine.withTransaction(handle, async (tx) => {
+            await tx.putResource({ kind: 'settings', handle }, { doc: { marker: 'usage-before-wedge' } });
+        });
+
+        const wedgedDb = engine._dbs.get(handle);
+        const origPrepare = wedgedDb.prepare.bind(wedgedDb);
+        const origExec = wedgedDb.exec.bind(wedgedDb);
+        let failedOnce = false;
+        wedgedDb.prepare = (...args) => {
+            if (!failedOnce && wedgedDb.inTransaction) {
+                failedOnce = true;
+                throw new Error('synthetic usage query failure');
+            }
+            return origPrepare(...args);
+        };
+        wedgedDb.exec = (sql) => {
+            if (sql === 'ROLLBACK') {
+                throw new Error('synthetic rollback failure');
+            }
+            return origExec(sql);
+        };
+
+        await expect(engine.getUserStorageUsage(handle))
+            .rejects.toBeInstanceOf(TransactionOutcomeUnknownError);
+
+        expect(engine._dbs.has(handle)).toBe(false);
+        expect(wedgedDb.open).toBe(false);
+
+        const usage = await engine.getUserStorageUsage(handle);
+        expect(usage.totalBytes).toBeGreaterThan(0);
+    });
+});
+
+describe('SqliteEngine.closeHandle', () => {
+    let tmpDir, engine, dbPath;
+    const handle = 'a';
+
+    beforeEach(() => {
+        tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-sqlite-close-handle-'));
+        engine = new SqliteEngine({
+            directoriesByHandle: () => ({ root: path.join(tmpDir, handle) }),
+        });
+        dbPath = path.join(tmpDir, handle, 'luker-storage.sqlite');
+    });
+
+    afterEach(() => {
+        try { engine.close(); } catch { /* may already be torn down */ }
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    test('next access after closeHandle reopens against the post-rename inode', async () => {
+        await engine.withTransaction(handle, async (tx) => {
+            await tx.putResource({ kind: 'settings', handle }, { doc: { marker: 'OLD' } });
+        });
+        expect(fs.existsSync(dbPath)).toBe(true);
+        expect(engine._dbs.has(handle)).toBe(true);
+
+        const replacementPath = path.join(tmpDir, 'replacement.sqlite');
+        const replacement = new Database(replacementPath);
+        replacement.pragma('journal_mode = WAL');
+        initSchema(replacement);
+        replacement.prepare('INSERT INTO settings (handle, doc, updated_at) VALUES (?, ?, ?)')
+            .run(handle, JSON.stringify({ marker: 'NEW' }), Date.now());
+        replacement.close();
+
+        for (const suffix of ['-wal', '-shm']) {
+            const p = dbPath + suffix;
+            if (fs.existsSync(p)) fs.unlinkSync(p);
+        }
+        fs.renameSync(replacementPath, dbPath);
+
+        const stale = await engine.withTransaction(handle, async (tx) =>
+            tx.getResource({ kind: 'settings', handle }));
+        expect(stale).toEqual({ marker: 'OLD' });
+
+        engine.closeHandle(handle);
+        expect(engine._dbs.has(handle)).toBe(false);
+
+        const fresh = await engine.withTransaction(handle, async (tx) =>
+            tx.getResource({ kind: 'settings', handle }));
+        expect(fresh).toEqual({ marker: 'NEW' });
+    });
+
+    test('closeHandle on an unopened handle is a no-op', () => {
+        expect(() => engine.closeHandle('never-opened')).not.toThrow();
+        expect(engine._dbs.has('never-opened')).toBe(false);
+    });
+
+    test('closeHandle only drops the target handle, leaving siblings open', async () => {
+        await engine.withTransaction(handle, async (tx) => {
+            await tx.putResource({ kind: 'settings', handle }, { doc: { marker: 'A' } });
+        });
+        await engine.withTransaction('other', async (tx) => {
+            await tx.putResource({ kind: 'settings', handle: 'other' }, { doc: { marker: 'B' } });
+        });
+        expect(engine._dbs.has(handle)).toBe(true);
+        expect(engine._dbs.has('other')).toBe(true);
+
+        engine.closeHandle(handle);
+
+        expect(engine._dbs.has(handle)).toBe(false);
+        expect(engine._dbs.has('other')).toBe(true);
+        const otherStill = await engine.withTransaction('other', async (tx) =>
+            tx.getResource({ kind: 'settings', handle: 'other' }));
+        expect(otherStill).toEqual({ marker: 'B' });
     });
 });

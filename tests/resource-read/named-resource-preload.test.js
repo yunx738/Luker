@@ -10,9 +10,14 @@ import {
 } from '../../public/scripts/util/lookup-name.js';
 import {
     isSummaryResourceEntry,
+    listNamedDocuments,
+    listPresetDocuments,
+    listWorldInfoNames,
     loadLazyNamedDocumentEntries,
     loadLazyPresetDocumentEntries,
     loadPresetResources,
+    primeNamedDocumentNames,
+    readWorldInfoDocument,
     resolveBootstrapSelectedNames,
 } from '../../public/scripts/named-resource-read.js';
 import {
@@ -21,6 +26,7 @@ import {
     selectedPresetNames,
 } from '../../public/scripts/settings-resource-read.js';
 import { resetResourceReads } from '../../public/scripts/resource-read.js';
+import { buildGroupedSettingsStructure } from '../../public/scripts/util/resource-fields.js';
 
 describe('lookup-name pure helpers', () => {
     test('normalizes whitespace, NFC composition, and variation selectors', () => {
@@ -125,7 +131,7 @@ describe('loadPresetResources bounded concurrency, scoping, and abort handling',
                     text: async () => JSON.stringify({ names }),
                 };
             }
-            if (parsed.pathname === '/api/presets/get') {
+            if (parsed.pathname === '/api/presets/envelope') {
                 const name = parsed.searchParams.get('name');
                 if (onGet) {
                     const custom = await onGet({ apiId, name, signal: init.signal });
@@ -145,7 +151,7 @@ describe('loadPresetResources bounded concurrency, scoping, and abort handling',
                     ok: true,
                     status: 200,
                     headers: new Headers({ 'content-type': 'application/json' }),
-                    text: async () => JSON.stringify(doc),
+                    text: async () => JSON.stringify({ core: doc, extensionKeys: [], hasExtensions: false }),
                 };
             }
             throw new Error(`Unexpected fetch: ${urlText}`);
@@ -342,24 +348,57 @@ describe('lazy advanced formatting and movingUI bootstrap hydration', () => {
             }
             const parsed = new URL(urlText, 'http://127.0.0.1');
             if (parsed.pathname === '/api/settings/fields') {
+                const { containers, groups, fields } = buildGroupedSettingsStructure(settingsDoc);
                 return {
                     ok: true,
                     status: 200,
                     headers: new Headers({ 'content-type': 'application/json', etag: 'W/"dir"' }),
                     text: async () => JSON.stringify({
-                        containers: [{ path: '', keys: Object.keys(settingsDoc) }],
-                        fields: Object.keys(settingsDoc).map(key => ({ path: `/${key}`, etag: `W/"${key}"` })),
+                        containers,
+                        groups: [...groups.keys()].map(id => ({ id, etag: `W/"g:${id}"` })),
+                        fields: [...fields.keys()].map(path => ({ path, etag: `W/"f:${path}"` })),
                     }),
+                };
+            }
+            if (parsed.pathname === '/api/settings/group') {
+                const groupId = parsed.searchParams.get('group');
+                const { groups } = buildGroupedSettingsStructure(settingsDoc);
+                const groupFields = groups.get(groupId);
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'application/json', etag: `W/"g:${groupId}"` }),
+                    text: async () => JSON.stringify({ group: groupId, fields: groupFields }),
                 };
             }
             if (parsed.pathname === '/api/settings/field') {
                 const fieldPath = parsed.searchParams.get('path');
-                const key = fieldPath.slice(1);
+                const { fields } = buildGroupedSettingsStructure(settingsDoc);
                 return {
                     ok: true,
                     status: 200,
-                    headers: new Headers({ 'content-type': 'application/json', etag: `W/"${key}"` }),
-                    text: async () => JSON.stringify(settingsDoc[key]),
+                    headers: new Headers({ 'content-type': 'application/json', etag: `W/"f:${fieldPath}"` }),
+                    text: async () => JSON.stringify(fields.get(fieldPath)),
+                };
+            }
+            if (parsed.pathname === '/api/resources/catalog') {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'application/json' }),
+                    text: async () => JSON.stringify({
+                        presets: Object.fromEntries(
+                            Object.entries(presetCatalog).map(([apiId, docs]) => [apiId, Object.keys(docs)]),
+                        ),
+                        worldInfo: { names: [], items: [] },
+                        themes: {
+                            names: Object.keys(namedCatalog.themes),
+                            builtin: ['NightTheme'],
+                            user: ['DayTheme'],
+                        },
+                        movingUI: Object.keys(namedCatalog['moving-ui']),
+                        quickReplies: [],
+                    }),
                 };
             }
             if (parsed.pathname === '/api/worldinfo/list') {
@@ -379,14 +418,18 @@ describe('lazy advanced formatting and movingUI bootstrap hydration', () => {
                     text: async () => JSON.stringify({ names: Object.keys(presetCatalog[apiId] || {}) }),
                 };
             }
-            if (parsed.pathname === '/api/presets/get') {
+            if (parsed.pathname === '/api/presets/envelope') {
                 const apiId = parsed.searchParams.get('apiId');
                 const name = parsed.searchParams.get('name');
                 return {
                     ok: true,
                     status: 200,
                     headers: new Headers({ 'content-type': 'application/json' }),
-                    text: async () => JSON.stringify(presetCatalog[apiId][name]),
+                    text: async () => JSON.stringify({
+                        core: presetCatalog[apiId][name],
+                        extensionKeys: [],
+                        hasExtensions: false,
+                    }),
                 };
             }
             if (parsed.pathname === '/api/themes/list') {
@@ -438,6 +481,8 @@ describe('lazy advanced formatting and movingUI bootstrap hydration', () => {
             { name: 'Default', _summary: true },
             { name: 'Compact', _summary: true },
         ]);
+        expect(fetchedUrls.filter(url => url.includes('/api/resources/catalog'))).toHaveLength(1);
+        expect(fetchedUrls.some(url => url.includes('/list?'))).toBe(false);
         expect(fetchedUrls.some(url => url.includes('/api/moving-ui/get'))).toBe(false);
 
         expect(envelope.instruct).toEqual([
@@ -459,7 +504,7 @@ describe('lazy advanced formatting and movingUI bootstrap hydration', () => {
         expect(isSummaryResourceEntry(envelope.instruct[0])).toBe(false);
         expect(isSummaryResourceEntry(envelope.instruct[1])).toBe(true);
 
-        const presetGets = fetchedUrls.filter(url => url.includes('/api/presets/get'));
+        const presetGets = fetchedUrls.filter(url => url.includes('/api/presets/envelope'));
         expect(presetGets).toHaveLength(5);
         expect(presetGets.some(url => url.includes('ColdOpenAI'))).toBe(false);
         expect(presetGets.some(url => url.includes('NovelUnused'))).toBe(false);
@@ -479,5 +524,74 @@ describe('lazy advanced formatting and movingUI bootstrap hydration', () => {
             { name: 'ChatML', _summary: true },
             { name: 'Alpaca', _summary: true },
         ]);
+    });
+
+    test('propagates AbortSignal through bootstrap wait in listPresetDocuments, listWorldInfoNames, and readWorldInfoDocument', async () => {
+        resetResourceReads();
+        let resolveBootstrap;
+        globalThis.fetch = jest.fn(() => new Promise((resolve) => {
+            resolveBootstrap = resolve;
+        }));
+
+        const preAborted = new AbortController();
+        preAborted.abort();
+
+        try {
+            await expect(listPresetDocuments('openai', { signal: preAborted.signal }))
+                .rejects.toMatchObject({ name: 'AbortError' });
+            await expect(listWorldInfoNames({ signal: preAborted.signal }))
+                .rejects.toMatchObject({ name: 'AbortError' });
+            await expect(readWorldInfoDocument('LoreA', { signal: preAborted.signal }))
+                .rejects.toMatchObject({ name: 'AbortError' });
+            expect(globalThis.fetch).not.toHaveBeenCalled();
+
+            // Mid-flight abort during bootstrap wait rejects immediately without unhandled rejection when bootstrap later fails
+            const midFlight = new AbortController();
+            const pendingRead = listPresetDocuments('openai', { signal: midFlight.signal });
+            expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+            midFlight.abort();
+            await expect(pendingRead).rejects.toMatchObject({ name: 'AbortError' });
+
+            resolveBootstrap?.({
+                ok: false,
+                status: 503,
+                statusText: 'Service Unavailable',
+            });
+            await Promise.resolve();
+            await Promise.resolve();
+        } finally {
+            resetResourceReads();
+        }
+    });
+
+    test('discards primedNamedDocumentNames across resetResourceReads epochs', async () => {
+        resetResourceReads();
+        primeNamedDocumentNames('quickReplies', ['OldAccountQR']);
+        resetResourceReads();
+
+        globalThis.fetch = jest.fn(async (url) => {
+            const route = String(url);
+            if (route === '/api/bootstrap/metadata') {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'application/json' }),
+                    json: async () => ({ account: 'new-account' }),
+                    text: async () => JSON.stringify({ account: 'new-account' }),
+                };
+            }
+            if (route === '/api/quick-replies/list?account=new-account') {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'application/json', etag: 'W/"qr-list"' }),
+                    json: async () => ({ names: ['NewAccountQR'] }),
+                    text: async () => JSON.stringify({ names: ['NewAccountQR'] }),
+                };
+            }
+            throw new Error(`Unexpected fetch: ${route}`);
+        });
+
+        await expect(listNamedDocuments('quickReplies')).resolves.toEqual(['NewAccountQR']);
     });
 });

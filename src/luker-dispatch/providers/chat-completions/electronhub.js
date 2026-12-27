@@ -6,19 +6,25 @@ import { dispatchLog as console } from '../../logging.js';
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import {
     cachingAtDepthForOpenRouterClaude,
     cachingSystemPromptForOpenRouter,
-    stripNonChatReplayFields,
+    embedOpenRouterMedia,
+    renameAssistantReasoningToReasoningContent,
+    serializeOutboundMessagesForSource,
 } from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
 import { passthroughReasoningEffort } from './reasoning-params.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
 import {
     handleProviderDispatchError,
     relayUpstreamResponse,
     resolveClaudeCacheConfig,
+    resolveProxyCapableEndpoint,
 } from './upstream-relay.js';
 import { normalizeChatRequest } from '../../../../public/scripts/lib/provider-capabilities.js';
 
@@ -35,17 +41,21 @@ const API_ELECTRONHUB = 'https://api.electronhub.ai/v1';
 export async function dispatchElectronHub(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
-    const apiKey = ctx.secrets.read(SECRET_KEYS.ELECTRONHUB) || '';
-
-    if (!apiKey) {
-        console.warn('Electron Hub key is missing.');
-        const err = new Error('Electron Hub key is missing');
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
-        return;
-    }
 
     try {
+        const endpoint = resolveProxyCapableEndpoint('electronhub', body, API_ELECTRONHUB, SECRET_KEYS.ELECTRONHUB, ctx);
+        const apiUrl = endpoint.url;
+        const apiKey = endpoint.apiKey;
+        const isCustomEndpoint = endpoint.mode !== 'official';
+
+        if (!isCustomEndpoint && !apiKey && !shouldSuppressSavedSecretForCustomHeaders(body)) {
+            console.warn('Electron Hub key is missing.');
+            const err = createDispatchHttpError('Electron Hub key is missing', 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+
         const bodyParams = {};
         const { cacheTTL, enableSystemPromptCache, cachingAtDepth } = resolveClaudeCacheConfig(body);
 
@@ -77,19 +87,28 @@ export async function dispatchElectronHub(ctx) {
         }
 
         const isClaude = /^claude-/.test(body.model);
+        const hoistedMessages = Array.isArray(body.messages)
+            ? hoistToolMediaToUserMessages(body.messages)
+            : body.messages;
+        embedOpenRouterMedia(hoistedMessages, { audio: true, video: true });
+        renameAssistantReasoningToReasoningContent(hoistedMessages);
 
-        if (Array.isArray(body.messages) && isClaude) {
+        if (Array.isArray(hoistedMessages) && isClaude) {
             if (enableSystemPromptCache) {
-                cachingSystemPromptForOpenRouter(body.messages, cacheTTL);
+                cachingSystemPromptForOpenRouter(hoistedMessages, cacheTTL);
             }
 
             if (cachingAtDepth !== -1) {
-                cachingAtDepthForOpenRouterClaude(body.messages, cachingAtDepth, cacheTTL);
+                cachingAtDepthForOpenRouterClaude(hoistedMessages, cachingAtDepth, cacheTTL);
             }
         }
 
         const requestBody = {
-            'messages': stripNonChatReplayFields(body.messages),
+            'messages': serializeOutboundMessagesForSource(hoistedMessages, 'electronhub', {
+                isCustomEndpoint,
+                preserveToolCallExtraContent: isCustomEndpoint,
+                preserveReasoningContent: isCustomEndpoint,
+            }),
             'model': body.model,
             'temperature': body.temperature,
             'max_tokens': body.max_tokens,
@@ -103,10 +122,10 @@ export async function dispatchElectronHub(ctx) {
             ...bodyParams,
         };
 
-        const fetchUrl = API_ELECTRONHUB + '/chat/completions';
+        const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat/completions' : apiUrl + '/chat/completions';
         const headers = {
             'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + apiKey,
+            ...(apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {}),
         };
         normalizeChatRequest(requestBody, { source: 'electronhub', model: body.model, resolvedEffort: bodyParams.reasoning?.effort });
         applyAdditionalParameters(requestBody, headers, body);

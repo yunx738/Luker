@@ -13,11 +13,22 @@ Luker 使用角色卡 `data.extensions` 中的多个命名空间存储扩展数�
   "data": {
     "extensions": {
       "luker": {
-        "memoryGraphSchema": {
+        "chat_completion_preset": "string",
+        "dedicated_personas": [],
+        "embedded_skills_source": {}
+      },
+      "memory_graph": {
+        "schemaOverride": {
           "nodeTypes": [
             { "name": "string", "label": "string", "color": "#hex" }
           ]
-        }
+        },
+        "advancedOverride": {}
+      },
+      "orchestrator": {
+        "presetLibraries": {},
+        "activePresetIds": {},
+        "lockedMode": "string"
       },
       "card_app": {
         "enabled": true,
@@ -30,31 +41,34 @@ Luker 使用角色卡 `data.extensions` 中的多个命名空间存储扩展数�
 
 | 字段路径 | 类型 | 说明 |
 |---------|------|------|
-| `luker.memoryGraphSchema` | object | 记忆图的自定义节点类型 schema |
-| `luker.memoryGraphSchema.nodeTypes` | array | 节点类型定义列表 |
-| `luker.memoryGraphSchema.nodeTypes[].name` | string | 节点类型标识符（英文，用于内部引用） |
-| `luker.memoryGraphSchema.nodeTypes[].label` | string | 节点类型显示名称 |
-| `luker.memoryGraphSchema.nodeTypes[].color` | string | 节点颜色（十六进制色值） |
+| `luker.chat_completion_preset` | string | 绑定到角色卡的推荐聊天补全预设 |
+| `luker.dedicated_personas` | array | 绑定到角色卡的专属用户人设 |
+| `luker.embedded_skills_source` | object | 随角色卡分发的内置技能 |
+| `memory_graph.schemaOverride` | object | 记忆图的自定义节点类型 schema 覆写 |
+| `memory_graph.advancedOverride` | object | 记忆图的角色级高级设置覆写 |
+| `orchestrator.presetLibraries` | object | 角色级编排方案库 |
+| `orchestrator.activePresetIds` | object | 各模式当前启用的编排方案 ID |
+| `orchestrator.lockedMode` | string | 可选的角色卡锁定编排模式 |
 | `card_app.enabled` | boolean | 是否启用 CardApp |
 | `card_app.entry` | string | CardApp 文件夹下的入口模块文件名，默认 `index.js`。入口文件必须导出 `init(ctx)` 函数。同目录下的 `style.css` 会按约定自动加载。 |
 
 > [!NOTE]
-> 绑定预设和人设的数据存储在角色卡的状态文件中，不在 `data.extensions` 内。这样设计是为了避免修改角色卡本身的 JSON 数据。
+> 绑定预设、专属人设、角色级编排方案与随卡附带的技能均写入 `data.extensions`，随 PNG/JSON 角色卡一同导出分发。运行时聊天状态、角色状态与服务端保存的 CardApp 源码版本历史独立存储，不包含在角色卡文件内。
 
 ## 绑定预设和人设
 
 Luker 支持在角色卡中绑定推荐的生成预设和用户人设。当用户加载角色卡时，可以一键应用创作者推荐的配置，确保最佳的角色扮演体验。
 
-绑定信息存储在角色卡的状态文件中：
+绑定信息直接保存在 `data.extensions.luker` 中：
 
 - **推荐预设**：指定最适合该角色的生成预设（温度、采样参数等）
 - **推荐人设**：指定与角色互动时建议使用的用户人设
 
-这些绑定通过[角色卡编辑助手](/zh-CN/features/card-editor/)的「绑定预设」面板进行配置。
+这些绑定在角色卡设置面板或通过**工作台 → AI 问问**进行配置。
 
 ## 配置编排工作流
 
-[编排器](/zh-CN/features/orchestrator/)允许角色卡创作者定义复杂的提示词编排工作流。通过编排器，你可以：
+[编排器](/zh-CN/advanced/orchestrator/)允许角色卡创作者定义复杂的提示词编排工作流。通过编排器，你可以：
 
 - 定义多步骤的提示词处理管线
 - 在生成前后插入自定义逻辑
@@ -64,7 +78,7 @@ Luker 支持在角色卡中绑定推荐的生成预设和用户人设。当用�
 
 ## 自定义记忆图 Schema
 
-[记忆图](/zh-CN/features/memory-graph)支持角色卡级别的节点类型 schema 自定义。通过在角色卡的扩展数据中定义 `luker.memoryGraphSchema`，你可以为角色定制专属的记忆结构。
+[记忆图](/zh-CN/advanced/memory-graph)支持角色卡级别的节点类型 schema 自定义。通过在角色卡的扩展数据中定义 `data.extensions.memory_graph.schemaOverride`，你可以为角色定制专属的记忆结构。
 
 例如，一个奇幻世界的角色卡可以定义如下 schema：
 
@@ -72,8 +86,8 @@ Luker 支持在角色卡中绑定推荐的生成预设和用户人设。当用�
 {
   "data": {
     "extensions": {
-      "luker": {
-        "memoryGraphSchema": {
+      "memory_graph": {
+        "schemaOverride": {
           "nodeTypes": [
             { "name": "character", "label": "角色", "color": "#4A90D9" },
             { "name": "location", "label": "地点", "color": "#7ED321" },
@@ -92,7 +106,7 @@ Luker 支持在角色卡中绑定推荐的生成预设和用户人设。当用�
 
 ## CardApp 开发
 
-[CardApp](/zh-CN/features/cardapp) 是 Luker 的角色卡内嵌应用系统，允许你在角色卡中嵌入交互式 JavaScript 应用。
+[CardApp](/zh-CN/advanced/cardapp/) 是 Luker 的角色卡内嵌应用系统，允许你在角色卡中嵌入交互式 JavaScript 应用。
 
 ### 适用场景
 
@@ -103,7 +117,7 @@ Luker 支持在角色卡中绑定推荐的生成预设和用户人设。当用�
 
 ### 应用定义结构
 
-CardApp 定义在角色卡的 `data.extensions.card_app` 字段中。角色卡里只存开关和入口文件名，实际代码以文件形式存放在 CardApp 的角色级目录（由 Studio 管理）:
+CardApp 定义在角色卡的 `data.extensions.card_app` 字段中。角色卡里只存开关和入口文件名，实际代码以文件形式存放在 CardApp 的角色级目录（由 Studio 管理）：
 
 ```json
 {
@@ -158,7 +172,8 @@ CardApp 的上下文对象提供以下 API：
 |-----|------|
 | `ctx.container` | 应用的DOM容器元素 |
 | `ctx.charId` | 当前角色ID |
-| `ctx.sendMessage(text, options?)` | 发送消息（内部调用`sendTextareaMessage`） |
+| `ctx.sendMessage(text, options?)` | 经由 `chatInput.send` 发送消息并遵守发送互斥锁；`options.silent` 为真时执行静默提示 |
+| `ctx.isGenerating()` | 返回当前是否正在生成回复 |
 | `ctx.stopGeneration()` | 停止当前生成 |
 | `ctx.continueGeneration()` | 继续生成 |
 | `ctx.getHistory(limit?, offset?)` | 获取聊天历史记录，支持限制条数和偏移 |
@@ -178,8 +193,10 @@ CardApp 的上下文对象提供以下 API：
 | `ctx.updateChatState(namespace, updater, options?)` | **异步** reducer 风格写入聊天状态，返回 `{ ok, state, updated }`。 |
 | `ctx.patchChatState(namespace, operations, options?)` | **异步** 对聊天状态应用 JSON-patch 操作。 |
 | `ctx.deleteChatState(namespace, options?)` | **异步** 删除一个聊天状态命名空间。 |
+| `ctx.listChatStateNamespaces(options?)` | **异步** 枚举当前聊天已持久化的所有聊天状态命名空间，返回 `{ ok, namespaces }`。 |
 | `ctx.getCharacterState(namespace)` | **异步** 读取角色绑定的状态（avatar 自动绑定），跨该角色的所有聊天保留。 |
 | `ctx.setCharacterState(namespace, data)` | **异步** 写入角色绑定的状态（avatar 自动绑定），传 `null` 表示删除。 |
+| `ctx.listCharacterStateNamespaces()` | **异步** 枚举当前角色已持久化的所有角色状态命名空间，返回 `{ ok, namespaces }`。 |
 | `ctx.getVariable(key)` | 读取聊天变量（来自 `chat_metadata.variables`，即 <code v-pre>{{getvar::key}}</code> 读的同一个桶）。 |
 | `ctx.setVariable(key, value, options?)` | **异步** 设置聊天变量。默认写入 `chat_metadata.variables`（会话级，贯穿整个 chat）。传 `{ floor: <消息序号> }` 则改走变量 op-log，把这次写入绑定到该楼的**当前 swipe**——切 swipe / 切回 / 删楼 / 创建分支均会经过 rebuilder 重放，效果跟 AI 在消息里直接写 <code v-pre>{{setvar}}</code> 一致。绑定楼层的路径会把 value 强转成字符串（op-log 的存储格式只承载字符串）。如果需要"结构化的逐楼状态 + 独立命名空间 + 自己的 commit log"，改用 `ctx.lukerContext.createFloorState({ namespace })`。 |
 
@@ -220,6 +237,8 @@ CardApp 的上下文对象提供以下 API：
 | `ctx.setTimeout(fn, ms)` | `setTimeout` 的封装，卸载时句柄自动清理。 |
 | `ctx.onDispose(fn)` | 注册清理回调，CardApp 卸载（切换聊天、热重载、切换角色）时执行。 |
 | `ctx.activityGuard` | 绑定生命周期的[后台活动保护](/zh-CN/development/extension-api/plugin-integration#后台活动保护)接口，提供 `acquire`、`run`、`hasUnloadGuard`、`hasChatSwitchGuard`、`hasKeepAliveHold`、`list` 与 `subscribe` 方法。`acquire` 与 `run` 默认将 `scope` 设为 `'chat'`，跨聊天任务需显式传入 `scope: 'global'`；活跃租约与 `subscribe` 监听器均在 CardApp 卸载时自动释放。 |
+| `ctx.regex` | 冻结对象，暴露 `isScopedAllowed`、`setScopedAllowed`、`isPresetAllowed`、`setPresetAllowed`、`isScriptPaused` 与 `testScript`；角色作用域读写锁定至当前绑定角色卡，卸载后调用写入接口会抛出异常，方法详情见 [`getContext().regex`](/zh-CN/development/extension-api/plugin-integration#正则运行时-api)。 |
+| `ctx.aiBridge` | [`getContext().aiBridge`](/zh-CN/development/extension-api/plugin-integration#ai-页面桥接-context-aibridge) 镜像（`getTabId`、`isConnected`、`flushPendingWrites`、`connect`）。 |
 
 示例 —— 为异步 CardApp 任务启用离开提醒、移动端后台保活与切换聊天确认：
 
@@ -269,7 +288,11 @@ CardApp 运行在受限环境中：
 
 ### CardApp Studio
 
-[CardApp Studio](/zh-CN/features/card-editor/studio) 是开发 CardApp 的完整环境，提供基于 CodeMirror 6 的代码编辑器、实时预览、AI 辅助和 Git 版本历史。建议通过 Studio 开发 CardApp，而非手动编辑 JSON。
+[CardApp Studio](/zh-CN/advanced/cardapp/studio) 是开发 CardApp 的完整环境，提供基于 CodeMirror 6 的代码编辑器、实时预览、AI 辅助和 Git 版本历史。建议通过 Studio 开发 CardApp，而非手动编辑 JSON。
+
+### CardApp 创作约定
+
+角色卡的 `system_prompt`（界面标签「主提示词」）与 `post_history_instructions` 保持留空，避免覆盖用户聊天补全预设的系统提示词。所有面向模型的人设、世界规则、状态格式与脚本约定统一放入通过 `data.extensions.world` 绑定的世界书中；CardApp Studio 与工作台「AI 问问」默认遵循此约定。
 
 ## 世界书最佳实践
 
@@ -287,7 +310,7 @@ Luker 支持将世界书绑定到预设。当用户切换预设时，关联的�
 
 ### 3. 搜索工具与世界书集成
 
-[搜索工具](/zh-CN/features/search-tools)的搜索代理可以将搜索结果自动写入世界书条目，实现实时信息注入。创作者可以利用这一机制为角色提供实时知识更新能力。
+[搜索工具](/zh-CN/extensions/search-tools)的搜索 agent 可以将搜索结果自动写入世界书条目，实现实时信息注入。创作者可以利用这一机制为角色提供实时知识更新能力。
 
 ### 4. 控制注入深度和顺序
 
@@ -304,9 +327,9 @@ Luker 支持将世界书绑定到预设。当用户切换预设时，关联的�
 
 ### 兼容性
 
-- `data.extensions.luker` 和 `data.extensions.card_app` 中的字段在 SillyTavern 中会被忽略，不影响角色卡的正常使用
-- 绑定预设和人设存储在状态文件中，不包含在角色卡文件内，分发时不会携带
-- 编排工作流需要用户手动导入或通过其他方式分发
+- `data.extensions.luker`、`data.extensions.memory_graph`、`data.extensions.orchestrator` 和 `data.extensions.card_app` 中的字段在 SillyTavern 中会被忽略，不影响角色卡的正常使用
+- 绑定预设、专属人设、角色级编排方案与随卡附带的技能存储在 `data.extensions` 中，会随 PNG/JSON 角色卡一同导出分发
+- 运行时聊天状态、角色状态与服务端保存的 CardApp 源码版本历史独立存储，不包含在导出的角色卡文件内
 
 ### 建议
 
@@ -316,9 +339,9 @@ Luker 支持将世界书绑定到预设。当用户切换预设时，关联的�
 
 ## 相关页面
 
-- [CardApp Studio](/zh-CN/features/card-editor/studio) —— CardApp 的完整开发环境
-- [角色卡编辑助手](/zh-CN/features/card-editor/) —— 编辑助手概览（含弹窗 / Studio 两种模式）
-- [记忆图](/zh-CN/features/memory-graph) —— 长期记忆系统
-- [编排器](/zh-CN/features/orchestrator/) —— 提示词编排工作流
-- [CardApp](/zh-CN/features/cardapp) —— 角色卡内嵌应用详细说明
+- [CardApp Studio](/zh-CN/advanced/cardapp/studio) —— CardApp 的完整开发环境
+- [AI 问问](/zh-CN/advanced/workbench/ai-assistant) —— 统一 AI 问问，支持角色卡与世界书编辑
+- [记忆图](/zh-CN/advanced/memory-graph) —— 长期记忆系统
+- [编排器](/zh-CN/advanced/orchestrator/) —— 提示词编排工作流
+- [CardApp](/zh-CN/advanced/cardapp/) —— 角色卡内嵌应用详细说明
 - [扩展 API 参考](/zh-CN/development/extension-api/) —— API 详细文档

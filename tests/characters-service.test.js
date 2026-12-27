@@ -6,14 +6,18 @@ import { fileURLToPath } from 'node:url';
 
 import AdmZip from 'adm-zip';
 
+import { USER_DIRECTORY_TEMPLATE } from '../src/constants.js';
 import encodePng from '../src/png/encode.js';
 import extractPng from '../src/png/extract.js';
 import { read as readCardChunk, stripCharacterMetadata, write as writeCardChunk } from '../src/character-card-parser.js';
 import {
     diskCache,
     getCachedCharacterResourceView,
+    getCharacterMetadataIndex,
     invalidateAllCharacterCaches,
+    primeCharacterCardCache,
     readCharacterData,
+    rememberCharacterResourceView,
 } from '../src/characters/cache.js';
 import {
     CharacterForbiddenError,
@@ -83,25 +87,9 @@ afterAll(() => {
 });
 
 function buildUserDirectories(userRoot) {
-    return {
-        root: userRoot,
-        thumbnails: path.join(userRoot, 'thumbnails'),
-        thumbnailsBg: path.join(userRoot, 'thumbnails/bg'),
-        thumbnailsAvatar: path.join(userRoot, 'thumbnails/avatar'),
-        thumbnailsPersona: path.join(userRoot, 'thumbnails/persona'),
-        worlds: path.join(userRoot, 'worlds'),
-        user: path.join(userRoot, 'user'),
-        avatars: path.join(userRoot, 'User Avatars'),
-        userImages: path.join(userRoot, 'user/images'),
-        groups: path.join(userRoot, 'groups'),
-        groupChats: path.join(userRoot, 'group chats'),
-        chats: path.join(userRoot, 'chats'),
-        characters: path.join(userRoot, 'characters'),
-        backgrounds: path.join(userRoot, 'backgrounds'),
-        backups: path.join(userRoot, 'backups'),
-        cardApps: path.join(userRoot, 'card-apps'),
-        states: path.join(userRoot, 'states'),
-    };
+    return Object.fromEntries(
+        Object.entries(USER_DIRECTORY_TEMPLATE).map(([key, rel]) => [key, rel ? path.join(userRoot, rel) : userRoot]),
+    );
 }
 
 function seedCardFile(charsDir, fileName, card) {
@@ -720,6 +708,72 @@ describe.each([
         await expect(exportCharacter(owner, 'NoMeta.png', { format: 'json' })).rejects.toBeInstanceOf(CharacterValidationError);
     });
 
+    test('exportCharacter supports v3 (default), v3-compat, and allowlisted v2 cardSpec modes', async () => {
+        seedCardFile(directories.characters, 'SpecHero.png', {
+            spec: 'chara_card_v3',
+            spec_version: '3.0',
+            data: {
+                name: 'SpecHero',
+                description: 'Spec export test',
+                nickname: 'HeroNick',
+                group_only_greetings: ['Group hello'],
+                assets: [{ type: 'icon', uri: 'ccdefault:', name: 'main', ext: 'png' }],
+                source: ['https://example.invalid/spec-hero'],
+                extensions: { custom_ext: { enabled: true } },
+            },
+        });
+
+        const readChunkKeywords = (buffer) => extractPng(buffer)
+            .filter(chunk => chunk.name === 'tEXt')
+            .map(chunk => {
+                const sep = chunk.data.indexOf(0);
+                return Buffer.from(chunk.data.buffer, chunk.data.byteOffset, sep).toString('latin1').toLowerCase();
+            })
+            .filter(k => k === 'chara' || k === 'ccv3');
+
+        // Default PNG -> V3 only (single ccv3 chunk)
+        const v3Png = await exportCharacter(owner, 'SpecHero.png', { format: 'png' });
+        expect(readChunkKeywords(v3Png.buffer)).toEqual(['ccv3']);
+        expect(JSON.parse(readCardChunk(v3Png.buffer))).toMatchObject({
+            spec: 'chara_card_v3',
+            spec_version: '3.0',
+            data: { name: 'SpecHero', nickname: 'HeroNick', group_only_greetings: ['Group hello'] },
+        });
+
+        // PNG v3-compat -> dual chunks (chara V2 allowlisted + ccv3 V3 full)
+        const compatPng = await exportCharacter(owner, 'SpecHero.png', { format: 'png', cardSpec: 'v3-compat' });
+        expect(readChunkKeywords(compatPng.buffer).sort()).toEqual(['ccv3', 'chara']);
+        expect(v3Png.buffer.length).toBeLessThan(compatPng.buffer.length);
+
+        // PNG v2 -> single chara chunk with V3 fields stripped and extensions preserved
+        const v2Png = await exportCharacter(owner, 'SpecHero.png', { format: 'png', cardSpec: 'v2' });
+        expect(readChunkKeywords(v2Png.buffer)).toEqual(['chara']);
+        const v2FromPng = JSON.parse(readCardChunk(v2Png.buffer));
+        expect(Object.keys(v2FromPng)).toEqual(['spec', 'spec_version', 'data']);
+        expect(v2FromPng.spec).toBe('chara_card_v2');
+        expect(v2FromPng.spec_version).toBe('2.0');
+        expect(v2FromPng.data.nickname).toBeUndefined();
+        expect(v2FromPng.data.group_only_greetings).toBeUndefined();
+        expect(v2FromPng.data.assets).toBeUndefined();
+        expect(v2FromPng.data.source).toBeUndefined();
+        expect(v2FromPng.data.extensions.custom_ext).toEqual({ enabled: true });
+
+        // JSON default -> V3; JSON v2 -> allowlisted V2
+        const v3Json = JSON.parse((await exportCharacter(owner, 'SpecHero.png', { format: 'json' })).json);
+        expect(v3Json.spec).toBe('chara_card_v3');
+        expect(v3Json.data.nickname).toBe('HeroNick');
+
+        const v2Json = JSON.parse((await exportCharacter(owner, 'SpecHero.png', { format: 'json', cardSpec: 'v2' })).json);
+        expect(Object.keys(v2Json)).toEqual(['spec', 'spec_version', 'data']);
+        expect(v2Json.spec).toBe('chara_card_v2');
+        expect(v2Json.data.nickname).toBeUndefined();
+        expect(v2Json.data.extensions.custom_ext).toEqual({ enabled: true });
+
+        // Invalid cardSpec or JSON + v3-compat -> CharacterValidationError
+        await expect(exportCharacter(owner, 'SpecHero.png', { format: 'png', cardSpec: 'v1' })).rejects.toBeInstanceOf(CharacterValidationError);
+        await expect(exportCharacter(owner, 'SpecHero.png', { format: 'json', cardSpec: 'v3-compat' })).rejects.toBeInstanceOf(CharacterValidationError);
+    });
+
     test('importCharacter fixes Gradio chat field, preserves caller source filePath across all formats, and supports preservedName/preservedChat', async () => {
         expect(SUPPORTED_IMPORT_FORMATS).toEqual(['yaml', 'yml', 'json', 'png', 'charx', 'byaf']);
 
@@ -951,7 +1005,7 @@ describe.each([
         expect(await getCharacterState(owner, 'Alice.png', 'ns_one')).toBeNull();
     });
 
-    test('safely skips optional directory operations and runGatedWrite when caller passes partial owner.directories', async () => {
+    test('safely skips optional directory operations while still gating writes by handle when caller passes partial owner.directories', async () => {
         const partialOwner = {
             handle,
             directories: {
@@ -963,8 +1017,8 @@ describe.each([
             body: { ch_name: 'PartialHero', description: 'minimal owner' },
         });
         expect(created.avatarName).toBe('PartialHero.png');
-        // No directories.root -> syncGate safely skipped
-        expect(dirtyEvents).toHaveLength(0);
+        // Resolved userRoot from handle via storage engine -> syncGate runs cleanly
+        expect(dirtyEvents).toHaveLength(1);
 
         const exported = await exportCharacter(partialOwner, 'PartialHero.png', { format: 'json', includeSkills: false });
         expect(JSON.parse(exported.json).data.name).toBe('PartialHero');
@@ -1255,5 +1309,144 @@ describe.each([
         }
 
         expect(fs.readdirSync(directories.characters)).toEqual([]);
+    });
+
+    test('editCharacter fails closed without overwriting embedded lorebook or extensions when existing card cannot be read or parsed', async () => {
+        await expect(editCharacter(owner, {
+            body: { avatar_url: 'Missing.png', ch_name: 'Missing', description: 'x' },
+        })).rejects.toBeInstanceOf(CharacterNotFoundError);
+
+        const corruptPngPath = path.join(directories.characters, 'CorruptBinary.png');
+        fs.writeFileSync(corruptPngPath, 'not-a-valid-png-stream');
+        await expect(editCharacter(owner, {
+            body: { avatar_url: 'CorruptBinary.png', ch_name: 'CorruptBinary', description: 'overwrite attempt' },
+        })).rejects.toBeInstanceOf(CharacterInvalidResourceError);
+        expect(fs.readFileSync(corruptPngPath, 'utf8')).toBe('not-a-valid-png-stream');
+
+        await expect(editCharacter(owner, {
+            body: { avatar_url: 'CorruptBinary.png', ch_name: 'CorruptBinary', description: 'avatar replace attempt' },
+            avatarFilePath: seedPath,
+        })).rejects.toBeInstanceOf(CharacterInvalidResourceError);
+        expect(fs.readFileSync(corruptPngPath, 'utf8')).toBe('not-a-valid-png-stream');
+
+        const cleanSeed = stripCharacterMetadata(fs.readFileSync(seedPath));
+        const badJsonChunks = extractPng(cleanSeed);
+        const brokenBase64 = Buffer.from('{"spec":"chara_card_v2","data":{"character_book":BROKEN', 'utf8').toString('base64');
+        badJsonChunks.splice(-1, 0, {
+            name: 'tEXt',
+            data: Buffer.concat([Buffer.from('chara\0', 'latin1'), Buffer.from(brokenBase64, 'latin1')]),
+        });
+        const badJsonBytes = encodePng(badJsonChunks);
+        const badJsonPath = path.join(directories.characters, 'BadJson.png');
+        fs.writeFileSync(badJsonPath, badJsonBytes);
+
+        await expect(editCharacter(owner, {
+            body: { avatar_url: 'BadJson.png', ch_name: 'BadJson', description: 'bare form overwrite' },
+        })).rejects.toBeInstanceOf(CharacterInvalidResourceError);
+        expect(fs.readFileSync(badJsonPath).equals(badJsonBytes)).toBe(true);
+    });
+
+    test('duplicateCharacter invalidates character caches and advances metadata index generation', async () => {
+        seedCardFile(directories.characters, 'Alice.png', {
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: {
+                name: 'Alice',
+                description: 'source card',
+                extensions: { world: 'BoundRealm' },
+            },
+        });
+        await getWorldInfoRepo().save(handle, 'BoundRealm', { entries: {} });
+
+        const targetDupPath = path.join(directories.characters, 'Alice_1.png');
+        await primeCharacterCardCache(targetDupPath, JSON.stringify({
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: { name: 'StaleGhost', description: 'ghost', extensions: {} },
+        }));
+        rememberCharacterResourceView(handle, 'Alice_1.png', {
+            raw: '{}',
+            view: { values: new Map(), rawLayout: [] },
+            fieldRepresentations: new Map(),
+            fieldsDirectoryRepresentation: null,
+        });
+
+        const indexBefore = await getCharacterMetadataIndex(owner);
+        expect(indexBefore.has('Alice.png')).toBe(true);
+        expect(indexBefore.has('Alice_1.png')).toBe(false);
+
+        const duplicated = await duplicateCharacter(owner, { avatarUrl: 'Alice.png' });
+        expect(duplicated).toEqual({ path: 'Alice_1.png' });
+        expect(getCachedCharacterResourceView(handle, 'Alice_1.png')).toBeUndefined();
+        expect(fs.readdirSync(directories.characters).filter((name) => name.startsWith('.dup-'))).toEqual([]);
+
+        const indexAfter = await getCharacterMetadataIndex(owner);
+        expect(indexAfter.get('Alice_1.png')).toMatchObject({
+            folderName: 'Alice',
+            boundWorld: 'BoundRealm',
+        });
+    });
+
+    test('duplicateCharacter works without relying on POSIX hard links (fs.linkSync)', async () => {
+        seedCardFile(directories.characters, 'HardlinkFree.png', {
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: { name: 'HardlinkFree', description: 'portable fs copy', extensions: {} },
+        });
+        const linkSpy = jest.spyOn(fs, 'linkSync').mockImplementation(() => {
+            throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' });
+        });
+        try {
+            const duplicated = await duplicateCharacter(owner, { avatarUrl: 'HardlinkFree.png' });
+            expect(duplicated).toEqual({ path: 'HardlinkFree_1.png' });
+            expect(linkSpy).not.toHaveBeenCalled();
+            expect(fs.existsSync(path.join(directories.characters, 'HardlinkFree_1.png'))).toBe(true);
+            expect(fs.readdirSync(directories.characters).filter((name) => name.startsWith('.dup-'))).toEqual([]);
+        } finally {
+            linkSpy.mockRestore();
+        }
+    });
+
+    test('listCharacterChats skips unreadable chat files with a warning instead of failing the list', async () => {
+        seedCardFile(directories.characters, 'Reader.png', {
+            spec: 'chara_card_v2',
+            spec_version: '2.0',
+            data: { name: 'Reader', description: '', extensions: {} },
+        });
+        await getChatRepo().save(
+            handle,
+            'Reader',
+            'valid-chat',
+            { user_name: 'Tester', character_name: 'Reader', chat_metadata: {} },
+            [{ name: 'Reader', is_user: false, mes: 'readable reply' }],
+            null,
+        );
+        await getChatRepo().save(
+            handle,
+            'Reader',
+            'corrupt-chat',
+            { user_name: 'Tester', character_name: 'Reader', chat_metadata: {} },
+            [{ name: 'Reader', is_user: false, mes: 'to be corrupted' }],
+            null,
+        );
+        const engine = getStorageEngine();
+        if (engine.kind === 'sqlite') {
+            engine._dbFor(handle)
+                .prepare('UPDATE chats SET doc = ? WHERE handle = ? AND char_dir = ? AND name = ?')
+                .run(JSON.stringify({ header: 'not-an-object', body: 'not-an-array' }), handle, 'Reader', 'corrupt-chat');
+        } else {
+            const corruptPath = path.join(directories.chats, 'Reader', 'corrupt-chat.jsonl');
+            fs.mkdirSync(path.dirname(corruptPath), { recursive: true });
+            fs.writeFileSync(corruptPath, '{not-valid-jsonl\n', 'utf8');
+        }
+
+        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const chats = await listCharacterChats(owner, 'Reader.png');
+            expect(chats.map((c) => c.file_id)).toEqual(['valid-chat']);
+            expect(warnSpy).toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+        }
     });
 });

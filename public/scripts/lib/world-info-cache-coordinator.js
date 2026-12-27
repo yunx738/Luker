@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { invalidateResourceReadsByPrefix, invalidateResourceReadsWhere } from '../resource-read.js';
 import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from '../util/concurrent-map.js';
+import { createIdempotencyHeaders } from './idempotency.js';
 
 /**
  * Pure persistence and cache-rollback coordinator for World Info books,
@@ -32,6 +34,27 @@ function cloneAsJsonWire(value) {
     return serialized === undefined ? undefined : JSON.parse(serialized);
 }
 
+function decodeBase64JsonHeader(rawHeader) {
+    if (typeof rawHeader !== 'string' || !rawHeader.trim()) {
+        return null;
+    }
+    try {
+        let jsonText;
+        if (typeof globalThis.atob === 'function' && typeof TextDecoder === 'function') {
+            const binary = globalThis.atob(rawHeader.trim());
+            const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
+            jsonText = new TextDecoder('utf-8').decode(bytes);
+        } else if (typeof globalThis.Buffer === 'function') {
+            jsonText = globalThis.Buffer.from(rawHeader.trim(), 'base64').toString('utf8');
+        } else {
+            return null;
+        }
+        return JSON.parse(jsonText);
+    } catch {
+        return null;
+    }
+}
+
 function normalizeWorldInfoSaveOptions(options = null) {
     return {
         refreshEditor: options?.refreshEditor === true,
@@ -39,7 +62,39 @@ function normalizeWorldInfoSaveOptions(options = null) {
     };
 }
 
-const MAX_WORLD_BOOK_NAME_BYTES = 128; // cap-ok: MySQL/Postgres VARCHAR(128) PK limit enforced by `assertSafeRepoName` in `src/storage/name-validation.js`
+const WORLD_INFO_GET_PATH = '/api/worldinfo/get';
+const WORLD_INFO_LIST_PATH = '/api/worldinfo/list';
+
+/**
+ * Invalidates in-flight resource reads for specific World Info documents only.
+ * Saving or deleting one book must not abort concurrent reads of other books.
+ *
+ * @param {string | string[]} names
+ */
+export function invalidateWorldInfoResourceReads(names = []) {
+    const targets = new Set(
+        (Array.isArray(names) ? names : [names])
+            .map((name) => String(name || '').trim())
+            .filter(Boolean),
+    );
+    if (targets.size === 0) {
+        return;
+    }
+    invalidateResourceReadsWhere((url) => {
+        if (!url.startsWith(`${WORLD_INFO_GET_PATH}?`)) {
+            return false;
+        }
+        const query = new URLSearchParams(url.slice(WORLD_INFO_GET_PATH.length + 1));
+        return targets.has(String(query.get('name') || '').trim());
+    });
+}
+
+export function invalidateWorldInfoListResourceReads() {
+    invalidateResourceReadsByPrefix(`${WORLD_INFO_LIST_PATH}?`);
+}
+
+// downstream-limit(storage): MySQL/Postgres VARCHAR(128) primary key width enforced by assertSafeRepoName in src/storage/name-validation.js
+const MAX_WORLD_BOOK_NAME_BYTES = 128;
 const ILLEGAL_FILENAME_CHARS = /[/?<>\\:*|"]/g;
 const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$/i;
 const FORBIDDEN_BOOK_SUFFIXES = ['.json', '.jsonl'];
@@ -198,6 +253,8 @@ export function createWorldInfoPersistenceCoordinator({
     onInvalidateSearch = () => {},
     onRefreshEditor = async () => {},
     onLoadError = () => {},
+    flushPendingSettingsSave = null,
+    reconcileServerSettingsDelta = null,
 }) {
     const worldInfoSnapshotCache = new Map();
     const worldInfoRequestCache = new Map();
@@ -263,6 +320,54 @@ export function createWorldInfoPersistenceCoordinator({
             worldInfoRequestGeneration.set(name, getWorldInfoRequestGeneration(name) + 1);
             worldInfoRequestCache.delete(name);
         }
+    }
+
+    function evictSingleWorldInfoKey(rawKey) {
+        const key = String(rawKey || '').trim();
+        if (!key) {
+            return;
+        }
+        invalidateWorldInfoRequestCache([key]);
+        worldInfoCache.delete(key);
+        worldInfoSnapshotCache.delete(key);
+        if (!pendingWorldInfoSaves.has(key)) {
+            worldInfoCacheWriteTokens.delete(key);
+        }
+        if (worldInfoCacheRollbackBaselines.has(key)) {
+            worldInfoCacheRollbackBaselines.set(key, {
+                hadCached: false,
+                previousCached: undefined,
+                hadSnapshot: false,
+                previousSnapshot: undefined,
+            });
+        }
+    }
+
+    function evictWorldInfoCache(bookName = '') {
+        const rawName = String(bookName || '').trim();
+        if (rawName) {
+            const resolvedName = String(resolveWorldInfoName(rawName) || rawName).trim();
+            evictSingleWorldInfoKey(rawName);
+            if (resolvedName && resolvedName !== rawName) {
+                evictSingleWorldInfoKey(resolvedName);
+            }
+            onInvalidateSearch();
+            return;
+        }
+        const allKeys = new Set([
+            ...worldInfoCache.keys(),
+            ...worldInfoSnapshotCache.keys(),
+            ...worldInfoRequestCache.keys(),
+            ...worldInfoRequestGeneration.keys(),
+            ...worldInfoCacheWriteTokens.keys(),
+            ...worldInfoCacheRollbackBaselines.keys(),
+        ]);
+        for (const key of allKeys) {
+            evictSingleWorldInfoKey(key);
+        }
+        worldInfoCache.clear();
+        worldInfoSnapshotCache.clear();
+        onInvalidateSearch();
     }
 
     function cacheWorldInfoData(name, data, { invalidateSearch = false, alreadyOwned = false } = {}) {
@@ -342,6 +447,9 @@ export function createWorldInfoPersistenceCoordinator({
                     body: JSON.stringify({ name, operations }),
                 });
                 saved = patchResult.ok;
+                if (saved) {
+                    invalidateWorldInfoResourceReads(name);
+                }
             }
         }
 
@@ -364,6 +472,7 @@ export function createWorldInfoPersistenceCoordinator({
                     ? `Failed to save world info: ${fullSaveResult.status} - ${detail}`
                     : `Failed to save world info: ${fullSaveResult.status}`);
             }
+            invalidateWorldInfoResourceReads(name);
             normalizedOptions.onSaved?.(fullSaveResult);
         }
 
@@ -598,7 +707,7 @@ export function createWorldInfoPersistenceCoordinator({
     }
 
     async function loadWorldInfo(name) {
-        const resolvedName = resolveWorldInfoName(name);
+        const resolvedName = String(resolveWorldInfoName(name) || '').trim();
         if (!resolvedName) {
             return;
         }
@@ -608,18 +717,22 @@ export function createWorldInfoPersistenceCoordinator({
     }
 
     function recordWorldInfoDeleted(resolvedWorldInfoName) {
-        pendingWorldInfoSaves.delete(resolvedWorldInfoName);
+        const key = String(resolvedWorldInfoName || '').trim();
+        if (!key) {
+            return;
+        }
+        pendingWorldInfoSaves.delete(key);
         if (pendingWorldInfoSaves.size === 0) {
             cancelDebounce(saveWorldDebounced);
         }
 
-        if (worldInfoCache.has(resolvedWorldInfoName)) {
-            worldInfoCache.delete(resolvedWorldInfoName);
+        if (worldInfoCache.has(key)) {
+            worldInfoCache.delete(key);
         }
-        worldInfoDeleteEpochs.set(resolvedWorldInfoName, (worldInfoDeleteEpochs.get(resolvedWorldInfoName) || 0) + 1);
-        worldInfoCacheWriteTokens.delete(resolvedWorldInfoName);
-        worldInfoCacheRollbackBaselines.delete(resolvedWorldInfoName);
-        worldInfoSnapshotCache.delete(resolvedWorldInfoName);
+        worldInfoDeleteEpochs.set(key, (worldInfoDeleteEpochs.get(key) || 0) + 1);
+        worldInfoCacheWriteTokens.delete(key);
+        worldInfoCacheRollbackBaselines.delete(key);
+        worldInfoSnapshotCache.delete(key);
         onInvalidateSearch();
     }
 
@@ -630,11 +743,18 @@ export function createWorldInfoPersistenceCoordinator({
         }
         invalidateWorldInfoRequestCache([resolvedWorldInfoName]);
 
+        const flushFn = typeof flushPendingSettingsSave === 'function'
+            ? flushPendingSettingsSave
+            : globalThis.Luker?.getContext?.()?.flushPendingSettingsSave;
+        if (typeof flushFn === 'function') {
+            await flushFn();
+        }
+
         let response;
         try {
             response = await fetch('/api/worldinfo/delete', {
                 method: 'POST',
-                headers: getRequestHeaders(),
+                headers: createIdempotencyHeaders(getRequestHeaders()),
                 body: JSON.stringify({ name: resolvedWorldInfoName, expectedVersion, onlyIfUnbound }),
             });
         } catch (error) {
@@ -657,8 +777,33 @@ export function createWorldInfoPersistenceCoordinator({
             return { deleted: false, resolvedName: resolvedWorldInfoName };
         }
 
+        let deltaOperations = [];
+        const rawDeltaHeader = typeof response.headers?.get === 'function'
+            ? (response.headers.get('X-Settings-Delta') ?? response.headers.get('x-settings-delta'))
+            : null;
+        const parsedDelta = decodeBase64JsonHeader(rawDeltaHeader);
+        if (Array.isArray(parsedDelta)) {
+            deltaOperations = parsedDelta;
+        } else if (isPlainObject(parsedDelta) && Array.isArray(parsedDelta.operations)) {
+            deltaOperations = parsedDelta.operations;
+        }
+        if (deltaOperations.length > 0) {
+            const reconcileFn = typeof reconcileServerSettingsDelta === 'function'
+                ? reconcileServerSettingsDelta
+                : globalThis.Luker?.getContext?.()?.reconcileServerSettingsDelta;
+            if (typeof reconcileFn === 'function') {
+                reconcileFn(deltaOperations);
+            }
+        }
+
         recordWorldInfoDeleted(resolvedWorldInfoName);
-        return { deleted: true, resolvedName: resolvedWorldInfoName };
+        invalidateWorldInfoResourceReads(resolvedWorldInfoName);
+        invalidateWorldInfoListResourceReads();
+        return {
+            deleted: true,
+            resolvedName: resolvedWorldInfoName,
+            settingsDelta: { operations: deltaOperations },
+        };
     }
 
     return {
@@ -670,6 +815,7 @@ export function createWorldInfoPersistenceCoordinator({
         getWorldInfoSnapshot,
         getWorldInfoRequestGeneration,
         invalidateWorldInfoRequestCache,
+        evictWorldInfoCache,
         recordWorldInfoDeleted,
         deleteWorldInfoRecord,
         saveWorldDebounced,

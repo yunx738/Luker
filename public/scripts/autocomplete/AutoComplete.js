@@ -1,5 +1,5 @@
 import { power_user } from '../power-user.js';
-import { debounce, escapeRegex } from '../utils.js';
+import { cancelDebounce, debounce, escapeRegex } from '../utils.js';
 import { AutoCompleteOption } from './AutoCompleteOption.js';
 import { AutoCompleteFuzzyScore } from './AutoCompleteFuzzyScore.js';
 import { BlankAutoCompleteOption } from './BlankAutoCompleteOption.js';
@@ -37,13 +37,85 @@ export const AUTOCOMPLETE_STATE = {
  */
 function rafThrottle(fn) {
     let rafId = null;
-    return () => {
+    const throttled = () => {
         if (rafId !== null) return;
         rafId = requestAnimationFrame(() => {
             rafId = null;
             fn();
         });
     };
+    throttled.cancel = () => {
+        if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+        }
+    };
+    return throttled;
+}
+
+/** @type {Set<AutoComplete>} */
+const liveAutoCompletes = new Set();
+
+/** @type {Set<AutoComplete>} */
+const resizeAutoCompletes = new Set();
+
+let sharedResizeListenerAttached = false;
+
+function releaseSharedResizeListenerIfIdle() {
+    if (resizeAutoCompletes.size === 0 && sharedResizeListenerAttached && typeof window !== 'undefined') {
+        window.removeEventListener('resize', onSharedWindowResize);
+        sharedResizeListenerAttached = false;
+    }
+}
+
+function onSharedWindowResize() {
+    for (const ac of [...resizeAutoCompletes]) {
+        if (ac._destroyed) {
+            resizeAutoCompletes.delete(ac);
+            continue;
+        }
+        if (!ac.textarea?.isConnected) {
+            ac.destroy();
+            continue;
+        }
+        if (ac.isActive) {
+            ac.updatePositionDebounced();
+        }
+    }
+    releaseSharedResizeListenerIfIdle();
+}
+
+function registerSharedResizeListener(ac) {
+    resizeAutoCompletes.add(ac);
+    if (!sharedResizeListenerAttached && typeof window !== 'undefined') {
+        window.addEventListener('resize', onSharedWindowResize);
+        sharedResizeListenerAttached = true;
+    }
+}
+
+/** @type {MutationObserver | null} */
+let disconnectObserver = null;
+
+function ensureDisconnectObserver() {
+    if (disconnectObserver || typeof MutationObserver !== 'function' || !document?.body) return;
+    disconnectObserver = new MutationObserver((mutations) => {
+        if (liveAutoCompletes.size === 0) return;
+        const hasRemovals = mutations.some((m) => m.removedNodes && m.removedNodes.length > 0);
+        if (!hasRemovals) return;
+        for (const ac of [...liveAutoCompletes]) {
+            if (!ac.textarea?.isConnected) {
+                ac.destroy();
+            }
+        }
+    });
+    disconnectObserver.observe(document.body, { childList: true, subtree: true });
+}
+
+function releaseDisconnectObserverIfIdle() {
+    if (liveAutoCompletes.size === 0 && disconnectObserver) {
+        disconnectObserver.disconnect();
+        disconnectObserver = null;
+    }
 }
 
 export class AutoComplete {
@@ -58,6 +130,7 @@ export class AutoComplete {
     /**@type {boolean}*/ wasForced = false;
     /**@type {boolean}*/ isForceHidden = false;
     /**@type {boolean}*/ canBeAutoHidden = false;
+    /**@type {boolean}*/ _destroyed = false;
 
     /**@type {string}*/ text;
     /**@type {AutoCompleteNameResult}*/ parserResult;
@@ -132,28 +205,82 @@ export class AutoComplete {
         this.updateDetailsPositionDebounced = rafThrottle(this.updateDetailsPosition.bind(this));
         this.updateFloatingPositionDebounced = rafThrottle(this.updateFloatingPosition.bind(this));
 
+        this._abortController = new AbortController();
+        const { signal } = this._abortController;
+        this._cursorCloneObserver = null;
+
         textarea.addEventListener('input', () => {
+            if (this._destroyed) return;
             this.selectionStart = this.textarea.selectionStart;
             if (this.text != this.textarea.value) this.show(true, this.wasForced);
-        });
-        textarea.addEventListener('keydown', (evt) => this.handleKeyDown(evt));
+        }, { signal });
+        textarea.addEventListener('keydown', (evt) => this.handleKeyDown(evt), { signal });
         textarea.addEventListener('click', () => {
+            if (this._destroyed) return;
             this.selectionStart = this.textarea.selectionStart;
             if (this.isActive) this.show();
-        });
-        textarea.addEventListener('blur', () => this.hide());
+        }, { signal });
+        textarea.addEventListener('blur', () => this.hide(), { signal });
         if (isFloating) {
             textarea.addEventListener('scroll', () => {
-                if (this.isActive) {
+                if (!this._destroyed && this.isActive) {
                     this.updateFloatingPositionDebounced();
                 }
-            });
+            }, { signal });
         }
-        window.addEventListener('resize', () => {
-            if (this.isActive) {
-                this.updatePositionDebounced();
-            }
-        });
+
+        this._onWindowResize = onSharedWindowResize;
+        registerSharedResizeListener(this);
+
+        const hostDialog = textarea.closest?.('dialog');
+        if (hostDialog) {
+            hostDialog.addEventListener('close', () => this.destroy(), { signal });
+        }
+
+        if (textarea.isConnected) {
+            liveAutoCompletes.add(this);
+            ensureDisconnectObserver();
+        }
+    }
+
+    /**
+     * Tear down listeners, observers, and detached DOM owned by this instance.
+     * Safe to invoke multiple times.
+     */
+    destroy() {
+        if (this._destroyed) return;
+        this._destroyed = true;
+        this._abortController?.abort();
+        this._abortController = null;
+        cancelDebounce(this.renderDebounced);
+        cancelDebounce(this.renderDetailsDebounced);
+        this.updatePositionDebounced?.cancel?.();
+        this.updateDetailsPositionDebounced?.cancel?.();
+        this.updateFloatingPositionDebounced?.cancel?.();
+        this.hide();
+        resizeAutoCompletes.delete(this);
+        if (this._onWindowResize) {
+            this._onWindowResize = null;
+            releaseSharedResizeListenerIfIdle();
+        }
+        if (this._cursorCloneObserver) {
+            this._cursorCloneObserver.disconnect();
+            this._cursorCloneObserver = null;
+        }
+        if (this._cursorClone) {
+            this._cursorClone.remove();
+            this._cursorClone = null;
+            this._cursorBefore = null;
+            this._cursorLocator = null;
+            this._cursorAfter = null;
+        }
+        liveAutoCompletes.delete(this);
+        releaseDisconnectObserverIfIdle();
+    }
+
+    /** Release the listeners and UI owned by this autocomplete. */
+    dispose() {
+        this.destroy();
     }
 
     /**
@@ -299,10 +426,20 @@ export class AutoComplete {
      * @param {boolean} isSelect Whether an autocomplete option was just selected.
      */
     async show(isInput = false, isForced = false, isSelect = false) {
+        if (this._destroyed) return;
         //TODO check if isInput and isForced are both required
         this.text = this.textarea.value;
         this.isReplaceable = false;
         this.isShowForced = isForced; // Store forced state for checkIfActivate to access
+
+        if (!this.textarea.isConnected) {
+            this.destroy();
+            return;
+        }
+        if (!liveAutoCompletes.has(this)) {
+            liveAutoCompletes.add(this);
+            ensureDisconnectObserver();
+        }
 
         if (document.activeElement != this.textarea) {
             // only show with textarea in focus
@@ -319,6 +456,7 @@ export class AutoComplete {
         // request provider to get name result (potentially "incomplete", i.e. not an actual existing name) for
         // cursor position
         this.parserResult = await this.getNameAt(this.text, this.textarea.selectionStart);
+        if (this._destroyed) return;
         this.secondaryParserResult = null;
 
         if (!this.parserResult) {
@@ -491,7 +629,7 @@ export class AutoComplete {
      * Create updated DOM.
      */
     render() {
-        if (!this.isActive) return this.domWrap.remove();
+        if (this._destroyed || !this.isActive) return this.domWrap.remove();
         if (this.isReplaceable) {
             this.dom.innerHTML = '';
             const frag = document.createDocumentFragment();
@@ -519,7 +657,7 @@ export class AutoComplete {
      * Create updated DOM for details.
      */
     renderDetails() {
-        if (!this.isActive) return this.detailsWrap.remove();
+        if (this._destroyed || !this.isActive) return this.detailsWrap.remove();
         if (!this.isShowingDetails && this.isReplaceable) return this.detailsWrap.remove();
         this.detailsDom.innerHTML = '';
         this.detailsDom.append(this.selectedItem?.renderDetails() ?? 'NO ITEM');
@@ -697,37 +835,29 @@ export class AutoComplete {
             this._cursorClone.style.visibility = 'hidden';
             this._cursorClone.style.pointerEvents = 'none';
             document.body.append(this._cursorClone);
+            this._cursorBefore = document.createTextNode('');
             this._cursorLocator = document.createElement('span');
-            this._cursorClone.append(this._cursorLocator);
-            const mo = new MutationObserver(muts => {
-                if (muts.find(it => Array.from(it.removedNodes).includes(this.textarea))) {
-                    this._cursorClone.remove();
-                    this._cursorClone = null;
-                    this._cursorLocator = null;
+            this._cursorAfter = document.createTextNode('');
+            this._cursorClone.append(this._cursorBefore, this._cursorLocator, this._cursorAfter);
+            this._cursorCloneObserver = new MutationObserver(muts => {
+                if (!this.textarea.isConnected || muts.find(it => Array.from(it.removedNodes).includes(this.textarea))) {
+                    this.destroy();
                 }
             });
             if (this.textarea.parentElement) {
-                mo.observe(this.textarea.parentElement, { childList: true });
+                this._cursorCloneObserver.observe(this.textarea.parentElement, { childList: true });
             }
         }
+        this._cursorClone.style.width = `${inputRect.width}px`;
         this._cursorClone.style.height = `${inputRect.height}px`;
         this._cursorClone.style.left = `${inputRect.left}px`;
         this._cursorClone.style.top = `${inputRect.top}px`;
         this._cursorClone.style.whiteSpace = style.whiteSpace;
         this._cursorClone.style.tabSize = style.tabSize;
         const text = this.textarea.value;
-        const before = text.slice(0, this.textarea.selectionStart);
-        const atChar = text[this.textarea.selectionStart] || '';
-        this._cursorClone.childNodes.forEach((n, i) => {
-            if (i === 0) n.textContent = before;
-            else this._cursorClone.removeChild(n);
-        });
-        this._cursorLocator.textContent = atChar;
-        // Restore any trailing text after cursor
-        const after = text.slice(this.textarea.selectionStart + 1);
-        if (after) {
-            this._cursorClone.append(document.createTextNode(after));
-        }
+        this._cursorBefore.data = text.slice(0, this.textarea.selectionStart);
+        this._cursorLocator.textContent = text[this.textarea.selectionStart] || '';
+        this._cursorAfter.data = text.slice(this.textarea.selectionStart + 1);
         this._cursorClone.scrollTop = this.textarea.scrollTop;
         this._cursorClone.scrollLeft = this.textarea.scrollLeft;
         const locatorRect = this._cursorLocator.getBoundingClientRect();
@@ -811,6 +941,8 @@ export class AutoComplete {
      * @param {KeyboardEvent} evt The event.
      */
     async handleKeyDown(evt) {
+        if (this._destroyed) return;
+        if (evt.isComposing || evt.keyCode === 229) return;
         // autocomplete is shown and cursor at end of current command name (or inside name and typed or forced)
         if (this.isActive && this.isReplaceable) {
             // actions in the list
@@ -910,8 +1042,9 @@ export class AutoComplete {
         // await keyup to see if cursor position or text has changed
         const oldText = this.textarea.value;
         await new Promise(resolve => {
-            window.addEventListener('keyup', resolve, { once: true });
+            window.addEventListener('keyup', resolve, { once: true, signal: this._abortController?.signal });
         });
+        if (this._destroyed) return;
         if (this.selectionStart != this.textarea.selectionStart) {
             this.selectionStart = this.textarea.selectionStart;
             this.show(this.isReplaceable || oldText != this.textarea.value);

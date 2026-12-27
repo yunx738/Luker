@@ -21,7 +21,7 @@ function collectClientPayload() {
         online: navigator.onLine,
         connectionType: navigator.connection?.effectiveType ?? 'unknown',
         memoryGB: navigator.deviceMemory ?? 'unknown',
-        frontendLogs: getFrontendLogsSnapshot().entries,
+        frontendLogs: getFrontendLogsSnapshot({ limit: Infinity }).entries,
         startupDiagnostics: getStartupDiagnosticsSnapshot(),
         performanceMarks: performance.getEntriesByType('mark').map(m => ({
             name: m.name,
@@ -36,8 +36,11 @@ function collectClientPayload() {
 }
 
 export async function downloadDebugBundle() {
-    const bridge = typeof window !== 'undefined' ? (window.LukerIOS || window.LukerAndroid) : null;
-    if (bridge && typeof bridge.exportDiagnosticsBundle === 'function') {
+    const bridgeCandidates = typeof window !== 'undefined'
+        ? [window.LukerIOS, window.LukerAndroid, window.LukerHarmony]
+        : [];
+    const bridge = bridgeCandidates.find((candidate) => candidate && typeof candidate.exportDiagnosticsBundle === 'function') ?? null;
+    if (bridge) {
         try {
             flushStartupDiagnosticsToNative();
             bridge.exportDiagnosticsBundle();

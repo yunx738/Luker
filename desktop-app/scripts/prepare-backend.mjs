@@ -16,6 +16,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveGitBuildMeta, writeBuildMetaFile } from '../../scripts/build-meta.mjs';
+import {
+    collectDevOnlyNodeModulePrefixes,
+    collectDuplicateOnnxWasmEntries,
+    shouldPruneNodeModulesEntry,
+} from '../../scripts/stage-mobile-runtime.mjs';
+import {
+    ASSET_MANIFEST_FILENAME,
+    LEGACY_VENDOR_FILES,
+    resolveLatestBundleOutputDir,
+    validateBundleOutputDir,
+} from '../../src/frontend-bundles/prebuilt.js';
 
 const SCRIPT_DIR = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..', '..');
@@ -34,7 +45,6 @@ const BACKEND_ENTRIES = [
     'package-lock.json',
     'plugins.js',
     'src',
-    'node_modules',
 ];
 
 // `public/`, `default/` and `plugins/` mix the shipped application with
@@ -58,8 +68,6 @@ function isShippableDocMarkdown(relativePath) {
     const segments = normalized.split('/').slice(1);
     return !segments.some(seg => EXCLUDED_DOC_DIRS.has(seg) || seg.startsWith('.'));
 }
-
-const BUNDLE_FILES = ['lib.core.bundle.js', 'lib.optional.bundle.js', 'codemirror.bundle.js'];
 
 // Runtime state, other platforms' sources, and debug artifacts stay out of
 // the top level of each copied entry. A directory with one of these names
@@ -105,6 +113,60 @@ function compileFrontendBundles() {
     }
 }
 
+function copyPrunedNodeModules(repoRoot, destination) {
+    const nodeModulesSrc = path.join(repoRoot, 'node_modules');
+    if (!fs.existsSync(nodeModulesSrc)) {
+        throw new Error('backend entry missing from the checkout: node_modules');
+    }
+
+    const devPrefixes = collectDevOnlyNodeModulePrefixes(repoRoot);
+    const duplicateOnnxWasmPaths = collectDuplicateOnnxWasmEntries(nodeModulesSrc);
+    fs.mkdirSync(destination, { recursive: true });
+
+    function walk(currentSrc, currentDst, relPrefix) {
+        for (const entry of fs.readdirSync(currentSrc, { withFileTypes: true })) {
+            if (relPrefix === '' && (entry.name === '.bin' || entry.name === '.package-lock.json')) {
+                continue;
+            }
+
+            const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+            if (devPrefixes.has(relPath)) {
+                continue;
+            }
+
+            const fullSrc = path.join(currentSrc, entry.name);
+            let stat;
+            try {
+                // Follow symlinks so dereferenced package files stage cleanly.
+                stat = fs.statSync(fullSrc);
+            } catch (err) {
+                if (err?.code === 'ENOENT' || err?.code === 'ELOOP') {
+                    continue;
+                }
+                throw err;
+            }
+
+            const isDir = stat.isDirectory();
+            if (shouldPruneNodeModulesEntry(relPath, isDir)) {
+                continue;
+            }
+            if (!isDir && duplicateOnnxWasmPaths.has(relPath)) {
+                continue;
+            }
+
+            const fullDst = path.join(currentDst, entry.name);
+            if (isDir) {
+                walk(fullSrc, fullDst, relPath);
+            } else if (stat.isFile()) {
+                fs.mkdirSync(path.dirname(fullDst), { recursive: true });
+                fs.copyFileSync(fullSrc, fullDst);
+            }
+        }
+    }
+
+    walk(nodeModulesSrc, destination, '');
+}
+
 export function copyBackendTree({ repoRoot = REPO_ROOT, staging = STAGING_BACKEND, env = process.env } = {}) {
     // Resolved first: an unusable checkout has to fail before anything is
     // written, not after a partial tree has been staged.
@@ -138,6 +200,8 @@ export function copyBackendTree({ repoRoot = REPO_ROOT, staging = STAGING_BACKEN
         });
     }
 
+    copyPrunedNodeModules(repoRoot, path.join(staging, 'node_modules'));
+
     for (const { files } of shippable) {
         for (const relative of files) {
             const destination = path.join(staging, relative);
@@ -157,23 +221,37 @@ export function copyBackendTree({ repoRoot = REPO_ROOT, staging = STAGING_BACKEN
     writeBuildMetaFile(staging, resolveGitBuildMeta(repoRoot, env));
 }
 
-function findBundleOutput() {
-    const webpackRoot = path.join(REPO_ROOT, 'dist', '_webpack');
-    const candidates = fs.existsSync(webpackRoot)
-        ? fs.readdirSync(webpackRoot).map(name => path.join(webpackRoot, name, 'output'))
-        : [];
-    const complete = candidates.find(dir => BUNDLE_FILES.every(file => fs.existsSync(path.join(dir, file))));
-    if (!complete) {
-        throw new Error(`no complete frontend bundle output under ${webpackRoot}; expected ${BUNDLE_FILES.join(', ')}`);
+function findBundleOutput(repoRoot = REPO_ROOT) {
+    const prebuiltDir = path.join(repoRoot, 'dist', '_prebuilt-bundles');
+    if (fs.existsSync(prebuiltDir)) {
+        const validation = validateBundleOutputDir(prebuiltDir);
+        if (validation.valid) {
+            return prebuiltDir;
+        }
+        throw new Error(
+            `invalid prebuilt frontend bundle output under ${prebuiltDir}; expected ${ASSET_MANIFEST_FILENAME}, ${LEGACY_VENDOR_FILES.join(', ')}, and all manifest files: ${validation.error}`,
+        );
     }
-    return complete;
+    const webpackRoot = path.join(repoRoot, 'dist', '_webpack');
+    const { dir, errors } = resolveLatestBundleOutputDir(webpackRoot);
+    if (dir) {
+        return dir;
+    }
+    throw new Error(
+        `no complete frontend bundle output under ${webpackRoot}; expected ${ASSET_MANIFEST_FILENAME}, ${LEGACY_VENDOR_FILES.join(', ')}, and all manifest files` +
+        (errors.length > 0 ? `: ${errors.join(' | ')}` : ''),
+    );
 }
 
-function stageBundles() {
-    const output = findBundleOutput();
-    fs.mkdirSync(BUNDLE_DIR, { recursive: true });
-    for (const file of BUNDLE_FILES) {
-        fs.copyFileSync(path.join(output, file), path.join(BUNDLE_DIR, file));
+export function stageBundles({ repoRoot = REPO_ROOT, bundleDir = BUNDLE_DIR } = {}) {
+    const output = findBundleOutput(repoRoot);
+    fs.rmSync(bundleDir, { recursive: true, force: true });
+    fs.mkdirSync(bundleDir, { recursive: true });
+    for (const entry of fs.readdirSync(output, { withFileTypes: true })) {
+        const sourcePath = path.join(output, entry.name);
+        if (fs.statSync(sourcePath).isFile()) {
+            fs.copyFileSync(sourcePath, path.join(bundleDir, entry.name));
+        }
     }
 }
 

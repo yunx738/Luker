@@ -3,7 +3,7 @@ import path from 'node:path';
 
 import { sync as commandExistsSync } from 'command-exists';
 import git from 'isomorphic-git';
-import simpleGit from 'simple-git';
+import { simpleGit } from 'simple-git';
 
 import { gitHttpClient as http } from './http-client.js';
 import { buildProxyEnvForUrl } from '../request-proxy.js';
@@ -255,13 +255,13 @@ async function resolveHeadOidOrNull(dir) {
 }
 
 /**
- * @param {{ backend?: string }} [options]
+ * @param {{ backend?: string, config?: string[] }} [options] The config values are passed to the system git binary with -c.
  * @returns {GitClient}
  */
 export function createGitClient(options = {}) {
     const backend = resolveGitBackend(options.backend);
     if (backend === GIT_BACKENDS.SYSTEM) {
-        return new SimpleGitClient();
+        return new SimpleGitClient(options.config);
     }
 
     return new IsomorphicGitClient();
@@ -271,16 +271,20 @@ export function createGitClient(options = {}) {
  * @implements {GitClient}
  */
 class SimpleGitClient {
-    constructor() {
+    /**
+     * @param {string[]} [config] Values for git's -c option
+     */
+    constructor(config = []) {
         this.backend = GIT_BACKENDS.SYSTEM;
-        this.git = simpleGit(createHardenedSimpleGitOptions());
+        this.config = Array.isArray(config) ? config : [];
+        this.git = simpleGit(createHardenedSimpleGitOptions({ config: this.config }));
     }
 
     /**
      * @param {string} dir
      */
     #forDir(dir) {
-        return simpleGit(createHardenedSimpleGitOptions({ baseDir: dir }));
+        return simpleGit(createHardenedSimpleGitOptions({ baseDir: dir, config: this.config }));
     }
 
     /**
@@ -313,7 +317,7 @@ class SimpleGitClient {
         cloneOptions['--config'] = 'core.symlinks=false';
 
         const proxyEnv = await buildProxyEnvForUrl(url);
-        const gitInstance = proxyEnv ? simpleGit(createHardenedSimpleGitOptions()).env(proxyEnv) : this.git;
+        const gitInstance = proxyEnv ? simpleGit(createHardenedSimpleGitOptions({ config: this.config })).env(proxyEnv) : this.git;
         await gitInstance.clone(url, localPath, cloneOptions);
     }
 
@@ -354,7 +358,13 @@ class SimpleGitClient {
      */
     async log(dir, maxCount = 50) {
         const sg = this.#forDir(dir);
-        const log = await sg.log({ maxCount });
+        let log;
+        try {
+            log = await sg.log({ maxCount });
+        } catch (err) {
+            if (/does not have any commits yet/i.test(String(err?.message || err))) return [];
+            throw err;
+        }
         return log.all.map(entry => ({
             hash: entry.hash.substring(0, 7),
             fullHash: entry.hash,
@@ -503,6 +513,7 @@ class IsomorphicGitClient {
      * @returns {Promise<GitCommitInfo[]>}
      */
     async log(dir, maxCount = 50) {
+        if (!(await resolveHeadOidOrNull(dir))) return [];
         const commits = await git.log({ fs, dir, depth: maxCount });
         return commits.map(entry => ({
             hash: entry.oid.substring(0, 7),

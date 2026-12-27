@@ -1,13 +1,14 @@
 import fetch from 'node-fetch';
 import express from 'express';
 import { load } from 'cheerio';
-import ipRegex from 'ip-regex';
 
 import { decode } from 'html-entities';
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { parseRequestedSecretId, resolveRequestSecret, SECRET_KEYS, SecretResolutionError } from './secrets.js';
+import { ProbeError, assertNoUrlCredentials } from './backends/model-list-probe-utils.js';
 import { trimV1 } from '../util.js';
 import { redactError, redactText } from '../util/redact.js';
-import { setAdditionalHeaders } from '../additional-headers.js';
+import { setAdditionalHeadersByType } from '../additional-headers.js';
+import { TEXTGEN_TYPES } from '../constants.js';
 import { getUntrustedRequestAgent } from '../private-request-filter.js';
 
 export const router = express.Router();
@@ -34,6 +35,15 @@ class HttpError extends Error {
         super(message);
         this.status = status;
     }
+}
+
+function requireCustomSearchUrl(rawUrl) {
+    assertNoUrlCredentials(rawUrl);
+    const parsed = new URL(String(rawUrl).trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new HttpError(400, 'Only HTTP and HTTPS URLs are supported.');
+    }
+    return parsed;
 }
 
 async function fetchProviderJson(url, init, label) {
@@ -595,7 +605,7 @@ async function fetchSearxngResults({ query, maxResults, safeSearch, timeRange, o
     const timeRangeMap = { day: 'day', week: 'week', month: 'month', year: 'year' };
     let normalizedBaseUrl = '';
     try {
-        normalizedBaseUrl = new URL(baseUrl).toString();
+        normalizedBaseUrl = requireCustomSearchUrl(baseUrl).toString();
     } catch {
         throw new HttpError(400, 'Invalid SearXNG instance URL.');
     }
@@ -638,19 +648,13 @@ const SEARCH_ADAPTERS = {
     },
     brave: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.BRAVE_SEARCH);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Brave Search key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.BRAVE_SEARCH, { required: true });
             return { raw: null, results: await fetchBraveResults({ ...ctx, apiKey }) };
         },
     },
     tavily: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.TAVILY);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Tavily key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.TAVILY, { required: true });
             const { url, init } = buildTavilyRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'Tavily');
             return { raw, results: normalizeTavilyResults(raw, ctx.maxResults) };
@@ -658,10 +662,7 @@ const SEARCH_ADAPTERS = {
     },
     exa: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.EXA);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Exa key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.EXA, { required: true });
             const { url, init } = buildExaRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'Exa');
             return { raw, results: normalizeExaResults(raw, ctx.maxResults) };
@@ -669,10 +670,7 @@ const SEARCH_ADAPTERS = {
     },
     serper: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.SERPER);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Serper key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.SERPER, { required: true });
             const { url, init } = buildSerperRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'Serper');
             return { raw, results: normalizeSerperResults(raw, ctx.maxResults, ctx.options?.resultType || 'web') };
@@ -680,10 +678,7 @@ const SEARCH_ADAPTERS = {
     },
     serpapi: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.SERPAPI);
-            if (!apiKey) {
-                throw new HttpError(400, 'No SerpApi key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.SERPAPI, { required: true });
             const { url, init } = buildSerpapiRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'SerpApi');
             return { raw, results: normalizeSerpapiResults(raw, ctx.maxResults, ctx.options?.resultType || 'web') };
@@ -691,10 +686,7 @@ const SEARCH_ADAPTERS = {
     },
     zai: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.ZAI_SEARCH);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Z.AI Search key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.ZAI_SEARCH, { required: true });
             const { url, init } = buildZaiRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'Z.AI');
             return { raw, results: normalizeZaiResults(raw, ctx.maxResults) };
@@ -702,10 +694,7 @@ const SEARCH_ADAPTERS = {
     },
     deepseek: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.DEEPSEEK_SEARCH);
-            if (!apiKey) {
-                throw new HttpError(400, 'No DeepSeek Search key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.DEEPSEEK_SEARCH, { required: true });
             const { url, init } = buildDeepseekRequest({ ...ctx, apiKey });
             const raw = await fetchProviderJson(url, init, 'DeepSeek Search');
             return { raw: null, results: normalizeDeepseekResults(raw, ctx.maxResults) };
@@ -743,27 +732,12 @@ function escapeHtml(text) {
 function validateVisitUrl(url) {
     const urlObj = new URL(url);
 
-    if (urlObj.protocol === null || urlObj.host === null) {
-        throw new Error('Invalid URL format');
-    }
-
     if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
         throw new Error('Invalid protocol');
     }
 
-    if (urlObj.port !== '') {
-        throw new Error('Invalid port');
-    }
-
-    // Reject IP addresses. A bracketed IPv6 literal keeps its brackets in URL.hostname.
-    const bareHostname = urlObj.hostname.replace(/^\[|\]$/g, '');
-    if (ipRegex.v4({ exact: true }).test(bareHostname) || ipRegex.v6({ exact: true }).test(bareHostname)) {
-        throw new Error('Invalid hostname');
-    }
-
-    // Reject localhost and .localhost domains to prevent SSRF bypass
-    if (urlObj.hostname === 'localhost' || urlObj.hostname.endsWith('.localhost')) {
-        throw new Error('Invalid hostname');
+    if (urlObj.username || urlObj.password) {
+        throw new Error('URLs containing embedded credentials are not allowed');
     }
 
     return urlObj;
@@ -913,8 +887,8 @@ async function extractTranscript(videoPageBody, lang) {
     return transcriptText;
 }
 
-function clampMaxResults(value) {
-    return Math.max(1, Math.min(20, Math.floor(Number(value ?? 8) || 8))); // cap-ok: results feed the model's search-result context block; 20 rows keeps one search inside typical tool-output context limits
+function normalizeMaxResults(value) {
+    return Math.max(1, Math.floor(Number(value ?? 8) || 8));
 }
 
 function buildSearchContext(request, { query, provider, raw = false }) {
@@ -922,12 +896,13 @@ function buildSearchContext(request, { query, provider, raw = false }) {
     return {
         provider,
         query,
-        maxResults: clampMaxResults(body.max_results ?? body.maxResults ?? 8),
+        maxResults: normalizeMaxResults(body.max_results ?? body.maxResults ?? 8),
         safeSearch: String(body.safe_search ?? body.safeSearch ?? 'moderate').trim().toLowerCase(),
         timeRange: String(body.time_range ?? body.timeRange ?? '').trim().toLowerCase(),
         region: String(body.region || '').trim(),
         options: body.options && typeof body.options === 'object' ? body.options : {},
         directories: request.user?.directories,
+        request,
         raw,
         hasExplicitMaxResults: body.max_results != null || body.maxResults != null,
     };
@@ -1046,7 +1021,7 @@ router.post('/searxng', async (request, response) => {
 
         console.debug('SearXNG query', baseUrl, query);
 
-        const mainPageUrl = new URL(baseUrl);
+        const mainPageUrl = requireCustomSearchUrl(baseUrl);
         const mainPageRequest = await fetch(mainPageUrl, { headers: visitHeaders });
 
         if (!mainPageRequest.ok) {
@@ -1058,11 +1033,13 @@ router.post('/searxng', async (request, response) => {
         const clientHref = mainPageText.match(/href="(\/client.+\.css)"/)?.[1];
 
         if (clientHref) {
-            const clientUrl = new URL(clientHref, baseUrl);
-            await fetch(clientUrl, { headers: visitHeaders });
+            const clientUrl = new URL(clientHref, mainPageUrl);
+            if (clientUrl.origin === mainPageUrl.origin) {
+                await fetch(clientUrl, { headers: visitHeaders });
+            }
         }
 
-        const searchUrl = new URL('/search', baseUrl);
+        const searchUrl = new URL('/search', mainPageUrl);
         const searchParams = new URLSearchParams();
         searchParams.append('q', query);
         if (preferences) {
@@ -1084,6 +1061,9 @@ router.post('/searxng', async (request, response) => {
         const data = await searchResult.text();
         return response.send(data);
     } catch (error) {
+        if (error instanceof HttpError || error instanceof ProbeError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error('SearXNG request failed', error);
         return response.sendStatus(500);
     }
@@ -1097,7 +1077,7 @@ router.post('/tavily', async (request, response) => {
         }
         const ctx = buildSearchContext(request, { query, provider: 'tavily', raw: true });
         ctx.options = { ...ctx.options, includeAnswer: true, includeImages: Boolean(request.body.include_images) };
-        ctx.maxResults = clampMaxResults(request.body.max_results ?? request.body.maxResults ?? 10);
+        ctx.maxResults = normalizeMaxResults(request.body.max_results ?? request.body.maxResults ?? 10);
         const { raw } = await SEARCH_ADAPTERS.tavily.execute(ctx);
         return response.json(raw);
     } catch (error) {
@@ -1116,14 +1096,19 @@ router.post('/koboldcpp', async (request, response) => {
 
         console.debug('KoboldCpp search query', query);
 
-        const baseUrl = trimV1(url);
+        const rawUrl = String(url).trim();
+        const baseUrl = trimV1(rawUrl);
+        requireCustomSearchUrl(baseUrl);
+        // This route only serves KoboldCpp, so only its key may be attached.
+        const strictSecretId = request.body?.strict_secret_id === true || request.body?.strict_secret_id === 'true';
+
         const args = {
             method: 'POST',
             headers: {},
             body: JSON.stringify({ q: query }),
         };
 
-        setAdditionalHeaders(request, args, baseUrl);
+        setAdditionalHeadersByType(args.headers, TEXTGEN_TYPES.KOBOLDCPP, baseUrl, request.user.directories, parseRequestedSecretId(request), strictSecretId);
         const result = await fetch(`${baseUrl}/api/extra/websearch`, args);
 
         if (!result.ok) {
@@ -1136,6 +1121,15 @@ router.post('/koboldcpp', async (request, response) => {
         console.debug('KoboldCpp search response', data);
         return response.json(data);
     } catch (error) {
+        if (error instanceof HttpError) {
+            return response.status(error.status).json({ error: error.message });
+        }
+        if (error instanceof ProbeError) {
+            return response.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -1212,6 +1206,7 @@ router.post('/visit', async (request, response) => {
 
         console.info('Visiting web URL', url);
 
+        let jinaFallbackWarning = '';
         if (reader === 'jina') {
             try {
                 const readerResult = await fetchViaJinaReader(url);
@@ -1224,7 +1219,9 @@ router.post('/visit', async (request, response) => {
                 response.setHeader('Content-Type', 'text/plain; charset=utf-8');
                 return response.send(readerResult.content);
             } catch (error) {
-                console.warn('Jina Reader request failed, falling back to direct visit', summarizeVisitErrorBody(error?.message || ''));
+                const rawReason = summarizeVisitErrorBody(error?.message || '') || 'Jina Reader request failed';
+                jinaFallbackWarning = rawReason.replace(/[\r\n]+/g, ' ').replace(/[^\x20-\x7E]/g, '').trim() || 'Jina Reader request failed';
+                console.warn('Jina Reader request failed, falling back to direct visit', rawReason);
             }
         }
 
@@ -1242,6 +1239,11 @@ router.post('/visit', async (request, response) => {
             console.error(message);
             const status = result.status >= 500 ? 502 : result.status;
             return response.status(status).send(message);
+        }
+
+        if (jinaFallbackWarning) {
+            response.setHeader('X-Luker-Visit-Mode', 'direct-fallback');
+            response.setHeader('X-Luker-Visit-Reader-Warning', jinaFallbackWarning);
         }
 
         const contentType = String(result.headers.get('content-type'));
@@ -1381,7 +1383,7 @@ async function fetchSearxngImageResults({ query, maxResults, safeSearch, options
     }
     let normalizedBaseUrl = '';
     try {
-        normalizedBaseUrl = new URL(baseUrl).toString();
+        normalizedBaseUrl = requireCustomSearchUrl(baseUrl).toString();
     } catch {
         throw new HttpError(400, 'Invalid SearXNG instance URL.');
     }
@@ -1426,19 +1428,13 @@ const IMAGE_SEARCH_ADAPTERS = {
     },
     brave: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.BRAVE_SEARCH, ctx.secretId);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Brave Search key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.BRAVE_SEARCH, { required: true });
             return await fetchBraveImageResults({ ...ctx, apiKey });
         },
     },
     tavily: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.TAVILY, ctx.secretId);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Tavily key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.TAVILY, { required: true });
             const { url, init } = buildTavilyRequest({
                 ...ctx,
                 apiKey,
@@ -1461,10 +1457,7 @@ const IMAGE_SEARCH_ADAPTERS = {
     },
     serper: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.SERPER, ctx.secretId);
-            if (!apiKey) {
-                throw new HttpError(400, 'No Serper key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.SERPER, { required: true });
             const { url, init } = buildSerperRequest({
                 ...ctx,
                 apiKey,
@@ -1484,10 +1477,7 @@ const IMAGE_SEARCH_ADAPTERS = {
     },
     serpapi: {
         async execute(ctx) {
-            const apiKey = readSecret(ctx.directories, SECRET_KEYS.SERPAPI, ctx.secretId);
-            if (!apiKey) {
-                throw new HttpError(400, 'No SerpApi key found');
-            }
+            const apiKey = resolveRequestSecret(ctx.request, SECRET_KEYS.SERPAPI, { required: true });
             const reqSpec = buildSerpapiRequest({ ...ctx, apiKey });
             const parsedUrl = new URL(reqSpec.url);
             parsedUrl.searchParams.set('engine', 'google_images');
@@ -1505,7 +1495,7 @@ const IMAGE_SEARCH_ADAPTERS = {
     },
 };
 
-const MIN_CANDIDATE_IMAGE_DIMENSION_PX = 64; // cap-ok: filters <64px UI badges and emoticons from portrait candidate extraction
+const MIN_CANDIDATE_IMAGE_DIMENSION_PX = 64; // filters <64px UI badges and emoticons from portrait candidate extraction
 
 function pickBestSrcsetCandidate(srcsetRaw) {
     const entries = String(srcsetRaw || '')
@@ -1653,7 +1643,6 @@ router.post('/images', async (request, response) => {
         }
 
         const ctx = buildSearchContext(request, { query, provider });
-        ctx.secretId = String(request.body?.secret_id || request.body?.secretId || '').trim() || undefined;
         if (request.body?.baseUrl && !ctx.options.baseUrl) {
             ctx.options = { ...ctx.options, baseUrl: String(request.body.baseUrl).trim() };
         }

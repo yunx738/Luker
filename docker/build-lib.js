@@ -1,4 +1,9 @@
-import getWebpackServeMiddleware from '../src/middleware/webpack-serve.js';
+import path from 'node:path';
+import process from 'node:process';
+import { runFrontendBuild } from '../src/frontend-bundles/index.js';
+import { stagePrebuiltBundlesDir } from '../src/frontend-bundles/prebuilt.js';
 
-const middleware = getWebpackServeMiddleware();
-await middleware.runWebpackCompiler({ forceDist: true, pruneCache: true });
+console.log();
+console.log('Compiling frontend bundles...');
+const result = await runFrontendBuild({ forceDist: true, pruneCache: true, minify: true });
+stagePrebuiltBundlesDir(result.outputDir, path.resolve(process.cwd(), 'dist', '_prebuilt-bundles'));

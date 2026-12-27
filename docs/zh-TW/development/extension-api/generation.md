@@ -4,7 +4,7 @@
 
 ## 發送 LLM 請求
 
-推薦使用 `context.generateTask` —— 一次呼叫同時處理 profile 解析、世界書啟用、prompt 組裝、分派與回應正規化。Luker 內建的 search-tools、completion-preset-assistant、character-editor-assistant、記憶圖、orchestrator 均透過它發起 LLM 請求。第三方外掛也應該用這個 API，而不是自己拼裝 `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve`。
+推薦使用 `context.generateTask` —— 一次呼叫同時處理 profile 解析、世界書啟用、prompt 組裝、分派與回應正規化。Luker 內建的 workbench、card-app、search-tools、記憶圖、orchestrator 均透過它發起 LLM 請求。第三方外掛也應該用這個 API，而不是自己拼裝 `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve`。
 
 ::: info 為什麼要統一成一個 API
 手動拼裝意味著每個外掛均得自行實現 profile 解析、世界書啟用、家族分派（openai vs kobold/novel/textgen）、回應解析。`generateTask` 把這些均收斂到一處，無論底層 API 家族是哪一種，均回傳正規化的結果結構。
@@ -62,7 +62,7 @@ context.generateTask({
 }>
 ```
 
-`assistantText` 在 `generateTask` resolve 之前會經過正則處理：帶 `pluginLanes: ['reply']` 的規則會在正規化之後就地改寫回傳的文字。詳見[正則規則作用範圍](/zh-TW/features/regex-scope)。
+`assistantText` 在 `generateTask` resolve 之前會經過正則處理：帶 `pluginLanes: ['reply']` 的規則會在正規化之後就地改寫回傳的文字。詳見[正則規則作用範圍](/zh-TW/extensions/regex/scope)。
 
 ### `worldInfoSource` 模式
 
@@ -79,7 +79,7 @@ context.generateTask({
 
 ### 巨集替換
 
-`substituteMacros` 預設為 `true`，`generateTask` 會在組裝前對每條 task 訊息的字串 `content` 跑一遍 `substituteParams`。這樣外掛請求裡也能解析跟主聊天路徑一致的 <span v-pre>`{{...}}`</span> 巨集 —— 包括 Luker 內建巨集（<span v-pre>`{{user}}`</span>、<span v-pre>`{{char}}`</span>、<span v-pre>`{{persona}}`</span>、<span v-pre>`{{datetime}}`</span>、<span v-pre>`{{random:a,b}}`</span> 等）和經由同一引擎註冊的擴充巨集（例如 MagVarUpdate 的 <span v-pre>`{{getvar::}}`</span> 系列）。
+`substituteMacros` 預設為 `true`，`generateTask` 會在組裝前對每條 task 訊息的字串 `content` 跑一遍 `substituteParams`。這樣外掛請求裡也能解析跟主聊天路徑一致的 <span v-pre>`{{...}}`</span> 巨集 —— 包括 Luker 內建巨集（<span v-pre>`{{user}}`</span>、<span v-pre>`{{char}}`</span>、<span v-pre>`{{persona}}`</span>、<span v-pre>`{{datetime}}`</span>、<span v-pre>`{{random:a,b}}`</span>、<span v-pre>`{{getvar::}}`</span> 等）以及透過 `MacroRegistry.registerMacro` 註冊的擴充巨集。
 
 帶副作用的巨集（<span v-pre>`{{setvar::}}`</span>、<span v-pre>`{{addvar::}}`</span>、<span v-pre>`{{incvar::}}`</span>、<span v-pre>`{{decvar::}}`</span>、<span v-pre>`{{deletevar::}}`</span>）會經由 `skipSideEffects: true` 直接剝除，否則外掛每次請求均會重新觸發這些寫入，並污染 `chat_metadata.variables`。
 
@@ -148,7 +148,7 @@ functionCallOptions: { requiredFunctionName: 'my_fn' },
 | `'native'` | 強制使用原生工具呼叫（例如 OpenAI tools / Anthropic tool_use）。 |
 | `'prompt_xml'` | 強制使用純文字 XML 工具呼叫，將工具定義嵌入 system prompt —— 適合不支援原生工具呼叫的模型。 |
 
-### 結構化輸出 （JSON Schema）
+### 結構化輸出（JSON Schema）
 
 非工具的結構化輸出：
 
@@ -332,7 +332,7 @@ context.resolveTaskAi(options?: {
 }
 ```
 
-- **`role: 'auxiliary'`（預設）** —— 適用於背景輔助任務（記憶圖擷取、網路搜尋、AI 迭代等）：
+- **`role: 'auxiliary'`（預設）** —— 適用於背景輔助任務（記憶圖擷取、網路搜尋、工作台 AI 問問等）：
   - 連線依「單任務覆寫 `ownConnection` → 擴充套件預設 `pluginConnection` → 回退項 `fallbackConnection` → 全域背景輔助模型（`connectionManager.auxiliaryProfile`）→ 目前主對話連線（`''`，`connectionSource: 'main'`）」依序解析。
   - 預設依「單任務覆寫 `ownPreset` → 擴充套件預設 `pluginPreset` → 回退項 `fallbackPreset` → 全域背景預設覆寫（`connectionManager.auxiliaryPreset`）→ 官方內建乾淨預設（`defaultBuiltin` 或 `plugin-only`）」依序解析，避免背景任務留空時誤用主對話 RP 預設。
 - **`role: 'main'`** —— 適用於主筆或導演任務：
@@ -452,9 +452,9 @@ const calls = result.toolCalls.filter(c => allowedNames.has(c.name));
 
 ### 注意事項
 
-- `generateTask` 內部固定使用 `requestScope: 'extension_internal'`，你不再需要傳這個欄位。
+- `generateTask` 內部固定使用 `requestScope: 'extension_internal'`，呼叫方無需傳入該欄位。
 - 傳了 `tools` 就隱含 `replaceTools: true`，沒有單獨的開關。
-- 推薦 API 不再暴露 `apiSettingsOverride` 路徑。如果確實需要原始 override（進階用法），可以走 `connectionProfiles.resolve` 加底層 dispatcher，見 [底層參考](#底層參考)。
+- 需要原始覆寫參數時使用 `connectionProfiles.resolve` 配合底層 dispatcher，見 [底層參考](#底層參考)。
 
 ## 工具註冊
 
@@ -499,6 +499,7 @@ context.unregisterFunctionTool('my_plugin_tool');
 |------|------|
 | `context.registerFunctionTool(tool)` | 將工具註冊到全域註冊表 |
 | `context.unregisterFunctionTool(name)` | 從全域註冊表移除工具 |
+| `context.toolResult(parts)` | 建構攜帶文字與圖片內容區塊的工具結果 |
 | `context.isToolCallingSupported()` | 檢查當前 API/模型是否支援工具呼叫 |
 | `context.canPerformToolCalls(type)` | 檢查指定請求類型是否可以執行工具呼叫 |
 
@@ -506,11 +507,33 @@ context.unregisterFunctionTool('my_plugin_tool');
 `registerFunctionTool` 將工具新增到**全域註冊表**——它們在主聊天中可供模型呼叫。`generateTask` 的 `tools` 參數僅為**該次請求**提供工具，不影響全域註冊表。
 :::
 
+### 工具結果中的圖片
+
+工具的 `action` 可以透過 `context.toolResult` 回傳文字與圖片：
+
+```js
+action: async (args) => {
+    const dataUrl = await captureScreenshot(args);
+    const [header, data] = dataUrl.split(',');
+    const mimeType = header.slice(5, header.indexOf(';'));
+    return context.toolResult([
+        { type: 'text', text: '已截取畫面。' },
+        { type: 'image', data, mimeType },
+    ]);
+},
+```
+
+文字區塊使用 `{ type: 'text', text }`，圖片區塊使用 `{ type: 'image', data, mimeType }`。`data` 為 base64 編碼，`mimeType` 為 `image/*` 類型，兩者均為必需。
+
+回傳字串或其他 JSON 值時維持原有行為。僅在模型需要接收圖片內容時使用 `toolResult`。
+
+供應商適配器會將內容區塊轉換為各自的請求格式：Claude 與 Gemini 在工具結果內攜帶圖片，OpenAI Responses 在工具輸出中攜帶圖片，OpenAI Chat Completions 相容供應商會將圖片放入緊隨工具結果的使用者訊息，純文字工具呼叫也會將圖片附帶在同一則使用者訊息中。同一工具在這些供應商上無需撰寫額外程式碼。
+
 ## 底層參考
 
 下面這些是 `generateTask` 背後的底層原語。除非你的場景 `generateTask` 真的覆蓋不了 —— 例如需要在重試之間改寫請求或接入非標準管線 —— 否則不建議直接呼叫。
 
-### 連線設定 （Connection Profile） 解析
+### 連線設定（Connection Profile）解析
 
 Connection profile 是 Luker 連線管理員管理的一組**連線設定**（API 類型、模型、金鑰、代理等），與 chat completion preset **相互獨立**——前者描述「連到哪」，後者描述「按什麼參數生成」，可自由組合。
 

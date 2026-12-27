@@ -1,4 +1,16 @@
-import { invalidateResourceReadsByPrefix, readResourceJson, resourceQuery } from './resource-read.js';
+import {
+    createInvalidationAbortError,
+    getResourceReadGeneration,
+    getResourceResetEpoch,
+    readResourceJson,
+    readResourceText,
+    resourceQuery,
+} from './resource-read.js';
+import {
+    invalidatePresetListResourceReads,
+    invalidatePresetResourceReads,
+    invalidateThemeResourceReads,
+} from './lib/preset-resource-invalidation.js';
 import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from './util/concurrent-map.js';
 import { findCanonicalNameInList } from './util/lookup-name.js';
 import { t } from './i18n.js';
@@ -52,8 +64,47 @@ async function readNamedEntries(bucket, names, { signal, concurrency = BULK_RESO
     }, { signal, abortOnError: true });
 }
 
-export async function listNamedDocuments(bucket, { signal } = {}) {
+const primedNamedDocumentNames = new Map();
+
+/**
+ * Registers or clears a one-shot startup name list for a named-document bucket.
+ * The next `listNamedDocuments(bucket)` call consumes and deletes the entry.
+ */
+export function primeNamedDocumentNames(bucket, names) {
+    namedRoute(bucket);
+    if (names === null || names === undefined) {
+        primedNamedDocumentNames.delete(bucket);
+        return;
+    }
+    if (!Array.isArray(names)) {
+        throw new TypeError(`primeNamedDocumentNames: expected an array or null for ${bucket}`);
+    }
+    primedNamedDocumentNames.set(bucket, {
+        epoch: getResourceResetEpoch(),
+        names: [...names],
+    });
+}
+
+function consumePrimedNamedDocumentNames(bucket) {
+    if (!primedNamedDocumentNames.has(bucket)) {
+        return null;
+    }
+    const entry = primedNamedDocumentNames.get(bucket);
+    primedNamedDocumentNames.delete(bucket);
+    if (!entry || entry.epoch !== getResourceResetEpoch() || !Array.isArray(entry.names)) {
+        return null;
+    }
+    return entry.names;
+}
+
+export async function listNamedDocuments(bucket, { signal, usePrimed = true } = {}) {
     const route = namedRoute(bucket);
+    if (usePrimed) {
+        const primed = consumePrimedNamedDocumentNames(bucket);
+        if (primed !== null) {
+            return primed;
+        }
+    }
     const query = await resourceQuery({}, { signal });
     const { value } = await readResourceJson(`${route}/list?${query}`, { signal });
     return Array.isArray(value?.names) ? value.names : [];
@@ -106,22 +157,136 @@ function namedRoute(bucket) {
 }
 
 export async function listPresetDocuments(apiId, { signal } = {}) {
-    const query = await resourceQuery({ apiId });
+    const query = await resourceQuery({ apiId }, { signal });
     const { value } = await readResourceJson(`/api/presets/list?${query}`, { signal });
     return Array.isArray(value?.names) ? value.names : [];
 }
 
-export async function readPresetDocument(apiId, name, { signal } = {}) {
-    const query = await resourceQuery({ apiId, name });
-    const { value } = await readResourceJson(`/api/presets/get?${query}`, { signal });
-    return value;
+function presetReadError(code, resource, detail, extra = {}) {
+    const error = new Error(detail || code);
+    error.code = code;
+    error.resource = resource;
+    if (detail) {
+        error.detail = detail;
+    }
+    Object.assign(error, extra);
+    return error;
 }
 
-export async function loadNamedDocumentEntries(bucket, { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY } = {}) {
-    let names = await listNamedDocuments(bucket, { signal });
+async function readPresetEnvelopeSnapshot(apiId, name, { signal } = {}) {
+    const query = await resourceQuery({ apiId, name }, { signal });
+    const envelopeUrl = `/api/presets/envelope?${query}`;
+    const envelopeEpoch = getResourceResetEpoch();
+    const envelopeGeneration = getResourceReadGeneration(envelopeUrl);
+    const assertEnvelopeCurrent = () => {
+        if (signal?.aborted || getResourceResetEpoch() !== envelopeEpoch) {
+            throw new DOMException('The operation was aborted.', 'AbortError');
+        }
+        if (getResourceReadGeneration(envelopeUrl) !== envelopeGeneration) {
+            throw createInvalidationAbortError();
+        }
+    };
+
+    const { value: envelope } = await readResourceJson(envelopeUrl, { signal, retryOnInvalidation: false });
+    assertEnvelopeCurrent();
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
+        || !Object.prototype.hasOwnProperty.call(envelope, 'core')
+        || typeof envelope.hasExtensions !== 'boolean'
+        || !Array.isArray(envelope.extensionKeys)) {
+        throw presetReadError('invalid_resource', envelopeUrl, 'Preset envelope response has an invalid shape.');
+    }
+    if (!envelope.hasExtensions || envelope.extensionKeys.length === 0) {
+        return envelope.core;
+    }
+    if (!envelope.core || typeof envelope.core !== 'object' || Array.isArray(envelope.core)) {
+        throw presetReadError('invalid_resource', envelopeUrl, 'Preset envelope core must be an object when extensions are present.');
+    }
+
+    const extensionEntries = await mapWithConcurrency(
+        envelope.extensionKeys,
+        BULK_RESOURCE_READ_CONCURRENCY,
+        async (entry, _index, itemSignal) => {
+            assertEnvelopeCurrent();
+            if (typeof entry?.key !== 'string' || typeof entry?.etag !== 'string' || !entry.etag) {
+                throw presetReadError('invalid_resource', envelopeUrl, 'Preset envelope extension entry is invalid.');
+            }
+            const extQuery = await resourceQuery({ apiId, name, key: entry.key }, { signal: itemSignal });
+            const extUrl = `/api/presets/extension?${extQuery}`;
+            let result;
+            try {
+                result = await readResourceText(extUrl, { signal: itemSignal, retryOnInvalidation: false });
+            } catch (error) {
+                if (error?.status === 404) {
+                    throw presetReadError('read_conflict', extUrl, 'Preset extension disappeared after the envelope was read.', {
+                        apiId,
+                        name,
+                        key: entry.key,
+                        expected: entry.etag,
+                        actual: null,
+                    });
+                }
+                throw error;
+            }
+            assertEnvelopeCurrent();
+            if (result.etag !== entry.etag) {
+                throw presetReadError('read_conflict', extUrl, 'Preset extension validator does not match the envelope.', {
+                    apiId,
+                    name,
+                    key: entry.key,
+                    expected: entry.etag,
+                    actual: result.etag,
+                });
+            }
+            try {
+                return { key: entry.key, value: JSON.parse(result.text) };
+            } catch {
+                throw presetReadError('invalid_resource', extUrl, 'Preset extension body is not valid JSON.');
+            }
+        },
+        { signal, abortOnError: true },
+    );
+    assertEnvelopeCurrent();
+
+    const extensions = {};
+    for (const { key, value } of extensionEntries) {
+        Object.defineProperty(extensions, key, {
+            value,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        });
+    }
+    return { ...envelope.core, extensions };
+}
+
+export async function readPresetDocument(apiId, name, { signal } = {}) {
+    let conflictRetries = 0;
+    while (true) {
+        try {
+            return await readPresetEnvelopeSnapshot(apiId, name, { signal });
+        } catch (error) {
+            if (error?.name === 'AbortError' && error?.resourceInvalidated === true && !signal?.aborted) {
+                continue;
+            }
+            if (error?.code === 'read_conflict' && conflictRetries < 1) {
+                conflictRetries += 1;
+                continue;
+            }
+            throw error;
+        }
+    }
+}
+
+export async function loadNamedDocumentEntries(
+    bucket,
+    { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY, prefetchedNames, usePrimed = true } = {},
+) {
+    let names = Array.isArray(prefetchedNames)
+        ? [...prefetchedNames]
+        : await listNamedDocuments(bucket, { signal, usePrimed });
     let entries = await readNamedEntries(bucket, names, { signal, concurrency });
     if (entries.some(entry => entry?.missing)) {
-        names = await listNamedDocuments(bucket, { signal });
+        names = await listNamedDocuments(bucket, { signal, usePrimed: false });
         entries = await readNamedEntries(bucket, names, { signal, concurrency });
         assertNoMissing(entries);
     }
@@ -140,11 +305,11 @@ function resolveRequestedNamesWithoutFallback(names, rawSelected) {
     const matched = [];
     const seen = new Set();
     for (const candidate of rawList) {
-        const trimmed = typeof candidate === 'string' ? candidate.trim() : '';
-        if (!trimmed) {
+        const rawCandidate = typeof candidate === 'string' ? candidate : '';
+        if (!rawCandidate.trim()) {
             continue;
         }
-        const canonical = findCanonicalNameInList(names, trimmed, { caseInsensitive: true });
+        const canonical = findCanonicalNameInList(names, rawCandidate, { caseInsensitive: true });
         if (canonical && !seen.has(canonical)) {
             seen.add(canonical);
             matched.push(canonical);
@@ -166,15 +331,17 @@ function resolveRequestedNamesWithoutFallback(names, rawSelected) {
 export async function loadLazyNamedDocumentEntries(
     bucket,
     selectedNames = [],
-    { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY } = {},
+    { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY, prefetchedNames, usePrimed = true } = {},
 ) {
-    let names = await listNamedDocuments(bucket, { signal });
+    let names = Array.isArray(prefetchedNames)
+        ? [...prefetchedNames]
+        : await listNamedDocuments(bucket, { signal, usePrimed });
     let targets = resolveRequestedNamesWithoutFallback(names, selectedNames);
     let fetchedEntries = targets.length > 0
         ? await readNamedEntries(bucket, targets, { signal, concurrency })
         : [];
     if (fetchedEntries.some(entry => entry?.missing)) {
-        names = await listNamedDocuments(bucket, { signal });
+        names = await listNamedDocuments(bucket, { signal, usePrimed: false });
         targets = resolveRequestedNamesWithoutFallback(names, selectedNames);
         fetchedEntries = targets.length > 0
             ? await readNamedEntries(bucket, targets, { signal, concurrency })
@@ -251,9 +418,11 @@ export async function loadPresetDocumentEntries(apiId, { signal, concurrency = B
 export async function loadLazyPresetDocumentEntries(
     apiId,
     selectedNames = [],
-    { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY } = {},
+    { signal, concurrency = BULK_RESOURCE_READ_CONCURRENCY, prefetchedNames } = {},
 ) {
-    let names = await listPresetDocuments(apiId, { signal });
+    let names = Array.isArray(prefetchedNames)
+        ? [...prefetchedNames]
+        : await listPresetDocuments(apiId, { signal });
     let targets = resolveRequestedNamesWithoutFallback(names, selectedNames);
     let fetchedEntries = targets.length > 0
         ? await readPresetEntries(apiId, targets, { signal, concurrency })
@@ -380,18 +549,20 @@ export async function loadAllThemeDocuments(directory = null, { signal, concurre
         .sort((a, b) => a.name.localeCompare(b.name) || (a.source === 'user' ? -1 : 1));
 }
 
-export function invalidateThemeResourceReads() {
-    invalidateResourceReadsByPrefix('/api/themes/');
-}
+export {
+    invalidatePresetListResourceReads,
+    invalidatePresetResourceReads,
+    invalidateThemeResourceReads,
+};
 
 export async function listWorldInfoNames({ signal } = {}) {
-    const query = await resourceQuery();
+    const query = await resourceQuery({}, { signal });
     const { value } = await readResourceJson(`/api/worldinfo/list?${query}`, { signal });
     return Array.isArray(value?.names) ? value.names : [];
 }
 
 export async function readWorldInfoDocument(name, { signal } = {}) {
-    const query = await resourceQuery({ name });
+    const query = await resourceQuery({ name }, { signal });
     const { value } = await readResourceJson(`/api/worldinfo/get?${query}`, { signal });
     return value;
 }
@@ -445,6 +616,7 @@ export async function loadPresetResources({
     apiIds = PRESET_API_IDS,
     signal,
     concurrency = BULK_RESOURCE_READ_CONCURRENCY,
+    prefetchedCatalog = null,
 } = {}) {
     const requestedApis = Array.from(new Set(
         (Array.isArray(apiIds) ? apiIds : PRESET_API_IDS)
@@ -501,9 +673,22 @@ export async function loadPresetResources({
     };
 
     const namesByApi = new Map();
-    await mapWithConcurrency(requestedApis, concurrency, async (apiId, _index, itemSignal) => {
-        namesByApi.set(apiId, await listPresetDocuments(apiId, { signal: itemSignal }));
-    }, { signal, abortOnError: true });
+    const apisToList = [];
+    for (const apiId of requestedApis) {
+        const prefetched = prefetchedCatalog && typeof prefetchedCatalog === 'object'
+            ? prefetchedCatalog[apiId]
+            : null;
+        if (Array.isArray(prefetched)) {
+            namesByApi.set(apiId, [...prefetched]);
+        } else {
+            apisToList.push(apiId);
+        }
+    }
+    if (apisToList.length > 0) {
+        await mapWithConcurrency(apisToList, concurrency, async (apiId, _index, itemSignal) => {
+            namesByApi.set(apiId, await listPresetDocuments(apiId, { signal: itemSignal }));
+        }, { signal, abortOnError: true });
+    }
 
     const entriesByApi = await fetchEntriesForApis(requestedApis, namesByApi);
     const missingApis = requestedApis.filter(apiId => entriesByApi.get(apiId).some(entry => entry?.missing));

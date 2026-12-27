@@ -25,9 +25,8 @@
  *   5. The JSON files have no duplicate keys; a table never repeats a key.
  *   6. A `data-i18n` attribute never contains a known key with an
  *      unescaped `;` (splitI18nKeys would cut it into fragments).
- *   7. `addLocaleData` tables outside extensions only carry `sim.*` keys
- *      (the simulation-review namespace), and every `sim.*` key used by
- *      shared code exists in the simulation-review zh-cn and zh-tw tables.
+ *   7. `addLocaleData` tables outside extensions are disallowed unless listed
+ *      in `CORE_LOCALE_DATA_OWNERS`.
  *
  * Detection is AST-based (acorn, shipped with webpack): translator calls
  * `t('…')`, `i18n('…')`, `translate('…')`, `tr/tf/i18nFormat/translator`
@@ -65,17 +64,15 @@ const acorn = require('acorn');
 const DEFAULT_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 export const LOCALES = ['zh-cn', 'zh-tw'];
 export const SHARED_DIRS = ['iteration-library', 'lens-shared', 'lib', 'run-panel', 'skills'];
-export const LUKER_PLUGINS = ['orchestrator', 'memory-graph', 'character-editor-assistant', 'completion-preset-assistant', 'search-tools', 'card-app', 'workbench'];
-const TRANSLATOR_NAMES = new Set(['t', 'i18n', 'translate', 'tr', 'tf', 'i18nFormat', 'tFormat', 'translator']);
+export const LUKER_PLUGINS = ['orchestrator', 'memory-graph', 'search-tools', 'card-app', 'workbench'];
+const TRANSLATOR_NAMES = new Set(['t', 'i18n', 'translate', 'tr', 'tf', 'i18nFormat', 'tFormat', 'translator', 'T']);
 const SCOPED_FACTORIES = new Set(['createPluginI18n', 'createScopedI18n']);
 const CORE_TRANSLATOR_PROPS = new Set(['translate', 't']);
 const CONTEXT_OBJECT_NAMES = new Set(['__ctx']);
-const SIM_TABLE_OWNER = 'core:iteration-library/simulation-review';
 export const CORE_LOCALE_DATA_OWNERS = new Set([
     'core:lens-shared/locale-data',
     'core:run-panel/locale-data',
 ]);
-const SIM_PREFIX = 'sim.';
 
 function toPosix(p) {
     return p.split(sep).join('/');
@@ -171,8 +168,16 @@ const DATA_I18N_RE = /data-i18n\s*=\s*(["'])([\s\S]*?)\1/g;
 function dataI18nValues(text) {
     const out = [];
     DATA_I18N_RE.lastIndex = 0;
+    const decodeHtml = s => s
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;|&#39;/g, '\'')
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+        .replace(/&amp;/g, '&');
     let m;
-    while ((m = DATA_I18N_RE.exec(text)) !== null) out.push(m[2]);
+    while ((m = DATA_I18N_RE.exec(text)) !== null) out.push(decodeHtml(m[2]));
     return out;
 }
 
@@ -404,7 +409,10 @@ export function collectInventory(root = DEFAULT_ROOT) {
     const publicDir = resolve(root, 'public');
     const rel = p => toPosix(relative(root, p));
     const isScanned = r => !r.startsWith('public/lib/')
+        && !r.startsWith('public/scripts/vendor/')
         && !r.startsWith('public/scripts/extensions/third-party/')
+        && !r.startsWith('public/scripts/extensions/tts/lib/')
+        && !r.startsWith('public/scripts/extensions/quick-reply/lib/')
         && !r.includes('.bundle.')
         && !r.endsWith('.min.js');
     const jsFiles = listFiles(publicDir, ['.js', '.mjs']).filter(f => isScanned(rel(f)));
@@ -557,6 +565,30 @@ export function collectInventory(root = DEFAULT_ROOT) {
         const lukerPlugin = LUKER_PLUGINS.includes(owner);
         walk(ast, n => {
             if (inTable(n)) return;
+            if (n.type === 'CallExpression' && n.callee?.type === 'MemberExpression' && !n.callee.computed) {
+                const mName = n.callee.property?.name;
+                if ((mName === 'setAttribute' || mName === 'attr') && stringValue(n.arguments[0]) === 'data-i18n') {
+                    const raw = stringValue(n.arguments[1]);
+                    if (raw) {
+                        dataI18n.push({ file: r, line: n.loc.start.line, raw });
+                        for (const k of splitI18nKeys(raw)) {
+                            addLiteral(k, r);
+                            if (shared) addShared(k, `${r}:${n.loc.start.line}`);
+                        }
+                    }
+                }
+            } else if (n.type === 'AssignmentExpression' && n.left?.type === 'MemberExpression'
+                && n.left.property?.name === 'i18n' && n.left.object?.type === 'MemberExpression'
+                && n.left.object.property?.name === 'dataset') {
+                const raw = stringValue(n.right);
+                if (raw) {
+                    dataI18n.push({ file: r, line: n.loc.start.line, raw });
+                    for (const k of splitI18nKeys(raw)) {
+                        addLiteral(k, r);
+                        if (shared) addShared(k, `${r}:${n.loc.start.line}`);
+                    }
+                }
+            }
             if (n.type === 'Literal' && typeof n.value === 'string') {
                 addLiteral(n.value, r);
                 for (const raw of dataI18nValues(n.value)) {
@@ -705,7 +737,6 @@ export function runChecks(inv) {
         push('interpolated-call', `${c.site}: interpolated template literal ${c.expression} passed to a non-tagged translator; use i18nFormat/tFormat with '\${0}' placeholders or tagged t\`...\``);
     }
 
-    const simTables = Object.fromEntries(LOCALES.map(l => [l, inv.tables.find(t => t.owner === SIM_TABLE_OWNER && t.locale === l)]));
     const coreLocaleDataEntries = Object.fromEntries(LOCALES.map(l => {
         const keys = new Set();
         for (const t of inv.tables) {
@@ -718,9 +749,7 @@ export function runChecks(inv) {
     for (const [key, sites] of [...inv.sharedCalls].sort((a, b) => a[0].localeCompare(b[0]))) {
         const where = [...sites].sort().join(', ');
         for (const locale of LOCALES) {
-            if (key.startsWith(SIM_PREFIX)) {
-                if (!simTables[locale]?.entries.has(key)) push('shared-sim-missing', `${locale}: ${JSON.stringify(key)} missing from the simulation-review table (used at ${where})`);
-            } else if (!Object.hasOwn(inv.json[locale], key) && !coreLocaleDataEntries[locale].has(key)) {
+            if (!Object.hasOwn(inv.json[locale], key) && !coreLocaleDataEntries[locale].has(key)) {
                 push('shared-missing', `public/locales/${locale}.json lacks shared key ${JSON.stringify(key)} (used at ${where})`);
             }
         }
@@ -729,7 +758,7 @@ export function runChecks(inv) {
     for (const t of inv.tables) {
         if (t.owner.startsWith('core:') && !CORE_LOCALE_DATA_OWNERS.has(t.owner)) {
             for (const [k, e] of t.entries) {
-                if (!k.startsWith(SIM_PREFIX)) push('core-table', `${t.file}:${e.line} (${t.locale}): non-plugin addLocaleData table defines ${JSON.stringify(k)}; move it to public/locales/${t.locale}.json`);
+                push('core-table', `${t.file}:${e.line} (${t.locale}): non-plugin addLocaleData table defines ${JSON.stringify(k)}; move it to public/locales/${t.locale}.json`);
             }
             continue;
         }
@@ -794,9 +823,7 @@ export function runChecks(inv) {
         for (const [key, sites] of [...calls].sort((a, b) => a[0].localeCompare(b[0]))) {
             const where = [...sites].sort().join(', ');
             for (const locale of LOCALES) {
-                if (key.startsWith(SIM_PREFIX)) {
-                    if (!simTables[locale]?.entries.has(key)) push('plugin-missing', `${plugin} (${locale}): ${JSON.stringify(key)} missing from the simulation-review table (used at ${where})`);
-                } else if (!slot[locale]?.has(key) && !Object.hasOwn(inv.json[locale], key) && !coreLocaleDataEntries[locale].has(key)) {
+                if (!slot[locale]?.has(key) && !Object.hasOwn(inv.json[locale], key) && !coreLocaleDataEntries[locale].has(key)) {
                     push('plugin-missing', `${plugin} (${locale}): lacks key ${JSON.stringify(key)} (used at ${where})`);
                 }
             }

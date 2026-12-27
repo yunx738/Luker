@@ -9,15 +9,19 @@ import { dispatchLog as console } from '../../logging.js';
 // Both streaming and non-streaming upstream Cohere v2 responses are relayed
 // verbatim in their native wire format.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { convertCohereMessages, getPromptNames } from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
 import { normalizeReasoningToken } from './reasoning-params.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
 import {
     emitCapabilityConflict,
     handleProviderDispatchError,
     relayUpstreamResponse,
+    resolveProxyCapableEndpoint,
 } from './upstream-relay.js';
 import {
     normalizeChatRequest,
@@ -37,18 +41,26 @@ const API_COHERE_V2 = 'https://api.cohere.ai/v2';
 export async function dispatchCohere(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
-    const apiKey = ctx.secrets.read(SECRET_KEYS.COHERE) || '';
-
-    if (!apiKey) {
-        console.warn('Cohere API key is missing.');
-        const err = new Error('Cohere API key is missing');
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
-        return;
-    }
 
     try {
-        const convertedHistory = convertCohereMessages(body.messages, getPromptNames({ body }));
+        const endpoint = resolveProxyCapableEndpoint('cohere', body, API_COHERE_V2, SECRET_KEYS.COHERE, ctx);
+        const apiUrl = endpoint.url;
+        const apiKey = endpoint.apiKey;
+        const isCustomEndpoint = endpoint.mode !== 'official';
+
+        if (!isCustomEndpoint && !apiKey && !shouldSuppressSavedSecretForCustomHeaders(body)) {
+            console.warn('Cohere API key is missing.');
+            const err = createDispatchHttpError('Cohere API key is missing', 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+
+        const convertedHistory = convertCohereMessages(
+            hoistToolMediaToUserMessages(body.messages),
+            getPromptNames({ body }),
+            { isCustomEndpoint },
+        );
         const tools = [];
 
         if (Array.isArray(body.tools) && body.tools.length > 0) {
@@ -107,18 +119,19 @@ export async function dispatchCohere(ctx) {
             requestBody.thinking = { type: 'enabled' };
         }
 
-        normalizeChatRequest(requestBody, { source: 'cohere', model: body.model });
+        normalizeChatRequest(requestBody, { source: 'cohere', model: body.model, isCustomEndpoint });
 
-        const fetchUrl = API_COHERE_V2 + '/chat';
+        const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat' : apiUrl + '/chat';
         const headers = {
             'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + apiKey,
+            ...(apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {}),
         };
         applyAdditionalParameters(requestBody, headers, body);
 
         const capabilityConflict = validateChatRequest({
             source: 'cohere',
             model: body.model,
+            isCustomEndpoint,
             frequencyPenalty: requestBody.frequency_penalty,
             presencePenalty: requestBody.presence_penalty,
         });

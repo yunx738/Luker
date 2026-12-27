@@ -24,6 +24,11 @@ new Popup(content: string | HTMLElement | JQuery, type: POPUP_TYPE, inputValue?:
 | `customButtons` | `{ text, tooltip?, result?, classes?, icon?, action?, appendAtEnd? }` 数组 |
 | `customInputs` | `{ id, label, tooltip?, defaultState?, type?, rows?, min?, max?, step?, disabled? }` 数组 |
 | `allowEscapeClose` | 是否允许 Esc 关闭 |
+| `closeOnBackdropClick` | 点击遮罩背景时取消并关闭弹窗 |
+| `danger` | 将确认按钮渲染为危险操作样式 |
+| `flush` | 移除默认内边距以承载自定义铺满布局 |
+| `className` | 追加到弹窗元素的空格分隔 CSS 类名 |
+| `ariaLabel` | 设置到弹窗元素的无障碍标签 |
 | `onOpen(popup)` / `onClosing(popup)` / `onClose(popup)` | 生命周期钩子 |
 | `cropAspect` / `cropImage` | CROP 类型配置 |
 
@@ -315,13 +320,13 @@ renderLukerTabs(options: {
 
 ```js
 // Layer 1 — ESM
-import { renderLukerTabs } from '/scripts/extensions/luker-tabs.js';
+import { renderLukerTabs } from '/scripts/lib/luker-tabs.js';
 
 // Layer 2 — lukerContext
 const { renderLukerTabs } = lukerContext;
 
 // Layer 3 — getContext
-const { renderLukerTabs } = SillyTavern.getContext();
+const { renderLukerTabs } = Luker.getContext();
 ```
 
 | 字段 | 类型 | 说明 |
@@ -363,13 +368,13 @@ renderFieldHelpButton(options: {
 
 ```js
 // Layer 1 — ESM
-import { renderFieldHelpButton } from '/scripts/extensions/field-help.js';
+import { renderFieldHelpButton } from '/scripts/lib/field-help.js';
 
 // Layer 2 — lukerContext
 const { renderFieldHelpButton } = lukerContext;
 
 // Layer 3 — getContext
-const { renderFieldHelpButton } = SillyTavern.getContext();
+const { renderFieldHelpButton } = Luker.getContext();
 ```
 
 | 字段 | 类型 | 说明 |
@@ -386,6 +391,52 @@ const labelHtml = `<label>Query rewrite ${ctx.renderFieldHelpButton({
     bodyHtml: escapeHtml('Rewrites the raw query for better vector search…'),
 })}</label>`;
 ```
+
+### showUndoToast
+
+```ts
+showUndoToast(options: {
+    message: string,
+    title?: string,
+    timeoutMs?: number,
+    onUndo?: () => Promise<void> | void,
+    onCommit?: () => Promise<void> | void,
+}): { dismiss: () => void }
+```
+
+显示附带撤销按钮的限时提示条。用户在 `timeoutMs` 窗口内点击撤销时执行 `onUndo`，超时未操作时执行 `onCommit`。Layer 1 由 `/scripts/undo-toast.js` 导出，同时挂载在 `context.showUndoToast` 与 `context.ui.showUndoToast`。
+
+### 选择器与标签输入原语
+
+```ts
+createLukerSelect(options?: object): HTMLDivElement
+enhanceLukerSelect(selectEl: HTMLSelectElement, options?: object): object
+syncLukerSelect(selectEl: HTMLSelectElement, nextValue?: string | string[]): void
+destroyLukerSelect(selectEl: HTMLSelectElement): void
+isLukerSelectActive(targetEl?: Element | null, options?: { includeFocus?: boolean }): boolean
+closeLukerSelectsIn(rootEl: Element | Document | null): void
+destroyLukerSelectsIn(rootEl: Element | Document | null): void
+
+enhanceLukerTagInput(selectEl: HTMLSelectElement, options?: object): object
+syncLukerTagInput(selectEl: HTMLSelectElement): void
+destroyLukerTagInput(selectEl: HTMLSelectElement): void
+```
+
+面向原生 `<select>` 下拉框与多值标签输入的创建与渐进增强原语。Layer 1 由 `/scripts/lens-shared/select.js` 与 `/scripts/lens-shared/tag-input.js` 导出，在 `lukerContext`、`getContext()` 顶层以及冻结命名空间 `context.ui` 中保持同一引用；`context.ui` 汇聚 `renderLukerTabs`、`renderFieldHelpButton`、`showUndoToast`、`createLukerSelect`、`enhanceLukerSelect`、`syncLukerSelect`、`destroyLukerSelect`、`isLukerSelectActive`、`closeLukerSelectsIn`、`destroyLukerSelectsIn`、`enhanceLukerTagInput`、`syncLukerTagInput` 与 `destroyLukerTagInput`。
+
+### behaviorSummary
+
+```ts
+context.behaviorSummary: {
+    createExternalFieldFocuser(): object,
+    renderTemplateParts(template: string, tokens?: Record<string, any>): DocumentFragment,
+    createBehaviorSummary(options: object): object,
+    mountBehaviorSummary(options: object): { update: () => void, destroy: () => void },
+    summaryModelToLines(model: object): string[],
+}
+```
+
+渲染实时行为摘要卡片的共享辅助集合，用于工作台视图、抽屉与弹窗。点击摘要中的交互标记会自动展开折叠区域、定位并高亮对应的表单控件。Layer 1 由 `/scripts/lens-shared/behavior-summary.js` 导出，与 `lukerContext.behaviorSummary` 及 `getContext().behaviorSummary` 保持同一引用。
 
 ## 主题
 
@@ -422,7 +473,7 @@ interface DeleteUserThemeResult {
 context.themes.delete(name: string): Promise<DeleteUserThemeResult>
 ```
 
-按名称调用 `POST /api/themes/delete` 删除用户主题，并同步刷新主题选择器、客户端缓存、本地自定义 CSS 草稿、`power_user.theme_overrides` 覆盖配置与本地配色记录。
+按名称调用 `POST /api/themes/delete` 删除用户主题，并同步刷新主题选择器、客户端缓存、本地主题样式草稿、`power_user.theme_overrides` 覆盖配置与本地配色记录。
 
 - 删除未启用的用户主题时保持当前主题不变，不切换也不重新应用样式；若被删除的用户主题与当前启用的内置主题同名，Luker 自动将该内置主题的覆盖设置与配色键从 `builtin:<name>` 迁回 `<name>`。
 - 删除当前启用的用户主题时，自动回退至同名内置主题或剩余首套主题并重新应用样式。
@@ -437,3 +488,40 @@ for (const entry of unusedUserThemes) {
     await ctx.themes.delete(entry.name);
 }
 ```
+
+### themes.rename
+
+```ts
+context.themes.rename(oldName: string, newName: string): Promise<object>
+```
+
+通过 `POST /api/themes/rename` 原子重命名用户主题，同步更新客户端缓存、`power_user.theme_overrides`、本地主题样式草稿、配色偏好与主题选择器。
+
+### themes.deleteBatch / themes.restore
+
+```ts
+context.themes.deleteBatch(
+    names: string[],
+    options?: { undoable?: boolean },
+): Promise<{
+    removed: string[],
+    failed: Array<{ name: string, error: Error }>,
+    undoToken: string | null,
+    expiresAt: number | null,
+    wasActiveName: string | null,
+    fallbackError: Error | null,
+    activeTheme: ThemeSummary | null,
+    localExtrasByName: Record<string, { cssDraft?: object | null, palettePref?: string | null }>,
+}>
+
+context.themes.restore(
+    tokenId: string,
+    context?: {
+        deletedNames?: string[],
+        wasActiveName?: string | null,
+        localExtrasByName?: Record<string, { cssDraft?: object | null, palettePref?: string | null }>,
+    },
+): Promise<object>
+```
+
+`themes.deleteBatch()` 通过 `POST /api/themes/delete-batch` 在单次原子请求中删除一个或多个用户主题，`undoable` 未设为 `false` 时生成服务端回收站恢复凭据，并在删除激活主题时仅执行一次回退切换。`themes.restore()` 根据 `themes.deleteBatch()` 返回的凭据恢复主题并重新同步客户端缓存与本地覆盖配置。

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // Order-independent registry behind the Workbench public API: workspaces,
-// iterate targets, Ask providers, Suggest rule providers, extension settings
-// declarations, and deferred/live open() routing. Safe to use before DOM ready
-// or APP_READY.
+// Ask providers, Suggest rule providers, extension agent tools, extension
+// settings declarations, and deferred/live open() routing. Safe to use before
+// DOM ready or APP_READY.
 
 import { accountLocalStorage } from '../../lens-shared/current-account.js';
 import { createSettingsRegistry } from './model/settings-registry.js';
+import { validateAgentToolSpec } from './model/custom-tools.js';
 
 const SETTINGS_KEY = 'workbench';
 const LEGACY_SETTINGS_KEY = 'luker_workbench';
@@ -124,9 +125,9 @@ export function isWorkspaceEnabled(ws, opts = {}) {
 
 export function createWorkbenchRegistry() {
     const workspaces = new Map();
-    const iterateTargets = new Map();
     const askProviders = new Map();
     const suggestRuleProviders = new Map();
+    const agentTools = new Map();
     const listeners = new Set();
     const uiModeListeners = new Set();
     let seq = 0;
@@ -137,12 +138,17 @@ export function createWorkbenchRegistry() {
     let pendingPresetPackModal = null;
     let fallbackUiMode = null;
     let fallbackEntryMode = 'topbar';
+    let scheduledNotify = false;
+    let notifyToken = 0;
     const settings = createSettingsRegistry({
         onChange: () => notify(),
+        onExternalChange: () => scheduleNotify(),
         open: (opts) => open(opts),
     });
 
     function notify() {
+        scheduledNotify = false;
+        notifyToken += 1;
         for (const fn of [...listeners]) {
             try {
                 fn();
@@ -150,6 +156,16 @@ export function createWorkbenchRegistry() {
                 console.error('[workbench/registry] subscriber failed', err);
             }
         }
+    }
+
+    function scheduleNotify() {
+        if (scheduledNotify) return;
+        scheduledNotify = true;
+        const token = notifyToken;
+        queueMicrotask(() => {
+            if (!scheduledNotify || notifyToken !== token) return;
+            notify();
+        });
     }
 
     function notifyUiMode(next, prev) {
@@ -279,16 +295,63 @@ export function createWorkbenchRegistry() {
         return registerInMap(workspaces, workspaceDef, 'registerWorkspace');
     }
 
-    function registerIterateTarget(targetDef) {
-        return registerInMap(iterateTargets, targetDef, 'registerIterateTarget');
-    }
-
     function registerAskProvider(providerDef) {
         return registerInMap(askProviders, providerDef, 'registerAskProvider');
     }
 
     function registerSuggestRuleProvider(providerDef) {
         return registerInMap(suggestRuleProviders, providerDef, 'registerSuggestRuleProvider');
+    }
+
+    function registerAgentTool(spec) {
+        const entry = validateAgentToolSpec(spec);
+        const { name } = entry;
+        if (agentTools.has(name)) {
+            console.warn(`[workbench] registerAgentTool: overwriting existing extension tool '${name}'.`);
+        }
+        const token = Symbol(name);
+        const existing = agentTools.get(name);
+        agentTools.set(name, {
+            token,
+            seq: existing ? existing.seq : ++seq,
+            entry,
+        });
+        notify();
+        return () => {
+            if (agentTools.get(name)?.token !== token) return;
+            agentTools.delete(name);
+            notify();
+        };
+    }
+
+    function unregisterAgentTool(name) {
+        const key = String(name ?? '').trim();
+        if (!key || !agentTools.has(key)) return false;
+        agentTools.delete(key);
+        notify();
+        return true;
+    }
+
+    function getAgentTools() {
+        return [...agentTools.values()]
+            .sort((a, b) => a.seq - b.seq)
+            .map(({ entry }) => ({
+                ...entry,
+                parameters: JSON.parse(JSON.stringify(entry.parameters)),
+                schema: JSON.parse(JSON.stringify(entry.schema)),
+            }));
+    }
+
+    function listAgentTools() {
+        return [...agentTools.values()]
+            .sort((a, b) => a.seq - b.seq)
+            .map(({ entry }) => ({
+                name: entry.name,
+                displayName: entry.displayName,
+                description: entry.description,
+                parameters: JSON.parse(JSON.stringify(entry.parameters)),
+                source: entry.source,
+            }));
     }
 
     function filterIfNeeded(list, { enabledOnly = false, ctx = null, uiMode = null } = {}) {
@@ -300,10 +363,6 @@ export function createWorkbenchRegistry() {
 
     function getWorkspaces(opts = {}) {
         return filterIfNeeded(sortEntries(workspaces.values()), opts);
-    }
-
-    function getIterateTargets(opts = {}) {
-        return filterIfNeeded(sortEntries(iterateTargets.values()), opts);
     }
 
     function getAskProviders(opts = {}) {
@@ -399,9 +458,9 @@ export function createWorkbenchRegistry() {
 
     function reset() {
         workspaces.clear();
-        iterateTargets.clear();
         askProviders.clear();
         suggestRuleProviders.clear();
+        agentTools.clear();
         listeners.clear();
         uiModeListeners.clear();
         settings.reset();
@@ -412,13 +471,18 @@ export function createWorkbenchRegistry() {
         pendingPresetPackModal = null;
         fallbackUiMode = null;
         fallbackEntryMode = 'topbar';
+        scheduledNotify = false;
+        notifyToken += 1;
     }
 
     return {
         registerWorkspace,
-        registerIterateTarget,
         registerAskProvider,
         registerSuggestRuleProvider,
+        registerAgentTool,
+        unregisterAgentTool,
+        getAgentTools,
+        listAgentTools,
         registerSettings: (def) => settings.register(def),
         getSettingsDefs: (opts) => settings.list(opts),
         getSettingsDef: (id) => settings.get(id),
@@ -429,7 +493,6 @@ export function createWorkbenchRegistry() {
         openPresetPackModal,
         setPresetPackModalHandler,
         getWorkspaces,
-        getIterateTargets,
         getAskProviders,
         getSuggestRuleProviders,
         getUiMode,
@@ -439,6 +502,7 @@ export function createWorkbenchRegistry() {
         setEntryMode,
         subscribe,
         notify,
+        scheduleNotify,
         reset,
     };
 }
@@ -446,9 +510,12 @@ export function createWorkbenchRegistry() {
 export const defaultRegistry = createWorkbenchRegistry();
 
 export const registerWorkspace = (...args) => defaultRegistry.registerWorkspace(...args);
-export const registerIterateTarget = (...args) => defaultRegistry.registerIterateTarget(...args);
 export const registerAskProvider = (...args) => defaultRegistry.registerAskProvider(...args);
 export const registerSuggestRuleProvider = (...args) => defaultRegistry.registerSuggestRuleProvider(...args);
+export const registerAgentTool = (...args) => defaultRegistry.registerAgentTool(...args);
+export const unregisterAgentTool = (...args) => defaultRegistry.unregisterAgentTool(...args);
+export const getAgentTools = (...args) => defaultRegistry.getAgentTools(...args);
+export const listAgentTools = (...args) => defaultRegistry.listAgentTools(...args);
 export const registerSettings = (...args) => defaultRegistry.registerSettings(...args);
 export const getSettingsDefs = (...args) => defaultRegistry.getSettingsDefs(...args);
 export const getSettingsDef = (...args) => defaultRegistry.getSettingsDef(...args);
@@ -459,7 +526,6 @@ export const setCollapseHandler = (...args) => defaultRegistry.setCollapseHandle
 export const openPresetPackModal = (...args) => defaultRegistry.openPresetPackModal(...args);
 export const setPresetPackModalHandler = (...args) => defaultRegistry.setPresetPackModalHandler(...args);
 export const getWorkspaces = (...args) => defaultRegistry.getWorkspaces(...args);
-export const getIterateTargets = (...args) => defaultRegistry.getIterateTargets(...args);
 export const getAskProviders = (...args) => defaultRegistry.getAskProviders(...args);
 export const getSuggestRuleProviders = (...args) => defaultRegistry.getSuggestRuleProviders(...args);
 export const getUiMode = (...args) => defaultRegistry.getUiMode(...args);
@@ -469,4 +535,5 @@ export const getEntryMode = (...args) => defaultRegistry.getEntryMode(...args);
 export const setEntryMode = (...args) => defaultRegistry.setEntryMode(...args);
 export const subscribe = (...args) => defaultRegistry.subscribe(...args);
 export const notify = (...args) => defaultRegistry.notify(...args);
+export const scheduleNotify = (...args) => defaultRegistry.scheduleNotify(...args);
 export const resetRegistry = () => defaultRegistry.reset();

@@ -30,10 +30,28 @@ export function buildRequestBodyFromEmbedProfile(profile) {
         : '';
     const secretId = String(profile['secret-id'] || '').trim();
 
-    // Triplet — aligned with chat-completion endpoints.
-    if (apiUrl) body.reverse_proxy = apiUrl;
-    if (apiUrl && proxyPassword) body.proxy_password = proxyPassword;
-    if (secretId) body.secret_id = secretId;
+    // Cloud sources without a legacy proxy password emit `base_url` (even when
+    // using the default active secret slot where `secretId` is empty) so the
+    // backend resolves the saved credential instead of expecting proxy_password.
+    const isLocalOrExtrasSource = source === 'ollama'
+        || source === 'llamacpp'
+        || source === 'vllm'
+        || source === 'koboldcpp'
+        || source === 'extras';
+    const useBaseUrl = !proxyPassword && !isLocalOrExtrasSource;
+    if (apiUrl) {
+        if (useBaseUrl) {
+            body.base_url = apiUrl;
+        } else {
+            body.reverse_proxy = apiUrl;
+            if (proxyPassword) body.proxy_password = proxyPassword;
+        }
+    }
+    if (secretId) {
+        body.secret_id = secretId;
+    } else if (useBaseUrl && apiUrl && (profile['strict-secret-id'] === true || profile['strict-secret-id'] === 'true')) {
+        body.strict_secret_id = true;
+    }
 
     // Local-backend fallback: the legacy `apiUrl` body field is still consulted by
     // the backend when `reverse_proxy` is absent, so propagate it explicitly to
@@ -104,9 +122,20 @@ export function buildRequestBodyFromRerankProfile(profile) {
         : '';
     const secretId = String(profile['secret-id'] || '').trim();
 
-    if (apiUrl) body.reverse_proxy = apiUrl;
-    if (apiUrl && proxyPassword) body.proxy_password = proxyPassword;
-    if (secretId) body.secret_id = secretId;
+    const useBaseUrl = !proxyPassword && source !== 'custom';
+    if (apiUrl) {
+        if (useBaseUrl) {
+            body.base_url = apiUrl;
+        } else {
+            body.reverse_proxy = apiUrl;
+            if (proxyPassword) body.proxy_password = proxyPassword;
+        }
+    }
+    if (secretId) {
+        body.secret_id = secretId;
+    } else if (useBaseUrl && apiUrl && (profile['strict-secret-id'] === true || profile['strict-secret-id'] === 'true')) {
+        body.strict_secret_id = true;
+    }
 
     // Backward compat with the legacy custom-rerank body fields. The backend
     // prefers the triplet but accepts these as a fallback.

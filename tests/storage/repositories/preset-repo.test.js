@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { PresetRepo } from '../../../src/storage/repositories/preset-repo.js';
 import { ConflictError, NotFoundError } from '../../../src/storage/errors.js';
 import { CONTRACT_HARNESSES } from '../harness/contract-harness.js';
@@ -31,6 +33,31 @@ describe.each(CONTRACT_HARNESSES)('PresetRepo on $name — basic CRUD', ({ make 
         expect(await repo.exists(h.handle, 'openai', 'x')).toBe(false);
         await repo.save(h.handle, 'openai', 'x', { a: 1 });
         expect(await repo.exists(h.handle, 'openai', 'x')).toBe(true);
+    });
+
+    test('exists returns true and delete succeeds when stored preset JSON is corrupt', async () => {
+        if (h.engine.kind === 'fs') {
+            fs.mkdirSync(h.dirs.openAI_Settings, { recursive: true });
+            fs.writeFileSync(path.join(h.dirs.openAI_Settings, 'corrupt.json'), '{not valid json', 'utf8');
+        } else if (h.engine.kind === 'sqlite') {
+            h.engine._dbFor(h.handle);
+            const db = h.engine._dbs.get(h.handle);
+            db.prepare('INSERT INTO presets (handle, dir_key, name, doc, updated_at) VALUES (?, ?, ?, ?, ?)')
+                .run(h.handle, 'openAI_Settings', 'corrupt', '{not valid json', Date.now());
+        } else if (h.engine.kind === 'mysql') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._conn.execute(
+                'INSERT INTO presets (handle, dir_key, name, doc, updated_at) VALUES (?, ?, ?, ?, ?)',
+                [h.handle, 'openAI_Settings', 'corrupt', '["not an object"]', Date.now()],
+            ));
+        } else if (h.engine.kind === 'postgres') {
+            await h.engine.withTransaction(h.handle, (tx) => tx._client.query(
+                'INSERT INTO presets (handle, dir_key, name, doc, updated_at) VALUES ($1, $2, $3, $4::jsonb, $5)',
+                [h.handle, 'openAI_Settings', 'corrupt', '["not an object"]', Date.now()],
+            ));
+        }
+        expect(await repo.exists(h.handle, 'openai', 'corrupt')).toBe(true);
+        expect(await repo.delete(h.handle, 'openai', 'corrupt')).toBe(true);
+        expect(await repo.exists(h.handle, 'openai', 'corrupt')).toBe(false);
     });
 
     test('delete returns true when present and cascades sidecars', async () => {
@@ -210,5 +237,31 @@ describe.each(CONTRACT_HARNESSES)('PresetRepo on $name — renameStates', ({ mak
         // Source is unchanged; pre-existing target is preserved.
         expect(await repo.getState(h.handle, 'openai', 'old', 'a')).toEqual({ v: 1 });
         expect(await repo.getState(h.handle, 'openai', 'new', 'a')).toEqual({ v: 'pre-existing' });
+    });
+
+    test('list returns presets in deterministic code-point order across engines', async () => {
+        for (const name of ['zeta', 'Beta', 'amber', 'Apex']) {
+            await repo.save(h.handle, 'openai', name, { name });
+        }
+        const entries = await repo.list(h.handle, 'openai');
+        expect(entries.map((e) => e.key.name)).toEqual(['Apex', 'Beta', 'amber', 'zeta']);
+    });
+
+    test('listWithDocs returns sorted name + full doc scoped to apiId and rejects invalid apiId', async () => {
+        expect(await repo.listWithDocs(h.handle, 'openai')).toEqual([]);
+        await repo.save(h.handle, 'openai', 'Zeta', { marker: 'z', temperature: 0.5 });
+        await repo.save(h.handle, 'openai', 'Alpha', { marker: 'a', temperature: 0.1 });
+        await repo.save(h.handle, 'openai', 'Mid', { marker: 'm', temperature: 0.3 });
+        await repo.save(h.handle, 'novel', 'Alpha', { marker: 'novel-side' });
+
+        const oa = await repo.listWithDocs(h.handle, 'openai');
+        expect(oa.map((e) => e.name)).toEqual(['Alpha', 'Mid', 'Zeta']);
+        expect(oa[0].doc).toEqual({ marker: 'a', temperature: 0.1 });
+        expect(oa[2].doc).toEqual({ marker: 'z', temperature: 0.5 });
+
+        const nv = await repo.listWithDocs(h.handle, 'novel');
+        expect(nv).toEqual([{ name: 'Alpha', doc: { marker: 'novel-side' } }]);
+
+        await expect(repo.listWithDocs(h.handle, 'not-an-api')).rejects.toThrow(/invalid apiId/);
     });
 });

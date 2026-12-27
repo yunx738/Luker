@@ -31,11 +31,13 @@ import { dispatchLog as console } from '../../logging.js';
 //     the retry loop; retained the retry-loop-only fetch for the same
 //     wire behaviour without the redundant call.
 
+import { attachDispatchHttpStatus } from '../../context.js';
 import path from 'node:path';
-import { delay, isValidUrl } from '../../../util.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { extractImageMeta } from '../../../request-inspector.js';
-import { rejectUnsupportedReferences, resolveSdSecret } from './sd-auth.js';
+import { abortableDelay } from '../../../endpoints/backends/model-list-probe-utils.js';
+import { fetchGeneratedMediaResponse, isWebUrl } from './download-image.js';
+import { buildSdAuthHeaders, handleSdDispatchError, rejectUnsupportedReferences, resolveSdApiUrl, resolveSdSecret } from './sd-auth.js';
 
 const DEFAULT_API_URL = 'https://api.z.ai/api/paas/v4/images/generations';
 const IMAGE_FETCH_MAX_ATTEMPTS = 5;
@@ -60,23 +62,26 @@ export async function dispatchSdZai(ctx) {
     try {
         rejectUnsupportedReferences('Z.AI', body.references);
     } catch (err) {
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
+    const customApiUrl = resolveSdApiUrl(body);
     let key;
     try {
-        key = resolveSdSecret(ctx, [SECRET_KEYS.ZAI]);
+        key = resolveSdSecret(ctx, [SECRET_KEYS.ZAI], { allowEmpty: Boolean(customApiUrl) });
     } catch (err) {
         console.warn('Z.AI key not found.');
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
     try {
-        const apiUrl = resolveZaiImageUrl(body.api_url);
+        const apiUrl = resolveZaiImageUrl(resolveSdApiUrl(body));
         console.debug('Z.AI image request:', body);
 
         ctx.inspection.attach(apiUrl, key);
@@ -84,7 +89,7 @@ export async function dispatchSdZai(ctx) {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(ctx, key),
             },
             body: JSON.stringify({
                 prompt: body.prompt,
@@ -122,7 +127,7 @@ export async function dispatchSdZai(ctx) {
         console.debug('Z.AI image response:', data);
 
         const urlString = String(data?.data?.[0]?.url ?? '');
-        if (!urlString || !isValidUrl(urlString)) {
+        if (!urlString || !isWebUrl(urlString)) {
             console.warn('Z.AI returned an invalid image URL.');
             const err = new Error('Z.AI returned an invalid image URL');
             ctx.inspection.failImage(err, 500);
@@ -131,21 +136,14 @@ export async function dispatchSdZai(ctx) {
         }
 
         const url = new URL(urlString);
-        if (!url.hostname.endsWith('.z.ai') && !url.hostname.endsWith('.ufileos.com')) {
-            console.warn('Z.AI returned a URL with an unrecognized hostname.');
-            const err = new Error('Z.AI returned a URL with an unrecognized hostname');
-            ctx.inspection.failImage(err, 500);
-            ctx.emit.error(err);
-            return;
-        }
 
         for (let attempt = 0; attempt < IMAGE_FETCH_MAX_ATTEMPTS; attempt++) {
             if (ctx.signal.aborted) throw new Error('Aborted');
-            const imageResponse = await ctx.fetch(url, { signal: ctx.signal });
+            const imageResponse = await fetchGeneratedMediaResponse(urlString, apiUrl, ctx);
             if (!imageResponse.ok) {
                 if (imageResponse.status === 404) {
                     console.info('Z.AI image not found yet, retrying...', { attempt: attempt + 1 });
-                    await delay(IMAGE_FETCH_RETRY_MS);
+                    await abortableDelay(IMAGE_FETCH_RETRY_MS, ctx.signal);
                     continue;
                 }
                 console.warn('Z.AI image fetch returned an error. Status:', imageResponse.status, imageResponse.statusText);
@@ -171,8 +169,6 @@ export async function dispatchSdZai(ctx) {
         ctx.inspection.failImage(err, 500);
         ctx.emit.error(err);
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

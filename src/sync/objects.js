@@ -6,7 +6,6 @@ import { pipeline } from 'node:stream/promises';
 import git from 'isomorphic-git';
 import writeFileAtomic from 'write-file-atomic';
 import { atomicFs } from './pipeline/atomic-fs.js';
-import { failpoint, FAILPOINTS } from './pipeline/failpoints.js';
 
 /**
  * Read a single git object from the local ODB in a form suitable for the wire.
@@ -179,7 +178,7 @@ export async function hasObjectLocally({ dir, gitdir, oid }) {
  * Hash of a wire object the way git names it: sha1 over
  * `<type> <length>\0<body>`.
  */
-function wireObjectOid(type, body) {
+export function wireObjectOid(type, body) {
     return crypto.createHash('sha1').update(`${type} ${body.length}\0`).update(body).digest('hex');
 }
 
@@ -205,7 +204,7 @@ export function childOidsOfWireObject(type, body) {
  * @param {Buffer} body
  * @returns {Array<{ oid: string, kind: 'commit' | 'tree' | 'blob' }>}
  */
-function childEntriesOfWireObject(type, body) {
+export function childEntriesOfWireObject(type, body) {
     if (type === 'commit') {
         const text = body.toString('utf8');
         const headerEnd = text.indexOf('\n\n');
@@ -320,7 +319,6 @@ export async function fetchMissingObjects({ dir, gitdir, headOid, fetchObject, w
         present.add(frame.oid);
         onPath.delete(frame.oid);
         stack.pop();
-        if (written.length === 1 && !frame.local) failpoint(FAILPOINTS.FETCH_AFTER_FIRST_OBJECT);
     }
     return written;
 }
@@ -336,7 +334,8 @@ export async function fetchMissingObjects({ dir, gitdir, headOid, fetchObject, w
 export async function listObjectsChildrenFirst({ dir, gitdir, headOid, skip }) {
     const ordered = [];
     const seen = new Set();
-    const stack = [{ oid: headOid, children: null, next: 0 }];
+    const cache = {};
+    const stack = [{ oid: headOid, kind: null, children: null, next: 0 }];
     while (stack.length > 0) {
         const frame = stack[stack.length - 1];
         if (frame.children === null) {
@@ -345,13 +344,20 @@ export async function listObjectsChildrenFirst({ dir, gitdir, headOid, skip }) {
                 continue;
             }
             seen.add(frame.oid);
-            const obj = await readObjectForWire({ dir, gitdir, oid: frame.oid });
-            frame.children = childOidsOfWireObject(obj.type, obj.body);
+            if (frame.kind === 'blob') {
+                ordered.push(frame.oid);
+                stack.pop();
+                continue;
+            }
+            const result = await git.readObject({ fs: atomicFs, dir, gitdir, oid: frame.oid, format: 'content', cache });
+            frame.children = childEntriesOfWireObject(result.type, Buffer.from(result.object));
             continue;
         }
         if (frame.next < frame.children.length) {
             const child = frame.children[frame.next++];
-            if (!seen.has(child) && !skip.has(child)) stack.push({ oid: child, children: null, next: 0 });
+            if (!seen.has(child.oid) && !skip.has(child.oid)) {
+                stack.push({ oid: child.oid, kind: child.kind, children: null, next: 0 });
+            }
             continue;
         }
         ordered.push(frame.oid);

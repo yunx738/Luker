@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+    CHAT_PROVIDER_CONNECTION_PROFILE_KEYS,
+    CHAT_SOURCE_API_URL_FIELDS,
+    resolveChatSourceFromAlias,
+} from '../../lib/connection-field-registry.js';
+
 // Commands that can record an empty value into the profile
 export const ALLOW_EMPTY = [
+    'api-url',
+    'stop-strings',
     'start-reply-with',
+    'reasoning-template',
+    'additional-parameters',
     'custom-include-body',
     'custom-exclude-body',
     'custom-include-headers',
@@ -12,11 +22,17 @@ export const CC_COMMANDS = [
     'api',
     // Keep duplicated API application for legacy command sequencing consistency.
     'api',
-    'api-url',
-    'custom-models',
-    'model',
     'proxy',
     'base-url',
+    'custom-include-body',
+    'custom-exclude-body',
+    'custom-include-headers',
+    'additional-parameters',
+    'api-url',
+    ...CHAT_PROVIDER_CONNECTION_PROFILE_KEYS,
+    'secret-id',
+    'custom-models',
+    'model',
     'stop-strings',
     'start-reply-with',
     'reasoning-template',
@@ -35,16 +51,13 @@ export const CC_COMMANDS = [
     'openrouter-allow-fallbacks',
     'openrouter-use-fallback',
     'openrouter-middleout',
-    'custom-include-body',
-    'custom-exclude-body',
-    'custom-include-headers',
-    'secret-id',
 ];
 
 export const TC_COMMANDS = [
     'api',
-    'preset',
     'api-url',
+    'secret-id',
+    'preset',
     'model',
     'sysprompt',
     'sysprompt-state',
@@ -55,12 +68,11 @@ export const TC_COMMANDS = [
     'stop-strings',
     'start-reply-with',
     'reasoning-template',
-    'secret-id',
 ];
 
 // Pure-data fields stored on embedding-mode profiles. These are NOT slash commands —
 // embedding profiles are not "applied" globally; consumers look them up by id and
-// hand them to the EmbeddingService. The list is used by normalize / FANCY_NAMES.
+// hand them to the EmbeddingService. The list is used by normalization.
 export const EMBED_COMMANDS = [
     'source',
     'model',
@@ -131,6 +143,10 @@ export function resolveProfileMode(profile, { connectApiMap = {}, mainApi = '' }
 // creation, and isolated request resolution so switching profiles or invoking
 // background requests never inherits stale values from active oai_settings.
 export const CC_PROFILE_DEFAULTS = Object.freeze({
+    'api-url': '',
+    'stop-strings': '[]',
+    'start-reply-with': '',
+    'reasoning-template': '',
     'prompt-post-processing': 'none',
     'function-calling-plain-text': 'false',
     'function-calling-plain-text-error-retry': 'false',
@@ -147,10 +163,137 @@ export const CC_PROFILE_DEFAULTS = Object.freeze({
     'openrouter-use-fallback': 'false',
     'openrouter-middleout': 'on',
     'custom-models': '[]',
+    'additional-parameters': '',
     'custom-include-body': '',
     'custom-exclude-body': '',
     'custom-include-headers': '',
 });
+
+const LEGACY_CREDENTIAL_HEADER_KEY_RE = /(?:^|[[,{]\s*|\r?\n\s*)(?:-\s*)?["']?(?:authorization|x-api-key|api-key|x-goog-api-key)["']?\s*:\s*([^\r\n,}\]]+)/gi;
+
+/**
+ * Returns true when an additional-parameters mapping contains at least one non-empty YAML field.
+ * @param {unknown} parameters
+ * @returns {boolean}
+ */
+export function hasAdditionalParametersValue(parameters) {
+    if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
+        return false;
+    }
+    return ['include_body', 'exclude_body', 'include_headers'].some(
+        (field) => typeof parameters[field] === 'string' && parameters[field].trim().length > 0,
+    );
+}
+
+/**
+ * Detects whether a legacy `custom-include-headers` YAML/JSON snippet supplies an explicit
+ * upstream credential header (`authorization`, `x-api-key`, `api-key`, `x-goog-api-key`).
+ * @param {unknown} rawYaml
+ * @returns {boolean}
+ */
+export function hasLegacySelfSuppliedAuthHeader(rawYaml) {
+    if (typeof rawYaml !== 'string' || !rawYaml.trim()) {
+        return false;
+    }
+    LEGACY_CREDENTIAL_HEADER_KEY_RE.lastIndex = 0;
+    let match;
+    while ((match = LEGACY_CREDENTIAL_HEADER_KEY_RE.exec(rawYaml)) !== null) {
+        const rawVal = match[1].replace(/\s+#.*$/, '').trim();
+        if (!rawVal || /^["']\s*["']$/.test(rawVal) || /^(?:null|~)$/i.test(rawVal)) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Resolves a Connection Profile's `additional-parameters`, falling back to legacy beta.1
+ * top-level `custom-include-*` fields when `additional-parameters` is missing or empty
+ * (unless the legacy profile relies on self-supplied credential headers without a `secret-id`).
+ *
+ * @param {Record<string, any> | null | undefined} profile
+ * @param {{ strictJson?: boolean, includeLegacyCustomFields?: boolean }} [options]
+ * @returns {{ include_body: string, exclude_body: string, include_headers: string }}
+ */
+export function resolveProfileAdditionalParameters(
+    profile,
+    { strictJson = false, includeLegacyCustomFields = true } = {},
+) {
+    const empty = { include_body: '', exclude_body: '', include_headers: '' };
+    if (!profile || typeof profile !== 'object') {
+        return empty;
+    }
+
+    const profileLabel = profile.name || profile.id || 'unknown';
+    const saved = profile['additional-parameters'];
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        const normalized = {
+            include_body: String(saved.include_body ?? ''),
+            exclude_body: String(saved.exclude_body ?? ''),
+            include_headers: String(saved.include_headers ?? ''),
+        };
+        if (hasAdditionalParametersValue(normalized)) {
+            return normalized;
+        }
+    } else if (typeof saved === 'string') {
+        const trimmed = saved.trim();
+        if (trimmed) {
+            let parsed;
+            try {
+                parsed = JSON.parse(trimmed);
+            } catch (error) {
+                if (strictJson) {
+                    throw new Error(
+                        `Invalid JSON in connection profile "${profileLabel}" additional-parameters: ${error?.message || error}`,
+                        { cause: error },
+                    );
+                }
+                return empty;
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                if (strictJson) {
+                    throw new Error(
+                        `Invalid JSON in connection profile "${profileLabel}" additional-parameters: expected a JSON object.`,
+                    );
+                }
+                return empty;
+            }
+            const normalized = {
+                include_body: String(parsed.include_body ?? ''),
+                exclude_body: String(parsed.exclude_body ?? ''),
+                include_headers: String(parsed.include_headers ?? ''),
+            };
+            if (hasAdditionalParametersValue(normalized)) {
+                return normalized;
+            }
+        }
+    } else if (saved !== undefined && saved !== null && strictJson) {
+        throw new Error(
+            `Invalid JSON in connection profile "${profileLabel}" additional-parameters: expected a JSON object.`,
+        );
+    }
+
+    if (!includeLegacyCustomFields) {
+        return empty;
+    }
+
+    const legacy = {
+        include_body: String(profile['custom-include-body'] ?? ''),
+        exclude_body: String(profile['custom-exclude-body'] ?? ''),
+        include_headers: String(profile['custom-include-headers'] ?? ''),
+    };
+    if (!hasAdditionalParametersValue(legacy)) {
+        return empty;
+    }
+
+    const hasSecretId = Boolean(String(profile['secret-id'] || '').trim());
+    if (!hasSecretId && hasLegacySelfSuppliedAuthHeader(legacy.include_headers)) {
+        return empty;
+    }
+
+    return legacy;
+}
 
 /**
  * Parse a profile boolean field stored as boolean or string ('true'/'false').
@@ -233,6 +376,192 @@ export function clampRequestTimeout(value) {
     const n = Number(value);
     if (!Number.isFinite(n) || n <= 0) return 0;
     return n;
+}
+
+/**
+ * Coerce arbitrary input into a non-negative integer auto-continue attempts count.
+ * Non-numeric / NaN / negative -> 0 (disabled). No upper bound.
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function clampAutoContinueMaxAttempts(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.floor(n);
+}
+
+/**
+ * @typedef {number | { start: number, end: number }} WhitelistEntry
+ * A whitelist entry is either a single HTTP status code (integer) or an
+ * inclusive [start, end] range object.
+ */
+
+/**
+ * Merge overlapping / touching ranges into a canonical sorted list.
+ *
+ * @param {Array<{ start: number, end: number }>} raw
+ * @returns {WhitelistEntry[]}
+ */
+function collapseRetryStatusRanges(raw) {
+    if (raw.length === 0) return [];
+
+    /** @type {Array<{ start: number, end: number }>} */
+    const rangePool = [];
+    /** @type {number[]} */
+    const singlePool = [];
+    for (const r of raw) {
+        if (r.start === r.end) singlePool.push(r.start);
+        else rangePool.push({ start: r.start, end: r.end });
+    }
+
+    rangePool.sort((a, b) => a.start - b.start || a.end - b.end);
+    /** @type {Array<{ start: number, end: number }>} */
+    const mergedRanges = [];
+    for (const r of rangePool) {
+        const last = mergedRanges[mergedRanges.length - 1];
+        if (last && r.start <= last.end + 1) {
+            if (r.end > last.end) last.end = r.end;
+        } else {
+            mergedRanges.push({ start: r.start, end: r.end });
+        }
+    }
+
+    const uniqueSingles = Array.from(new Set(singlePool)).sort((a, b) => a - b);
+
+    const survivingSingles = [];
+    for (const code of uniqueSingles) {
+        let absorbed = false;
+        for (const range of mergedRanges) {
+            if (code >= range.start - 1 && code <= range.end + 1) {
+                if (code < range.start) range.start = code;
+                if (code > range.end) range.end = code;
+                absorbed = true;
+                break;
+            }
+        }
+        if (!absorbed) survivingSingles.push(code);
+    }
+
+    mergedRanges.sort((a, b) => a.start - b.start || a.end - b.end);
+    /** @type {Array<{ start: number, end: number }>} */
+    const finalRanges = [];
+    for (const r of mergedRanges) {
+        const last = finalRanges[finalRanges.length - 1];
+        if (last && r.start <= last.end + 1) {
+            if (r.end > last.end) last.end = r.end;
+        } else {
+            finalRanges.push({ start: r.start, end: r.end });
+        }
+    }
+
+    /** @type {WhitelistEntry[]} */
+    const combined = [];
+    let si = 0, ri = 0;
+    while (si < survivingSingles.length && ri < finalRanges.length) {
+        if (survivingSingles[si] < finalRanges[ri].start) {
+            combined.push(survivingSingles[si++]);
+        } else {
+            combined.push(finalRanges[ri++]);
+        }
+    }
+    while (si < survivingSingles.length) combined.push(survivingSingles[si++]);
+    while (ri < finalRanges.length) combined.push(finalRanges[ri++]);
+    return combined;
+}
+
+/**
+ * Parse a "retry status whitelist" input into a normalized, deduplicated,
+ * sorted array of entries.
+ *
+ * @param {unknown} value
+ * @returns {WhitelistEntry[]} sorted ascending by starting code
+ */
+export function parseRetryStatusWhitelist(value) {
+    if (value === null || value === undefined) return [];
+
+    /** @type {Array<{ start: number, end: number }>} */
+    const ranges = [];
+
+    /**
+     * @param {string} token
+     */
+    function ingestToken(token) {
+        if (!token) return;
+
+        const hyphenParts = token.split('-');
+        if (hyphenParts.length === 2) {
+            const lo = Number(hyphenParts[0].trim());
+            const hi = Number(hyphenParts[1].trim());
+            if (!Number.isInteger(lo) || !Number.isInteger(hi)) return;
+            if (lo < 100 || hi > 599) return;
+            if (lo > hi) return;
+            ranges.push({ start: lo, end: hi });
+            return;
+        }
+        if (hyphenParts.length > 2) return;
+
+        const n = Number(token);
+        if (!Number.isFinite(n) || !Number.isInteger(n)) return;
+        if (n < 100 || n > 599) return;
+        ranges.push({ start: n, end: n });
+    }
+
+    if (Array.isArray(value)) {
+        for (const raw of value) {
+            if (raw && typeof raw === 'object'
+                && Number.isInteger(/** @type {any} */(raw).start)
+                && Number.isInteger(/** @type {any} */(raw).end)) {
+                const lo = /** @type {any} */(raw).start;
+                const hi = /** @type {any} */(raw).end;
+                if (lo < 100 || hi > 599 || lo > hi) continue;
+                ranges.push({ start: lo, end: hi });
+                continue;
+            }
+            ingestToken(String(raw).trim());
+        }
+    } else {
+        for (const raw of String(value).split(/[\s,;]+/)) {
+            ingestToken(raw.trim());
+        }
+    }
+
+    return collapseRetryStatusRanges(ranges);
+}
+
+/**
+ * Format a normalized whitelist array back to display string.
+ * @param {WhitelistEntry[] | null | undefined} entries
+ * @returns {string}
+ */
+export function formatRetryStatusWhitelist(entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return '';
+    return entries.map(entry => {
+        if (typeof entry === 'number') return String(entry);
+        if (entry && Number.isInteger(entry.start) && Number.isInteger(entry.end)) {
+            return entry.start === entry.end
+                ? String(entry.start)
+                : `${entry.start}-${entry.end}`;
+        }
+        return '';
+    }).filter(Boolean).join(', ');
+}
+
+/**
+ * Test whether an HTTP status code falls in the whitelist.
+ * @param {number} status
+ * @param {WhitelistEntry[] | null | undefined} entries
+ * @returns {boolean}
+ */
+export function matchesWhitelist(status, entries) {
+    if (!Array.isArray(entries) || entries.length === 0) return false;
+    for (const entry of entries) {
+        if (typeof entry === 'number') {
+            if (entry === status) return true;
+        } else if (entry && Number.isInteger(entry.start) && Number.isInteger(entry.end)) {
+            if (status >= entry.start && status <= entry.end) return true;
+        }
+    }
+    return false;
 }
 
 const SUPPORTED_PROXY_PROTOCOLS = new Set([
@@ -369,6 +698,11 @@ export function resolveChatProfileKnobs(profile) {
     };
 }
 
+// Legacy cc proxy snapshot fields stay outside CC_COMMANDS (never executed as
+// slash commands) while remaining protected from foreign-mode stripping because
+// EMBED_COMMANDS/RERANK_COMMANDS also declare proxy-password.
+const CC_PRESERVED_FIELDS = new Set(['proxy-url', 'proxy-password']);
+
 /**
  * Normalize a persisted connection profile in place.
  * @param {any} profile
@@ -394,19 +728,20 @@ export function normalizeConnectionProfile(profile, context = {}) {
         mutated = true;
     }
 
-    // Backfill missing per-profile cc fields to their canonical defaults so
-    // switching profiles resets oai_settings instead of retaining stale state
-    // from whichever profile was previously active.
+    // Clean up legacy empty stop-strings and ghost api-url values without
+    // writing undeclared CC_PROFILE_DEFAULTS fields onto persisted profiles.
+    // Profile-switch resets are computed at command execution time instead.
     if (nextMode === 'cc') {
-        for (const [field, defaultValue] of Object.entries(CC_PROFILE_DEFAULTS)) {
-            if (profile[field] === undefined || profile[field] === null) {
-                profile[field] = defaultValue;
-                mutated = true;
-            }
+        if (profile['stop-strings'] === '') {
+            profile['stop-strings'] = '[]';
+            mutated = true;
         }
-    }
-
-    if (profile['stop-strings'] === '') {
+        const chatSource = resolveChatSourceFromAlias(profile.api, { connectApiMap: context.connectApiMap });
+        if (chatSource && !Object.hasOwn(CHAT_SOURCE_API_URL_FIELDS, chatSource) && String(profile['api-url'] ?? '').trim()) {
+            delete profile['api-url'];
+            mutated = true;
+        }
+    } else if (profile['stop-strings'] === '') {
         delete profile['stop-strings'];
         mutated = true;
     }
@@ -422,7 +757,9 @@ export function normalizeConnectionProfile(profile, context = {}) {
     for (const m of allModes) {
         if (m === nextMode) continue;
         for (const f of getCommandsForMode(m)) {
-            if (!activeCommands.has(f)) foreignFields.add(f);
+            if (activeCommands.has(f)) continue;
+            if (nextMode === 'cc' && CC_PRESERVED_FIELDS.has(f)) continue;
+            foreignFields.add(f);
         }
     }
 
@@ -439,12 +776,38 @@ export function normalizeConnectionProfile(profile, context = {}) {
 /**
  * Decide whether a slash-command field on `profile` should execute during
  * profile application, and with what argument / force flag.
+ * For `cc` profiles, omitted fields with a canonical reset default in
+ * `CC_PROFILE_DEFAULTS` resolve to that default at execution time instead of
+ * mutating persisted profile objects in place.
  * @param {any} profile
  * @param {string} command
+ * @param {{ mode?: string, hasApi?: boolean }} [options]
  * @returns {{ skip: true } | { skip: false, argument: any, forceEmpty: boolean }}
  */
-export function resolveProfileCommandExecution(profile, command) {
-    const argument = profile?.[command];
+export function resolveProfileCommandExecution(profile, command, { mode = '', hasApi = undefined } = {}) {
+    const resolvedMode = String(mode || profile?.mode || '').trim().toLowerCase();
+    const hasExplicitValue = profile != null
+        && typeof profile === 'object'
+        && profile[command] !== undefined
+        && profile[command] !== null;
+
+    let argument;
+    if (hasExplicitValue) {
+        argument = profile[command];
+    } else if (resolvedMode === 'cc' && Object.hasOwn(CC_PROFILE_DEFAULTS, command)) {
+        // Partial CC profiles that declare neither `api` nor `api-url` must not
+        // clear the active chat's provider API URL (such as `custom_url`).
+        const profileHasApi = hasApi !== undefined
+            ? Boolean(hasApi)
+            : Boolean(String(profile?.api || '').trim());
+        if (command === 'api-url' && !profileHasApi) {
+            return { skip: true };
+        }
+        argument = CC_PROFILE_DEFAULTS[command];
+    } else {
+        argument = undefined;
+    }
+
     const allowEmpty = ALLOW_EMPTY.includes(command);
     if (!argument && !(allowEmpty && argument === '')) {
         return { skip: true };
@@ -454,4 +817,32 @@ export function resolveProfileCommandExecution(profile, command) {
         argument,
         forceEmpty: allowEmpty,
     };
+}
+
+/**
+ * Resolve a legacy reverse-proxy URL and password from a connection profile and
+ * the top-level `proxies` preset list. Ignores the empty `'None'` sentinel
+ * preset whenever inline `'proxy-url'` or `'proxy-password'` snapshot fields
+ * are present on the profile.
+ *
+ * @param {Record<string, any> | null | undefined} profile
+ * @param {any[] | null} [proxyPresets]
+ * @returns {{ url: string, password: string, fromPreset: boolean }}
+ */
+export function resolveLegacyProxyEntry(profile, proxyPresets = null) {
+    const proxyUrl = String(profile?.['proxy-url'] || '').trim();
+    const proxyPassword = String(profile?.['proxy-password'] || '');
+    const proxyName = String(profile?.proxy || '').trim();
+    const presetList = Array.isArray(proxyPresets) ? proxyPresets : null;
+    const proxyPreset = proxyName && presetList
+        ? presetList.find((item) => String(item?.name || '').trim() === proxyName) || null
+        : null;
+    if (proxyPreset) {
+        const presetUrl = String(proxyPreset.url || '').trim();
+        const presetPassword = String(proxyPreset.password || '');
+        if (proxyName !== 'None' || (!proxyUrl && !proxyPassword)) {
+            return { url: presetUrl, password: presetPassword, fromPreset: true };
+        }
+    }
+    return { url: proxyUrl, password: proxyPassword, fromPreset: false };
 }

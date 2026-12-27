@@ -4,9 +4,9 @@ import {
     characters,
     chat,
     chat_metadata,
-    default_user_avatar,
     eventSource,
     event_types,
+    getCurrentChatId,
     getRequestHeaders,
     getCharacterDescription,
     getCharacterName,
@@ -54,10 +54,10 @@ import {
 import { debounce_timeout } from './constants.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
 import { groups, selected_group } from './group-chats.js';
-import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
-import { t } from './i18n.js';
+import { POPUP_RESULT, POPUP_TYPE, Popup } from './popup.js';
+import { t, translate } from './i18n.js';
 import { openWorldInfoEditor, world_names } from './world-info.js';
-import { renderTemplateAsync } from './templates.js';
+import { openPersonaLorebookDialog } from './world-info/lorebook-binding-dialogs.js';
 import { saveMetadataDebounced } from './extensions.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -67,6 +67,9 @@ import { SlashCommandEnumValue, enumTypes } from './slash-commands/SlashCommandE
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { isFirefox } from './browser-fixes.js';
 import { slashCommandReturnHelper } from './slash-commands/SlashCommandReturnHelper.js';
+import { CharacterWriteError, mergeCharacterAttributes } from './character/api-client.js';
+import { invalidateCharacterResource } from './character/resource-read.js';
+import { createIdempotencyHeaders } from './lib/idempotency.js';
 
 /**
  * @typedef {object} PersonaConnection A connection between a character and a character or group entity
@@ -122,7 +125,20 @@ let runtimeCharacterPersonaFallback = {
     previousAvatar: '',
 };
 const runtimePersonaNameHints = new Map();
-let primedUserAvatars = null;
+/** @type {string[] | null} */
+let cachedUserAvatars = null;
+/** @type {Promise<string[] | null> | null} */
+let inFlightUserAvatarsPromise = null;
+let userAvatarsCacheEpoch = 0;
+let personaListDirty = false;
+let pendingPersonaOpenPageAt = '';
+/** @type {MutationObserver | null} */
+let personaDrawerObserver = null;
+/** @type {HTMLElement | null} */
+let observedPersonaDrawer = null;
+let personaDrawerOpenFrame = null;
+let personaRenderGeneration = 0;
+const PERSONA_RENDER_FRAME_BUDGET_MS = 8;
 
 /** @type {function(string): void} */
 let navigateToAvatar = () => { };
@@ -133,6 +149,50 @@ let navigateToAvatar = () => { };
  */
 export function isPersonaPanelOpen() {
     return document.querySelector('#persona-management-button .drawer-content')?.classList.contains('openDrawer') ?? false;
+}
+
+function hasClosedPersonaDrawer() {
+    const drawer = document.querySelector('#persona-management-button .drawer-content');
+    return Boolean(drawer && !drawer.classList.contains('openDrawer'));
+}
+
+function ensurePersonaDrawerObserver() {
+    const drawer = document.querySelector('#persona-management-button .drawer-content');
+    if (!(drawer instanceof HTMLElement) || typeof MutationObserver !== 'function') {
+        return;
+    }
+    if (personaDrawerObserver && observedPersonaDrawer === drawer) {
+        return;
+    }
+    personaDrawerObserver?.disconnect();
+    observedPersonaDrawer = drawer;
+    const flushWhenOpened = () => {
+        if (!drawer.classList.contains('openDrawer') || !personaListDirty) {
+            return;
+        }
+        const runFlush = () => {
+            personaDrawerOpenFrame = null;
+            if (!drawer.classList.contains('openDrawer') || !personaListDirty) {
+                return;
+            }
+            const targetAvatar = pendingPersonaOpenPageAt || user_avatar;
+            void getUserAvatars(true, targetAvatar);
+        };
+        if (typeof globalThis.requestAnimationFrame === 'function') {
+            if (personaDrawerOpenFrame !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+                globalThis.cancelAnimationFrame(personaDrawerOpenFrame);
+            }
+            personaDrawerOpenFrame = globalThis.requestAnimationFrame(runFlush);
+        } else {
+            runFlush();
+        }
+    };
+    personaDrawerObserver = new MutationObserver((mutations) => {
+        if (mutations.some(m => m.type === 'attributes' && m.attributeName === 'class')) {
+            flushWhenOpened();
+        }
+    });
+    personaDrawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class'] });
 }
 
 function switchPersonaGridView() {
@@ -158,30 +218,66 @@ export function initUserAvatar(avatar) {
     updatePersonaUIStates();
 }
 
-export function primeUserAvatarsSnapshot(snapshot) {
-    primedUserAvatars = Array.isArray(snapshot)
-        ? structuredClone(snapshot)
-        : null;
+export function invalidateUserAvatarsCache() {
+    userAvatarsCacheEpoch += 1;
+    cachedUserAvatars = null;
+    inFlightUserAvatarsPromise = null;
 }
 
-async function fetchUserAvatarsPayload() {
-    const primedAvatars = primedUserAvatars;
-    primedUserAvatars = null;
+export function primeUserAvatarsSnapshot(snapshot) {
+    if (Array.isArray(snapshot)) {
+        userAvatarsCacheEpoch += 1;
+        cachedUserAvatars = structuredClone(snapshot);
+        inFlightUserAvatarsPromise = null;
+    } else {
+        invalidateUserAvatarsCache();
+    }
+}
 
-    if (Array.isArray(primedAvatars)) {
-        return primedAvatars;
+export async function fetchUserAvatarsPayload({ force = false } = {}) {
+    if (!force && Array.isArray(cachedUserAvatars)) {
+        return [...cachedUserAvatars];
     }
 
-    const response = await fetch('/api/avatars/get', {
-        method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
-    });
-
-    if (!response.ok) {
-        return null;
+    if (!force && inFlightUserAvatarsPromise) {
+        const inFlightResult = await inFlightUserAvatarsPromise;
+        return Array.isArray(inFlightResult) ? [...inFlightResult] : inFlightResult;
     }
 
-    return response.json();
+    const requestEpoch = force ? ++userAvatarsCacheEpoch : userAvatarsCacheEpoch;
+    if (force) {
+        inFlightUserAvatarsPromise = null;
+    }
+
+    const promise = (async () => {
+        const response = await fetch('/api/avatars/get', {
+            method: 'POST',
+            headers: getRequestHeaders({ omitContentType: true }),
+        });
+
+        if (!response.ok) {
+            return null;
+        }
+
+        const payload = await response.json();
+        if (!Array.isArray(payload)) {
+            return null;
+        }
+        if (requestEpoch === userAvatarsCacheEpoch) {
+            cachedUserAvatars = [...payload];
+        }
+        return payload;
+    })();
+
+    inFlightUserAvatarsPromise = promise;
+    try {
+        const result = await promise;
+        return Array.isArray(result) ? [...result] : result;
+    } finally {
+        if (inFlightUserAvatarsPromise === promise) {
+            inFlightUserAvatarsPromise = null;
+        }
+    }
 }
 
 function appendCurrentConnectionDedicatedAvatars(avatars) {
@@ -616,9 +712,12 @@ function getEditableDedicatedPersonaContext(personaAvatarId) {
     };
 }
 
-async function updateDedicatedPersonaEntry(personaAvatarId, mutator) {
+async function updateDedicatedPersonaEntry(personaAvatarId, mutator, { throwOnError = false } = {}) {
     const context = getEditableDedicatedPersonaContext(personaAvatarId);
     if (!context) {
+        if (throwOnError) {
+            throw new Error(t`Dedicated persona context is unavailable.`);
+        }
         return false;
     }
 
@@ -631,7 +730,7 @@ async function updateDedicatedPersonaEntry(personaAvatarId, mutator) {
 
     const nextEntries = [...context.entries];
     nextEntries[context.index] = nextEntry;
-    return await setCharacterDedicatedPersonaEntries(context.characterAvatar, nextEntries);
+    return await setCharacterDedicatedPersonaEntries(context.characterAvatar, nextEntries, { throwOnError });
 }
 
 function removePersonaFromGlobalStore(avatarId, { clearCurrentChatLock = false } = {}) {
@@ -890,9 +989,12 @@ function normalizeDedicatedPersonaEntries(entries) {
     return normalized;
 }
 
-export async function setCharacterDedicatedPersonaEntries(characterAvatar, entries, { restoreRemovedToGlobal = true } = {}) {
+export async function setCharacterDedicatedPersonaEntries(characterAvatar, entries, { restoreRemovedToGlobal = true, throwOnError = false } = {}) {
     const character = getCharacterByAvatar(characterAvatar);
     if (!character) {
+        if (throwOnError) {
+            throw new Error(t`Dedicated persona context is unavailable.`);
+        }
         return false;
     }
 
@@ -920,10 +1022,8 @@ export async function setCharacterDedicatedPersonaEntries(characterAvatar, entri
     // remove existing keys on the character card. Always send an explicit array value.
     nextExtensions.luker.dedicated_personas = nextDedicatedPersonas;
 
-    const mergeResponse = await fetch('/api/characters/merge-attributes', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({
+    try {
+        await mergeCharacterAttributes({
             avatar: character.avatar,
             data: {
                 extensions: {
@@ -932,18 +1032,24 @@ export async function setCharacterDedicatedPersonaEntries(characterAvatar, entri
                     },
                 },
             },
-        }),
-    });
-
-    if (!mergeResponse.ok) {
-        console.error('Failed to sync dedicated personas to character card', mergeResponse.statusText);
-        return false;
+            getHeaders: getRequestHeaders,
+        });
+    } catch (error) {
+        if (error instanceof CharacterWriteError) {
+            console.error('Failed to sync dedicated personas to character card', error.status, error.message);
+            if (throwOnError) {
+                throw error;
+            }
+            return false;
+        }
+        throw error;
     }
 
     character.data = character.data || {};
     character.data.extensions = nextExtensions;
     invalidateCharacterLookupIndex();
     syncCharacterDedicatedPersonasJsonData(character.avatar, nextDedicatedPersonas);
+    await invalidateCharacterResource(character.avatar);
 
     const currentByAvatar = new Map(
         currentEntries
@@ -1006,7 +1112,7 @@ export async function setCharacterDedicatedPersonaEntries(characterAvatar, entri
     return true;
 }
 
-async function ensureGlobalPersonaAvatarExists(avatarId, existingAvatars = null) {
+export async function ensureGlobalPersonaAvatarExists(avatarId, existingAvatars = null) {
     const targetAvatarId = String(avatarId || '').trim();
     if (!targetAvatarId) {
         return false;
@@ -1019,16 +1125,15 @@ async function ensureGlobalPersonaAvatarExists(avatarId, existingAvatars = null)
         return false;
     }
 
-    const sources = [
-        getUserAvatar(targetAvatarId),
-        getThumbnailUrl('persona', targetAvatarId, true),
-        default_user_avatar,
+    const copyAttempts = [
+        { sourceFileName: targetAvatarId, sourceType: 'thumbnail', targetBaseName: targetAvatarId },
+        { sourceType: 'default', targetBaseName: targetAvatarId },
     ];
 
-    for (const source of sources) {
+    for (const attempt of copyAttempts) {
         try {
-            await uploadUserAvatar(source, targetAvatarId, { render: false });
-            knownAvatars.add(targetAvatarId);
+            const copied = await copyServerAvatar({ ...attempt, render: false });
+            knownAvatars.add(copied?.fileName || targetAvatarId);
             return true;
         } catch {
             // Try the next available source.
@@ -1140,7 +1245,7 @@ async function ensureDedicatedPersonasFromCharacter(character) {
             // the file already exists. Only synthesize a default avatar for newly generated ids.
             if (!existingAvatars.has(avatarId) && !hasStoredAvatar) {
                 try {
-                    await uploadUserAvatar(default_user_avatar, avatarId, { render: false });
+                    await copyServerAvatar({ sourceType: 'default', targetBaseName: avatarId, render: false });
                     existingAvatars.add(avatarId);
                 } catch (error) {
                     console.warn('Failed to create dedicated persona avatar. Skipping.', error);
@@ -1211,7 +1316,6 @@ function getUserAvatarBlock(avatarId) {
         template.find('.ch_description').text(currentText + '\n\xa0\n\xa0');
     }
 
-    $('#user_avatar_block').append(template);
     return template;
 }
 
@@ -1272,6 +1376,17 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
             return allEntities;
         }
 
+        if (hasClosedPersonaDrawer()) {
+            personaListDirty = true;
+            if (openPageAt) {
+                pendingPersonaOpenPageAt = openPageAt;
+            }
+            ensurePersonaDrawerObserver();
+            return allEntities;
+        }
+        personaListDirty = false;
+        pendingPersonaOpenPageAt = '';
+
         // If any persona is missing from the power user settings, we add it
         await addMissingPersonas(allEntities);
         // Before printing the personas, we check if we should enable/disable search sorting
@@ -1290,13 +1405,20 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
         const listId = '#user_avatar_block';
         const perPage = Number(accountStorage.getItem(storageKey)) || 5;
         const sizeChangerOptions = [5, 10, 25, 50, 100, 250, 500, 1000];
+        let initialPage = savePersonasPage || 1;
+        if (openPageAt) {
+            const targetIndex = entities.indexOf(openPageAt);
+            if (targetIndex !== -1) {
+                initialPage = Math.floor(targetIndex / perPage) + 1;
+            }
+        }
 
         $('#persona_pagination_container').pagination({
             dataSource: entities,
             pageSize: perPage,
             sizeChangerOptions,
             pageRange: 1,
-            pageNumber: savePersonasPage || 1,
+            pageNumber: initialPage,
             position: 'top',
             showPageNumbers: false,
             showSizeChanger: true,
@@ -1306,12 +1428,60 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
             formatNavigator: PAGINATION_TEMPLATE,
             showNavigator: true,
             callback: function (data) {
-                $(listId).empty();
-                for (const item of data) {
-                    $(listId).append(getUserAvatarBlock(item));
+                const token = ++personaRenderGeneration;
+                const listEl = document.getElementById('user_avatar_block');
+                if (listEl) {
+                    listEl.textContent = '';
+                } else {
+                    $(listId).empty();
                 }
-                updatePersonaUIStates();
-                localizePagination($('#persona_pagination_container'));
+
+                const finishRender = () => {
+                    if (token !== personaRenderGeneration) return;
+                    updatePersonaUIStates();
+                    localizePagination($('#persona_pagination_container'));
+                };
+
+                if (!data.length) {
+                    finishRender();
+                    return;
+                }
+
+                let index = 0;
+                const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+                const scheduleNextFrame = typeof globalThis.requestAnimationFrame === 'function'
+                    ? (cb) => globalThis.requestAnimationFrame(cb)
+                    : (cb) => setTimeout(cb, 0);
+
+                const pump = () => {
+                    if (token !== personaRenderGeneration) return;
+                    const start = now();
+                    const fragment = document.createDocumentFragment();
+                    while (index < data.length) {
+                        const block = getUserAvatarBlock(data[index]);
+                        index += 1;
+                        if (block && typeof block.each === 'function') {
+                            block.each((_, el) => fragment.appendChild(el));
+                        } else if (block instanceof Node) {
+                            fragment.appendChild(block);
+                        }
+                        if (index < data.length && (now() - start) >= PERSONA_RENDER_FRAME_BUDGET_MS) {
+                            break;
+                        }
+                    }
+                    if (listEl) {
+                        listEl.appendChild(fragment);
+                    } else {
+                        $(listId).append(fragment);
+                    }
+                    if (index < data.length) {
+                        scheduleNextFrame(pump);
+                    } else {
+                        finishRender();
+                    }
+                };
+
+                pump();
             },
             afterSizeSelectorChange: function (e, size) {
                 accountStorage.setItem(storageKey, e.target.value);
@@ -1334,8 +1504,6 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
             }
         };
 
-        openPageAt && navigateToAvatar(openPageAt);
-
         return allEntities;
     }
 
@@ -1343,41 +1511,40 @@ export async function getUserAvatars(doRender = true, openPageAt = '') {
 }
 
 /**
- * Uploads an avatar file to the server
- * @param {string} url URL for the avatar file
- * @param {string} [name] Optional name for the avatar file
- * @param {object} [options]
- * @param {boolean} [options.render=true] Whether to re-render persona list after upload
- * @returns {Promise} Promise that resolves when the avatar is uploaded
+ * Copies a server-local avatar or character/default image into user avatars on disk.
+ * @param {object} options
+ * @param {string} [options.sourceFileName] Source file name
+ * @param {'avatar' | 'character' | 'thumbnail' | 'default'} [options.sourceType='avatar'] Source root
+ * @param {string} [options.targetBaseName] Target avatar file or base name
+ * @param {boolean} [options.overwrite=false] Whether to overwrite an existing target avatar
+ * @param {boolean} [options.render=true] Whether to re-render persona list after copy
+ * @returns {Promise<{ ok: boolean, fileName: string }>} Copy result
  */
-async function uploadUserAvatar(url, name, { render = true } = {}) {
-    const fetchResult = await fetch(url);
-    if (!fetchResult.ok) {
-        throw new Error(`Failed to fetch avatar source: ${fetchResult.status} ${fetchResult.statusText}`);
+async function copyServerAvatar({ sourceFileName, sourceType = 'avatar', targetBaseName, overwrite = false, render = true }) {
+    const payload = { sourceType, overwrite };
+    if (sourceFileName !== undefined) {
+        payload.sourceFileName = sourceFileName;
     }
-    const blob = await fetchResult.blob();
-    const file = new File([blob], 'avatar.png', { type: 'image/png' });
-    const formData = new FormData();
-    formData.append('avatar', file);
-
-    if (name) {
-        formData.append('overwrite_name', name);
+    if (targetBaseName !== undefined) {
+        payload.targetBaseName = targetBaseName;
     }
 
-    const response = await fetch('/api/avatars/upload', {
+    const response = await fetch('/api/avatars/copy', {
         method: 'POST',
-        headers: getRequestHeaders({ omitContentType: true }),
+        headers: createIdempotencyHeaders(getRequestHeaders()),
         cache: 'no-cache',
-        body: formData,
+        body: JSON.stringify(payload),
     });
 
     if (!response.ok) {
-        throw new Error(`Failed to upload avatar: ${response.statusText}`);
+        const errorText = await response.text().catch(() => '');
+        throw new Error(`Failed to copy avatar: ${errorText || response.statusText || response.status}`);
     }
 
-    // Get the actual path from the response
     const data = await response.json();
-    await getUserAvatars(render, data?.path || name);
+    invalidateUserAvatarsCache();
+    await getUserAvatars(render, data?.fileName || targetBaseName);
+    return data;
 }
 
 async function changeUserAvatar(e) {
@@ -1427,6 +1594,7 @@ async function changeUserAvatar(e) {
 
     if (response.ok) {
         const data = await response.json();
+        invalidateUserAvatarsCache();
 
         const overwriteName = formData.get('overwrite_name');
         const dataPath = data?.path;
@@ -1492,7 +1660,7 @@ async function createDummyPersona() {
     // Date + name (only ASCII) to make it unique
     const avatarId = `${Date.now()}-${personaName.replace(/[^a-zA-Z0-9]/g, '')}.png`;
     await initPersona(avatarId, personaName, '', personaTitle);
-    await uploadUserAvatar(default_user_avatar, avatarId);
+    await copyServerAvatar({ sourceType: 'default', targetBaseName: avatarId });
 }
 
 /**
@@ -1579,11 +1747,17 @@ export async function convertCharacterToPersona(characterId = null) {
         }
     }
 
-    const thumbnailAvatar = getThumbnailUrl('avatar', avatarUrl);
-    await uploadUserAvatar(thumbnailAvatar, overwriteName);
+    const copyResult = await copyServerAvatar({
+        sourceFileName: avatarUrl,
+        sourceType: 'character',
+        targetBaseName: overwriteName,
+        overwrite: true,
+        render: false,
+    });
+    const targetAvatarId = copyResult?.fileName || overwriteName;
 
-    power_user.personas[overwriteName] = name;
-    power_user.persona_descriptions[overwriteName] = {
+    power_user.personas[targetAvatarId] = name;
+    power_user.persona_descriptions[targetAvatarId] = {
         description: description,
         position: persona_description_positions.IN_PROMPT,
         depth: DEFAULT_DEPTH,
@@ -1593,18 +1767,18 @@ export async function convertCharacterToPersona(characterId = null) {
     };
 
     // If the user is currently using this persona, update the description
-    if (user_avatar === overwriteName) {
+    if (user_avatar === targetAvatarId) {
         power_user.persona_description = description;
     }
 
     saveSettingsDebounced();
-    await eventSource.emit(event_types.PERSONA_CREATED, { avatarId: overwriteName, name, description, title: '' });
+    await eventSource.emit(event_types.PERSONA_CREATED, { avatarId: targetAvatarId, name, description, title: '' });
 
     console.log('Persona for character created');
     toastr.success(t`You can now pick ${name} as a persona in the Persona Management menu.`, t`Persona Created`);
 
     // Refresh the persona selector
-    await getUserAvatars(true, overwriteName);
+    await getUserAvatars(true, targetAvatarId);
     // Reload the persona description
     setPersonaDescription();
     return true;
@@ -1794,6 +1968,7 @@ export async function askForPersonaSelection(title, text, personas, { okButton =
 
                 saveSettingsDebounced();
                 updatePersonaConnectionsAvatarList();
+                void emitPersonaLockChanged('character');
                 if (power_user.persona_show_notifications) {
                     const name = targetedChar.type == 'character'
                         ? getCharacterName(characters[targetedChar.id])
@@ -1975,6 +2150,7 @@ async function selectCurrentPersona({ toastPersonaNameChange = true } = {}) {
             }
             saveMetadataDebounced();
             updatePersonaUIStates();
+            await emitPersonaLockChanged('chat');
         }
 
         // As the last step, inform user if the persona is only temporarily chosen
@@ -2038,6 +2214,10 @@ export function isPersonaLocked(type = 'chat') {
  * @returns {Promise<void>}
  */
 export async function setPersonaLockState(state, type = 'chat') {
+    // Locking and unlocking the default both toggle it, so the wanted state must not be there already
+    if (type === 'default' && isPersonaLocked(type) === state) {
+        return;
+    }
     return state ? await lockPersona(type) : await unlockPersona(type);
 }
 
@@ -2054,6 +2234,16 @@ export async function togglePersonaLock(type = 'chat') {
         await lockPersona(type);
         return true;
     }
+}
+
+/**
+ * Tells listeners that persona locks changed. Locking one persona can unlock others, so the event names only the kind
+ * of lock. Use {@link getPersonaStates} to read the new state of a persona.
+ * @param {PersonaLockType} type - Lock type
+ * @returns {Promise<void>}
+ */
+async function emitPersonaLockChanged(type) {
+    await eventSource.emit(event_types.PERSONA_LOCK_CHANGED, { type });
 }
 
 /**
@@ -2109,6 +2299,9 @@ async function unlockPersona(type = 'chat') {
     }
 
     updatePersonaUIStates();
+    if (type !== 'default') {
+        await emitPersonaLockChanged(type);
+    }
 }
 
 /**
@@ -2259,6 +2452,9 @@ async function lockPersona(type = 'chat') {
     }
 
     updatePersonaUIStates();
+    if (type !== 'default') {
+        await emitPersonaLockChanged(type);
+    }
 }
 
 
@@ -2287,7 +2483,7 @@ async function deletePersona(avatarId, { silent = false } = {}) {
 
     if (!silent) {
         const confirm = await Popup.show.confirm(
-            t`Delete Persona` + `: ${name}`,
+            t`Delete Persona` + `: ${escapeHtml(name)}`,
             t`Are you sure you want to delete this avatar?` + '<br />' + t`All information associated with its linked persona will be lost.`);
 
         if (!confirm) {
@@ -2304,7 +2500,9 @@ async function deletePersona(avatarId, { silent = false } = {}) {
         }),
     });
 
-    if (request.ok) {
+    const isMissingAvatarForDedicated = request.status === 404 && isPersonaDedicatedToAnyCharacter(avatarId);
+    if (request.ok || isMissingAvatarForDedicated) {
+        invalidateUserAvatarsCache();
         const affectedCharacterAvatars = getCharacterAvatarsConnectedToPersona(avatarId);
 
         console.log(`Deleted avatar ${avatarId}`);
@@ -2430,40 +2628,46 @@ async function onPersonaLoreButtonClick({ shiftKey, altKey }) {
         return;
     }
 
-    const template = $(await renderTemplateAsync('personaLorebook'));
+    let lastCommittedLorebook = selectedLorebook;
 
-    const worldSelect = template.find('select');
-    template.find('.persona_name').text(personaName);
+    await openPersonaLorebookDialog({
+        personaName,
+        selectedName: selectedLorebook,
+        worldNames: [...world_names],
+        onChangeSelection: async (nextName) => {
+            const isDedicated = isPersonaDedicatedToCurrentCharacter(user_avatar);
+            const hasPersona = Boolean(power_user.personas[user_avatar]);
 
-    for (const worldName of world_names) {
-        const option = document.createElement('option');
-        option.value = worldName;
-        option.innerText = worldName;
-        option.selected = selectedLorebook === worldName;
-        worldSelect.append(option);
-    }
+            power_user.persona_description_lorebook = nextName;
+            if (isDedicated) {
+                try {
+                    await updateDedicatedPersonaEntry(user_avatar, () => ({ lorebook: nextName }), { throwOnError: true });
+                } catch (err) {
+                    power_user.persona_description_lorebook = lastCommittedLorebook;
+                    $('#persona_lore_button').toggleClass('world_set', Boolean(lastCommittedLorebook));
+                    throw err;
+                }
+            } else if (hasPersona) {
+                const object = getOrCreatePersonaDescriptor();
+                object.lorebook = nextName;
+            }
 
-    worldSelect.on('change', async function () {
-        power_user.persona_description_lorebook = String($(this).val());
+            lastCommittedLorebook = nextName;
+            $('#persona_lore_button').toggleClass('world_set', Boolean(nextName));
+            if (!isDedicated) {
+                saveSettingsDebounced();
+            }
 
-        if (isPersonaDedicatedToCurrentCharacter(user_avatar)) {
-            await updateDedicatedPersonaEntry(user_avatar, () => ({ lorebook: power_user.persona_description_lorebook }));
-        } else if (power_user.personas[user_avatar]) {
-            const object = getOrCreatePersonaDescriptor();
-            object.lorebook = power_user.persona_description_lorebook;
-        }
-
-        $('#persona_lore_button').toggleClass('world_set', !!power_user.persona_description_lorebook);
-        if (!isPersonaDedicatedToCurrentCharacter(user_avatar)) {
-            saveSettingsDebounced();
-        }
-
-        if (power_user.personas[user_avatar]) {
-            await eventSource.emit(event_types.PERSONA_UPDATED, user_avatar);
-        }
+            if (hasPersona) {
+                await eventSource.emit(event_types.PERSONA_UPDATED, user_avatar);
+            }
+        },
+        onOpenEditor: (name) => openWorldInfoEditor(name),
+        translate,
+        Popup,
+        POPUP_TYPE,
+        toastr,
     });
-
-    await callGenericPopup(template, POPUP_TYPE.TEXT);
 }
 
 async function onPersonaDescriptionPositionInput() {
@@ -2530,7 +2734,7 @@ async function toggleDefaultPersona(avatarId, { quiet = false } = {}) {
 
     if (avatarId === currentDefault) {
         if (!quiet) {
-            const confirm = await Popup.show.confirm(t`Are you sure you want to remove the default persona?`, power_user.personas[avatarId]);
+            const confirm = await Popup.show.confirm(t`Are you sure you want to remove the default persona?`, escapeHtml(power_user.personas[avatarId]));
             if (!confirm) {
                 console.debug('User cancelled removing default persona');
                 return;
@@ -2545,7 +2749,7 @@ async function toggleDefaultPersona(avatarId, { quiet = false } = {}) {
     } else {
         if (!quiet) {
             const confirm = await Popup.show.confirm(t`Set Default Persona`,
-                t`Are you sure you want to set \"${power_user.personas[avatarId]}\" as the default persona?`
+                t`Are you sure you want to set \"${escapeHtml(power_user.personas[avatarId])}\" as the default persona?`
                 + '<br /><br />'
                 + t`This name and avatar will be used for all new chats, as well as existing chats where the user persona is not locked.`);
             if (!confirm) {
@@ -2563,6 +2767,7 @@ async function toggleDefaultPersona(avatarId, { quiet = false } = {}) {
     saveSettingsDebounced();
     await getUserAvatars(true, avatarId);
     updatePersonaUIStates();
+    await emitPersonaLockChanged('default');
 }
 
 /**
@@ -2575,7 +2780,7 @@ async function toggleDefaultPersona(avatarId, { quiet = false } = {}) {
  * @param {string} avatarId - The avatar id of the persona to get the state for
  * @returns {PersonaState} An object describing the state of the given persona
  */
-function getPersonaStates(avatarId) {
+export function getPersonaStates(avatarId) {
     const isDefaultPersona = power_user.default_persona === avatarId;
     const hasChatLock = chat_metadata.persona == avatarId;
 
@@ -2796,12 +3001,39 @@ async function loadPersonaForCurrentChat({ doRender = false } = {}) {
                     previousAvatar: user_avatar,
                 };
             }
-            chatPersona = dedicatedEntries[0].avatar;
-            selectedPersonaNameHint = String(dedicatedEntries[0].name || '').trim();
-            if (selectedPersonaNameHint) {
-                runtimePersonaNameHints.set(chatPersona, selectedPersonaNameHint);
+            const currentChatId = getCurrentChatId();
+            if (dedicatedEntries.length > 1) {
+                const candidateAvatars = dedicatedEntries.map(entry => entry.avatar);
+                /** @type {{personas: string[], connection: PersonaConnection, selected: string?|undefined}} */
+                const request = { personas: [...candidateAvatars], connection: getCurrentConnectionObj(), selected: undefined };
+                await eventSource.emit(event_types.PERSONA_SELECTION_REQUESTED, request);
+
+                // The answer belongs to the chat it was asked for
+                if (getCurrentChatId() !== currentChatId) {
+                    return false;
+                }
+
+                // Listeners can answer with one of the personas, or with null for none of them
+                if (request.selected === null) {
+                    chatPersona = '';
+                } else if (candidateAvatars.includes(request.selected)) {
+                    const selectedEntry = dedicatedEntries.find(entry => entry.avatar === request.selected);
+                    chatPersona = selectedEntry.avatar;
+                    selectedPersonaNameHint = String(selectedEntry.name || '').trim();
+                } else {
+                    chatPersona = dedicatedEntries[0].avatar;
+                    selectedPersonaNameHint = String(dedicatedEntries[0].name || '').trim();
+                }
+            } else {
+                chatPersona = dedicatedEntries[0].avatar;
+                selectedPersonaNameHint = String(dedicatedEntries[0].name || '').trim();
             }
-            connectType = 'character';
+            if (chatPersona) {
+                if (selectedPersonaNameHint) {
+                    runtimePersonaNameHints.set(chatPersona, selectedPersonaNameHint);
+                }
+                connectType = 'character';
+            }
         }
     }
 
@@ -2890,7 +3122,7 @@ async function loadPersonaForCurrentChat({ doRender = false } = {}) {
                 || getPersonaNameByAvatar(chatPersona, { preferredCharacterAvatar })
                 || getDedicatedPersonaEntryFromCharacterByAvatar(preferredCharacterAvatar, chatPersona)?.name
                 || chatPersona;
-            let message = t`Auto-selected persona based on ${connectType} connection.<br />Your messages will now be sent as ${selectedPersonaName}.`;
+            let message = t`Auto-selected persona based on ${connectType} connection.<br />Your messages will now be sent as ${escapeHtml(selectedPersonaName)}.`;
             if (willAutoLock) {
                 message += '<br /><br />' + t`Auto-locked this persona to current chat.`;
             }
@@ -2958,6 +3190,7 @@ export async function showCharConnections() {
                 if (changed) {
                     saveSettingsDebounced();
                     updatePersonaConnectionsAvatarList();
+                    void emitPersonaLockChanged('character');
                     if (power_user.persona_show_notifications) {
                         const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
                         const personaName = getPersonaNameByAvatar(personaId, { preferredCharacterAvatar }) || personaId;
@@ -2983,6 +3216,7 @@ export async function showCharConnections() {
             });
             saveSettingsDebounced();
             updatePersonaConnectionsAvatarList();
+            void emitPersonaLockChanged('character');
             if (power_user.persona_show_notifications) {
                 const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
                 const personaName = getPersonaNameByAvatar(personaId, { preferredCharacterAvatar }) || personaId;
@@ -3068,7 +3302,7 @@ async function onPersonasRestoreInput(e) {
         // If the avatar is missing, upload it
         if (!avatarsList.includes(key)) {
             warnings.push(`Persona image "${key}" (${value}) is missing, uploading default avatar`);
-            await uploadUserAvatar(default_user_avatar, key);
+            await copyServerAvatar({ sourceType: 'default', targetBaseName: key });
         }
     }
 
@@ -3120,13 +3354,15 @@ async function onPersonasRestoreInput(e) {
 async function syncUserNameToPersona({ start = 0, end = chat.length - 1, quiet = false, nameFilter = '' } = {}) {
     const isRangeAll = start === 0 && end === chat.length - 1;
     const hasNameFilter = nameFilter?.trim();
+    const personaText = escapeHtml(name1);
+    const filterText = escapeHtml(nameFilter);
     const confirmMessage = isRangeAll && !hasNameFilter
-        ? t`All user-sent messages in this chat will be attributed to ${name1}.`
+        ? t`All user-sent messages in this chat will be attributed to ${personaText}.`
         : isRangeAll && hasNameFilter
-            ? t`User-sent messages with name "${nameFilter}" will be attributed to ${name1}.`
+            ? t`User-sent messages with name "${filterText}" will be attributed to ${personaText}.`
             : !isRangeAll && !hasNameFilter
-                ? t`User-sent messages in the specified range will be attributed to ${name1}.`
-                : t`User-sent messages with name "${nameFilter}" in the specified range will be attributed to ${name1}.`;
+                ? t`User-sent messages in the specified range will be attributed to ${personaText}.`
+                : t`User-sent messages with name "${filterText}" in the specified range will be attributed to ${personaText}.`;
 
     if (!quiet) {
         const confirmation = await Popup.show.confirm(t`Are you sure?`, confirmMessage);
@@ -3170,7 +3406,7 @@ export async function retriggerFirstMessageOnEmptyChat() {
  * @param {boolean} [options.select=false] If true, selects/activates the duplicated persona
  * @returns {Promise<string>} The avatar id of the new persona, or empty string on failure/cancellation
  */
-async function duplicatePersona(avatarId, { silent = false, select = false } = {}) {
+export async function duplicatePersona(avatarId, { silent = false, select = false } = {}) {
     const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
     const personaName = getPersonaNameByAvatar(avatarId, { preferredCharacterAvatar });
 
@@ -3180,7 +3416,7 @@ async function duplicatePersona(avatarId, { silent = false, select = false } = {
     }
 
     if (!silent) {
-        const confirm = await Popup.show.confirm(t`Are you sure you want to duplicate this persona?`, personaName);
+        const confirm = await Popup.show.confirm(t`Are you sure you want to duplicate this persona?`, escapeHtml(personaName));
 
         if (!confirm) {
             console.debug('User cancelled duplicating persona');
@@ -3190,21 +3426,50 @@ async function duplicatePersona(avatarId, { silent = false, select = false } = {
 
     const newAvatarId = `${Date.now()}-${personaName.replace(/[^a-zA-Z0-9]/g, '')}.png`;
     const descriptor = getPersonaDescriptorByAvatar(avatarId, { preferredCharacterAvatar });
+    const dedicatedContext = getEditableDedicatedPersonaContext(avatarId);
+    const duplicateAsDedicated = Boolean(dedicatedContext && !isGlobalPersonaAvatar(avatarId));
 
-    power_user.personas[newAvatarId] = personaName;
-    power_user.persona_descriptions[newAvatarId] = {
-        description: descriptor?.description ?? '',
-        position: descriptor?.position ?? persona_description_positions.IN_PROMPT,
-        depth: descriptor?.depth ?? DEFAULT_DEPTH,
-        role: descriptor?.role ?? DEFAULT_ROLE,
-        lorebook: descriptor?.lorebook ?? '',
-        title: descriptor?.title ?? '',
-    };
+    const copyResult = await copyServerAvatar({
+        sourceFileName: avatarId,
+        sourceType: 'avatar',
+        targetBaseName: newAvatarId,
+        render: false,
+    });
+    const finalAvatarId = copyResult?.fileName || newAvatarId;
 
-    await uploadUserAvatar(getUserAvatar(avatarId), newAvatarId);
+    if (duplicateAsDedicated) {
+        const duplicatedEntry = {
+            avatar: finalAvatarId,
+            name: personaName,
+            description: descriptor?.description ?? '',
+            position: descriptor?.position ?? persona_description_positions.IN_PROMPT,
+            depth: descriptor?.depth ?? DEFAULT_DEPTH,
+            role: descriptor?.role ?? DEFAULT_ROLE,
+            lorebook: descriptor?.lorebook ?? '',
+            title: descriptor?.title ?? '',
+        };
+        const saved = await setCharacterDedicatedPersonaEntries(
+            dedicatedContext.characterAvatar,
+            [...dedicatedContext.entries, duplicatedEntry],
+            { restoreRemovedToGlobal: false },
+        );
+        if (!saved) {
+            return '';
+        }
+    } else {
+        power_user.personas[finalAvatarId] = personaName;
+        power_user.persona_descriptions[finalAvatarId] = {
+            description: descriptor?.description ?? '',
+            position: descriptor?.position ?? persona_description_positions.IN_PROMPT,
+            depth: descriptor?.depth ?? DEFAULT_DEPTH,
+            role: descriptor?.role ?? DEFAULT_ROLE,
+            lorebook: descriptor?.lorebook ?? '',
+            title: descriptor?.title ?? '',
+        };
+    }
 
     const eventData = {
-        avatarId: newAvatarId,
+        avatarId: finalAvatarId,
         name: personaName,
         description: descriptor?.description ?? '',
         title: descriptor?.title ?? '',
@@ -3212,14 +3477,16 @@ async function duplicatePersona(avatarId, { silent = false, select = false } = {
     };
     await eventSource.emit(event_types.PERSONA_CREATED, eventData);
 
-    await getUserAvatars(true, newAvatarId);
-    saveSettingsDebounced();
-
-    if (select) {
-        await setUserAvatar(newAvatarId);
+    await getUserAvatars(true, finalAvatarId);
+    if (!duplicateAsDedicated) {
+        saveSettingsDebounced();
     }
 
-    return newAvatarId;
+    if (select) {
+        await setUserAvatar(finalAvatarId);
+    }
+
+    return finalAvatarId;
 }
 
 /**
@@ -3326,6 +3593,7 @@ async function uploadPersonaAvatar(avatarId, base64Data, { resizePrompt = false 
         if (!uploadResponse.ok) {
             throw new Error(`Upload failed: ${uploadResponse.statusText}`);
         }
+        invalidateUserAvatarsCache();
 
         // Cache bust for the updated avatar
         await fetch(getUserAvatar(avatarId), { cache: 'reload' });
@@ -3406,10 +3674,10 @@ async function createPersonaCallback(args) {
         const uploaded = await uploadPersonaAvatar(avatarId, avatarData, { resizePrompt });
         if (!uploaded) {
             // Crop was cancelled or upload failed — use default avatar
-            await uploadUserAvatar(default_user_avatar, avatarId);
+            await copyServerAvatar({ sourceType: 'default', targetBaseName: avatarId, render: false });
         }
     } else {
-        await uploadUserAvatar(default_user_avatar, avatarId);
+        await copyServerAvatar({ sourceType: 'default', targetBaseName: avatarId, render: false });
     }
 
     saveSettingsDebounced();
@@ -3434,11 +3702,128 @@ async function updatePersonaCallback(args) {
     if (!persona) return '';
 
     const avatarId = persona.avatar;
+    const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
+    const dedicatedContext = getEditableDedicatedPersonaContext(avatarId);
     const descriptor = power_user.persona_descriptions[avatarId];
 
-    if (!descriptor) {
+    if (!dedicatedContext && !descriptor) {
         toastr.warning(t`Persona data not found for "${persona.name}"`);
         return '';
+    }
+
+    if (dedicatedContext) {
+        const dedicatedPatch = {};
+        let renamedFrom = '';
+        let hasUpdates = false;
+
+        if (args.name !== undefined) {
+            const newName = String(args.name).trim();
+            if (newName) {
+                renamedFrom = String(dedicatedContext.entry?.name || persona.name || '');
+                dedicatedPatch.name = newName;
+                hasUpdates = true;
+            }
+        }
+
+        if (args.description !== undefined) {
+            dedicatedPatch.description = args.description;
+            hasUpdates = true;
+        }
+
+        if (args.title !== undefined) {
+            dedicatedPatch.title = args.title;
+            hasUpdates = true;
+        }
+
+        if (args.descriptionPosition !== undefined) {
+            const position = parsePersonaPosition(args.descriptionPosition);
+            if (position !== null) {
+                dedicatedPatch.position = position;
+                hasUpdates = true;
+            }
+        }
+
+        if (args.descriptionDepth !== undefined) {
+            const depth = Number(args.descriptionDepth);
+            if (!isNaN(depth)) {
+                dedicatedPatch.depth = depth;
+                hasUpdates = true;
+            }
+        }
+
+        if (args.descriptionRole !== undefined) {
+            const role = parsePersonaRole(args.descriptionRole);
+            if (role !== null) {
+                dedicatedPatch.role = role;
+                hasUpdates = true;
+            }
+        }
+
+        if (args.lorebook !== undefined) {
+            dedicatedPatch.lorebook = args.lorebook;
+            hasUpdates = true;
+        }
+
+        const avatarData = args.avatar ? await resolveAvatarData(args.avatar) : null;
+        if (avatarData) {
+            const resizePrompt = !isFalseBoolean(args.avatarPromptResize ?? 'true');
+            const uploaded = await uploadPersonaAvatar(avatarId, avatarData, { resizePrompt });
+            if (uploaded) {
+                hasUpdates = true;
+            }
+        }
+
+        if (!hasUpdates) {
+            toastr.info(t`No fields provided to update`);
+            return avatarId;
+        }
+
+        if (Object.keys(dedicatedPatch).length > 0) {
+            const saved = await updateDedicatedPersonaEntry(avatarId, () => dedicatedPatch);
+            if (!saved) {
+                toastr.error(t`Failed to update persona "${persona.name}"`);
+                return '';
+            }
+        }
+
+        if (dedicatedPatch.name !== undefined) {
+            if (avatarId === user_avatar) {
+                setUserName(dedicatedPatch.name);
+            }
+            await eventSource.emit(event_types.PERSONA_RENAMED, {
+                avatarId,
+                oldName: renamedFrom,
+                newName: dedicatedPatch.name,
+            });
+        }
+
+        if (avatarId === user_avatar) {
+            if (dedicatedPatch.description !== undefined) {
+                power_user.persona_description = dedicatedPatch.description;
+            }
+            if (dedicatedPatch.position !== undefined) {
+                power_user.persona_description_position = dedicatedPatch.position;
+            }
+            if (dedicatedPatch.depth !== undefined) {
+                power_user.persona_description_depth = dedicatedPatch.depth;
+            }
+            if (dedicatedPatch.role !== undefined) {
+                power_user.persona_description_role = dedicatedPatch.role;
+            }
+            if (dedicatedPatch.lorebook !== undefined) {
+                power_user.persona_description_lorebook = dedicatedPatch.lorebook;
+            }
+            saveSettingsDebounced();
+            setPersonaDescription();
+        }
+
+        await eventSource.emit(event_types.PERSONA_UPDATED, avatarId);
+        await getUserAvatars(true, avatarId);
+        updatePersonaUIStates();
+
+        const updatedName = getPersonaNameByAvatar(avatarId, { preferredCharacterAvatar }) || persona.name;
+        toastr.success(t`Persona "${updatedName}" updated successfully`);
+        return avatarId;
     }
 
     let hasUpdates = false;
@@ -3555,13 +3940,20 @@ async function getPersonaDataCallback(args) {
     const persona = getTargetPersona(args.persona);
     if (!persona) return '';
 
+    const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
     const avatarId = persona.avatar;
-    const descriptor = power_user.persona_descriptions[avatarId] ?? {};
+    const personaName = getPersonaNameByAvatar(avatarId, { preferredCharacterAvatar }) || persona.name || '';
+    const descriptor = getPersonaDescriptorByAvatar(avatarId, { preferredCharacterAvatar }) ?? {};
+    const descriptorConnections = (power_user.persona_descriptions?.[avatarId]?.connections ?? [])
+        .filter(connection => connection?.type === 'group' && connection?.id);
+    const characterConnections = getCharacterAvatarsConnectedToPersona(avatarId)
+        .map(characterAvatar => ({ type: 'character', id: characterAvatar }));
+    const connections = [...characterConnections, ...descriptorConnections];
 
     if (args.field) {
         /** @type {Record<string, unknown>} */
         const fieldMap = {
-            name: power_user.personas[avatarId] ?? '',
+            name: personaName,
             description: descriptor.description ?? '',
             title: descriptor.title ?? '',
             position: descriptor.position ?? persona_description_positions.IN_PROMPT,
@@ -3570,7 +3962,7 @@ async function getPersonaDataCallback(args) {
             lorebook: descriptor.lorebook ?? '',
             avatar: avatarId,
             default: power_user.default_persona === avatarId,
-            connections: descriptor.connections ?? [],
+            connections,
         };
 
         const value = fieldMap[args.field];
@@ -3588,7 +3980,7 @@ async function getPersonaDataCallback(args) {
     // Return full persona data
     const personaData = {
         avatar: avatarId,
-        name: power_user.personas[avatarId] ?? '',
+        name: personaName,
         description: descriptor.description ?? '',
         title: descriptor.title ?? '',
         position: descriptor.position ?? persona_description_positions.IN_PROMPT,
@@ -3596,7 +3988,7 @@ async function getPersonaDataCallback(args) {
         role: descriptor.role ?? DEFAULT_ROLE,
         lorebook: descriptor.lorebook ?? '',
         default: power_user.default_persona === avatarId,
-        connections: descriptor.connections ?? [],
+        connections,
     };
 
     return await slashCommandReturnHelper.doReturn(
@@ -3636,7 +4028,9 @@ async function duplicatePersonaCallback(args) {
         return '';
     }
 
-    toastr.success(t`Persona "${power_user.personas[newAvatarId]}" duplicated successfully`);
+    const preferredCharacterAvatar = getCurrentCharacterAvatarForDedicatedPersona();
+    const duplicatedName = getPersonaNameByAvatar(newAvatarId, { preferredCharacterAvatar }) || persona.name;
+    toastr.success(t`Persona "${duplicatedName}" duplicated successfully`);
     return newAvatarId;
 }
 
@@ -3686,12 +4080,12 @@ async function lockPersonaCallback(_args, value) {
  */
 async function setNameCallback({ mode = 'all' }, name) {
     if (!name) {
-        toastr.warning('You must specify a name to change to');
+        toastr.warning(t`You must specify a name to change to`);
         return '';
     }
 
     if (!['lookup', 'temp', 'all'].includes(mode)) {
-        toastr.warning('Mode must be one of "lookup", "temp" or "all"');
+        toastr.warning(t`Mode must be one of "lookup", "temp" or "all"`);
         return '';
     }
 
@@ -4307,5 +4701,6 @@ export async function initPersonas() {
             updatePersonaUIStates();
         }
     });
+    ensurePersonaDrawerObserver();
     switchPersonaGridView();
 }

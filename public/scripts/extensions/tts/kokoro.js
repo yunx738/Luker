@@ -1,3 +1,4 @@
+import { resolvePublicAssetUrl } from '../../util/asset-url.js';
 import { debounce_timeout } from '../../constants.js';
 import { debounceAsync, splitRecursive } from '../../utils.js';
 import { getPreviewString, saveTtsProviderSettings } from './index.js';
@@ -83,15 +84,22 @@ export class KokoroTtsProvider {
             try {
                 // Terminate the existing worker if it exists
                 if (this.worker) {
+                    this.failPendingRequests(new Error('Kokoro worker restarted'));
                     this.worker.terminate();
                     $('#kokoro_status_text').text('Initializing...').removeAttr('style');
                 }
 
                 // Create a new worker
-                this.worker = new Worker(new URL('./kokoro-worker.js', import.meta.url), { type: 'module' });
+                this.worker = new Worker(resolvePublicAssetUrl('scripts/extensions/tts/kokoro-worker.js'), { type: 'module' });
 
-                // Set up message handling
+                // Set up message and error handling
                 this.worker.onmessage = this.handleWorkerMessage.bind(this);
+                this.worker.onerror = (event) => {
+                    const err = event?.error || new Error(event?.message || 'Kokoro worker error');
+                    this.ready = false;
+                    this.failPendingRequests(err);
+                    this.updateStatusDisplay();
+                };
 
                 // Initialize the worker with the current settings
                 this.worker.postMessage({
@@ -105,19 +113,9 @@ export class KokoroTtsProvider {
 
                 // Create a promise that will resolve when initialization completes
                 const initPromise = new Promise((initResolve, initReject) => {
-                    const timeoutId = setTimeout(() => {
-                        initReject(new Error('Worker initialization timed out'));
-                    }, 600000); // 600 second timeout
-
                     this.pendingRequests.set('initialization', {
-                        resolve: (result) => {
-                            clearTimeout(timeoutId);
-                            initResolve(result);
-                        },
-                        reject: (error) => {
-                            clearTimeout(timeoutId);
-                            initReject(error);
-                        },
+                        resolve: initResolve,
+                        reject: initReject,
                     });
                 });
 
@@ -342,8 +340,17 @@ export class KokoroTtsProvider {
         }
     }
 
+    failPendingRequests(error) {
+        const err = error instanceof Error ? error : new Error(String(error || 'Kokoro worker stopped'));
+        for (const entry of this.pendingRequests.values()) {
+            entry?.reject?.(err);
+        }
+        this.pendingRequests.clear();
+    }
+
     dispose() {
         // Clean up the worker when the provider is disposed
+        this.failPendingRequests(new Error('Kokoro worker disposed'));
         if (this.worker) {
             this.worker.terminate();
             this.worker = null;

@@ -3,10 +3,11 @@
  * allow access to the endpoint after successful authentication.
  */
 import { Buffer } from 'node:buffer';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import storage from 'node-persist';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
-import { getAllUserHandles, toKey, getPasswordHash } from '../users.js';
+import { getAllUserHandles, toKey, getPasswordHash, getPasswordSalt } from '../users.js';
 import { getConfigValue, safeReadFileSync } from '../util.js';
 import { LAN_MIGRATION_PATH_PREFIX } from '../lan-migration.js';
 import { getIpAddress } from '../express-common.js';
@@ -28,10 +29,12 @@ const LAN_MIGRATION_TRANSFER_PATH_PATTERN = new RegExp(`^${LAN_MIGRATION_PATH_PR
  * shared peer secret (`X-Sync-Peer-Secret`); the route authenticates that
  * credential against the peer registry itself.
  */
-const SYNC_SESSION_PATH_PATTERN = /^\/api\/sync\/v1\/session\//i;
+const SYNC_SESSION_GET_PATH_PATTERN = /^\/api\/sync\/v1\/session\/(?:manifest\/?|object\/[a-f0-9]{40})$/i;
+const SYNC_SESSION_POST_PATH_PATTERN = /^\/api\/sync\/v1\/session\/(?:object|ref|notify|close)\/?$/i;
 const SYNC_OFFER_PATH_PATTERN = /^\/api\/sync\/v1\/session\/offer\/?$/i;
 const SYNC_HEALTH_PATH_PATTERN = /^\/api\/sync\/v1\/health\/?$/i;
-const SYNC_PEER_CREDENTIAL_HEADERS = ['x-sync-peer-secret', 'x-sync-pair-code'];
+const BEARER_TOKEN_PATTERN = /^Bearer\s+[a-f0-9]{64}$/i;
+const SYNC_PEER_CREDENTIAL_HEADERS = ['x-sync-peer-secret', 'x-sync-pair-code', 'x-sync-pair-short-token'];
 
 const basicAuthLimiter = new RateLimiterMemory({
     points: BASIC_AUTH_ATTEMPTS > 0 ? BASIC_AUTH_ATTEMPTS : Number.MAX_SAFE_INTEGER,
@@ -56,12 +59,16 @@ export function isBasicAuthExemptRequest(request) {
     // (object upload, ref update, close). Other HTTP methods on sync
     // paths still fall through to the basic-auth gate below. An offer
     // passes only with a pairing credential, which the route verifies.
-    if (SYNC_SESSION_PATH_PATTERN.test(requestPath)) {
-        if (SYNC_OFFER_PATH_PATTERN.test(requestPath)) {
-            const headers = request?.headers || {};
-            return SYNC_PEER_CREDENTIAL_HEADERS.some(name => Boolean(headers[name]));
-        }
-        return method === 'GET' || method === 'POST';
+    if (method === 'POST' && SYNC_OFFER_PATH_PATTERN.test(requestPath)) {
+        const headers = request?.headers || {};
+        return SYNC_PEER_CREDENTIAL_HEADERS.some(name => typeof headers[name] === 'string' && headers[name].trim().length > 0);
+    }
+    if (
+        (method === 'GET' && SYNC_SESSION_GET_PATH_PATTERN.test(requestPath))
+        || (method === 'POST' && SYNC_SESSION_POST_PATH_PATTERN.test(requestPath))
+    ) {
+        const auth = request?.headers?.authorization;
+        return typeof auth === 'string' && BEARER_TOKEN_PATTERN.test(auth.trim());
     }
 
     // LAN-migration transfer URLs are GET-only (one-shot ZIP download).
@@ -79,11 +86,19 @@ export function isBasicAuthExemptRequest(request) {
  * @param {{ headers: Record<string, any>, ip?: string }} request
  * @returns {Promise<{ ok: boolean, reason?: string, status?: number, retryAfter?: number }>}
  */
-export async function tryBasicAuth(request) {
-    const ip = request.ip || getIpAddress(request, PREFER_REAL_IP_HEADER);
+const DUMMY_PASSWORD_SALT = getPasswordSalt();
 
-    const basicAuthUserName = getConfigValue('basicAuthUser.username');
-    const basicAuthUserPassword = getConfigValue('basicAuthUser.password');
+function timingSafeStringEqual(a, b) {
+    const hashA = crypto.createHash('sha256').update(String(a ?? ''), 'utf8').digest();
+    const hashB = crypto.createHash('sha256').update(String(b ?? ''), 'utf8').digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export async function tryBasicAuth(request) {
+    const ip = request.socket ? getIpAddress(request, PREFER_REAL_IP_HEADER) : (request.ip || 'unknown');
+
+    const basicAuthUserName = getConfigValue('basicAuthUser.username', 'user');
+    const basicAuthUserPassword = getConfigValue('basicAuthUser.password', 'password');
     const authHeader = request.headers?.authorization;
 
     if (!authHeader) {
@@ -98,7 +113,7 @@ export async function tryBasicAuth(request) {
 
     try {
         const rateLimit = await basicAuthLimiter.get(ip);
-        if (rateLimit !== null && rateLimit.consumedPoints > basicAuthLimiter.points) {
+        if (rateLimit !== null && rateLimit.consumedPoints >= basicAuthLimiter.points) {
             throw rateLimit;
         }
 
@@ -108,26 +123,33 @@ export async function tryBasicAuth(request) {
             .split(':');
         const password = passwordParts.join(':');
 
-        if (!usePerUserAuth && username === basicAuthUserName && password === basicAuthUserPassword) {
-            await basicAuthLimiter.delete(ip);
-            return { ok: true };
-        } else if (usePerUserAuth) {
-            const userHandles = await getAllUserHandles();
-            for (const userHandle of userHandles) {
-                if (username === userHandle) {
-                    const user = await storage.getItem(toKey(userHandle));
-                    if (user && user.enabled && (user.password && user.password === getPasswordHash(password, user.salt))) {
-                        await basicAuthLimiter.delete(ip);
-                        return { ok: true };
-                    }
-                }
+        if (!usePerUserAuth) {
+            const userMatch = timingSafeStringEqual(username, basicAuthUserName);
+            const passMatch = timingSafeStringEqual(password, basicAuthUserPassword);
+            if (userMatch && passMatch) {
+                await basicAuthLimiter.delete(ip);
+                return { ok: true };
             }
             await basicAuthLimiter.consume(ip);
-            return { ok: false, reason: 'wrong_user_credentials', status: 401 };
+            return { ok: false, reason: 'wrong_credentials', status: 401 };
         }
 
+        const userHandles = await getAllUserHandles();
+        let matchedUser = null;
+        for (const userHandle of userHandles) {
+            if (timingSafeStringEqual(username, userHandle)) {
+                matchedUser = await storage.getItem(toKey(userHandle));
+            }
+        }
+        const candidateHash = getPasswordHash(password, matchedUser?.salt || DUMMY_PASSWORD_SALT);
+        const expectedHash = matchedUser?.password || '';
+        const hashMatches = timingSafeStringEqual(candidateHash, expectedHash);
+        if (matchedUser && matchedUser.enabled && matchedUser.password && hashMatches) {
+            await basicAuthLimiter.delete(ip);
+            return { ok: true };
+        }
         await basicAuthLimiter.consume(ip);
-        return { ok: false, reason: 'wrong_credentials', status: 401 };
+        return { ok: false, reason: 'wrong_user_credentials', status: 401 };
     } catch (error) {
         if (error instanceof RateLimiterRes) {
             return {

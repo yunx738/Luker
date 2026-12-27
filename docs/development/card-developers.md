@@ -10,51 +10,65 @@ Luker uses multiple namespaces within `data.extensions` to store extension data.
 
 ```json
 {
- "data": {
- "extensions": {
- "luker": {
- "memoryGraphSchema": {
- "nodeTypes": [
- { "name": "string", "label": "string", "color": "#hex" }
- ]
- }
- },
- "card_app": {
- "enabled": true,
- "entry": "index.js"
- }
- }
- }
+  "data": {
+    "extensions": {
+      "luker": {
+        "chat_completion_preset": "string",
+        "dedicated_personas": [],
+        "embedded_skills_source": {}
+      },
+      "memory_graph": {
+        "schemaOverride": {
+          "nodeTypes": [
+            { "name": "string", "label": "string", "color": "#hex" }
+          ]
+        },
+        "advancedOverride": {}
+      },
+      "orchestrator": {
+        "presetLibraries": {},
+        "activePresetIds": {},
+        "lockedMode": "string"
+      },
+      "card_app": {
+        "enabled": true,
+        "entry": "index.js"
+      }
+    }
+  }
 }
 ```
 
 | Field Path | Type | Description |
 |-----------|------|-------------|
-| `luker.memoryGraphSchema` | object | Custom node type schema for Memory Graph |
-| `luker.memoryGraphSchema.nodeTypes` | array | List of node type definitions |
-| `luker.memoryGraphSchema.nodeTypes[].name` | string | Node type identifier (English, used for internal reference) |
-| `luker.memoryGraphSchema.nodeTypes[].label` | string | Node type display name |
-| `luker.memoryGraphSchema.nodeTypes[].color` | string | Node color (hex color value) |
+| `luker.chat_completion_preset` | string | Recommended chat completion preset bound to the character card |
+| `luker.dedicated_personas` | array | Dedicated user personas bound to the character card |
+| `luker.embedded_skills_source` | object | Skills bundled with the character card for distribution |
+| `memory_graph.schemaOverride` | object | Custom node type schema override for Memory Graph |
+| `memory_graph.advancedOverride` | object | Character-level advanced settings override for Memory Graph |
+| `orchestrator.presetLibraries` | object | Character-level orchestration preset libraries |
+| `orchestrator.activePresetIds` | object | Active orchestration preset IDs per mode |
+| `orchestrator.lockedMode` | string | Optional locked orchestration mode for the card |
 | `card_app.enabled` | boolean | Whether CardApp is enabled |
 | `card_app.entry` | string | Entry module filename relative to the CardApp folder. Defaults to `index.js`. The entry must export an `init(ctx)` function. CSS is auto-loaded by convention from `style.css` in the same folder. |
 
 > [!NOTE]
-> Bound presets and personas are stored in the character card's state file, not within `data.extensions`. This design avoids modifying the character card's own JSON data.
+> Bound presets, dedicated personas, character-level orchestration profiles, and bundled skills are stored under `data.extensions` and travel with exported PNG/JSON character cards. Runtime chat state, character state, and the server-side CardApp source version history are stored separately and are not embedded in the card file.
 
 ## Binding Presets and Personas
 
 Luker supports binding recommended presets and user personas to character cards. When a user loads the card, they can apply the creator's recommended configuration with one click, ensuring the best roleplay experience.
 
-Binding information is stored in the character card's state file:
+Binding information is stored directly in `data.extensions.luker`:
 
 - **Recommended Preset**: Specifies the preset best suited for this character (temperature, sampling parameters, etc.)
 - **Recommended Persona**: Specifies the suggested user persona for interacting with this character
 
-These bindings are configured through the "Bind Preset" panel in the [Character Card Editor Assistant](/features/card-editor/).
+These bindings are configured in the character card settings panel or through **Workbench → AI Assistant**.
 
 ## Configuring Orchestration Workflows
 
-The [Orchestrator](/features/orchestrator/) allows character card creators to define complex prompt orchestration workflows. With the orchestrator, you can:
+The [Orchestrator](/advanced/orchestrator/) allows character card creators to define complex prompt orchestration workflows. With the orchestrator, you can:
 
 - Define multi-step prompt processing pipelines
 - Insert custom logic before and after generation
@@ -64,27 +78,27 @@ Orchestration workflows can be bound to character cards and automatically activa
 
 ## Custom Memory Graph Schema
 
-The [Memory Graph](/features/memory-graph) supports character card-level node type schema customization. By defining `luker.memoryGraphSchema` in the card's extension data, you can create a memory structure tailored to your character.
+The [Memory Graph](/advanced/memory-graph) supports character card-level node type schema customization. By defining `data.extensions.memory_graph.schemaOverride` in the card's extension data, you can create a memory structure tailored to your character.
 
 For example, a fantasy world character card might define the following schema:
 
 ```json
 {
- "data": {
- "extensions": {
- "luker": {
- "memoryGraphSchema": {
- "nodeTypes": [
- { "name": "character", "label": "Character", "color": "#4A90D9" },
- { "name": "location", "label": "Location", "color": "#7ED321" },
- { "name": "quest", "label": "Quest", "color": "#F5A623" },
- { "name": "magic", "label": "Magic", "color": "#BD10E0" },
- { "name": "faction", "label": "Faction", "color": "#D0021B" }
- ]
- }
- }
- }
- }
+  "data": {
+    "extensions": {
+      "memory_graph": {
+        "schemaOverride": {
+          "nodeTypes": [
+            { "name": "character", "label": "Character", "color": "#4A90D9" },
+            { "name": "location", "label": "Location", "color": "#7ED321" },
+            { "name": "quest", "label": "Quest", "color": "#F5A623" },
+            { "name": "magic", "label": "Magic", "color": "#BD10E0" },
+            { "name": "faction", "label": "Faction", "color": "#D0021B" }
+          ]
+        }
+      }
+    }
+  }
 }
 ```
 
@@ -92,7 +106,7 @@ Custom schemas override the default node type set, making Memory Graph extractio
 
 ## CardApp Development
 
-[CardApp](/features/cardapp) is Luker's character card embedded application system, allowing you to embed interactive JavaScript applications within character cards.
+[CardApp](/advanced/cardapp/) is Luker's character card embedded application system, allowing you to embed interactive JavaScript applications within character cards.
 
 ### Use Cases
 
@@ -158,7 +172,8 @@ The CardApp context object provides the following APIs:
 |-----|-------------|
 | `ctx.container` | The application's DOM container element |
 | `ctx.charId` | Current character ID |
-| `ctx.sendMessage(text, options?)` | Send a message (internally calls `sendTextareaMessage`) |
+| `ctx.sendMessage(text, options?)` | Send a message through `chatInput.send` respecting the send mutex, or run a one-shot quiet prompt when `options.silent` is true |
+| `ctx.isGenerating()` | Return whether a generation is currently in progress |
 | `ctx.stopGeneration()` | Stop current generation |
 | `ctx.continueGeneration()` | Continue generation |
 | `ctx.getHistory(limit?, offset?)` | Get chat message history; supports limit and offset |
@@ -178,8 +193,10 @@ The CardApp context object provides the following APIs:
 | `ctx.updateChatState(namespace, updater, options?)` | **async** Reducer-style write of chat-bound state. Returns `{ ok, state, updated }`. |
 | `ctx.patchChatState(namespace, operations, options?)` | **async** Apply JSON-patch operations to chat-bound state. |
 | `ctx.deleteChatState(namespace, options?)` | **async** Drop a chat-bound state namespace. |
+| `ctx.listChatStateNamespaces(options?)` | **async** List all persisted chat state namespaces for the active chat (`{ ok, namespaces }`). |
 | `ctx.getCharacterState(namespace)` | **async** Read character-bound state (avatar auto-resolved). Survives across every chat with this character. |
 | `ctx.setCharacterState(namespace, data)` | **async** Write character-bound state (avatar auto-resolved). Pass `null` to delete. |
+| `ctx.listCharacterStateNamespaces()` | **async** List all persisted character state namespaces for this character (`{ ok, namespaces }`). |
 | `ctx.getVariable(key)` | Get a chat variable from `chat_metadata.variables` (same bucket <code v-pre>{{getvar::key}}</code> reads). |
 | `ctx.setVariable(key, value, options?)` | **async** Set a chat variable. Default: writes straight to `chat_metadata.variables` (chat-scoped, persists for the rest of the chat). Pass `{ floor: <messageIndex> }` to bind the write to that floor's current swipe via the variable op-log — swipe-out / swipe-back / deletion / branching all reconcile through the rebuilder so the value rolls back the same way an AI-written <code v-pre>{{setvar}}</code> literal would. The floor-bound path coerces value to a string (the op-log format only carries strings). For structured per-floor state with its own commit log / namespace, use `ctx.lukerContext.createFloorState({ namespace })` instead. |
 
@@ -220,6 +237,8 @@ The CardApp context object provides the following APIs:
 | `ctx.setTimeout(fn, ms)` | `setTimeout` whose handle is cleared automatically on dispose. |
 | `ctx.onDispose(fn)` | Register a cleanup callback that runs when the CardApp unmounts (chat switch, hot reload, character switch). |
 | `ctx.activityGuard` | Lifecycle-aware [Background Activity Guard](/development/extension-api/plugin-integration#background-activity-guard) wrapper exposing `acquire`, `run`, `hasUnloadGuard`, `hasChatSwitchGuard`, `hasKeepAliveHold`, `list`, and `subscribe`. `acquire` and `run` default `scope` to `'chat'` (enabling chat-switch confirmation by default; pass `scope: 'global'` for cross-chat tasks), and active leases plus `subscribe` listeners are automatically released when the CardApp unmounts. |
+| `ctx.regex` | Frozen object exposing `isScopedAllowed`, `setScopedAllowed`, `isPresetAllowed`, `setPresetAllowed`, `isScriptPaused`, and `testScript`; scoped allow helpers are bound to the CardApp's character card and write helpers throw after dispose. See [`getContext().regex`](/development/extension-api/plugin-integration#regex-runtime-api) for method details. |
+| `ctx.aiBridge` | Mirror of [`getContext().aiBridge`](/development/extension-api/plugin-integration#ai-page-bridge-context-aibridge) (`getTabId`, `isConnected`, `flushPendingWrites`, `connect`). |
 
 Example — guard an async CardApp task against unload, mobile suspension, and accidental chat switches:
 
@@ -269,7 +288,11 @@ When developing CardApp, follow these best practices:
 
 ### CardApp Studio
 
-[CardApp Studio](/features/card-editor/studio) is the full environment for developing CardApps, featuring a CodeMirror 6-based code editor, live preview, AI assistance, and Git version history. It is recommended to use Studio for CardApp development rather than manually editing JSON.
+[CardApp Studio](/advanced/cardapp/studio) is the full environment for developing CardApps, featuring a CodeMirror 6-based code editor, live preview, AI assistance, and Git version history. It is recommended to use Studio for CardApp development rather than manually editing JSON.
+
+### CardApp Authoring Convention
+
+Keep the character card's `system_prompt` (labeled **Main Prompt** in the UI) and `post_history_instructions` blank so they do not override the user's chat completion preset system prompt. Place all AI-facing instructions, world rules, state formats, and script protocols inside world book entries bound via `data.extensions.world`. Both CardApp Studio and Workbench AI Assistant follow this convention by default.
 
 ## World Info Best Practices
 
@@ -287,7 +310,7 @@ Luker supports binding World Info to presets. When users switch presets, the ass
 
 ### 3. Search Tools and World Info Integration
 
-The [Search Tools](/features/search-tools) search agent can automatically write search results into World Info entries, enabling real-time information injection. Creators can leverage this mechanism to provide characters with real-time knowledge updates.
+The [Search Tools](/extensions/search-tools) search agent can automatically write search results into World Info entries, enabling real-time information injection. Creators can leverage this mechanism to provide characters with real-time knowledge updates.
 
 ### 4. Control Injection Depth and Order
 
@@ -304,9 +327,9 @@ World Info provides static world settings, while Memory Graph provides dynamic c
 
 ### Compatibility
 
-- Fields in `data.extensions.luker` and `data.extensions.card_app` are ignored by SillyTavern and do not affect normal card usage
-- Bound presets and personas are stored in state files, not included in the card file itself, and are not carried during distribution
-- Orchestration workflows need to be manually imported or distributed through other means
+- Fields in `data.extensions.luker`, `data.extensions.memory_graph`, `data.extensions.orchestrator`, and `data.extensions.card_app` are ignored by SillyTavern and do not affect normal card usage
+- Bound presets, dedicated personas, character-level orchestration profiles, and bundled skills are stored inside `data.extensions` and are carried when exporting PNG/JSON character cards
+- Runtime chat state, character state, and the server-side CardApp source version history are stored separately and are not included in the exported card file
 
 ### Recommendations
 
@@ -316,9 +339,9 @@ World Info provides static world settings, while Memory Graph provides dynamic c
 
 ## Related Pages
 
-- [CardApp Studio](/features/card-editor/studio) — Full environment for CardApp development
-- [Character Card Editor Assistant](/features/card-editor/) — Editor assistant overview (popup / Studio modes)
-- [Memory Graph](/features/memory-graph) — Long-term memory system
-- [Orchestrator](/features/orchestrator/) — Prompt orchestration workflows
-- [CardApp](/features/cardapp) — Detailed CardApp documentation
+- [CardApp Studio](/advanced/cardapp/studio) — Full environment for CardApp development
+- [AI Assistant](/advanced/workbench/ai-assistant) — Unified AI Assistant for character cards and world books
+- [Memory Graph](/advanced/memory-graph) — Long-term memory system
+- [Orchestrator](/advanced/orchestrator/) — Prompt orchestration workflows
+- [CardApp](/advanced/cardapp/) — Detailed CardApp documentation
 - [Extension API Reference](/development/extension-api/) — Detailed API documentation

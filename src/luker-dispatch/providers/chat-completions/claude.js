@@ -6,8 +6,9 @@ import { dispatchLog as console } from '../../logging.js';
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { mergeHeadersCaseInsensitive, shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
 import {
     convertClaudeMessages,
     convertTrailingClaudeAssistantToUser,
@@ -39,7 +40,8 @@ import {
     normalizeStreamingToolReplyConfig,
     resolveSchemaPropertyAtPath,
 } from '../../../../public/scripts/lib/streaming-tool-reply.js';
-import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
+import { attachDispatchHttpStatus, createDispatchHttpError } from '../../context.js';
+import { isInvalidUrlError, resolveUpstreamEndpoint } from '../../../util/upstream-endpoint.js';
 
 const API_CLAUDE = 'https://api.anthropic.com/v1';
 
@@ -55,11 +57,33 @@ export async function dispatchClaude(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
 
-    // Direct body-supplied password wins (proxy_password override).
-    const bodyApiKey = typeof body.proxy_password === 'string' ? body.proxy_password : '';
-    const secretKey = bodyApiKey || ctx.secrets.read(SECRET_KEYS.CLAUDE) || '';
+    const hasSelfSuppliedAuth = shouldSuppressSavedSecretForCustomHeaders(body);
+    let endpoint;
+    let parsedApiUrl;
+    try {
+        endpoint = resolveUpstreamEndpoint({
+            source: 'claude',
+            body,
+            defaultUrl: API_CLAUDE,
+            readSecret: () => (hasSelfSuppliedAuth ? '' : ctx.secrets.read(SECRET_KEYS.CLAUDE)),
+        });
+        parsedApiUrl = new URL(endpoint.url);
+    } catch (parseErr) {
+        if (isInvalidUrlError(parseErr)) {
+            const err = createDispatchHttpError(`Claude upstream URL invalid: ${parseErr?.message || parseErr}`, 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+        const taggedErr = attachDispatchHttpStatus(parseErr, 400);
+        ctx.inspection.fail(taggedErr, taggedErr.status);
+        ctx.emit.error(taggedErr);
+        return;
+    }
 
-    if (!secretKey && !body.base_url && !body.reverse_proxy) {
+    const { url: apiUrl, apiKey: secretKey, mode: endpointMode } = endpoint;
+
+    if (endpointMode === 'official' && !secretKey && !hasSelfSuppliedAuth) {
         console.warn('Claude API key is missing.');
         // Legacy shape: `.status(400).send({error:true})`. Surface the missing
         // key as an HTTP 400 with a parseable JSON envelope via head+chunk+
@@ -70,23 +94,11 @@ export async function dispatchClaude(ctx) {
         //     constructs `new Response(stream, { status: 400 })`.
         //   • openai.js sees `!response.ok`, reads `.text()`, throws with
         //     the envelope substring (matches pre-refactor error surface).
-        const errBody = JSON.stringify({ error: true, message: 'Claude API key is missing.' });
+        const errBody = JSON.stringify({ error: true, message: 'Claude API key is missing.', non_retryable: true });
         ctx.emit.head({ status: 400, headers: { 'content-type': 'application/json' } });
         ctx.emit.chunk(new TextEncoder().encode(errBody));
         ctx.emit.end();
         ctx.inspection.fail(new Error('Claude API key is missing.'), 400);
-        return;
-    }
-
-    let apiUrl;
-    let parsedApiUrl;
-    try {
-        apiUrl = normalizeProviderBaseUrl('claude', body.reverse_proxy || body.base_url || API_CLAUDE);
-        parsedApiUrl = new URL(apiUrl);
-    } catch (parseErr) {
-        const err = new Error(`Claude upstream URL invalid: ${parseErr?.message || parseErr}`);
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
         return;
     }
 
@@ -112,10 +124,10 @@ export async function dispatchClaude(ctx) {
             useTools,
             getPromptNames({ body }),
         );
-        const enableAdaptiveThinking = getConfigValue('claude.enableAdaptiveThinking', true, 'boolean');
+        const enableAdaptiveThinking = getConfigValue('claude.enableAdaptiveThinking', false, 'boolean');
         const caps = resolveModelCapabilities(body.model, { source: 'claude', enableAdaptiveThinking });
-        const useThinking = caps.reasoning.mode === 'adaptive' || caps.reasoning.mode === 'thinking_budget';
-        const useWebSearch = caps.tools.webSearch === 'supported' && Boolean(body.enable_web_search);
+        const useThinking = caps.reasoning.mode !== 'none';
+        const useWebSearch = caps.tools.webSearch !== 'unsupported' && Boolean(body.enable_web_search);
         const isLimitedSampling = caps.limitedSampling;
         const useVerbosity = caps.reasoning.supportsVerbosity;
         const noPrefillModel = caps.prefill === 'unsupported';
@@ -196,7 +208,7 @@ export async function dispatchClaude(ctx) {
 
         let forcedLegacyJsonTool = false;
         if (body.json_schema) {
-            if (caps.tools.nativeStructuredOutput) {
+            if (caps.tools.nativeStructuredOutput !== false) {
                 // Claude 4.1+/4.5+/4.6+/4.7+/5+ support native structured outputs via output_config.format.
                 requestBody.output_config ??= {};
                 requestBody.output_config.format = {
@@ -259,7 +271,7 @@ export async function dispatchClaude(ctx) {
         } else if (effectiveUseThinking && typeof budgetTokens === 'string') {
             fixThinkingPrefill = true;
             requestBody.thinking = { type: 'adaptive' };
-            if (noSamplingModel && includeReasoning) {
+            if (caps.reasoning.defaultRequiresDisplay && includeReasoning) {
                 requestBody.thinking.display = 'summarized';
             }
             requestBody.output_config ??= {};
@@ -329,9 +341,9 @@ export async function dispatchClaude(ctx) {
             'Content-Type': 'application/json',
             'anthropic-version': '2023-06-01',
             ...(secretKey ? { 'x-api-key': secretKey } : {}),
-            ...additionalHeaders,
         };
-        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(requestHeaders, secretKey, ['x-api-key']), requestBody);
+        mergeHeadersCaseInsensitive(requestHeaders, additionalHeaders);
+        ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(requestHeaders, secretKey, ['x-api-key', 'authorization', 'api-key']), requestBody);
 
         console.debug('Claude request:', requestBody);
 

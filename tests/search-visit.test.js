@@ -58,18 +58,9 @@ describe('POST /api/search/visit URL validation', () => {
         ['relative url', '/etc/passwd'],
         ['ftp protocol', 'ftp://example.com/'],
         ['file protocol', 'file:///etc/passwd'],
-        ['non-standard port', 'http://example.com:8080/'],
-        ['literal IPv4 loopback', 'http://127.0.0.1/'],
-        ['literal IPv4 private', 'http://10.0.0.1/'],
-        ['literal IPv4 metadata service', 'http://169.254.169.254/'],
-        ['hex IPv4 form', 'http://0x7f000001/'],
-        ['octal IPv4 form', 'http://0177.0.0.1/'],
-        ['decimal IPv4 form', 'http://2130706433/'],
-        ['bracketed IPv6 loopback', 'http://[::1]/'],
-        ['bracketed IPv6 link-local', 'http://[fe80::1]/'],
-        ['localhost', 'http://localhost/'],
-        ['localhost subdomain', 'http://sub.localhost/'],
-        ['https localhost', 'https://localhost/'],
+        ['embedded username and password', 'http://user:pass@example.com/'],
+        ['embedded username only', 'https://token@example.com/'],
+        ['embedded password only', 'https://:secret@example.com/'],
     ];
 
     for (const [label, url] of rejectedUrls) {
@@ -83,6 +74,9 @@ describe('POST /api/search/visit URL validation', () => {
     const allowedUrls = [
         ['public http url', 'http://example.com/'],
         ['public https url', 'https://example.com/some/page?query=1'],
+        ['non-standard port url', 'http://example.com:8080/docs'],
+        ['literal public IPv4 url', 'http://93.184.216.34/'],
+        ['literal public IPv6 url', 'http://[2001:4860:4860::8888]/'],
     ];
 
     for (const [label, url] of allowedUrls) {
@@ -97,4 +91,31 @@ describe('POST /api/search/visit URL validation', () => {
             expect(getUntrustedRequestAgent()).toBeDefined();
         });
     }
+
+    test('sets direct-fallback headers when Jina Reader fails and falls back to direct HTML fetch', async () => {
+        fetchMock
+            .mockResolvedValueOnce({
+                ok: false,
+                status: 503,
+                statusText: 'Service Unavailable',
+                headers: { get: () => 'text/plain' },
+                text: async () => 'upstream overloaded\nretry later',
+            })
+            .mockResolvedValueOnce({
+                ok: true,
+                headers: { get: () => 'text/html' },
+                text: async () => '<html><body><p>Direct content</p></body></html>',
+            });
+
+        const response = await fetch(`${baseUrl}/api/search/visit`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: 'https://example.com/article', html: true, reader: 'jina' }),
+        });
+
+        expect(response.status).toBe(200);
+        expect(response.headers.get('x-luker-visit-mode')).toBe('direct-fallback');
+        expect(response.headers.get('x-luker-visit-reader-warning')).toContain('503');
+        expect(await response.text()).toBe('<html><body><p>Direct content</p></body></html>');
+    });
 });

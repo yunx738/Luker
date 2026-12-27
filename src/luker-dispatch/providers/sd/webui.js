@@ -18,10 +18,12 @@ import { dispatchLog as console } from '../../logging.js';
 //     (replaces the legacy `request.socket.removeAllListeners('close')`
 //     socket poking — dispatch layer uses ctx.signal instead).
 
+import { createDispatchHttpError } from '../../context.js';
 import _ from 'lodash';
 import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { getBasicAuthHeader } from '../../../util.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { handleSdDispatchError } from './sd-auth.js';
 
 async function tryDetectForge(ctx, baseUrl, authHeader) {
     try {
@@ -61,12 +63,13 @@ export async function dispatchSdWebui(ctx) {
     ctx.inspection.startImage(extractImageMeta('sd_webui', body));
 
     const authHeader = getBasicAuthHeader(body.auth);
+    let onAbort = null;
 
     try {
         const loadedRefs = await loadReferenceInputs(ctx.user?.directories, body.references);
         const unsupportedRef = loadedRefs.find(ref => ref.role !== 'source');
         if (unsupportedRef) {
-            const err = new Error(`SD WebUI only supports 'source' (img2img) reference images; does not support role "${unsupportedRef.role}".`);
+            const err = createDispatchHttpError(`SD WebUI only supports 'source' (img2img) reference images; does not support role "${unsupportedRef.role}".`, 400);
             ctx.inspection.failImage(err, 400);
             ctx.emit.error(err);
             return;
@@ -102,7 +105,7 @@ export async function dispatchSdWebui(ctx) {
 
         // Wire abort → /interrupt (dispatch replacement for the legacy
         // request.socket.on('close') hook).
-        const onAbort = () => fireInterrupt(ctx, body.url, authHeader);
+        onAbort = () => fireInterrupt(ctx, body.url, authHeader);
         if (ctx.signal.aborted) {
             onAbort();
         } else {
@@ -157,8 +160,10 @@ export async function dispatchSdWebui(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify(data)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
+    } finally {
+        if (onAbort) {
+            ctx.signal?.removeEventListener?.('abort', onAbort);
+        }
     }
 }

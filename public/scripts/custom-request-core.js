@@ -2,6 +2,14 @@
 
 import { ProtocolParseError, createProtocolStreamParser, extractProviderErrorMessage, getSseEventName, isParsedTurnEmpty, parseCompatChatCompletionResponse, resolveWireProtocol } from './lib/protocol-parser/index.js';
 import { reconcileGeminiStickyToggles } from './lib/capabilities/index.js';
+import {
+    API_URL_SETTING_FIELDS,
+    CHAT_PROVIDER_CONNECTION_SETTING_KEYS,
+} from './lib/connection-field-registry.js';
+import {
+    resolveLegacyCustomConnection as defaultResolveLegacyCustomConnection,
+    settingsForCustomRequest as defaultSettingsForCustomRequest,
+} from './custom-providers.js';
 import { unescapeMacroBracesInRequestData } from './macros/util/escape.js';
 import EventSourceStream from './lib/event-source-stream.js';
 import {
@@ -9,6 +17,34 @@ import {
     runWithRequestActivityLease,
     wrapStreamFactoryWithActivityLease,
 } from './lib/request-activity-lease.js';
+import { PlainTextFunctionCallStreamDetector } from './lib/function-call-runtime.js';
+import {
+    bindLukerResponseMeta,
+    getLukerResponseMeta as defaultGetLukerResponseMeta,
+    onLukerResponseMeta as defaultOnLukerResponseMeta,
+} from './ws-delivery.js';
+
+function validatePlainTextFunctionCallMeta(ptMeta) {
+    if (!ptMeta?.enabled || ptMeta.status === 'pending') {
+        throw new Error('Plain-text function call evaluation metadata was missing or incomplete.');
+    }
+    if (ptMeta.status === 'aborted') {
+        throw (typeof DOMException === 'function'
+            ? new DOMException(ptMeta.error || 'Aborted', 'AbortError')
+            : Object.assign(new Error(ptMeta.error || 'Aborted'), { name: 'AbortError' }));
+    }
+    if (ptMeta.status === 'parse_failed' || ptMeta.status === 'network_error') {
+        throw new Error(ptMeta.error || 'Plain-text function call parsing failed.');
+    }
+    return ptMeta;
+}
+
+function createCorrelationRequestId() {
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
+    }
+    return `luker-cc-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
 
 function throwIfChatCompletionJsonError(response, json) {
     const isPlainObj = Boolean(json && typeof json === 'object' && !Array.isArray(json));
@@ -43,7 +79,19 @@ function throwIfChatCompletionJsonError(response, json) {
         } else {
             errMsg = 'Response not OK';
         }
-        throw new Error(String(errMsg || 'Response not OK'));
+        const err = /** @type {any} */ (new Error(String(errMsg || 'Response not OK')));
+        if (!response.ok) {
+            err.status = response.status;
+            err.retryAfter = response.headers?.get?.('Retry-After') || null;
+            if (isPlainObj && (json.non_retryable === true
+                || json.error?.non_retryable === true
+                || json.error?.type === 'capability_conflict')) {
+                err.nonRetryable = true;
+            }
+        } else {
+            err.skipRetry = true;
+        }
+        throw err;
     }
 }
 
@@ -68,22 +116,46 @@ export function createCompletionServices({
     isOpenAIConnectionPresetField,
     getOpenAISettingsToUpdate,
     getOpenAISettings,
+    applyOpenAITokenLimit = null,
+    settingsForCustomRequest = defaultSettingsForCustomRequest,
+    resolveLegacyCustomConnection = defaultResolveLegacyCustomConnection,
+    substituteParams = (value) => value,
+    flushPendingSettingsSave = null,
+    getLukerResponseMeta = defaultGetLukerResponseMeta,
+    onLukerResponseMeta = defaultOnLukerResponseMeta,
 }) {
-    async function openSseStreamWithLease(url, sanitizedData, signal, leaseOptions, { allowJsonFallback = false } = {}) {
+    const applyCustomParamMacroSubstitution = (target) => {
+        if (!target || typeof target !== 'object') {
+            return target;
+        }
+        for (const field of ['custom_include_body', 'custom_exclude_body', 'custom_include_headers']) {
+            if (Object.hasOwn(target, field) && typeof target[field] === 'string' && target[field]) {
+                target[field] = substituteParams(target[field]);
+            }
+        }
+        return target;
+    };
+    async function openSseStreamWithLease(url, sanitizedData, signal, leaseOptions, { allowJsonFallback = false, extraHeaders = null, correlationRequestId = '' } = {}) {
         return await runWithRequestActivityLease(leaseOptions, async () => {
             const response = await fetch(url, {
                 method: 'POST',
-                headers: getRequestHeaders(),
+                headers: extraHeaders ? { ...getRequestHeaders(), ...extraHeaders } : getRequestHeaders(),
                 cache: 'no-cache',
                 body: JSON.stringify(sanitizedData),
                 signal: signal ?? new AbortController().signal,
             });
+            if (correlationRequestId) {
+                bindLukerResponseMeta(response, correlationRequestId);
+            }
 
             if (!response.ok) {
                 const text = await response.text();
                 tryParseStreamingError(response, text, { quiet: true });
 
-                throw new Error(`Got response status ${response.status}`);
+                const err = /** @type {any} */ (new Error(`Got response status ${response.status}`));
+                err.status = response.status;
+                err.retryAfter = response.headers?.get?.('Retry-After') || null;
+                throw err;
             }
 
             const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
@@ -125,6 +197,9 @@ export function createCompletionServices({
 
         static async sendRequest(data, extractData = true, signal = null, requestOptions = {}) {
             const sanitizedData = unescapeMacroBracesInRequestData(data);
+            if (sanitizedData?.api_server) {
+                await flushPendingSettingsSave?.();
+            }
             const leaseOptions = resolveCustomRequestLeaseOptions(requestOptions);
             if (!data.stream) {
                 return await runWithRequestActivityLease(leaseOptions, async () => {
@@ -138,7 +213,14 @@ export function createCompletionServices({
 
                     const json = await response.json();
                     if (!response.ok || json.error) {
-                        throw new Error(String(json.error?.message || 'Response not OK'));
+                        const err = /** @type {any} */ (new Error(String(json.error?.message || 'Response not OK')));
+                        if (!response.ok) {
+                            err.status = response.status;
+                            err.retryAfter = response.headers?.get?.('Retry-After') || null;
+                        } else {
+                            err.skipRetry = true;
+                        }
+                        throw err;
                     }
 
                     if (!extractData) {
@@ -401,20 +483,67 @@ export function createCompletionServices({
         static async sendRequest(data, extractData = true, signal = null, requestOptions = {}) {
             const sanitizedData = unescapeMacroBracesInRequestData(data);
             const leaseOptions = resolveCustomRequestLeaseOptions(requestOptions);
+            const plainTextActive = Boolean(sanitizedData?.luker_plain_text_tools && typeof sanitizedData.luker_plain_text_tools === 'object');
+            const existingJobId = String(sanitizedData?.luker_generation?.job_id || '').trim();
+            const correlationRequestId = plainTextActive
+                ? (existingJobId || createCorrelationRequestId())
+                : existingJobId;
+            const outboundData = (plainTextActive && !existingJobId)
+                ? {
+                    ...sanitizedData,
+                    luker_generation: {
+                        ...(sanitizedData?.luker_generation || {}),
+                        job_id: correlationRequestId,
+                    },
+                }
+                : sanitizedData;
+            const extraHeaders = correlationRequestId ? { 'x-luker-request-id': correlationRequestId } : null;
+
+            if (outboundData?.custom_url || outboundData?.base_url || outboundData?.azure_base_url || outboundData?.responses_url) {
+                await flushPendingSettingsSave?.();
+            }
+
             if (!data.stream) {
                 return await runWithRequestActivityLease(leaseOptions, async () => {
                     const response = await fetch('/api/backends/chat-completions/generate', {
                         method: 'POST',
-                        headers: getRequestHeaders(),
+                        headers: extraHeaders ? { ...getRequestHeaders(), ...extraHeaders } : getRequestHeaders(),
                         cache: 'no-cache',
-                        body: JSON.stringify(sanitizedData),
+                        body: JSON.stringify(outboundData),
                         signal: signal ?? new AbortController().signal,
                     });
+                    if (correlationRequestId) {
+                        bindLukerResponseMeta(response, correlationRequestId);
+                    }
 
                     const json = await response.json();
                     throwIfChatCompletionJsonError(response, json);
 
+                    const ptMeta = plainTextActive
+                        ? validatePlainTextFunctionCallMeta(
+                            getLukerResponseMeta(response, correlationRequestId)?.plain_text_function_call || null,
+                        )
+                        : null;
+
                     if (!extractData) {
+                        if (ptMeta && (ptMeta.status === 'parsed' || (ptMeta.replacedTurn && typeof ptMeta.replacedTurn === 'object'))) {
+                            const firstChoice = Array.isArray(json?.choices) ? json.choices[0] : null;
+                            if (firstChoice && typeof firstChoice === 'object') {
+                                if (!firstChoice.message || typeof firstChoice.message !== 'object') {
+                                    firstChoice.message = { role: 'assistant', content: '' };
+                                }
+                                firstChoice.message.content = ptMeta.displayText ?? '';
+                                if (ptMeta.status === 'parsed') {
+                                    firstChoice.message.tool_calls = Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [];
+                                    firstChoice.finish_reason = 'tool_calls';
+                                } else {
+                                    delete firstChoice.message.tool_calls;
+                                }
+                                if (ptMeta.replacedTurn && typeof ptMeta.replacedTurn.reasoning === 'string') {
+                                    firstChoice.message.reasoning_content = ptMeta.replacedTurn.reasoning;
+                                }
+                            }
+                        }
                         return json;
                     }
 
@@ -436,6 +565,17 @@ export function createCompletionServices({
                             }),
                         };
                     }
+                    if (ptMeta) {
+                        if (ptMeta.status === 'parsed') {
+                            result.content = ptMeta.displayText ?? '';
+                            result.toolCalls = Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [];
+                        } else if (typeof ptMeta.displayText === 'string') {
+                            result.content = ptMeta.displayText;
+                        }
+                        if (ptMeta.replacedTurn && typeof ptMeta.replacedTurn.reasoning === 'string') {
+                            result.reasoning = ptMeta.replacedTurn.reasoning;
+                        }
+                    }
                     if (data.json_schema) {
                         result.content = JSON.parse(
                             extractJsonFromData(json, { mainApi: this.TYPE, chatCompletionSource: data.chat_completion_source }),
@@ -447,16 +587,21 @@ export function createCompletionServices({
 
             const { response, reader, eventStream, isJsonFallback } = await openSseStreamWithLease(
                 '/api/backends/chat-completions/generate',
-                sanitizedData,
+                outboundData,
                 signal,
                 leaseOptions,
-                { allowJsonFallback: true },
+                { allowJsonFallback: true, extraHeaders, correlationRequestId },
             );
             if (isJsonFallback) {
                 const source = data.chat_completion_source || 'openai';
                 return wrapStreamFactoryWithActivityLease(leaseOptions, async function* streamJsonFallback() {
                     const json = await response.json();
                     throwIfChatCompletionJsonError(response, json);
+                    const ptMeta = plainTextActive
+                        ? validatePlainTextFunctionCallMeta(
+                            getLukerResponseMeta(response, correlationRequestId)?.plain_text_function_call || null,
+                        )
+                        : null;
                     const protocol = resolveWireProtocol(source);
                     const turn = protocol
                         ? parseCompatChatCompletionResponse(protocol, json)
@@ -478,15 +623,30 @@ export function createCompletionServices({
                             }
                         }
                     }
+                    const finalText = ptMeta
+                        ? (ptMeta.status === 'parsed'
+                            ? (ptMeta.displayText ?? '')
+                            : (typeof ptMeta.displayText === 'string' ? ptMeta.displayText : (turn.text ?? '')))
+                        : (turn.text ?? '');
+                    const finalReasoning = (ptMeta?.replacedTurn && typeof ptMeta.replacedTurn.reasoning === 'string')
+                        ? ptMeta.replacedTurn.reasoning
+                        : (turn.reasoning ?? '');
+                    const finalFinishReason = ptMeta?.status === 'parsed'
+                        ? 'tool_calls'
+                        : (turn.finishReason ?? null);
+                    const finalToolCalls = ptMeta?.status === 'parsed'
+                        ? (Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [])
+                        : undefined;
                     yield {
-                        text: turn.text ?? '',
+                        text: finalText,
                         swipes: Array.isArray(turn.swipes) ? turn.swipes : [],
+                        ...(finalToolCalls !== undefined ? { toolCalls: finalToolCalls } : {}),
                         state: {
-                            reasoning: turn.reasoning ?? '',
+                            reasoning: finalReasoning,
                             images: Array.isArray(turn.images) ? turn.images : [],
                             signature: turn.signature || '',
                             toolSignatures,
-                            finishReason: turn.finishReason ?? null,
+                            finishReason: finalFinishReason,
                         },
                     };
                 });
@@ -502,7 +662,33 @@ export function createCompletionServices({
             return wrapStreamFactoryWithActivityLease(leaseOptions, async function* streamData() {
                 let text = '';
                 const swipes = [];
+                let toolCalls;
                 const state = { reasoning: '', images: [], signature: '', toolSignatures: {}, finishReason: null };
+                let streamDisplayMask = null;
+                let latestPlainTextMeta = plainTextActive
+                    ? (getLukerResponseMeta(response, correlationRequestId)?.plain_text_function_call || null)
+                    : null;
+                const ensureDisplayMask = (ptMeta) => {
+                    if (ptMeta && typeof ptMeta === 'object') {
+                        latestPlainTextMeta = ptMeta;
+                        if (!streamDisplayMask && typeof ptMeta.triggerSignal === 'string' && ptMeta.triggerSignal) {
+                            streamDisplayMask = new PlainTextFunctionCallStreamDetector({
+                                triggerSignal: ptMeta.triggerSignal,
+                            });
+                        }
+                    }
+                };
+                if (plainTextActive) {
+                    ensureDisplayMask(latestPlainTextMeta);
+                }
+                const unsubscribePlainTextMeta = plainTextActive
+                    ? onLukerResponseMeta(response, (meta) => {
+                        if (meta?.plain_text_function_call) {
+                            ensureDisplayMask(meta.plain_text_function_call);
+                        }
+                    }, correlationRequestId)
+                    : () => {};
+
                 const syncToolSignatures = (turn) => {
                     if (!turn || typeof turn !== 'object') return false;
                     let changed = false;
@@ -563,13 +749,53 @@ export function createCompletionServices({
                                         throw err;
                                     }
                                 }
+                                const prevText = text;
                                 const prevSig = state.signature;
                                 const prevFinish = state.finishReason;
+                                const prevReasoning = state.reasoning;
                                 state.signature = finalTurn.signature || state.signature;
                                 state.finishReason = finalTurn.finishReason;
                                 const sigsChanged = syncToolSignatures(finalTurn);
-                                if (state.signature !== prevSig || state.finishReason !== prevFinish || sigsChanged) {
-                                    yield { text, swipes, state };
+
+                                let plainTextChanged = false;
+                                if (plainTextActive) {
+                                    const ptMeta = validatePlainTextFunctionCallMeta(
+                                        getLukerResponseMeta(response, correlationRequestId)?.plain_text_function_call || latestPlainTextMeta,
+                                    );
+                                    if (ptMeta.status === 'parsed') {
+                                        text = ptMeta.displayText ?? '';
+                                        toolCalls = Array.isArray(ptMeta.toolCalls) ? ptMeta.toolCalls : [];
+                                        state.finishReason = 'tool_calls';
+                                        if (ptMeta.replacedTurn && typeof ptMeta.replacedTurn.reasoning === 'string') {
+                                            state.reasoning = ptMeta.replacedTurn.reasoning;
+                                        }
+                                        plainTextChanged = true;
+                                    } else {
+                                        if (streamDisplayMask && !ptMeta.replacedTurn) {
+                                            const tail = streamDisplayMask.finalize();
+                                            if (tail.displayDelta) {
+                                                text += tail.displayDelta;
+                                                plainTextChanged = true;
+                                            }
+                                        }
+                                        if (typeof ptMeta.displayText === 'string' && ptMeta.displayText !== text) {
+                                            text = ptMeta.displayText;
+                                            plainTextChanged = true;
+                                        }
+                                        if (ptMeta.replacedTurn && typeof ptMeta.replacedTurn.reasoning === 'string' && ptMeta.replacedTurn.reasoning !== state.reasoning) {
+                                            state.reasoning = ptMeta.replacedTurn.reasoning;
+                                            plainTextChanged = true;
+                                        }
+                                    }
+                                }
+
+                                if (plainTextChanged || text !== prevText || state.reasoning !== prevReasoning || state.signature !== prevSig || state.finishReason !== prevFinish || sigsChanged) {
+                                    yield {
+                                        text,
+                                        swipes,
+                                        ...(toolCalls !== undefined ? { toolCalls } : {}),
+                                        state,
+                                    };
                                 }
                             }
                             finishedNormally = true;
@@ -583,11 +809,22 @@ export function createCompletionServices({
                         }
                         tryParseStreamingError(response, rawData, { quiet: true });
                         const frame = streamParser.feedFrame(rawData, getSseEventName(value));
+                        let visibleDelta = '';
                         if (frame.textDelta) {
                             sawDirectText = true;
-                            text += frame.textDelta;
+                            visibleDelta = frame.textDelta;
                         } else if (!sawDirectText && frame.refusalDelta) {
-                            text += frame.refusalDelta;
+                            visibleDelta = frame.refusalDelta;
+                        }
+                        if (visibleDelta) {
+                            if (plainTextActive && streamDisplayMask) {
+                                const masked = streamDisplayMask.feed(visibleDelta);
+                                if (masked.displayDelta) {
+                                    text += masked.displayDelta;
+                                }
+                            } else {
+                                text += visibleDelta;
+                            }
                         }
                         if (frame.choiceTextDeltas) {
                             for (const [choiceIdxKey, deltaStr] of Object.entries(frame.choiceTextDeltas)) {
@@ -613,6 +850,7 @@ export function createCompletionServices({
                         yield { text, swipes: swipes, state };
                     }
                 } finally {
+                    unsubscribePlainTextMeta();
                     if (!finishedNormally) {
                         try { await reader.cancel(); } catch { /* ignore cancel failure */ }
                     }
@@ -622,28 +860,41 @@ export function createCompletionServices({
         }
 
         static async processRequest(requestData, options = {}, extractData = true, signal = null) {
-            const { presetName, activity } = options || {};
+            const { presetName, customConnection, activity } = options || {};
             requestData = this.createRequestData(requestData);
 
-            if (presetName) {
+            let hasSettings = false;
+            if (presetName || customConnection) {
                 const presetManager = getPresetManager(this.TYPE);
                 if (presetManager) {
-                    await presetManager.ensurePresetHydrated?.(presetName, { signal });
-                    const preset = presetManager.getCompletionPresetByName(presetName);
+                    if (presetName) {
+                        await presetManager.ensurePresetHydrated?.(presetName, { signal });
+                    }
+                    const preset = (presetName ? presetManager.getCompletionPresetByName(presetName) : {}) ?? (customConnection ? {} : undefined);
                     if (preset) {
-                        requestData = await this.presetToGeneratePayload(preset, {}, requestData);
+                        requestData = await this.presetToGeneratePayload(preset, {}, requestData, customConnection);
+                        hasSettings = true;
                     } else {
                         console.warn(`Preset "${presetName}" not found, continuing with default settings`);
                     }
                 } else {
+                    if (customConnection) {
+                        requestData = await this.presetToGeneratePayload({}, {}, requestData, customConnection);
+                        hasSettings = true;
+                    }
                     console.warn('Preset manager not found, continuing with default settings');
                 }
+            }
+
+            if (!hasSettings) {
+                applyCustomParamMacroSubstitution(requestData);
+                applyOpenAITokenLimit?.(requestData, getOpenAISettings(), requestData.max_completion_tokens ?? requestData.max_tokens);
             }
 
             return await this.sendRequest(requestData, extractData, signal, { activity });
         }
 
-        static async presetToGeneratePayload(preset, overridePreset = {}, overridePayload = {}) {
+        static async presetToGeneratePayload(preset, overridePreset = {}, overridePayload = {}, customConnection = undefined) {
             if (!preset || typeof preset !== 'object') {
                 throw new Error('Invalid preset: must be an object');
             }
@@ -653,7 +904,7 @@ export function createCompletionServices({
 
             const oai_settings = getOpenAISettings();
             const settingsToUpdate = getOpenAISettingsToUpdate();
-            const settings = structuredClone(oai_settings);
+            let settings = structuredClone(oai_settings);
             for (const [key, value] of Object.entries(preset)) {
                 const settingToUpdate = settingsToUpdate[key];
                 if (!settingToUpdate) continue;
@@ -661,20 +912,152 @@ export function createCompletionServices({
                 settings[settingToUpdate[1]] = value;
             }
 
-            ['custom_url', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint', 'pollinations_endpoint'].forEach(field => {
-                overridePayload[field] = overridePayload[field] || settings[field] || oai_settings[field];
-            });
-            if (overridePayload.chat_completion_source) {
-                settings.chat_completion_source = overridePayload.chat_completion_source;
+            const effectiveOverridePayload = { ...overridePayload };
+            const targetSource = String(effectiveOverridePayload.chat_completion_source || '').trim();
+            const mainSource = String(oai_settings?.chat_completion_source || '').trim();
+            const effectiveTargetSource = targetSource || mainSource;
+            const hasExplicitCustomProviderState = Object.hasOwn(overridePayload, 'custom_provider_state');
+            const hasExplicitCustomUrl = Object.hasOwn(overridePayload, 'custom_url')
+                && overridePayload.custom_url !== undefined;
+            const hasExplicitCustomCredentialOverride = hasExplicitCustomUrl
+                || Object.hasOwn(overridePayload, 'secret_id')
+                || Object.hasOwn(overridePayload, 'secret-id')
+                || Object.hasOwn(overridePayload, 'secretId');
+            const isCrossSourceOverride = Boolean(targetSource && targetSource !== mainSource);
+            const hasIsolatedConnectionOverride = Boolean(
+                Object.hasOwn(effectiveOverridePayload, 'base_url')
+                || Object.hasOwn(effectiveOverridePayload, 'reverse_proxy')
+                || Object.hasOwn(effectiveOverridePayload, 'proxy_password')
+                || Object.hasOwn(effectiveOverridePayload, 'secret_id')
+                || Object.hasOwn(effectiveOverridePayload, 'strict_secret_id')
+                || Object.hasOwn(effectiveOverridePayload, 'custom_include_headers'),
+            );
+            const isolateConnectionFields = isCrossSourceOverride || hasIsolatedConnectionOverride;
+
+            if (isolateConnectionFields) {
+                settings.base_url = '';
+                settings.reverse_proxy = '';
+                settings.proxy_password = '';
+                delete settings.secret_id;
+                settings.custom_include_headers = '';
+                delete settings.additional_parameters;
+
+                if (Object.hasOwn(effectiveOverridePayload, 'base_url') && effectiveOverridePayload.base_url !== undefined) {
+                    settings.base_url = String(effectiveOverridePayload.base_url ?? '');
+                }
+                if (Object.hasOwn(effectiveOverridePayload, 'reverse_proxy') && effectiveOverridePayload.reverse_proxy !== undefined) {
+                    settings.reverse_proxy = String(effectiveOverridePayload.reverse_proxy ?? '');
+                }
+                if (Object.hasOwn(effectiveOverridePayload, 'proxy_password') && effectiveOverridePayload.proxy_password !== undefined) {
+                    settings.proxy_password = String(effectiveOverridePayload.proxy_password ?? '');
+                }
+                if (Object.hasOwn(effectiveOverridePayload, 'secret_id')) {
+                    const trimmedSecretId = String(effectiveOverridePayload.secret_id ?? '').trim();
+                    if (trimmedSecretId) {
+                        settings.secret_id = trimmedSecretId;
+                    } else {
+                        delete settings.secret_id;
+                    }
+                }
+                if (Object.hasOwn(effectiveOverridePayload, 'custom_include_headers') && effectiveOverridePayload.custom_include_headers !== undefined) {
+                    settings.custom_include_headers = String(effectiveOverridePayload.custom_include_headers ?? '');
+                }
             }
 
-            const data = await createGenerationParameters(settings, overridePayload.model, 'quiet', overridePayload.messages);
+            for (const field of [...API_URL_SETTING_FIELDS, ...CHAT_PROVIDER_CONNECTION_SETTING_KEYS]) {
+                if (Object.hasOwn(effectiveOverridePayload, field) && effectiveOverridePayload[field] !== undefined) {
+                    settings[field] = effectiveOverridePayload[field];
+                } else if (!isCrossSourceOverride) {
+                    if (customConnection && field === 'custom_url') continue;
+                    effectiveOverridePayload[field] = settings[field] ?? oai_settings[field];
+                }
+            }
+            for (const field of ['custom_include_body', 'custom_exclude_body', 'custom_include_headers']) {
+                if (Object.hasOwn(effectiveOverridePayload, field) && effectiveOverridePayload[field] !== undefined) {
+                    settings[field] = effectiveOverridePayload[field];
+                }
+            }
+            if (customConnection && typeof settingsForCustomRequest === 'function') {
+                settings = settingsForCustomRequest(settings, customConnection, effectiveOverridePayload);
+                for (const field of ['custom_url', 'custom_include_headers', 'custom_include_body', 'custom_exclude_body', 'custom_prompt_post_processing', 'custom_auth', 'secret_id']) {
+                    delete effectiveOverridePayload[field];
+                }
+                effectiveOverridePayload.model = settings.custom_model;
+                effectiveOverridePayload.chat_completion_source = 'custom';
+            } else {
+                if (effectiveOverridePayload.chat_completion_source) {
+                    settings.chat_completion_source = effectiveOverridePayload.chat_completion_source;
+                }
+                if (effectiveTargetSource !== 'custom') {
+                    delete settings.custom_provider_state;
+                } else if (hasExplicitCustomProviderState) {
+                    if (overridePayload.custom_provider_state && typeof overridePayload.custom_provider_state === 'object') {
+                        settings.custom_provider_state = structuredClone(overridePayload.custom_provider_state);
+                    } else {
+                        delete settings.custom_provider_state;
+                    }
+                } else if (hasExplicitCustomCredentialOverride) {
+                    delete settings.custom_provider_state;
+                } else if (
+                    mainSource !== 'custom'
+                    && oai_settings?.custom_provider_state
+                    && !oai_settings.custom_provider_state.active
+                ) {
+                    if (oai_settings.custom_provider_state.version !== 1) {
+                        throw new Error('Unsupported Custom provider state version.');
+                    }
+                    const parkedSnapshot = typeof resolveLegacyCustomConnection === 'function'
+                        ? resolveLegacyCustomConnection(oai_settings, { api: 'custom' })
+                        : undefined;
+                    if (parkedSnapshot && typeof settingsForCustomRequest === 'function') {
+                        settings = settingsForCustomRequest(settings, parkedSnapshot, effectiveOverridePayload);
+                        for (const field of ['custom_url', 'custom_include_headers', 'custom_include_body', 'custom_exclude_body', 'custom_prompt_post_processing', 'custom_auth', 'secret_id']) {
+                            delete effectiveOverridePayload[field];
+                        }
+                        effectiveOverridePayload.model = settings.custom_model;
+                        effectiveOverridePayload.chat_completion_source = 'custom';
+                    } else {
+                        delete settings.custom_provider_state;
+                    }
+                }
+            }
+
+            const data = await createGenerationParameters(settings, effectiveOverridePayload.model, 'quiet', effectiveOverridePayload.messages);
             const payload = data.generate_data;
 
-            const merged = this.createRequestData({ ...payload, ...overridePayload });
+            const merged = this.createRequestData({ ...payload, ...effectiveOverridePayload });
+            if (
+                merged.additional_parameters
+                && typeof merged.additional_parameters === 'object'
+                && !Array.isArray(merged.additional_parameters)
+                && !['include_body', 'exclude_body', 'include_headers'].some(
+                    (k) => typeof merged.additional_parameters[k] === 'string' && merged.additional_parameters[k].trim().length > 0,
+                )
+            ) {
+                delete merged.additional_parameters;
+            }
+            if (isolateConnectionFields && !customConnection && !String(effectiveOverridePayload.secret_id ?? '').trim()) {
+                delete merged.secret_id;
+            }
+            if (merged.secret_id || merged.reverse_proxy) {
+                delete merged.strict_secret_id;
+            } else if (effectiveOverridePayload.strict_secret_id === true) {
+                merged.strict_secret_id = true;
+            }
+            // Ensure caller override templates are macro-substituted and never overwrite
+            // the substituted values computed by createGenerationParameters.
+            for (const field of ['custom_include_body', 'custom_exclude_body', 'custom_include_headers']) {
+                if (Object.hasOwn(effectiveOverridePayload, field) && effectiveOverridePayload[field] !== undefined) {
+                    merged[field] = typeof payload[field] === 'string'
+                        ? payload[field]
+                        : substituteParams(String(effectiveOverridePayload[field]));
+                }
+            }
+            applyCustomParamMacroSubstitution(merged);
+            applyOpenAITokenLimit?.(merged, settings, effectiveOverridePayload.max_completion_tokens ?? effectiveOverridePayload.max_tokens ?? settings.openai_max_tokens);
             reconcileGeminiStickyToggles(merged, {
-                reconcileRequestImages: !Object.hasOwn(overridePayload, 'request_images'),
-                reconcileWebSearch: !Object.hasOwn(overridePayload, 'enable_web_search'),
+                reconcileRequestImages: !Object.hasOwn(effectiveOverridePayload, 'request_images'),
+                reconcileWebSearch: !Object.hasOwn(effectiveOverridePayload, 'enable_web_search'),
             });
             return merged;
         }

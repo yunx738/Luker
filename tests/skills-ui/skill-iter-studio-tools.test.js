@@ -71,13 +71,6 @@ const {
     commitApprovedSkillProposal,
 } = await import('../../public/scripts/iteration-library/tools/skill-iter-studio.js');
 
-const {
-    augmentIterStudioPromptWithSkills,
-    detectLongSystemPromptAgents,
-    formatSkillsAugmentation,
-    LONG_PROMPT_HEURISTIC_CHARS,
-} = await import('../../public/scripts/extensions/orchestrator/skill-iter-studio-prompt.js');
-
 beforeEach(() => {
     for (const fn of Object.values(mockSkillsApi)) fn.mockReset();
     mockResolve.mockReset();
@@ -820,107 +813,7 @@ describe('applyFrontmatterPatch', () => {
     });
 });
 
-// ── System prompt augmentation ──────────────────────────────────────────
-
-describe('detectLongSystemPromptAgents', () => {
-    test('finds main + sub-agents above the threshold', () => {
-        const long = 'x'.repeat(LONG_PROMPT_HEURISTIC_CHARS + 1);
-        const profile = {
-            mainAgent: { systemPrompt: long },
-            subAgents: [
-                { id: 'long_one', systemPrompt: long },
-                { id: 'short_one', systemPrompt: 'tiny' },
-            ],
-        };
-        const out = detectLongSystemPromptAgents(profile);
-        expect(out.map(x => x.agentId).sort()).toEqual(['long_one', 'main']);
-    });
-
-    test('agenda + spec presets included', () => {
-        const long = 'x'.repeat(LONG_PROMPT_HEURISTIC_CHARS + 1);
-        const profile = {
-            agents: { worker: { systemPrompt: long } },
-            presets: { specPreset: { systemPrompt: long } },
-        };
-        const out = detectLongSystemPromptAgents(profile);
-        expect(out.map(x => x.agentId).sort()).toEqual(['specPreset', 'worker']);
-    });
-
-    test('loop flat system_prompt picked up', () => {
-        const long = 'x'.repeat(LONG_PROMPT_HEURISTIC_CHARS + 1);
-        const profile = { system_prompt: long };
-        const out = detectLongSystemPromptAgents(profile);
-        expect(out).toHaveLength(1);
-        expect(out[0].agentId).toBe('loop');
-    });
-});
-
-describe('formatSkillsAugmentation', () => {
-    test('returns a non-empty augmentation block when skills or long prompts are supplied', () => {
-        const text = formatSkillsAugmentation(
-            [{ name: 'alpha', description: 'a' }],
-            [{ agentId: 'main', length: 2000 }],
-        );
-        expect(typeof text).toBe('string');
-        expect(text.trim().length).toBeGreaterThan(0);
-        expect(text).toContain('alpha');
-        expect(text).toContain('main');
-    });
-
-    test('lists visible skills as `name: description`', () => {
-        const text = formatSkillsAugmentation(
-            [{ name: 'alpha', description: 'desc-A' }, { name: 'beta', description: 'desc-B' }],
-            [],
-        );
-        expect(text).toMatch(/- alpha: desc-A/);
-        expect(text).toMatch(/- beta: desc-B/);
-    });
-
-    test('returns a non-empty block when catalog is empty and long prompts exist', () => {
-        const text = formatSkillsAugmentation([], [{ agentId: 'main', length: 2000 }]);
-        expect(typeof text).toBe('string');
-        expect(text.trim().length).toBeGreaterThan(0);
-        expect(text).toContain('main');
-    });
-
-    test('mentions agentId + length when long systemPrompts detected', () => {
-        const text = formatSkillsAugmentation([], [{ agentId: 'main', length: 2500 }]);
-        expect(text).toMatch(/main \(2500 chars\)/);
-    });
-});
-
-describe('augmentIterStudioPromptWithSkills', () => {
-    test('passes through base prompt when nothing to extract and no skills', async () => {
-        mockResolve.mockResolvedValue([]);
-        const base = 'BASE PROMPT';
-        const out = await augmentIterStudioPromptWithSkills(base, { mainAgent: { systemPrompt: 'short' } }, {});
-        expect(out).toBe(base);
-    });
-
-    test('appends augmentation when long systemPrompt present', async () => {
-        mockResolve.mockResolvedValue([]);
-        const long = 'x'.repeat(LONG_PROMPT_HEURISTIC_CHARS + 1);
-        const out = await augmentIterStudioPromptWithSkills('BASE', { mainAgent: { systemPrompt: long } }, {});
-        expect(out.startsWith('BASE')).toBe(true);
-        expect(out.length).toBeGreaterThan('BASE'.length);
-        expect(out).toContain('main');
-    });
-
-    test('appends augmentation when visible skills present (even if no long prompts)', async () => {
-        mockResolve.mockResolvedValue([{ name: 'foo', description: 'd' }]);
-        const out = await augmentIterStudioPromptWithSkills('BASE', { mainAgent: { systemPrompt: 'short' } }, {});
-        expect(out).toMatch(/- foo: d/);
-    });
-
-    test('resolver failure falls back to empty catalog (does not throw)', async () => {
-        mockResolve.mockRejectedValue(new Error('inventory down'));
-        const long = 'x'.repeat(LONG_PROMPT_HEURISTIC_CHARS + 1);
-        const out = await augmentIterStudioPromptWithSkills('BASE', { mainAgent: { systemPrompt: long } }, {});
-        expect(out.startsWith('BASE')).toBe(true);
-        expect(out.length).toBeGreaterThan('BASE'.length);
-        expect(out).toContain('main');
-    });
-
+describe('runSkillIterStudioTool — scope validation', () => {
     test('rejects invalid string or malformed scope values instead of coercing them to global', async () => {
         for (const badScope of ['character', 'preset', 'orch-preset', 'all', 'typo', '', 42, []]) {
             const out = await runSkillIterStudioTool(
@@ -931,18 +824,6 @@ describe('augmentIterStudioPromptWithSkills', () => {
             expect(out.reason).toBe('VALIDATION_ARGS');
             expect(out.error).toContain('invalid scope');
         }
-    });
-
-    test('uses opts.resolveVisibleSkills when provided (test seam)', async () => {
-        const customResolve = jest.fn(async () => [{ name: 'custom', description: 'd' }]);
-        const out = await augmentIterStudioPromptWithSkills(
-            'BASE',
-            { mainAgent: { systemPrompt: 'short' } },
-            {},
-            { resolveVisibleSkills: customResolve },
-        );
-        expect(customResolve).toHaveBeenCalled();
-        expect(out).toMatch(/- custom: d/);
     });
 });
 

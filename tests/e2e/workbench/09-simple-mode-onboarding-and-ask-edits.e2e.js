@@ -11,9 +11,10 @@
 //      Memory Graph settings, switches Simple <-> Advanced with zero overwrite
 //      ("Custom configuration" pill shown), applies a bundle, reloads, and
 //      undoes cleanly from Change history.
-//   3. Ask emits `wb_propose_chat_setting` + `wb_propose_feature_setting` +
-//      `wb_answer` backed by `mockLLM`: verifies zero mutations before user
-//      approval, clicks "Apply selected", reloads, and undoes from inline Undo.
+//   3. Unified AI Assistant edits `/settings/chat_completion.json` and
+//      `/settings/extensions/search_tools.json` via `wb_edit` backed by `mockLLM`,
+//      renders an inline Unified Diff card with Undo, persists across reload, and
+//      undoes cleanly via `diff3` revert.
 
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -29,6 +30,7 @@ import { awaitMainUI, reloadAndAwait } from '../_lib/page.js';
 import {
     closeWorkbench,
     openWorkbench,
+    selectEarlierAskSession,
     switchWorkbenchTab,
     workbenchLayer,
     workbenchWindow,
@@ -42,13 +44,13 @@ function readSettingsJson(server) {
 async function dismissCoreOnboardingDialogsIfShown(page) {
     // Wait for either a core settings-onboarding dialog (notification / keep-alive)
     // or Workbench Quick Setup modal to mount from the sequential queue.
-    const anyModal = page.locator('.lw-dialog.so-dialog, .lw-dialog.lw-onb-dialog').first();
+    const anyModal = page.locator('dialog.popup.so-dialog, dialog.popup.lw-onb-dialog').first();
     await expect(anyModal).toBeVisible({ timeout: 20_000 });
 
     for (let i = 0; i < 3; i += 1) {
-        const coreDialog = page.locator('.lw-dialog.so-dialog').first();
+        const coreDialog = page.locator('dialog.popup.so-dialog').first();
         if (!(await coreDialog.isVisible().catch(() => false))) break;
-        const laterBtn = coreDialog.locator('button.lw-btn.is-ghost').first();
+        const laterBtn = coreDialog.locator('button.popup-btn.is-ghost').first();
         await expect(laterBtn).toBeVisible({ timeout: 5_000 });
         await laterBtn.click();
         await coreDialog.waitFor({ state: 'detached', timeout: 10_000 });
@@ -97,7 +99,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
         await awaitMainUI(page, server.baseURL);
         await dismissCoreOnboardingDialogsIfShown(page);
 
-        const quickSetup = page.locator('.lw-dialog.lw-onb-dialog');
+        const quickSetup = page.locator('dialog.popup.lw-onb-dialog');
         await expect(quickSetup).toBeVisible({ timeout: 15_000 });
         await expect(quickSetup.locator('.lw-onb-card[data-value="long-story-memory"]')).toHaveAttribute('aria-checked', 'true');
 
@@ -109,7 +111,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
             },
             { timeout: 10_000 },
         );
-        await quickSetup.locator('.lw-onb-foot button.lw-btn.is-ghost').click();
+        await quickSetup.locator('.lw-onb-foot button.popup-btn.is-ghost').click();
         await quickSetup.waitFor({ state: 'detached', timeout: 10_000 });
         await saveReq;
 
@@ -121,7 +123,8 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
         expect(diskAfterDismiss.extension_settings?.orchestrator?.enabled).not.toBe(true);
         expect(diskAfterDismiss.extension_settings?.search_tools?.enabled).not.toBe(true);
         expect(diskAfterDismiss.extension_settings?.sd?.illustration?.enabled).not.toBe(true);
-        expect(diskAfterDismiss.extension_settings?.workbench).toEqual({ uiMode: 'simple' });
+        expect(diskAfterDismiss.extension_settings?.workbench?.uiMode).toBe('simple');
+        expect(diskAfterDismiss.extension_settings?.workbench?.dismissed).toBeUndefined();
 
         // First-run user defaults to Simple mode on initial boot.
         const win = await openWorkbench(page, { via: 'topbar' });
@@ -132,8 +135,8 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
         // Reload browser even after clearing localStorage: Quick Setup must NOT re-open, and persisted Simple mode remains intact.
         await page.evaluate(() => window.localStorage.clear());
         await reloadAndAwaitOnboardingQueue(page, server.baseURL);
-        await expect(page.locator('.lw-dialog.lw-onb-dialog')).toHaveCount(0);
-        await expect(page.locator('.lw-dialog.so-dialog')).toHaveCount(0);
+        await expect(page.locator('dialog.popup.lw-onb-dialog')).toHaveCount(0);
+        await expect(page.locator('dialog.popup.so-dialog')).toHaveCount(0);
 
         await openWorkbench(page, { via: 'topbar' });
         await expect(workbenchLayer(page)).toHaveAttribute('data-ui-mode', 'simple');
@@ -153,7 +156,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
         await awaitMainUI(page, server.baseURL);
         await dismissCoreOnboardingDialogsIfShown(page);
 
-        const quickSetup = page.locator('.lw-dialog.lw-onb-dialog');
+        const quickSetup = page.locator('dialog.popup.lw-onb-dialog');
         await expect(quickSetup).toBeVisible({ timeout: 15_000 });
 
         const longStoryCard = quickSetup.locator('.lw-onb-card[data-value="long-story-memory"]');
@@ -161,7 +164,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
         await longStoryCard.click();
         await expect(longStoryCard).toHaveAttribute('aria-checked', 'true');
 
-        await quickSetup.locator('.lw-onb-foot button.lw-btn.is-primary').click();
+        await quickSetup.locator('.lw-onb-foot button.popup-btn.is-primary').click();
         await quickSetup.waitFor({ state: 'detached', timeout: 10_000 });
 
         await expect.poll(() => {
@@ -185,7 +188,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
 
         // Reload browser: Quick Setup stays dismissed and Balanced Memory Graph + Simple mode persist.
         await reloadAndAwaitOnboardingQueue(page, server.baseURL);
-        await expect(page.locator('.lw-dialog.lw-onb-dialog')).toHaveCount(0);
+        await expect(page.locator('dialog.popup.lw-onb-dialog')).toHaveCount(0);
 
         const liveAfterReload = await page.evaluate(() => {
             const ctx = window.Luker.getContext();
@@ -313,7 +316,7 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
                 searchEnabled: false,
             });
 
-            // 4. Ask modification proposals + approval + cross-reload inline Undo.
+            // 4. Unified AI Assistant direct VFS edits + inline Diff card + cross-reload Undo.
             const initialContextSize = await page.evaluate(() => Number(window.Luker.getContext().chatCompletionSettings?.openai_max_context || 0));
             const initialFc = await page.evaluate(() => Boolean(window.Luker.getContext().chatCompletionSettings?.function_calling));
             expect(initialContextSize).toBeGreaterThan(0);
@@ -325,58 +328,36 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
                     return {
                         toolCalls: [
                             {
-                                name: 'wb_propose_chat_setting',
+                                name: 'wb_edit',
                                 arguments: {
-                                    key: 'openai_max_context',
-                                    value: proposedContextSize,
-                                    reason: 'Provide extra context capacity for long roleplay.',
+                                    path: '/settings/chat_completion.json',
+                                    old_string: `"openai_max_context": ${initialContextSize}`,
+                                    new_string: `"openai_max_context": ${proposedContextSize}`,
                                 },
                             },
                             {
-                                name: 'wb_propose_feature_setting',
+                                name: 'wb_edit',
                                 arguments: {
-                                    feature: 'search-tools',
-                                    tier: 'free-auto',
-                                    reason: 'Enable free zero-key web search.',
+                                    path: '/settings/extensions/search_tools.json',
+                                    old_string: '"enabled": false',
+                                    new_string: '"enabled": true',
                                 },
                             },
                         ],
                     };
                 }
                 return {
-                    toolCalls: [{
-                        name: 'wb_answer',
-                        arguments: {
-                            text: 'Prepared two staged updates: enlarge context size and enable free web search.',
-                        },
-                    }],
+                    text: 'Updated context size to 16384 and enabled Search Tools.',
                 };
             });
 
-            await sendSimpleAskQuestion(page, winReloaded, 'Increase my context size and turn on free web search.');
+            await sendSimpleAskQuestion(page, winReloaded, 'Increase my context size and turn on Search Tools.');
             mock.clearScriptedCompletion();
 
-            const propCard = winReloaded.locator('.wb-ask-prop-card').last();
-            await expect(propCard).toBeVisible({ timeout: 10_000 });
-            await expect(propCard.locator('.wb-ask-prop-row')).toHaveCount(2);
-
-            // Before clicking Apply selected, zero changes have occurred.
-            const beforeApply = await page.evaluate(() => {
-                const ctx = window.Luker.getContext();
-                return {
-                    maxContext: Number(ctx.chatCompletionSettings?.openai_max_context || 0),
-                    searchEnabled: Boolean(ctx.extensionSettings?.search_tools?.enabled),
-                };
-            });
-            expect(beforeApply).toEqual({
-                maxContext: initialContextSize,
-                searchEnabled: false,
-            });
-
-            await propCard.locator('.wb-ask-prop-apply-btn').click();
-            const appliedCard = winReloaded.locator('.wb-ask-prop-applied').last();
-            await expect(appliedCard).toBeVisible({ timeout: 10_000 });
-            await expect(appliedCard.locator('.wb-ask-prop-undo-btn')).toBeVisible();
+            const diffCard = winReloaded.locator('.wb-diff-card').last();
+            await expect(diffCard).toBeVisible({ timeout: 10_000 });
+            await expect(diffCard.locator('.wb-diff-item')).toHaveCount(2);
+            await expect(diffCard.locator('.wb-diff-undo-btn')).toBeVisible();
 
             await expect.poll(() => {
                 const s = readSettingsJson(server);
@@ -394,20 +375,15 @@ test.describe('Workbench Simple mode, Quick Setup onboarding, and Ask proposals'
             const winAfterReload = await openWorkbench(page, { via: 'topbar' });
             await expect(workbenchLayer(page)).toHaveAttribute('data-ui-mode', 'simple');
             await winAfterReload.locator('.wb-sh-nav-seg .lw-seg-btn[data-simple-tab="ask"]').click();
+            await selectEarlierAskSession(page);
 
-            const earlierMenu = winAfterReload.locator('select.wb-chat-hist').first();
-            await expect(earlierMenu).toBeVisible({ timeout: 10_000 });
-            await expect.poll(() => earlierMenu.locator('option').count(), { timeout: 10_000 }).toBeGreaterThan(1);
-            const sessionValue = await earlierMenu.locator('option').nth(1).getAttribute('value');
-            await earlierMenu.selectOption(String(sessionValue));
-
-            const persistedAppliedCard = winAfterReload.locator('.wb-ask-prop-applied').last();
-            await expect(persistedAppliedCard).toBeVisible({ timeout: 10_000 });
-            const inlineUndoBtn = persistedAppliedCard.locator('.wb-ask-prop-undo-btn');
+            const persistedDiffCard = winAfterReload.locator('.wb-diff-card').last();
+            await expect(persistedDiffCard).toBeVisible({ timeout: 10_000 });
+            const inlineUndoBtn = persistedDiffCard.locator('.wb-diff-undo-btn');
             await expect(inlineUndoBtn).toBeVisible();
             await inlineUndoBtn.click();
 
-            await expect(persistedAppliedCard).toHaveClass(/is-undone/, { timeout: 10_000 });
+            await expect(persistedDiffCard).toHaveClass(/is-undone/, { timeout: 10_000 });
             await expect.poll(() => {
                 const s = readSettingsJson(server);
                 return {

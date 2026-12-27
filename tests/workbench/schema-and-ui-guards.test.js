@@ -6,18 +6,15 @@
 import { describe, test, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { switchControl, confirmDialog, promptDialog } from '../../public/scripts/lens-shared/ui.js';
 import { summaryModelToLines } from '../../public/scripts/lens-shared/behavior-summary.js';
-import { createWorldBookIo } from '../../public/scripts/lens-shared/targets/card-world.js';
-import { resolveLodash } from '../../public/scripts/lens-shared/targets/lodash-fallback.js';
+import { createJsonStateDiffPatcher } from '../../public/scripts/lib/json-state-journal.js';
 import { createEmitter, writeField } from '../../public/scripts/lens-shared/settings-schema/core.js';
 import { renderNativeSettings } from '../../public/scripts/lens-shared/settings-schema/native.js';
 import { renderWorkbenchSettings } from '../../public/scripts/lens-shared/settings-schema/workbench.js';
 import { createWorkbenchRegistry } from '../../public/scripts/extensions/workbench/registry.js';
-import { activate, resetWorkbenchForTest } from '../../public/scripts/extensions/workbench/index.js';
+import { activate, deactivate } from '../../public/scripts/extensions/workbench/index.js';
 import { createSettingsPage } from '../../public/scripts/extensions/workbench/pages/settings.js';
 import { createAskPage } from '../../public/scripts/extensions/workbench/pages/ask.js';
-import { askSystemPrompt } from '../../public/scripts/extensions/workbench/model/ask.js';
 import { captureModules } from '../../public/scripts/extensions/workbench/model/modules.js';
-import { createWorldTarget } from '../../public/scripts/extensions/workbench/targets/world.js';
 
 const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
@@ -35,7 +32,7 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
     });
 
     afterEach(() => {
-        resetWorkbenchForTest();
+        deactivate();
         delete globalThis.Luker;
         delete globalThis.toastr;
         jest.restoreAllMocks();
@@ -256,21 +253,14 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         nativeView.destroy();
     });
 
-    test('writeField re-clamps after integer rounding, lodash fallback blocks prototype pollution, and dialogs and summaries behave safely', async () => {
+    test('writeField re-clamps after integer rounding, and dialogs and summaries behave safely', async () => {
         let written = null;
         const store = { get: () => written, set: (_k, v) => { written = v; } };
         await writeField({ key: 'n', type: 'number', label: 'N', min: 0.4, max: 2.6, step: 1 }, store, 3);
         expect(written).toBe(2.6);
         await writeField({ key: 'n', type: 'number', label: 'N', min: 0.4, max: 2.6, step: 1 }, store, 0);
         expect(written).toBe(0.4);
-
-        const _ = resolveLodash({});
-        const target = {};
-        _.set(target, '__proto__.polluted', 'yes');
-        _.set(target, 'a.constructor.prototype.polluted', 'yes');
-        expect(({}).polluted).toBeUndefined();
-        expect(_.unset(target, '__proto__.toString')).toBe(false);
-        expect(typeof ({}).toString).toBe('function');
+        expect(typeof createJsonStateDiffPatcher).toBe('function');
 
         // summaryModelToLines handles plain-text row.text
         expect(summaryModelToLines({
@@ -308,24 +298,14 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         expect(toastrError).toHaveBeenCalledWith('Backend exploded');
         buttons[0].click();
         await expect(cPromise).resolves.toBe(false);
-
-        // createWorldBookIo saveBook error uses "Could not save..."
-        const io = createWorldBookIo(() => ({}));
-        await expect(io.saveBook('Chronicles', {})).rejects.toThrow('Could not save "Chronicles", so nothing was changed');
     });
 
-    test('workbench registry reset, settings page, Ask prompt and untruncated items, hot-enable topbar, modules capture, and world target launch reset', async () => {
+    test('workbench registry reset, settings page, Ask prompt and untruncated items, hot-enable topbar, and modules capture', async () => {
         // registry.reset() keeps advanced fallback
         const reg = createWorkbenchRegistry();
         reg.setUiMode('simple', {});
         reg.reset();
         expect(reg.getUiMode({})).toBe('advanced');
-
-        // askSystemPrompt stages changes via wb_propose_* tools for user confirmation before writing
-        const sysPrompt = askSystemPrompt();
-        expect(sysPrompt).toContain('wb_propose_');
-        expect(sysPrompt).toContain('wb_answer');
-        expect(sysPrompt).toContain('在用户点击应用前不会写入任何设置');
 
         // captureModules preserves values > 64 KiB without skipped: true
         const hugeText = 'x'.repeat(80 * 1024);
@@ -366,7 +346,7 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
             iterateTargets: () => [],
             suggestRuleProviders: () => [],
             source: {
-                listAiChoices: async () => ({ connections: [], presets: [], native: {}, errors: {} }),
+                listAiChoices: async () => ({ connections: [], presets: [], errors: {} }),
                 promptInfo: async () => ({ from: 'Built-in', custom: false, text: 'prompt' }),
             },
         };
@@ -435,7 +415,7 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         });
         document.body.appendChild(askPage.el);
         await askPage.show();
-        const histSelect = askPage.el.querySelector('.wb-chat-hist');
+        const histSelect = askPage.el.querySelector('select.wb-chat-hist');
         // 1 placeholder + all 12 sessions (no .slice(0, 8) cap)
         expect(histSelect.querySelectorAll('option')).toHaveLength(13);
         histSelect.value = 'sess-1';
@@ -466,23 +446,10 @@ describe('settings-schema, lens-shared UI, and workbench lifecycle guards', () =
         let subCount = 0;
         const unsub = globalThis.__testWbApi.subscribe(() => { subCount++; });
         evtHandlers.get('SETTINGS_UPDATED')?.();
+        await Promise.resolve();
         expect(subCount).toBe(1);
         unsub();
         delete globalThis.__testWbApi;
-
-        // worldTarget resets launchBookName when applyLaunch({}) is called or non-global scope loads
-        const wt = createWorldTarget({
-            getContext: () => ({
-                characters: [{ avatar: 'a.png', name: 'Alice', data: { extensions: { world: 'CharBook' } } }],
-                characterId: 0,
-                chatWorldInfo: { globalSelection: [] },
-                loadWorldInfo: async (name) => ({ entries: { 0: { uid: 0, comment: name } } }),
-            }),
-        });
-        wt.applyLaunch({ bookName: 'TempLaunchBook' });
-        expect((await wt.scopes()).global).toBe(true);
-        wt.applyLaunch({});
-        expect((await wt.scopes()).global).toBe(false);
 
         // dock.js syncRunPanelMenuItem lazily subscribes to Workbench API and unsubscribes when replaced or disabled
         const { syncRunPanelMenuItem } = await import('../../public/scripts/run-panel/dock.js');

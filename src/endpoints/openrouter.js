@@ -1,9 +1,9 @@
 import express from 'express';
 import fetch from 'node-fetch';
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { requireRequestSecret, SECRET_KEYS, SecretResolutionError } from './secrets.js';
 import { runLukerDispatch } from '../luker-dispatch/runner.js';
 import { dispatchSdOpenrouterImage } from '../luker-dispatch/providers/sd/openrouter-image.js';
-import { normalizeModelsUrl, resolveSdSecret } from '../luker-dispatch/providers/sd/sd-auth.js';
+import { normalizeModelsUrl, resolveSdApiUrl, resolveSdSecret } from '../luker-dispatch/providers/sd/sd-auth.js';
 import { createProxyBoundFetch, createRequestProxyAgent } from '../request-proxy.js';
 
 export const router = express.Router();
@@ -94,7 +94,7 @@ router.post('/models/embedding', async (_req, res) => {
 
 router.post('/models/image', async (req, res) => {
     try {
-        const customBase = String(req.body?.api_url || '').trim();
+        const customBase = resolveSdApiUrl(req.body);
         const key = resolveSdSecret({ body: req.body, user: req.user }, [SECRET_KEYS.OPENROUTER], { allowEmpty: true });
         if (!customBase && !req.body?.network_proxy && !key) {
             const models = await fetchModelsByModality('/models', 'text', 'image', m => ({ value: m.id, text: m.name || m.id }));
@@ -123,19 +123,17 @@ router.post('/models/image', async (req, res) => {
             .map(m => ({ value: m.id, text: m.name || m.id }));
         return res.json(filtered);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return res.status(error.status).json({ error: { code: error.code, message: error.message } });
+        }
         console.error(error);
         return res.status(400).json({ error: String(error?.message || error) });
     }
 });
 
-router.post('/credits', async (req, res) => {
+router.post('/credits', requireRequestSecret(SECRET_KEYS.OPENROUTER), async (req, res) => {
     try {
-        const key = readSecret(req.user.directories, SECRET_KEYS.OPENROUTER);
-
-        if (!key) {
-            console.warn('OpenRouter API key not found');
-            return res.sendStatus(400);
-        }
+        const key = req.resolvedSecret;
 
         const response = await fetch(`${API_OPENROUTER}/credits`, {
             method: 'GET',

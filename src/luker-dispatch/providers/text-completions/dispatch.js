@@ -33,6 +33,7 @@ import { dispatchLog as console } from '../../logging.js';
 //   • timeout: 0 on fetch (never add timeouts to LLM requests — see AGENTS.md)
 
 import _ from 'lodash';
+import { createDispatchHttpError } from '../../context.js';
 import {
     TEXTGEN_TYPES,
     TOGETHERAI_KEYS,
@@ -45,11 +46,50 @@ import {
     OPENROUTER_HEADERS,
     FEATHERLESS_HEADERS,
 } from '../../../constants.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { getOverrideHeaders } from '../../../additional-headers.js';
-import { trimV1, getConfigValue } from '../../../util.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import { addClientNameHeaders, getOverrideHeaders } from '../../../additional-headers.js';
+import { trimV1, getConfigValue, isHttpsUrlOnDomain } from '../../../util.js';
 import { pipeResponseBodyToEmit } from '../../response-stream.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { isAbortError } from '../../../endpoints/backends/model-list-probe-utils.js';
+
+/**
+ * Hosted providers with one official API host. Requests for these types always use this URL.
+ * Keep in sync with the server constants in public/scripts/textgen-settings.js.
+ */
+const HOSTED_PROVIDER_SERVERS = Object.freeze({
+    [TEXTGEN_TYPES.TOGETHERAI]: 'https://api.together.xyz',
+    [TEXTGEN_TYPES.INFERMATICAI]: 'https://api.totalgpt.ai',
+    [TEXTGEN_TYPES.DREAMGEN]: 'https://dreamgen.com',
+    [TEXTGEN_TYPES.OPENROUTER]: 'https://openrouter.ai/api',
+    [TEXTGEN_TYPES.FEATHERLESS]: 'https://api.featherless.ai/v1',
+});
+
+/**
+ * Hosted providers that allow a custom base URL within their own domain.
+ */
+const HOSTED_PROVIDER_DOMAINS = Object.freeze({
+    [TEXTGEN_TYPES.MANCER]: ['mancer.tech'],
+});
+
+/**
+ * Resolves the API server URL to use for a text completion API type.
+ * Hosted providers always use their official host; self-hosted backends use the requested URL.
+ * @param {string} apiType Text completion API type
+ * @param {any} apiServer API server URL from the request
+ * @returns {string|null} API server URL to use, or null if the URL is not usable for this API type
+ */
+export function resolveApiServer(apiType, apiServer) {
+    if (Object.hasOwn(HOSTED_PROVIDER_SERVERS, apiType)) {
+        return HOSTED_PROVIDER_SERVERS[apiType];
+    }
+
+    if (Object.hasOwn(HOSTED_PROVIDER_DOMAINS, apiType)) {
+        return isHttpsUrlOnDomain(apiServer, HOSTED_PROVIDER_DOMAINS[apiType]) ? String(apiServer) : null;
+    }
+
+    return apiServer ? String(apiServer) : null;
+}
 
 /**
  * Per-api_type URL suffix. Mirrors legacy switch at
@@ -161,23 +201,20 @@ const SECRET_KEY_BY_API_TYPE = {
  * @param {object} ctx DispatchContext
  * @param {string} apiType TEXTGEN_TYPES value
  * @param {string} apiServer raw api_server (used for host-based overrides)
- * @param {string|null} secretId optional secret_id (currently unused —
- *     legacy setAdditionalHeaders forwards it but no api_type actually
- *     branches on it; forwarded here for parity).
  * @returns {object} headers dict
  */
-function buildHeaders(ctx, apiType, apiServer, secretId) {
+function buildHeaders(ctx, apiType, apiServer) {
     /** @type {any} */
     const headers = { 'Content-Type': 'application/json' };
     const secretKey = SECRET_KEY_BY_API_TYPE[apiType];
     const apiKey = secretKey
-        ? (ctx.secrets.read(secretKey, { secretId }) || '')
+        ? (ctx.secrets.read(secretKey) || '')
         : '';
     const { authHeaders, baseHeaders } = providerHeaderShape(apiType, apiKey);
     Object.assign(headers, baseHeaders, authHeaders);
 
     // Config.yaml requestOverrides keyed by URL host. Mirrors the tail of
-    // setAdditionalHeadersByType (additional-headers.js:251-262).
+    // setAdditionalHeadersByType (additional-headers.js).
     if (typeof apiServer === 'string' && apiServer.length > 0) {
         try {
             const url = new URL(apiServer);
@@ -187,6 +224,8 @@ function buildHeaders(ctx, apiType, apiServer, secretId) {
             }
         } catch { /* invalid URL — skip overrides */ }
     }
+
+    addClientNameHeaders(headers);
 
     return headers;
 }
@@ -204,7 +243,18 @@ function buildHeaders(ctx, apiType, apiServer, secretId) {
  * @returns {object} upstream body object (JSON-serialized at fetch site)
  */
 function buildUpstreamBody(apiType, body) {
-    const { luker_generation: _lg, ...rest } = body || {};
+    const {
+        luker_generation: _lg,
+        secret_id: _secretId,
+        strict_secret_id: _strictSecretId,
+        network_proxy: _networkProxy,
+        api_server: _apiServer,
+        api_type: _apiType,
+        reverse_proxy: _reverseProxy,
+        proxy_password: _proxyPassword,
+        base_url: _baseUrl,
+        ...rest
+    } = body || {};
     /** @type {any} */
     let payload = rest;
 
@@ -280,13 +330,12 @@ function buildUpstreamBody(apiType, body) {
  *
  * @param {object} ctx DispatchContext
  * @param {string} baseUrl already trimV1'd base URL
- * @param {string|null} secretId
  * @returns {Promise<void>}
  */
-async function fireKoboldCppAbort(ctx, baseUrl, secretId) {
+async function fireKoboldCppAbort(ctx, baseUrl) {
     try {
         console.info('Aborting Kobold generation...');
-        const headers = buildHeaders(ctx, TEXTGEN_TYPES.KOBOLDCPP, baseUrl, secretId);
+        const headers = buildHeaders(ctx, TEXTGEN_TYPES.KOBOLDCPP, baseUrl);
         const abortResponse = await ctx.fetch(`${baseUrl}/api/extra/abort`, {
             method: 'POST',
             headers,
@@ -366,13 +415,14 @@ export async function dispatchTextCompletions(ctx) {
     const apiType = body.api_type;
     const suffix = URL_SUFFIX[apiType];
     if (!suffix) {
-        const err = new Error(`text-completions dispatch: unsupported api_type: ${apiType}`);
+        const err = createDispatchHttpError(`text-completions dispatch: unsupported api_type: ${apiType}`, 400);
         ctx.inspection.fail(err, 400);
         ctx.emit.error(err);
         return;
     }
-    if (!body.api_server) {
-        const err = new Error('text-completions dispatch: api_server missing');
+    const resolvedApiServer = resolveApiServer(apiType, body.api_server);
+    if (!resolvedApiServer) {
+        const err = createDispatchHttpError('text-completions dispatch: api_server missing or invalid', 400);
         ctx.inspection.fail(err, 400);
         ctx.emit.error(err);
         return;
@@ -382,52 +432,35 @@ export async function dispatchTextCompletions(ctx) {
         // localhost → 127.0.0.1 rewrite. Node fetch does not resolve
         // "localhost" to IPv4 on IPv6-preferred stacks, so upstreams
         // listening on 127.0.0.1 only would silently fail. Legacy line 367.
-        let apiServer = body.api_server;
+        let apiServer = resolvedApiServer;
         if (apiServer.indexOf('localhost') !== -1) {
             apiServer = apiServer.replace('localhost', '127.0.0.1');
         }
         const baseUrl = trimV1(apiServer);
         const url = baseUrl + suffix;
 
-        const secretId = body.secret_id ?? null;
         const secretKey = SECRET_KEY_BY_API_TYPE[apiType];
         const apiKey = secretKey
-            ? (ctx.secrets.read(secretKey, { secretId }) || '')
+            ? (ctx.secrets.read(secretKey) || '')
             : '';
-        const headers = buildHeaders(ctx, apiType, apiServer, secretId);
+        const headers = buildHeaders(ctx, apiType, apiServer);
         const upstreamBody = buildUpstreamBody(apiType, body);
 
         console.debug(body);
 
         // KOBOLDCPP abort side channel — fire a POST to /api/extra/abort
-        // when the dispatch signal aborts.
-        //
-        // Beyond signal-aborted, opt into ctx.onRequestClose so a client
-        // TCP-close also fires /api/extra/abort. The runner does not
-        // default-bind close → abort (generation-job-survives-disconnect
-        // contract), but KoboldCpp has no resume channel: once the client
-        // drops, the GPU keeps generating until it finishes on its own,
-        // wasting cycles on a job nobody is watching. Opt-in mirrors
-        // comfy.js:196-208 and providers/kobold.js which face the same
-        // "no resume" upstream. Disposer is invoked in finally so a
-        // clean response tail's `request 'close'` does not re-fire abort.
-        let disposeCloseHook = null;
+        // when the explicit dispatch abort signal fires.
+        let onAbort = null;
         if (apiType === TEXTGEN_TYPES.KOBOLDCPP) {
-            const onAbort = () => {
+            onAbort = () => {
                 // Fire-and-forget; we don't want abort side-effects to
                 // block the dispatch error path.
-                void fireKoboldCppAbort(ctx, baseUrl, secretId);
+                void fireKoboldCppAbort(ctx, baseUrl);
             };
             if (ctx.signal.aborted) {
                 onAbort();
             } else {
                 ctx.signal.addEventListener('abort', onAbort, { once: true });
-            }
-            if (typeof ctx.onRequestClose === 'function') {
-                disposeCloseHook = ctx.onRequestClose(() => {
-                    void fireKoboldCppAbort(ctx, baseUrl, secretId);
-                    try { ctx.abort?.(); } catch { /* ignore */ }
-                });
             }
         }
 
@@ -497,14 +530,17 @@ export async function dispatchTextCompletions(ctx) {
             ctx.emit.chunk(encoder.encode(JSON.stringify(data)));
             ctx.emit.end();
         } finally {
-            // Drop the close hook once the dispatch has settled — a
-            // normal response tail routinely fires request 'close' just
-            // after we emit end/error, and we don't want to POST
-            // /api/extra/abort on a successfully completed generation.
-            try { disposeCloseHook?.(); } catch { /* ignore */ }
+            if (onAbort) {
+                ctx.signal?.removeEventListener?.('abort', onAbort);
+            }
         }
     } catch (err) {
-        try { ctx.inspection.fail(err); } catch { /* inspection best-effort */ }
+        if (isAbortError(err) || ctx.signal?.aborted) {
+            try { ctx.inspection.abort?.(); } catch { /* inspection best-effort */ }
+            ctx.emit.error(new Error(err?.message || 'Cancelled by user'), { code: 'aborted' });
+            return;
+        }
+        try { ctx.inspection.fail(err, Number.isInteger(err?.status) ? err.status : 500); } catch { /* inspection best-effort */ }
         console.error('Endpoint error:', err);
         ctx.emit.error(err);
     }

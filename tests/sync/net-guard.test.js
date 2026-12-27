@@ -7,6 +7,7 @@ import https from 'node:https';
 import storage from 'node-persist';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 import { createSyncAgents, createSyncFetch, isPrivateSyncPermitted, isProhibitedSyncAddress } from '../../src/sync/net-guard.js';
 import { ownerFromUser } from '../../src/sync/sync-service.js';
 import { startDnsFixture, startHttpFixture, startTlsFixture } from './_lib/network-fixtures.js';
@@ -58,25 +59,105 @@ describe('connection-bound sync policy', () => {
         return server.url.replace('127.0.0.1', name);
     }
 
-    test('the default Node resolver accepts ENODATA but rejects mixed answers and family failures', async () => {
-        // Deliberately omit resolveAll: these packets exercise the imported
-        // node:dns/promises functions in the production default path.
+    test('the default Node resolver uses OS lookup even when c-ares servers are unreachable', async () => {
+        const netGuardUrl = pathToFileURL(path.resolve('../src/sync/net-guard.js')).href;
+        const script = [
+            'import dns from \'node:dns/promises\';',
+            'import { syncBuiltinESMExports } from \'node:module\';',
+            'dns.setServers([\'127.0.0.1:1\']);',
+            'syncBuiltinESMExports();',
+            `const { createSyncFetch } = await import(${JSON.stringify(netGuardUrl)});`,
+            'const fetch = createSyncFetch({ enableAccounts: true, owner: { getCurrentProfile: async () => ({ enabled: true, admin: process.argv[2] === \'admin\' }) } });',
+            'try {',
+            '    const response = await fetch(process.argv[1]);',
+            '    console.log(JSON.stringify({ status: response.status, body: await response.text() }));',
+            '} catch (error) {',
+            '    console.log(JSON.stringify({ code: error.code }));',
+            '}',
+        ].join('\n');
         const request = async (url, profile = '') => {
             const { stdout } = await promisify(execFile)(process.execPath, [...process.execArgv.filter(value => value === '--jitless'),
-                path.resolve('sync/_lib/default-dns-child.mjs'), dns.serverAddress, url, profile]);
+                '--input-type=module', '-e', script, url, profile]);
             return JSON.parse(stdout);
         };
-        dns.setAnswers('peer.sync.test', { a: ['127.0.0.1'], aaaa: [] });
-        expect(await request(nameUrl(), 'admin')).toEqual({ status: 200, body: 'ok' });
+        const localhostUrl = server.url.replace('127.0.0.1', 'localhost');
+        expect(await request(localhostUrl, 'admin')).toEqual({ status: 200, body: 'ok' });
         expect(server.hits).toHaveLength(1);
-        dns.setAnswers('peer.sync.test', { a: ['8.8.8.8'], aaaa: ['::1'] });
-        expect(await request(nameUrl())).toEqual({ code: 'SYNC_PRIVATE_ADDRESS' });
-        dns.setAnswers('peer.sync.test', { a: ['8.8.8.8'], aaaa: [], servfailType: 28 });
-        expect(await request(nameUrl())).toEqual({ code: 'ESERVFAIL' });
-        expect(await request(nameUrl('missing.sync.test'))).toEqual({ code: 'ENOTFOUND' });
+        expect(await request(localhostUrl)).toEqual({ code: 'SYNC_PRIVATE_ADDRESS' });
         expect(server.hits).toHaveLength(1);
-        expect(dns.queries.filter(query => query.hostname === 'peer.sync.test').map(query => query.type).sort()).toEqual([1, 1, 1, 28, 28, 28]);
-        expect(dns.queries.filter(query => query.hostname === 'missing.sync.test').map(query => query.type).sort()).toEqual([1, 28]);
+    });
+
+    test('createSyncFetch routes through an active proxy without local DNS while blocking literal private hosts, disabled accounts, and direct private DNS', async () => {
+        const proxyHits = [];
+        const proxyServer = http.createServer((req, res) => {
+            proxyHits.push({ url: req.url, host: req.headers.host });
+            res.end('via-proxy');
+        });
+        await new Promise(resolve => proxyServer.listen(0, '127.0.0.1', resolve));
+        cleanup.push(() => new Promise((resolve, reject) => {
+            proxyServer.close(error => (error ? reject(error) : resolve()));
+            proxyServer.closeAllConnections();
+        }));
+        const proxyUrl = `http://127.0.0.1:${proxyServer.address().port}`;
+
+        // Single-user / admin request routes through proxy without requiring local DNS.
+        await store.setItem('alice', { handle: 'alice', enabled: true, admin: true });
+        const adminFetch = fetchFor({
+            network: {
+                resolveAll: async () => { throw new Error('local DNS must not be required when proxied as admin'); },
+                resolveProxy: async () => proxyUrl,
+            },
+        });
+        const adminRes = await adminFetch('http://proxy-only.sync.invalid/ping');
+        expect(await adminRes.text()).toBe('via-proxy');
+        expect(proxyHits).toEqual([{ url: 'http://proxy-only.sync.invalid/ping', host: 'proxy-only.sync.invalid' }]);
+
+        // Non-admin request through active proxy skips local DNS and forwards original hostname.
+        await store.setItem('alice', { handle: 'alice', enabled: true, admin: false });
+        const userProxyFetch = fetchFor({
+            network: {
+                resolveAll: async () => { throw new Error('local DNS must not be required when proxied as non-admin'); },
+                resolveProxy: async () => proxyUrl,
+            },
+        });
+        const userProxyRes = await userProxyFetch('http://proxy-domain.sync.test/ok');
+        expect(await userProxyRes.text()).toBe('via-proxy');
+        expect(proxyHits).toEqual([
+            { url: 'http://proxy-only.sync.invalid/ping', host: 'proxy-only.sync.invalid' },
+            { url: 'http://proxy-domain.sync.test/ok', host: 'proxy-domain.sync.test' },
+        ]);
+
+        // Non-admin literal private host / localhost is blocked before contacting proxy.
+        for (const literalPrivateUrl of ['http://127.0.0.1/secret', 'http://localhost/secret', 'http://[::1]/secret']) {
+            await expect(userProxyFetch(literalPrivateUrl)).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
+        }
+        expect(proxyHits).toHaveLength(2);
+
+        // Disabled account (enabled: false) is blocked before contacting proxy.
+        await store.setItem('alice', { handle: 'alice', enabled: false, admin: false });
+        await expect(userProxyFetch('http://proxy-domain.sync.test/disabled')).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
+        expect(proxyHits).toHaveLength(2);
+
+        // Admin revoked mid-flight on literal private target or disabled mid-flight is blocked before contacting proxy.
+        await store.setItem('alice', { handle: 'alice', enabled: true, admin: true });
+        const revokedLiteralFetch = fetchFor({
+            network: {
+                resolveAll: async () => { throw new Error('local DNS must not run on literal target'); },
+                resolveProxy: async () => {
+                    await store.setItem('alice', { handle: 'alice', enabled: true, admin: false });
+                    return proxyUrl;
+                },
+            },
+        });
+        await expect(revokedLiteralFetch('http://127.0.0.1/revoked')).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
+        expect(proxyHits).toHaveLength(2);
+
+        // Direct path (no proxy) still blocks non-admin private DNS target locally.
+        await store.setItem('alice', { handle: 'alice', enabled: true, admin: false });
+        dns.setAnswers('private.sync.test', { a: ['127.0.0.1'], aaaa: [] });
+        const directUserFetch = fetchFor({ network: { resolveAll: dns.resolveAll, resolveProxy: async () => '' } });
+        await expect(directUserFetch('http://private.sync.test/secret')).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
+        expect(proxyHits).toHaveLength(2);
     });
 
     test.each(['fetch-abort', 'native-signal', 'native-destroy', 'agents-destroy', 'http-agent-destroy'])('no late dial after held DNS cancellation: %s', async mode => {
@@ -262,9 +343,9 @@ describe('connection-bound sync policy', () => {
         });
         cleanup.push(agents.destroy);
         await expect(new Promise((resolve, reject) => {
-            http.get({ hostname: 'peer.sync.test', port: '0', agent: agents.httpAgent }, resolve).on('error', reject);
+            http.get({ hostname: 'peer.sync.test', agent: agents.httpAgent }, resolve).on('error', reject);
         })).rejects.toMatchObject({ code: 'TEST_PUBLIC_DIAL_STOPPED' });
-        expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address, family, port: 0 })]);
+        expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address, family, port: 80 })]);
         expect(server.hits).toEqual([]);
     });
     test.each(['missing', 'disabled'])('%s profile fails closed even with switch enabled', async mode => {
@@ -329,13 +410,13 @@ describe('connection-bound sync policy', () => {
         cleanup.push(agents.destroy);
         dns.setAnswers('peer.sync.test', { a: ['8.8.8.8'], aaaa: [] });
         await expect(new Promise((resolve, reject) => {
-            http.get({ hostname: 'peer.sync.test', port: '0', agent: agents.httpAgent }, resolve).on('error', reject);
+            http.get({ hostname: 'peer.sync.test', agent: agents.httpAgent }, resolve).on('error', reject);
         })).rejects.toMatchObject({ code: 'TEST_PUBLIC_DIAL_STOPPED' });
         dns.setAnswers('peer.sync.test', { a: ['127.0.0.1'], aaaa: [] });
         await expect(new Promise((resolve, reject) => {
             http.get(nameUrl(), { agent: agents.httpAgent }, resolve).on('error', reject);
         })).rejects.toMatchObject({ code: 'SYNC_PRIVATE_ADDRESS' });
-        expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address: '8.8.8.8', family: 4, port: 0 })]);
+        expect(observations).toEqual([expect.objectContaining({ hostname: 'peer.sync.test', address: '8.8.8.8', family: 4, port: 80 })]);
         expect(server.hits).toEqual([]);
         expect(dns.queries).toHaveLength(4);
     });

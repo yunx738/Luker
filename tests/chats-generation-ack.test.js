@@ -11,12 +11,15 @@ import { flushChatBackups } from '../src/chats/backups.js';
 import { patchOperationsTouchMessageContent } from '../src/chats/transforms.js';
 import { initStorage } from '../src/storage/index.js';
 import {
-    acknowledgeGenerationJobsForRequest,
-    appendGenerationEvent,
-    completeGenerationJobFromText,
-    createGenerationJob,
-    persistGenerationJobIfUnacked,
-} from '../src/endpoints/backends/luker-generation.js';
+    appendDeliveryEvent,
+    createDeliveryTask,
+} from '../src/ws-delivery/task-store.js';
+import {
+    acknowledgePersistedTasksById,
+    attachChatPersistence,
+    completePersistedTask,
+    persistTaskIfUnacked,
+} from '../src/luker-dispatch/chat-persistence.js';
 import { currentScopeForResources } from './harness/storage-scope.js';
 
 async function createChatRouteHarness(label) {
@@ -118,13 +121,15 @@ describe('chats endpoint generation ACK and dedup precision', () => {
 
         const jobId1 = `ack-body-1-${randomUUID()}`;
         const jobId2 = `ack-body-2-${randomUUID()}`;
-        const job1 = createGenerationJob(mockReq, { job_id: jobId1, persist_target: persistTarget });
-        const job2 = createGenerationJob(mockReq, { job_id: jobId2, persist_target: persistTarget });
+        const job1 = createDeliveryTask(mockReq, { taskId: jobId1, endpoint: 'chat-completions' });
+        const job2 = createDeliveryTask(mockReq, { taskId: jobId2, endpoint: 'chat-completions' });
+        attachChatPersistence(job1, { request: mockReq, persistTarget });
+        attachChatPersistence(job2, { request: mockReq, persistTarget });
         try {
-            appendGenerationEvent(job1, { kind: 'chunk', data: Buffer.from('one') });
-            appendGenerationEvent(job2, { kind: 'chunk', data: Buffer.from('two') });
-            await completeGenerationJobFromText(mockReq, job1, 'one');
-            await completeGenerationJobFromText(mockReq, job2, 'two');
+            appendDeliveryEvent(job1, { kind: 'chunk', data: Buffer.from('one') });
+            appendDeliveryEvent(job2, { kind: 'chunk', data: Buffer.from('two') });
+            await completePersistedTask(job1, { text: 'one' });
+            await completePersistedTask(job2, { text: 'two' });
 
             const res = await request(app)
                 .post('/api/chats/append')
@@ -144,7 +149,7 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             expect(job2.status).toBe('awaiting_ack');
             expect(job2.events).toHaveLength(1);
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId1, jobId2]);
+            acknowledgePersistedTasksById(mockReq, [jobId1, jobId2]);
             flushChatBackups(backupsDir);
         }
     });
@@ -153,10 +158,11 @@ describe('chats endpoint generation ACK and dedup precision', () => {
         const { app, mockReq, persistTarget, chatFile, backupsDir, initialMessage } = await createChatRouteHarness('chats-ack-guarded-meta');
 
         const jobId = `ack-guarded-meta-${randomUUID()}`;
-        const job = createGenerationJob(mockReq, { job_id: jobId, persist_target: persistTarget });
+        const job = createDeliveryTask(mockReq, { taskId: jobId, endpoint: 'chat-completions' });
+        attachChatPersistence(job, { request: mockReq, persistTarget });
         try {
-            appendGenerationEvent(job, { kind: 'chunk', data: Buffer.from('pending reply') });
-            await completeGenerationJobFromText(mockReq, job, 'pending reply');
+            appendDeliveryEvent(job, { kind: 'chunk', data: Buffer.from('pending reply') });
+            await completePersistedTask(job, { text: 'pending reply' });
 
             // Mirrors real frontend saveChat()/patchChatMessages() output for updating
             // an existing extra key: prepends `{ op: 'test', path: '/0', value }`.
@@ -197,21 +203,40 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             expect(job.acked).toBe(true);
             expect(job.status).toBe('completed');
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId]);
+            acknowledgePersistedTasksById(mockReq, [jobId]);
             flushChatBackups(backupsDir);
         }
     });
 
-    test('POST /api/chats/patch touching message content ACKs awaiting_ack job', async () => {
-        const { app, mockReq, persistTarget, chatFile, backupsDir, initialMessage } = await createChatRouteHarness('chats-ack-content');
+    test('untagged /save, /append, /patch, and group writes never implicitly ACK awaiting_ack jobs or clear replay buffers', async () => {
+        const { app, mockReq, persistTarget, chatFile, backupsDir, initialMessage } = await createChatRouteHarness('chats-no-implicit-ack');
+        const groupId = 'group-no-implicit-ack';
+        const initialGroupMsg = { name: 'User', is_user: true, is_system: false, mes: 'hi', extra: {} };
+        await fs.writeFile(
+            path.join(mockReq.user.directories.groupChats, `${groupId}.jsonl`),
+            [
+                JSON.stringify({ chat_metadata: {} }),
+                JSON.stringify(initialGroupMsg),
+            ].join('\n') + '\n',
+            'utf8',
+        );
 
-        const jobId = `ack-content-${randomUUID()}`;
-        const job = createGenerationJob(mockReq, { job_id: jobId, persist_target: persistTarget });
+        const soloJobId = `no-implicit-solo-${randomUUID()}`;
+        const soloJob = createDeliveryTask(mockReq, { taskId: soloJobId, endpoint: 'chat-completions' });
+        attachChatPersistence(soloJob, { request: mockReq, persistTarget });
+
+        const groupTarget = { kind: 'group', id: groupId, char_name: 'Hero' };
+        const groupJobId = `no-implicit-group-${randomUUID()}`;
+        const groupJob = createDeliveryTask(mockReq, { taskId: groupJobId, endpoint: 'chat-completions' });
+        attachChatPersistence(groupJob, { request: mockReq, persistTarget: groupTarget });
         try {
-            appendGenerationEvent(job, { kind: 'chunk', data: Buffer.from('reply') });
-            await completeGenerationJobFromText(mockReq, job, 'reply');
+            appendDeliveryEvent(soloJob, { kind: 'chunk', data: Buffer.from('solo reply') });
+            await completePersistedTask(soloJob, { text: 'solo reply' });
+            appendDeliveryEvent(groupJob, { kind: 'chunk', data: Buffer.from('group reply') });
+            await completePersistedTask(groupJob, { text: 'group reply' });
 
-            const contentRes = await request(app)
+            // Untagged /patch touching message content must NOT ACK the job.
+            const patchRes = await request(app)
                 .post('/api/chats/patch')
                 .send({
                     avatar_url: 'Hero.png',
@@ -219,15 +244,110 @@ describe('chats endpoint generation ACK and dedup precision', () => {
                     force: true,
                     operations: [
                         { op: 'test', path: '/0', value: initialMessage },
-                        { op: 'replace', path: '/0/mes', value: 'updated reply' },
+                        { op: 'replace', path: '/0/mes', value: 'user edited previous turn' },
                     ],
                 });
+            expect(patchRes.status).toBe(200);
+            expect(soloJob.acked).toBe(false);
+            expect(soloJob.status).toBe('awaiting_ack');
+            expect(soloJob.events).toHaveLength(1);
 
-            expect(contentRes.status).toBe(200);
-            expect(job.acked).toBe(true);
-            expect(job.status).toBe('completed');
+            // Untagged /append must NOT ACK the job.
+            const appendRes = await request(app)
+                .post('/api/chats/append')
+                .send({
+                    avatar_url: 'Hero.png',
+                    file_name: chatFile,
+                    force: true,
+                    messages: [{ name: 'User', is_user: true, is_system: false, mes: 'another note', extra: {} }],
+                });
+            expect(appendRes.status).toBe(200);
+            expect(soloJob.acked).toBe(false);
+            expect(soloJob.status).toBe('awaiting_ack');
+            expect(soloJob.events).toHaveLength(1);
+
+            // Untagged /save must NOT ACK the job.
+            const saveRes = await request(app)
+                .post('/api/chats/save')
+                .send({
+                    avatar_url: 'Hero.png',
+                    file_name: chatFile,
+                    force: true,
+                    chat: [
+                        { user_name: 'User', character_name: 'Hero', chat_metadata: {} },
+                        initialMessage,
+                    ],
+                });
+            expect(saveRes.status).toBe(200);
+            expect(soloJob.acked).toBe(false);
+            expect(soloJob.status).toBe('awaiting_ack');
+            expect(soloJob.events).toHaveLength(1);
+
+            // Untagged group writes must NOT ACK group job either.
+            const groupPatchRes = await request(app)
+                .post('/api/chats/group/patch')
+                .send({
+                    id: groupId,
+                    force: true,
+                    operations: [{ op: 'replace', path: '/0/mes', value: 'edited group msg' }],
+                });
+            expect(groupPatchRes.status).toBe(200);
+            expect(groupJob.acked).toBe(false);
+            expect(groupJob.status).toBe('awaiting_ack');
+            expect(groupJob.events).toHaveLength(1);
+
+            const groupAppendRes = await request(app)
+                .post('/api/chats/group/append')
+                .send({
+                    id: groupId,
+                    force: true,
+                    messages: [{ name: 'User', is_user: true, is_system: false, mes: 'untagged group append', extra: {} }],
+                });
+            expect(groupAppendRes.status).toBe(200);
+            expect(groupJob.acked).toBe(false);
+            expect(groupJob.status).toBe('awaiting_ack');
+
+            const groupSaveRes = await request(app)
+                .post('/api/chats/group/save')
+                .send({
+                    id: groupId,
+                    force: true,
+                    chat: [{ chat_metadata: {} }, initialGroupMsg],
+                });
+            expect(groupSaveRes.status).toBe(200);
+            expect(groupJob.acked).toBe(false);
+            expect(groupJob.status).toBe('awaiting_ack');
+
+            // Explicit luker_generation_id and luker_generation_ids ACK only the specified jobs.
+            const explicitPatchRes = await request(app)
+                .post('/api/chats/patch')
+                .send({
+                    avatar_url: 'Hero.png',
+                    file_name: chatFile,
+                    force: true,
+                    luker_generation_id: soloJobId,
+                    operations: [{ op: 'replace', path: '/0/mes', value: 'solo reply saved' }],
+                });
+            expect(explicitPatchRes.status).toBe(200);
+            expect(soloJob.acked).toBe(true);
+            expect(soloJob.status).toBe('completed');
+            expect(soloJob.events).toHaveLength(0);
+            expect(groupJob.acked).toBe(false);
+
+            const explicitGroupSaveRes = await request(app)
+                .post('/api/chats/group/save')
+                .send({
+                    id: groupId,
+                    force: true,
+                    luker_generation_ids: [groupJobId],
+                    chat: [{ chat_metadata: {} }, initialGroupMsg],
+                });
+            expect(explicitGroupSaveRes.status).toBe(200);
+            expect(groupJob.acked).toBe(true);
+            expect(groupJob.status).toBe('completed');
+            expect(groupJob.events).toHaveLength(0);
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId]);
+            acknowledgePersistedTasksById(mockReq, [soloJobId, groupJobId]);
             flushChatBackups(backupsDir);
         }
     });
@@ -246,10 +366,11 @@ describe('chats endpoint generation ACK and dedup precision', () => {
         );
         const groupTarget = { kind: 'group', id: groupId, char_name: 'Hero' };
         const jobId = `ack-group-meta-id-${randomUUID()}`;
-        const job = createGenerationJob(mockReq, { job_id: jobId, persist_target: groupTarget });
+        const job = createDeliveryTask(mockReq, { taskId: jobId, endpoint: 'chat-completions' });
+        attachChatPersistence(job, { request: mockReq, persistTarget: groupTarget });
         try {
-            appendGenerationEvent(job, { kind: 'chunk', data: Buffer.from('group reply') });
-            await completeGenerationJobFromText(mockReq, job, 'group reply');
+            appendDeliveryEvent(job, { kind: 'chunk', data: Buffer.from('group reply') });
+            await completePersistedTask(job, { text: 'group reply' });
 
             const docMetaRes = await request(app)
                 .post('/api/chats/group/patch')
@@ -294,7 +415,7 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             expect(job.acked).toBe(true);
             expect(job.status).toBe('completed');
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId]);
+            acknowledgePersistedTasksById(mockReq, [jobId]);
             flushChatBackups(backupsDir);
         }
     });
@@ -303,14 +424,14 @@ describe('chats endpoint generation ACK and dedup precision', () => {
         const { app, mockReq, persistTarget, chatFile, backupsDir } = await createChatRouteHarness('chats-fallback-dedup');
 
         const jobId = `fallback-dedup-${randomUUID()}`;
-        const job = createGenerationJob(mockReq, {
-            job_id: jobId,
+        const job = createDeliveryTask(mockReq, {
+            taskId: jobId,
             endpoint: 'chat-completions',
-            persist_target: persistTarget,
         });
+        attachChatPersistence(job, { request: mockReq, persistTarget });
         try {
-            await completeGenerationJobFromText(mockReq, job, 'persisted by server');
-            const persisted = await persistGenerationJobIfUnacked(job);
+            await completePersistedTask(job, { text: 'persisted by server' });
+            const persisted = await persistTaskIfUnacked(job);
             expect(persisted).toBe(true);
 
             // Racing client appends the same generation with different send_date/extra formatting.
@@ -336,7 +457,7 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             expect(racingAppend.body.skipped).toBe(1);
             expect(racingAppend.body.matched_existing_generation_id).toBe(true);
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId]);
+            acknowledgePersistedTasksById(mockReq, [jobId]);
             flushChatBackups(backupsDir);
         }
     });
@@ -358,14 +479,14 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             });
         expect(seedRes.status).toBe(200);
 
-        const job = createGenerationJob(mockReq, {
-            job_id: jobId,
+        const job = createDeliveryTask(mockReq, {
+            taskId: jobId,
             endpoint: 'chat-completions',
-            persist_target: persistTarget,
         });
+        attachChatPersistence(job, { request: mockReq, persistTarget });
         try {
-            appendGenerationEvent(job, { kind: 'chunk', data: Buffer.from('pending reply') });
-            await completeGenerationJobFromText(mockReq, job, 'pending reply');
+            appendDeliveryEvent(job, { kind: 'chunk', data: Buffer.from('pending reply') });
+            await completePersistedTask(job, { text: 'pending reply' });
 
             const res = await request(app)
                 .post('/api/chats/patch')
@@ -384,7 +505,123 @@ describe('chats endpoint generation ACK and dedup precision', () => {
             expect(job.acked).toBe(false);
             expect(job.status).toBe('awaiting_ack');
         } finally {
-            acknowledgeGenerationJobsForRequest(mockReq, [jobId]);
+            acknowledgePersistedTasksById(mockReq, [jobId]);
+            flushChatBackups(backupsDir);
+        }
+    });
+
+    test('POST /api/chats/append and /group/append deduplicate matching luker_generation_id BEFORE integrity check so stale-integrity racing append gets 200 instead of 409', async () => {
+        const { app, mockReq, persistTarget, chatFile, backupsDir } = await createChatRouteHarness('chats-dedup-before-integrity');
+        const groupId = 'group-dedup-before-integrity';
+        await fs.writeFile(
+            path.join(mockReq.user.directories.groupChats, `${groupId}.jsonl`),
+            [
+                JSON.stringify({ chat_metadata: {} }),
+                JSON.stringify({ name: 'User', is_user: true, is_system: false, mes: 'hi', extra: {} }),
+            ].join('\n') + '\n',
+            'utf8',
+        );
+
+        // Establish real initial integrity tokens before server persistence rotates them.
+        const seedSoloSave = await request(app)
+            .post('/api/chats/save')
+            .send({
+                avatar_url: 'Hero.png',
+                file_name: chatFile,
+                force: true,
+                chat: [
+                    { user_name: 'User', character_name: 'Hero', chat_metadata: {} },
+                    { name: 'User', is_user: true, is_system: false, mes: 'hello', extra: {} },
+                ],
+            });
+        expect(seedSoloSave.status).toBe(200);
+        const staleSoloIntegrity = seedSoloSave.body.integrity;
+        expect(staleSoloIntegrity).toBeTruthy();
+
+        const seedGroupSave = await request(app)
+            .post('/api/chats/group/save')
+            .send({
+                id: groupId,
+                force: true,
+                chat: [
+                    { chat_metadata: {} },
+                    { name: 'User', is_user: true, is_system: false, mes: 'hi', extra: {} },
+                ],
+            });
+        expect(seedGroupSave.status).toBe(200);
+        const staleGroupIntegrity = seedGroupSave.body.integrity;
+        expect(staleGroupIntegrity).toBeTruthy();
+
+        const soloJobId = `dedup-integrity-solo-${randomUUID()}`;
+        const soloJob = createDeliveryTask(mockReq, { taskId: soloJobId, endpoint: 'chat-completions' });
+        attachChatPersistence(soloJob, {
+            request: mockReq,
+            persistTarget: { ...persistTarget, integrity: staleSoloIntegrity },
+        });
+
+        const groupJobId = `dedup-integrity-group-${randomUUID()}`;
+        const groupJob = createDeliveryTask(mockReq, { taskId: groupJobId, endpoint: 'chat-completions' });
+        attachChatPersistence(groupJob, {
+            request: mockReq,
+            persistTarget: { kind: 'group', id: groupId, char_name: 'Hero', integrity: staleGroupIntegrity },
+        });
+
+        try {
+            await completePersistedTask(soloJob, { text: 'solo server persisted' });
+            expect(await persistTaskIfUnacked(soloJob)).toBe(true);
+
+            await completePersistedTask(groupJob, { text: 'group server persisted' });
+            expect(await persistTaskIfUnacked(groupJob)).toBe(true);
+
+            // Client races with STALE integrity (force: false) and SAME luker_generation_id -> 200 idempotent dedup!
+            const racingSoloAppend = await request(app)
+                .post('/api/chats/append')
+                .send({
+                    avatar_url: 'Hero.png',
+                    file_name: chatFile,
+                    integrity: staleSoloIntegrity,
+                    force: false,
+                    luker_generation_id: soloJobId,
+                    messages: [{ name: 'Hero', is_user: false, is_system: false, mes: 'solo server persisted', extra: {} }],
+                });
+            expect(racingSoloAppend.status).toBe(200);
+            expect(racingSoloAppend.body.appended).toBe(0);
+            expect(racingSoloAppend.body.skipped).toBe(1);
+            expect(racingSoloAppend.body.matched_existing_generation_id).toBe(true);
+            expect(racingSoloAppend.body.integrity).toBeTruthy();
+            expect(racingSoloAppend.body.integrity).not.toBe(staleSoloIntegrity);
+
+            const racingGroupAppend = await request(app)
+                .post('/api/chats/group/append')
+                .send({
+                    id: groupId,
+                    integrity: staleGroupIntegrity,
+                    force: false,
+                    luker_generation_id: groupJobId,
+                    messages: [{ name: 'Hero', is_user: false, is_system: false, mes: 'group server persisted', extra: {} }],
+                });
+            expect(racingGroupAppend.status).toBe(200);
+            expect(racingGroupAppend.body.appended).toBe(0);
+            expect(racingGroupAppend.body.skipped).toBe(1);
+            expect(racingGroupAppend.body.matched_existing_generation_id).toBe(true);
+            expect(racingGroupAppend.body.integrity).toBeTruthy();
+            expect(racingGroupAppend.body.integrity).not.toBe(staleGroupIntegrity);
+
+            // Non-duplicate append with stale integrity and DIFFERENT generation id MUST still fail with 409!
+            const conflictingSoloAppend = await request(app)
+                .post('/api/chats/append')
+                .send({
+                    avatar_url: 'Hero.png',
+                    file_name: chatFile,
+                    integrity: staleSoloIntegrity,
+                    force: false,
+                    luker_generation_id: 'other-gen-id',
+                    messages: [{ name: 'Hero', is_user: false, is_system: false, mes: 'unrelated new message', extra: {} }],
+                });
+            expect(conflictingSoloAppend.status).toBe(409);
+            expect(conflictingSoloAppend.body.error).toBe('integrity');
+        } finally {
+            acknowledgePersistedTasksById(mockReq, [soloJobId, groupJobId]);
             flushChatBackups(backupsDir);
         }
     });

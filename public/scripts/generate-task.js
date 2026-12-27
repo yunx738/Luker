@@ -12,6 +12,7 @@ import {
     isCurrentPresetSentinel,
 } from './lib/builtin-presets.js';
 import { regexAgentPluginOutput } from './lib/chat-regex.js';
+import { requestSourceHeaders } from './lib/request-attribution.js';
 import { transientSessionHeaders } from './lib/transient-session.js';
 import { peekPresetSlot } from './util/lazy-preset-slots.js';
 
@@ -20,6 +21,117 @@ function getDefaultResolver() {
         ? globalThis.Luker.getContext()
         : null;
     return ctx?.connectionProfiles?.resolve || null;
+}
+
+function getDefaultConnectionProfiles() {
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
+        : null;
+    const list = ctx?.connectionProfiles?.list?.();
+    return Array.isArray(list) ? list : [];
+}
+
+function getDefaultConnectApiMap() {
+    const ctx = typeof globalThis.Luker?.getContext === 'function'
+        ? globalThis.Luker.getContext()
+        : null;
+    return ctx?.CONNECT_API_MAP || null;
+}
+
+/**
+ * Build an isolated per-request override snapshot for a `mode === 'tc'`
+ * connection profile without mutating global text-completion settings.
+ *
+ * @param {object} profile
+ * @param {Record<string, any> | null} [connectApiMap]
+ * @returns {{ requestApi: string, apiSettingsOverride: Record<string, any> } | null}
+ */
+export function buildTextCompletionOverrideFromProfile(profile, connectApiMap = null) {
+    if (!profile || typeof profile !== 'object' || String(profile.mode || '').trim() !== 'tc') {
+        return null;
+    }
+    const alias = String(profile.api || '').trim().toLowerCase();
+    const mapEntry = connectApiMap && typeof connectApiMap === 'object' ? connectApiMap[alias] : null;
+    let requestApi = String(mapEntry?.selected || '').trim();
+    if (!requestApi) {
+        if (alias === 'koboldhorde') {
+            requestApi = 'koboldhorde';
+        } else if (alias === 'kobold') {
+            requestApi = 'kobold';
+        } else if (alias === 'novel') {
+            requestApi = 'novel';
+        } else if (alias) {
+            requestApi = 'textgenerationwebui';
+        } else {
+            return null;
+        }
+    }
+    if (!SUPPORTED_APIS.has(requestApi) || requestApi === 'openai') {
+        return null;
+    }
+
+    const apiSettingsOverride = {
+        secret_id: String(profile['secret-id'] || '').trim(),
+        network_proxy: String(profile['network-proxy'] || '').trim(),
+    };
+    const apiUrl = String(profile['api-url'] || '').trim();
+    if (apiUrl) {
+        apiSettingsOverride.api_server = apiUrl;
+    }
+    const model = String(profile.model || '').trim();
+    if (model) {
+        apiSettingsOverride.model = model;
+    }
+    if (requestApi === 'textgenerationwebui') {
+        const apiType = String(mapEntry?.type || alias || '').trim();
+        if (apiType) {
+            apiSettingsOverride.api_type = apiType;
+        }
+    }
+    return { requestApi, apiSettingsOverride };
+}
+
+function applyNonOpenAiOverride(body, requestApi, apiSettingsOverride) {
+    if (!body || typeof body !== 'object' || !apiSettingsOverride || typeof apiSettingsOverride !== 'object') {
+        return body;
+    }
+    const next = { ...body };
+    if (requestApi === 'textgenerationwebui') {
+        if (typeof apiSettingsOverride.api_type === 'string' && apiSettingsOverride.api_type.trim()) {
+            next.api_type = apiSettingsOverride.api_type.trim();
+        }
+        if (typeof apiSettingsOverride.api_server === 'string' && apiSettingsOverride.api_server.trim()) {
+            next.api_server = apiSettingsOverride.api_server.trim();
+        }
+        if (typeof apiSettingsOverride.model === 'string' && apiSettingsOverride.model.trim()) {
+            next.model = apiSettingsOverride.model.trim();
+        }
+    } else if (requestApi === 'kobold') {
+        if (typeof apiSettingsOverride.api_server === 'string' && apiSettingsOverride.api_server.trim()) {
+            next.api_server = apiSettingsOverride.api_server.trim();
+        }
+    } else if (requestApi === 'novel') {
+        if (typeof apiSettingsOverride.model === 'string' && apiSettingsOverride.model.trim()) {
+            next.model = apiSettingsOverride.model.trim();
+        }
+    }
+    if (Object.hasOwn(apiSettingsOverride, 'secret_id')) {
+        const secretId = String(apiSettingsOverride.secret_id ?? '').trim();
+        if (secretId) {
+            next.secret_id = secretId;
+        } else {
+            delete next.secret_id;
+        }
+    }
+    if (Object.hasOwn(apiSettingsOverride, 'network_proxy')) {
+        const networkProxy = String(apiSettingsOverride.network_proxy ?? '').trim();
+        if (networkProxy) {
+            next.network_proxy = networkProxy;
+        } else {
+            delete next.network_proxy;
+        }
+    }
+    return next;
 }
 
 const SUPPORTED_APIS = new Set(['openai', 'kobold', 'koboldhorde', 'novel', 'textgenerationwebui']);
@@ -306,19 +418,67 @@ export function resolveProfile(apiPresetName, {
     resolver = null,
     defaultApi = 'openai',
     defaultSource = '',
+    tcProfileLookup = null,
+    connectApiMap = null,
 } = {}) {
-    const effectiveResolver = typeof resolver === 'function' ? resolver : getDefaultResolver();
+    const usedDefaultResolver = typeof resolver !== 'function';
+    const effectiveResolver = usedDefaultResolver ? getDefaultResolver() : resolver;
     if (typeof effectiveResolver !== 'function') {
         throw new GenerateTaskError(
             'unknown',
             'No connection-profile resolver available (Luker.getContext().connectionProfiles.resolve missing). Inject `resolver` or call generateTask after Luker boot.',
         );
     }
+    const effectiveConnectApiMap = connectApiMap ?? getDefaultConnectApiMap();
+    const trimmedProfileName = String(apiPresetName || '').trim();
     const resolution = effectiveResolver({
-        profileName: String(apiPresetName || '').trim(),
+        profileName: trimmedProfileName,
         defaultApi: String(defaultApi || 'openai').trim() || 'openai',
         defaultSource: String(defaultSource || '').trim(),
     });
+    if (trimmedProfileName) {
+        if (resolution?.profile && String(resolution.profile.mode || '').trim() === 'tc') {
+            const tcSnapshot = buildTextCompletionOverrideFromProfile(resolution.profile, effectiveConnectApiMap);
+            if (tcSnapshot) {
+                return {
+                    requestApi: String(resolution.requestApi || tcSnapshot.requestApi),
+                    apiSettingsOverride: {
+                        ...tcSnapshot.apiSettingsOverride,
+                        ...(resolution.apiSettingsOverride && typeof resolution.apiSettingsOverride === 'object'
+                            ? resolution.apiSettingsOverride
+                            : {}),
+                    },
+                };
+            }
+        }
+        const missingByReason = Boolean(resolution?.notFoundReason);
+        const explicitlyNullProfile = Boolean(resolution && Object.hasOwn(resolution, 'profile') && !resolution.profile);
+        const emptyResolution = !resolution || (!resolution.profile && !resolution.apiSettingsOverride);
+        if (missingByReason || explicitlyNullProfile || emptyResolution) {
+            if (resolution?.notFoundReason === 'unsupported_mode' && resolution?.matchedMode === 'tc' && (usedDefaultResolver || typeof tcProfileLookup === 'function')) {
+                const tcProfile = typeof tcProfileLookup === 'function'
+                    ? tcProfileLookup(trimmedProfileName)
+                    : getDefaultConnectionProfiles().find(p => p && typeof p === 'object' && String(p.mode || '').trim() === 'tc' && String(p.name || '').trim() === trimmedProfileName);
+                const tcSnapshot = buildTextCompletionOverrideFromProfile(tcProfile, effectiveConnectApiMap);
+                if (tcSnapshot) {
+                    return tcSnapshot;
+                }
+            }
+            if (resolution?.notFoundReason === 'unsupported_mode') {
+                const modeLabel = String(resolution.matchedMode || 'non-cc').trim();
+                throw new GenerateTaskError(
+                    'invalid_input',
+                    `Connection profile "${trimmedProfileName}" uses mode "${modeLabel}" and cannot be used for chat-completion tasks. Select a Chat Completion (cc) profile or leave apiPresetName empty.`,
+                    { details: { apiPresetName: trimmedProfileName, reason: 'unsupported_mode', mode: modeLabel } },
+                );
+            }
+            throw new GenerateTaskError(
+                'invalid_input',
+                `Connection profile "${trimmedProfileName}" was not found or is not a Chat Completion (cc) profile. Select a valid profile or leave apiPresetName empty.`,
+                { details: { apiPresetName: trimmedProfileName, reason: 'not_found' } },
+            );
+        }
+    }
     return {
         requestApi: String(resolution?.requestApi || defaultApi || 'openai'),
         apiSettingsOverride: resolution?.apiSettingsOverride && typeof resolution.apiSettingsOverride === 'object'
@@ -414,7 +574,7 @@ export async function resolveWorldInfo({
  * Output is always [{role, content}, ...]; non-openai families fold this later via renderForApi.
  *
  * Rule: when `llmPresetName` is set, force envelope api='openai' (regardless of requestApi),
- * matching existing extension behavior (memory-graph / completion-preset-assistant).
+ * matching existing extension behavior (memory-graph / orchestrator).
  *
  * @param {object} args
  * @param {Array} args.taskMessages
@@ -524,6 +684,7 @@ export async function dispatchToSender({
     functionCallOptions = null,
     abortSignal = undefined,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     promptNames = null,
 } = {}, { senders = null } = {}) {
@@ -534,6 +695,7 @@ export async function dispatchToSender({
         );
     }
     const sessionHeaders = transientSessionHeaders(transientSessionId);
+    const sourceHeaders = requestSourceHeaders(requestSource);
     const s = senders && typeof senders === 'object' ? senders : {};
 
     if (requestApi === 'openai') {
@@ -559,6 +721,7 @@ export async function dispatchToSender({
             functionCallMode: String(functionCallMode || 'auto'),
             functionCallOptions: functionCallOptions || null,
             ...(transientSessionId !== undefined ? { transientSessionId } : {}),
+            ...(requestSource !== undefined ? { requestSource } : {}),
             ...(typeof onPreparedRequest === 'function' ? { onPreparedRequest } : {}),
             ...(promptNames ? { promptNames } : {}),
         });
@@ -579,9 +742,14 @@ export async function dispatchToSender({
                 ? peekPresetSlot(rt.koboldai_settings, rt.koboldai_setting_names[rt.kai_settings?.preset_settings])
                 : null;
         }
-        const data = s.getKoboldGenerationData(String(payload), settings, rt?.amount_gen, rt?.max_context, true, 'quiet');
+        const data = applyNonOpenAiOverride(
+            s.getKoboldGenerationData(String(payload), settings, rt?.amount_gen, rt?.max_context, true, 'quiet'),
+            'koboldhorde',
+            apiSettingsOverride,
+        );
         const hordeOptions = {};
         if (transientSessionId !== undefined) hordeOptions.transientSessionId = transientSessionId;
+        if (requestSource !== undefined) hordeOptions.requestSource = requestSource;
         if (typeof onPreparedRequest === 'function') hordeOptions.onPreparedRequest = onPreparedRequest;
         return Object.keys(hordeOptions).length > 0
             ? await s.generateHorde(String(payload), data, abortSignal, false, hordeOptions)
@@ -638,6 +806,8 @@ export async function dispatchToSender({
         body = await s.getTextGenGenerationData(payload, undefined, false, false, null, 'quiet');
     }
 
+    body = applyNonOpenAiOverride(body, requestApi, apiSettingsOverride);
+
     if (typeof s.getGenerateUrl !== 'function' || typeof s.getRequestHeaders !== 'function' || typeof s.fetchImpl !== 'function') {
         throw new GenerateTaskError('unknown', `dispatchToSender ${requestApi} path requires senders.getGenerateUrl / getRequestHeaders / fetchImpl`);
     }
@@ -647,7 +817,7 @@ export async function dispatchToSender({
     }
     const response = await s.fetchImpl(url, {
         method: 'POST',
-        headers: { ...s.getRequestHeaders(), ...sessionHeaders },
+        headers: { ...s.getRequestHeaders(), ...sessionHeaders, ...sourceHeaders },
         cache: 'no-cache',
         body: JSON.stringify(body),
         signal: abortSignal,
@@ -688,6 +858,7 @@ export function dispatchToSenderStreaming({
     functionCallOptions = null,
     abortSignal = undefined,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     promptNames = null,
 } = {}, { senders = null } = {}) {
@@ -698,6 +869,7 @@ export function dispatchToSenderStreaming({
         );
     }
     transientSessionHeaders(transientSessionId);
+    requestSourceHeaders(requestSource);
     const s = senders && typeof senders === 'object' ? senders : {};
     if (typeof s.sendOpenAIRequest !== 'function') {
         throw new GenerateTaskError('unknown', 'dispatchToSenderStreaming requires senders.sendOpenAIRequest');
@@ -732,6 +904,7 @@ export function dispatchToSenderStreaming({
                 functionCallOptions: functionCallOptions || null,
                 allowStreamingForQuiet: true,
                 ...(transientSessionId !== undefined ? { transientSessionId } : {}),
+                ...(requestSource !== undefined ? { requestSource } : {}),
                 ...(typeof onPreparedRequest === 'function' ? { onPreparedRequest } : {}),
                 ...(promptNames ? { promptNames } : {}),
             });
@@ -1209,7 +1382,7 @@ const RESPONSE_MODES = { TEXT: 'text', TOOL: 'tool', JSON: 'json' };
  *   `skipSideEffects:true`) to each task message's string `content` before
  *   assembly so registered macros — Luker built-ins (`{{user}}`, `{{char}}`,
  *   `{{datetime}}`, `{{random:a,b}}`, …) and any extension-registered macros
- *   that flow through the same engine (e.g. MagVarUpdate's `{{getvar::}}`) —
+ *   registered through `MacroRegistry` on the same engine —
  *   resolve in plugin requests just like in the main chat path. Set to `false`
  *   for authoring-class flows whose AI must see `{{...}}` literally (preset
  *   editor, character card editor, lorebook diff analysis); see the
@@ -1242,6 +1415,7 @@ export async function generateTask({
     substituteMacros = true,
     promptContext = null,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     activity = true,
 } = {}, { _injected = null } = {}) {
@@ -1253,6 +1427,7 @@ export async function generateTask({
     }
     const validatedPromptContext = validatePromptContext(promptContext);
     transientSessionHeaders(transientSessionId);
+    requestSourceHeaders(requestSource);
 
     const profileResolver = _injected?.profileResolver || null;
     const worldInfoResolver = _injected?.worldInfoResolver || getDefaultWorldInfoResolver();
@@ -1368,6 +1543,7 @@ export async function generateTask({
                     functionCallOptions,
                     abortSignal,
                     transientSessionId,
+                    requestSource,
                     onPreparedRequest,
                     promptNames,
                 }, { senders });
@@ -1391,6 +1567,7 @@ export async function generateTask({
                     functionCallOptions,
                     abortSignal,
                     transientSessionId,
+                    requestSource,
                     onPreparedRequest,
                     promptNames,
                 }, { senders });
@@ -1450,6 +1627,7 @@ export function generateTaskStream({
     substituteMacros = true,
     promptContext = null,
     transientSessionId = undefined,
+    requestSource = undefined,
     onPreparedRequest = null,
     activity = true,
 } = {}, { _injected = null } = {}) {
@@ -1461,6 +1639,7 @@ export function generateTaskStream({
     }
     const validatedPromptContext = validatePromptContext(promptContext);
     transientSessionHeaders(transientSessionId);
+    requestSourceHeaders(requestSource);
 
     const profileResolver = _injected?.profileResolver || null;
     const worldInfoResolver = _injected?.worldInfoResolver || getDefaultWorldInfoResolver();
@@ -1571,6 +1750,7 @@ export function generateTaskStream({
                 functionCallOptions,
                 abortSignal,
                 transientSessionId,
+                requestSource,
                 onPreparedRequest,
                 promptNames,
             }, { senders });

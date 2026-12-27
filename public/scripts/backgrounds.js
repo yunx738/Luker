@@ -3,13 +3,15 @@ import { characters, chat_metadata, eventSource, event_types, generateQuietPromp
 import { openThirdPartyExtensionMenu, saveMetadataDebounced } from './extensions.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
-import { createThumbnail, flashHighlight, getBase64Async, stringFormat, debounce, setupScrollToTop, saveBase64AsFile, getFileExtension, sortIgnoreCaseAndAccents } from './utils.js';
+import { createThumbnail, escapeHtml, flashHighlight, getBase64Async, stringFormat, debounce, setupScrollToTop, saveBase64AsFile, getFileExtension, sortIgnoreCaseAndAccents } from './utils.js';
 import { debounce_timeout } from './constants.js';
 import { t } from './i18n.js';
 import { callGenericPopup, Popup, POPUP_TYPE } from './popup.js';
 import { groups, selected_group } from './group-chats.js';
 import { humanizedDateTime } from './RossAscends-mods.js';
 import { deleteMediaFromServer } from './chats.js';
+import { createIdempotencyHeaders } from './lib/idempotency.js';
+import { setElementVisible } from './lens-shared/deferred-ui-refresh.js';
 
 const BG_METADATA_KEY = 'custom_background';
 const LIST_METADATA_KEY = 'chat_backgrounds';
@@ -24,6 +26,8 @@ let activeFolderId = null;
 const selectedSystemBackgroundFiles = new Set();
 /** @type {boolean} Whether click-to-select mode is active for system backgrounds */
 let isBackgroundSelectionMode = false;
+/** @type {string|null} CSS url() of the background currently shown */
+let shownBackgroundUrl = null;
 
 // A single transparent PNG pixel used as a placeholder for errored backgrounds
 const PNG_PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=';
@@ -118,10 +122,10 @@ const BG_TABS = Object.freeze({
 });
 
 /**
- * Global IntersectionObserver instance for lazy loading backgrounds
- * @type {IntersectionObserver|null}
+ * Scoped IntersectionObserver instances per background tab scroll container.
+ * @type {Map<string, IntersectionObserver>}
  */
-let lazyLoadObserver = null;
+const lazyLoadObservers = new Map();
 
 /**
  * Cache for the current list of system background filenames.
@@ -131,6 +135,13 @@ let lazyLoadObserver = null;
 let cachedSystemBackgrounds = [];
 let backgroundsLoadPromise = null;
 let backgroundDrawerObserver = null;
+/** @type {HTMLElement | null} */
+let observedBackgroundDrawer = null;
+let backgroundDrawerOpenFrame = null;
+let chatBackgroundsDirty = false;
+let systemRenderGeneration = 0;
+let chatRenderGeneration = 0;
+const BG_RENDER_FRAME_BUDGET_MS = 8;
 
 export let background_settings = {
     name: '__transparent.png',
@@ -284,7 +295,7 @@ export function loadBackgroundSettings(settings) {
  */
 async function forceSetBackground(backgroundInfo) {
     saveBackgroundMetadata(backgroundInfo.url);
-    $('#bg1').css('background-image', backgroundInfo.url);
+    showBackgroundImage(backgroundInfo.url);
 
     const list = chat_metadata[LIST_METADATA_KEY] || [];
     const bg = backgroundInfo.path;
@@ -302,11 +313,23 @@ async function forceSetBackground(backgroundInfo) {
     highlightLockedBackground();
 }
 
+/**
+ * Shows a background image and tells listeners when the visible background changes.
+ * @param {string} url CSS `url()` value of the background
+ */
+function showBackgroundImage(url) {
+    $('#bg1').css('background-image', url);
+    if (url !== shownBackgroundUrl) {
+        shownBackgroundUrl = url;
+        eventSource.emit(event_types.BACKGROUND_CHANGED, url);
+    }
+}
+
 async function onChatChanged() {
     const lockedUrl = chat_metadata[BG_METADATA_KEY];
     const list = chat_metadata[LIST_METADATA_KEY] || [];
 
-    $('#bg1').css('background-image', lockedUrl || background_settings.url);
+    showBackgroundImage(lockedUrl || background_settings.url);
 
     console.info('[Backgrounds] Chat changed', {
         currentChatId: getCurrentChatId?.() || null,
@@ -376,7 +399,7 @@ function onLockBackgroundClick(event = null) {
     // Take the global background's URL and save it to the chat's metadata.
     const urlToLock = event ? $(event.target).closest('.bg_example').data('url') : background_settings.url;
     saveBackgroundMetadata(urlToLock);
-    $('#bg1').css('background-image', urlToLock);
+    showBackgroundImage(urlToLock);
 
     // Update UI states to reflect the new lock.
     highlightLockedBackground();
@@ -392,7 +415,7 @@ function onUnlockBackgroundClick(_event = null) {
     removeBackgroundMetadata();
 
     // Revert the view to the current global background.
-    $('#bg1').css('background-image', background_settings.url);
+    showBackgroundImage(background_settings.url);
 
     // Update UI states to reflect the removal of the lock.
     highlightLockedBackground();
@@ -431,7 +454,7 @@ function onSelectBackgroundClick(e) {
     if ((isChatBackgroundLocked() || isCustom) && !bypassGlobalLock) {
         // If a background is locked, update the locked background directly
         saveBackgroundMetadata(backgroundCssUrl);
-        $('#bg1').css('background-image', backgroundCssUrl);
+        showBackgroundImage(backgroundCssUrl);
     } else {
         // Otherwise, update the global background setting
         setBackground(bgFile, backgroundCssUrl);
@@ -450,25 +473,47 @@ async function onCopyToSystemBackgroundClick(e) {
         return;
     }
 
-    const bgFile = await fetch(bgNames.oldBg);
+    try {
+        const response = await fetch('/api/backgrounds/copy', {
+            method: 'POST',
+            headers: createIdempotencyHeaders(getRequestHeaders()),
+            body: JSON.stringify({
+                sourcePath: bgNames.oldBg,
+                targetName: bgNames.newBg,
+            }),
+            cache: 'no-cache',
+        });
 
-    if (!bgFile.ok) {
-        toastr.warning('Failed to copy background');
-        return;
+        if (!response.ok) {
+            const rawError = await response.text().catch(() => '');
+            let errorMessage = rawError;
+            try {
+                const parsed = JSON.parse(rawError);
+                if (parsed?.error) errorMessage = parsed.error;
+            } catch {
+                // Plain text error body
+            }
+            toastr.warning(errorMessage || t`Failed to copy background`, t`Failed to copy background`);
+            return;
+        }
+
+        const result = await response.json();
+        const copiedName = result?.name || bgNames.newBg;
+        setBackground(copiedName, generateUrlParameter(copiedName, false));
+        await refreshBackgrounds();
+        highlightNewBackground(copiedName);
+
+        const list = chat_metadata[LIST_METADATA_KEY] || [];
+        const index = list.indexOf(bgNames.oldBg);
+        if (index !== -1) {
+            list.splice(index, 1);
+        }
+        saveMetadataDebounced();
+        renderChatBackgrounds();
+    } catch (error) {
+        console.error('Failed to copy background:', error);
+        toastr.warning(String(error?.message || error), t`Failed to copy background`);
     }
-
-    const blob = await bgFile.blob();
-    const file = new File([blob], bgNames.newBg);
-    const formData = new FormData();
-    formData.set('avatar', file);
-
-    await uploadBackground(formData);
-
-    const list = chat_metadata[LIST_METADATA_KEY] || [];
-    const index = list.indexOf(bgNames.oldBg);
-    list.splice(index, 1);
-    saveMetadataDebounced();
-    renderChatBackgrounds();
 }
 
 /**
@@ -571,7 +616,7 @@ async function onRenameBackgroundClick(e) {
         await refreshBackgrounds();
         highlightNewBackground(bgNames.newBg);
     } else {
-        toastr.warning('Failed to rename background');
+        toastr.warning(t`Failed to rename background`);
     }
 }
 
@@ -602,7 +647,15 @@ async function onDeleteBackgroundClick(e) {
     if (confirm) {
         // If it's not custom, it's a built-in background. Delete it from the server
         if (!isCustom) {
-            await delBackground(bg);
+            try {
+                await delBackground(bg);
+            } catch (error) {
+                console.error('Failed to delete background:', error);
+                if (!error?.toastShown) {
+                    toastr.error(String(error?.message || error), t`Failed to delete background`);
+                }
+                return;
+            }
             // Remove from cache to prevent reappearing on sort change
             const cacheIndex = cachedSystemBackgrounds.findIndex(s => s.filename === bg);
             if (cacheIndex !== -1) {
@@ -611,7 +664,9 @@ async function onDeleteBackgroundClick(e) {
         } else {
             const list = chat_metadata[LIST_METADATA_KEY] || [];
             const index = list.indexOf(bg);
-            list.splice(index, 1);
+            if (index !== -1) {
+                list.splice(index, 1);
+            }
         }
 
         if (bg === background_settings.name || url === chat_metadata[BG_METADATA_KEY]) {
@@ -677,7 +732,7 @@ async function autoBackgroundCommand() {
     const bgTitles = Array.from(document.querySelectorAll('#bg_menu_content .BGSampleTitle'));
     const options = bgTitles.map(x => ({ element: x, text: x.innerText.trim() })).filter(x => x.text.length > 0);
     if (options.length == 0) {
-        toastr.warning('No backgrounds to choose from. Please upload some images to the "backgrounds" folder.');
+        toastr.warning(t`No backgrounds to choose from. Please upload some images to the "backgrounds" folder.`);
         return '';
     }
 
@@ -696,7 +751,7 @@ async function autoBackgroundCommand() {
             }
         }
 
-        toastr.warning('No match found. Please try again.');
+        toastr.warning(t`No match found. Please try again.`);
         return '';
     }
 
@@ -705,31 +760,174 @@ async function autoBackgroundCommand() {
     return '';
 }
 
+function hasClosedBackgroundDrawer() {
+    const drawer = document.getElementById('Backgrounds');
+    return Boolean(drawer instanceof HTMLElement && !drawer.classList.contains('openDrawer'));
+}
+
+function createScopedLazyLoadObserver(tabId) {
+    const existing = lazyLoadObservers.get(tabId);
+    if (existing) {
+        existing.disconnect();
+        lazyLoadObservers.delete(tabId);
+    }
+    if (typeof IntersectionObserver !== 'function') {
+        return null;
+    }
+
+    const rootEl = document.getElementById(tabId);
+    const observer = new IntersectionObserver((entries, activeObserver) => {
+        entries.forEach(entry => {
+            if (entry.target instanceof HTMLElement && entry.isIntersecting) {
+                const clipper = entry.target;
+                const parentThumbnail = clipper.closest('.bg_example');
+
+                if (parentThumbnail) {
+                    const bg = parentThumbnail.getAttribute('bgfile');
+                    const isCustom = parentThumbnail.getAttribute('custom') === 'true';
+                    const isAnimated = parentThumbnail.getAttribute('animated') === 'true';
+                    console.debug('[Backgrounds] Lazy loader intersected background thumbnail', {
+                        background: summarizeBackgroundNameForLog(bg),
+                        isCustom,
+                        isAnimated,
+                    });
+                    resolveImageUrl(bg, isCustom, isAnimated)
+                        .then(url => { clipper.style.backgroundImage = url; })
+                        .catch((error) => {
+                            console.debug('[Backgrounds] Failed to resolve thumbnail URL', {
+                                background: summarizeBackgroundNameForLog(bg),
+                                isCustom,
+                                error: error instanceof Error ? error.message : String(error || ''),
+                            });
+                            clipper.style.backgroundImage = PLACEHOLDER_IMAGE;
+                        });
+                }
+
+                clipper.classList.remove('lazy-load-background');
+                activeObserver.unobserve(clipper);
+            }
+        });
+    }, {
+        root: rootEl instanceof HTMLElement ? rootEl : null,
+        rootMargin: '120px 0px',
+        threshold: 0.01,
+    });
+    lazyLoadObservers.set(tabId, observer);
+    return observer;
+}
+
+/**
+ * Progressively mounts background thumbnails using DocumentFragment batches
+ * bounded by a per-frame time slice so opening or filtering large galleries
+ * does not stall the main thread.
+ * @param {object} options
+ * @param {HTMLElement | null} options.containerEl
+ * @param {Array<any>} options.items
+ * @param {(item: any) => HTMLElement | null} options.createItem
+ * @param {number} options.token
+ * @param {() => number} options.getToken
+ * @param {IntersectionObserver | null} options.observer
+ * @param {() => void} [options.onDone]
+ */
+function renderThumbnailsInFrames({ containerEl, items, createItem, token, getToken, observer, onDone }) {
+    if (!containerEl) {
+        onDone?.();
+        return;
+    }
+    containerEl.textContent = '';
+    if (!items.length) {
+        onDone?.();
+        return;
+    }
+
+    let index = 0;
+    const now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now());
+    const scheduleNextFrame = typeof globalThis.requestAnimationFrame === 'function'
+        ? (cb) => globalThis.requestAnimationFrame(cb)
+        : (cb) => setTimeout(cb, 0);
+
+    const pump = () => {
+        if (token !== getToken()) {
+            return;
+        }
+        const start = now();
+        const fragment = document.createDocumentFragment();
+        /** @type {HTMLElement[]} */
+        const addedNodes = [];
+
+        while (index < items.length) {
+            const node = createItem(items[index]);
+            index += 1;
+            if (node) {
+                fragment.appendChild(node);
+                addedNodes.push(node);
+            }
+            if (index < items.length && (now() - start) >= BG_RENDER_FRAME_BUDGET_MS) {
+                break;
+            }
+        }
+
+        containerEl.appendChild(fragment);
+        if (observer) {
+            for (const node of addedNodes) {
+                const clipper = node.querySelector?.('.lazy-load-background');
+                if (clipper) {
+                    observer.observe(clipper);
+                }
+            }
+        }
+
+        if (index < items.length) {
+            scheduleNextFrame(pump);
+        } else {
+            onDone?.();
+        }
+    };
+
+    pump();
+}
+
 /**
  * Renders the system backgrounds gallery.
  * @param {Array<{filename: string, isAnimated: boolean}>} [backgrounds] - Optional filtered list of backgrounds with metadata.
  */
 function renderSystemBackgrounds(backgrounds) {
     const sourceList = backgrounds || [];
-    const container = $('#bg_menu_content');
-    container.empty();
+    const containerEl = document.getElementById('bg_menu_content');
+    const token = ++systemRenderGeneration;
 
     if (sourceList.length === 0) {
+        if (containerEl) {
+            containerEl.textContent = '';
+        }
+        const existingObserver = lazyLoadObservers.get(BG_TABS[BG_SOURCES.GLOBAL]);
+        existingObserver?.disconnect();
         syncGroupSelectionUi();
         return;
     }
 
     const sortedList = sortBackgrounds(sourceList.map(bg => bg.filename), false);
     const metadataByFilename = new Map(sourceList.map(bg => [bg.filename, bg]));
-    sortedList.forEach(filename => {
-        const bg = metadataByFilename.get(filename);
-        const imageData = { filename, isCustom: false, isAnimated: bg?.isAnimated ?? false };
-        const thumbnail = createThumbnailElement(imageData);
-        container.append(thumbnail);
-    });
+    const observer = createScopedLazyLoadObserver(BG_TABS[BG_SOURCES.GLOBAL]);
 
-    syncGroupSelectionUi();
-    activateLazyLoader();
+    renderThumbnailsInFrames({
+        containerEl,
+        items: sortedList,
+        createItem: (filename) => {
+            const bg = metadataByFilename.get(filename);
+            return createThumbnailElement({ filename, isCustom: false, isAnimated: bg?.isAnimated ?? false });
+        },
+        token,
+        getToken: () => systemRenderGeneration,
+        observer,
+        onDone: () => {
+            syncGroupSelectionUi();
+            highlightSelectedBackground();
+            if (String($('#bg-filter').val() || '').trim()) {
+                onBackgroundFilterInput();
+            }
+        },
+    });
 }
 
 /**
@@ -737,10 +935,15 @@ function renderSystemBackgrounds(backgrounds) {
  * @param {string[]} [backgrounds] - Optional filtered list of backgrounds.
  */
 function renderChatBackgrounds(backgrounds) {
+    if (backgrounds === undefined && hasClosedBackgroundDrawer()) {
+        chatBackgroundsDirty = true;
+        return;
+    }
+    chatBackgroundsDirty = false;
     const sourceList = backgrounds ?? (chat_metadata[LIST_METADATA_KEY] || []);
-    const container = $('#bg_custom_content');
-    container.empty();
-    $('#bg_chat_hint').toggle(!sourceList.length);
+    const containerEl = document.getElementById('bg_custom_content');
+    const token = ++chatRenderGeneration;
+    setElementVisible(document.getElementById('bg_chat_hint'), !sourceList.length);
 
     console.info('[Backgrounds] Rendering chat backgrounds', {
         currentChatId: getCurrentChatId?.() || null,
@@ -750,49 +953,88 @@ function renderChatBackgrounds(backgrounds) {
         viewport: getBackgroundViewportInfo(),
     });
 
-    if (sourceList.length === 0) return;
-
-    const sortedList = sortBackgrounds(sourceList, true);
-    sortedList.forEach(bg => {
-        // For custom backgrounds, infer isAnimated from extension since we don't have server metadata
-        const isAnimated = isAnimatedBackgroundExtension(bg);
-        const imageData = { filename: bg, isCustom: true, isAnimated };
-        const thumbnail = createThumbnailElement(imageData);
-        container.append(thumbnail);
-    });
-
-    activateLazyLoader();
-}
-
-export async function getBackgrounds() {
-    const response = await fetch('/api/backgrounds/all', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({}),
-    });
-    if (response.ok) {
-        const { images, config } = await response.json();
-        Object.assign(THUMBNAIL_CONFIG, config);
-        cachedSystemBackgrounds = images;
-        const existingFiles = new Set(images.map(x => x.filename));
-        for (const selectedFile of selectedSystemBackgroundFiles) {
-            if (!existingFiles.has(selectedFile)) {
-                selectedSystemBackgroundFiles.delete(selectedFile);
-            }
+    if (sourceList.length === 0) {
+        if (containerEl) {
+            containerEl.textContent = '';
         }
-
-        // Load folders first so getFilteredImages() works correctly in folder view
-        await loadFolders();
-
-        await preloadImageMetadata();
-
-        // Render only filtered images if inside a folder, otherwise all
-        renderSystemBackgrounds(getFilteredImages());
-        highlightSelectedBackground();
+        const existingObserver = lazyLoadObservers.get(BG_TABS[BG_SOURCES.CHAT]);
+        existingObserver?.disconnect();
         return;
     }
 
-    return refreshBackgrounds();
+    const sortedList = sortBackgrounds(sourceList, true);
+    const observer = createScopedLazyLoadObserver(BG_TABS[BG_SOURCES.CHAT]);
+
+    renderThumbnailsInFrames({
+        containerEl,
+        items: sortedList,
+        createItem: (bg) => {
+            // For custom backgrounds, infer isAnimated from extension since we don't have server metadata
+            const isAnimated = isAnimatedBackgroundExtension(bg);
+            return createThumbnailElement({ filename: bg, isCustom: true, isAnimated });
+        },
+        token,
+        getToken: () => chatRenderGeneration,
+        observer,
+        onDone: () => {
+            highlightSelectedBackground();
+            if (String($('#bg-filter').val() || '').trim()) {
+                onBackgroundFilterInput();
+            }
+        },
+    });
+}
+
+export async function getBackgrounds() {
+    if (backgroundsLoadPromise) {
+        return backgroundsLoadPromise;
+    }
+
+    const loadTask = (async () => {
+        const metadataPromise = preloadImageMetadata();
+        const response = await fetch('/api/backgrounds/all', {
+            method: 'POST',
+            headers: getRequestHeaders(),
+            body: JSON.stringify({}),
+        });
+        if (response.ok) {
+            const { images, config } = await response.json();
+            Object.assign(THUMBNAIL_CONFIG, config);
+            cachedSystemBackgrounds = images;
+            const existingFiles = new Set(images.map(x => x.filename));
+            for (const selectedFile of selectedSystemBackgroundFiles) {
+                if (!existingFiles.has(selectedFile)) {
+                    selectedSystemBackgroundFiles.delete(selectedFile);
+                }
+            }
+
+            // Load folders (depends on cachedSystemBackgrounds) in parallel with image metadata
+            await Promise.all([loadFolders(), metadataPromise]);
+
+            // Render only filtered images if inside a folder, otherwise all
+            renderSystemBackgrounds(getFilteredImages());
+            highlightSelectedBackground();
+            return;
+        }
+
+        await metadataPromise;
+        return null;
+    })();
+
+    backgroundsLoadPromise = loadTask;
+    let shouldFallbackRefresh = false;
+    try {
+        const result = await loadTask;
+        shouldFallbackRefresh = result === null;
+    } finally {
+        if (backgroundsLoadPromise === loadTask) {
+            backgroundsLoadPromise = null;
+        }
+    }
+
+    if (shouldFallbackRefresh) {
+        return refreshBackgrounds();
+    }
 }
 
 async function refreshBackgrounds() {
@@ -915,17 +1157,24 @@ async function loadFolders() {
  * Renders the folder grid inside #bg_folder_grid.
  */
 function renderFolderGrid() {
-    const container = $('#bg_folder_grid');
-    container.empty();
+    const container = document.getElementById('bg_folder_grid');
+    if (!container) {
+        return;
+    }
+    container.textContent = '';
 
     if (folderList.length === 0 && !activeFolderId) {
         return;
     }
 
+    const fragment = document.createDocumentFragment();
     for (const folder of folderList) {
         const tile = createFolderTileElement(folder);
-        container.append(tile);
+        if (tile) {
+            fragment.appendChild(tile);
+        }
     }
+    container.appendChild(fragment);
 }
 
 /**
@@ -992,8 +1241,8 @@ function onFolderDrillIn(folderId) {
     $('#Backgrounds').addClass('in-folder-view');
 
     // Hide folder grid, show breadcrumb
-    $('#bg_folder_grid').hide();
-    $('#bg_folder_breadcrumb').show();
+    setElementVisible(document.getElementById('bg_folder_grid'), false);
+    setElementVisible(document.getElementById('bg_folder_breadcrumb'), true);
     $('#bg_current_folder_name').text(folder.name);
 
     // Render only this folder's images
@@ -1010,8 +1259,8 @@ function onBackToFolders() {
     $('#Backgrounds').removeClass('in-folder-view');
 
     // Show folder grid, hide breadcrumb
-    $('#bg_folder_grid').show();
-    $('#bg_folder_breadcrumb').hide();
+    setElementVisible(document.getElementById('bg_folder_grid'), true);
+    setElementVisible(document.getElementById('bg_folder_breadcrumb'), false);
     $('#bg_current_folder_name').text('');
 
     // Show all images
@@ -1325,7 +1574,7 @@ async function onDeleteFolder(folderId) {
     const folder = folderList.find(f => f.id === folderId);
     if (!folder) return;
 
-    const confirm = await Popup.show.confirm(t`Delete folder "${folder.name}"?`, t`Images will not be deleted, only the folder grouping.`);
+    const confirm = await Popup.show.confirm(t`Delete folder "${escapeHtml(folder.name)}"?`, t`Images will not be deleted, only the folder grouping.`);
     if (!confirm) return;
 
     try {
@@ -1461,64 +1710,6 @@ async function onSetFolderCover(bgFile) {
     }
 }
 
-function activateLazyLoader() {
-    // Disconnect previous observer to prevent memory leaks
-    if (lazyLoadObserver) {
-        lazyLoadObserver.disconnect();
-        lazyLoadObserver = null;
-    }
-
-    const lazyLoadElements = document.querySelectorAll('.lazy-load-background');
-
-    const options = {
-        root: null,
-        rootMargin: '200px',
-        threshold: 0.01,
-    };
-
-    console.debug('[Backgrounds] Activating lazy loader', {
-        observedCount: lazyLoadElements.length,
-        viewport: getBackgroundViewportInfo(),
-    });
-
-    lazyLoadObserver = new IntersectionObserver((entries, observer) => {
-        entries.forEach(entry => {
-            if (entry.target instanceof HTMLElement && entry.isIntersecting) {
-                const clipper = entry.target;
-                const parentThumbnail = clipper.closest('.bg_example');
-
-                if (parentThumbnail) {
-                    const bg = parentThumbnail.getAttribute('bgfile');
-                    const isCustom = parentThumbnail.getAttribute('custom') === 'true';
-                    const isAnimated = parentThumbnail.getAttribute('animated') === 'true';
-                    console.debug('[Backgrounds] Lazy loader intersected background thumbnail', {
-                        background: summarizeBackgroundNameForLog(bg),
-                        isCustom,
-                        isAnimated,
-                    });
-                    resolveImageUrl(bg, isCustom, isAnimated)
-                        .then(url => { clipper.style.backgroundImage = url; })
-                        .catch((error) => {
-                            console.debug('[Backgrounds] Failed to resolve thumbnail URL', {
-                                background: summarizeBackgroundNameForLog(bg),
-                                isCustom,
-                                error: error instanceof Error ? error.message : String(error || ''),
-                            });
-                            clipper.style.backgroundImage = PLACEHOLDER_IMAGE;
-                        });
-                }
-
-                clipper.classList.remove('lazy-load-background');
-                observer.unobserve(clipper);
-            }
-        });
-    }, options);
-
-    lazyLoadElements.forEach(element => {
-        lazyLoadObserver.observe(element);
-    });
-}
-
 /**
  * Gets the CSS URL of the background
  * @param {Element} block
@@ -1563,21 +1754,37 @@ async function resolveImageUrl(bg, isCustom, isAnimated = null) {
 async function setBackground(bg, url) {
     // Only change the visual background if one is not locked for the current chat.
     if (!isChatBackgroundLocked()) {
-        $('#bg1').css('background-image', url);
+        showBackgroundImage(url);
     }
     background_settings.name = bg;
     background_settings.url = url;
     saveSettingsDebounced();
 }
 
-async function delBackground(bg) {
-    await fetch('/api/backgrounds/delete', {
+export async function delBackground(bg) {
+    const response = await fetch('/api/backgrounds/delete', {
         method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({
             bg: bg,
         }),
     });
+
+    if (!response.ok) {
+        const rawError = await response.text().catch(() => '');
+        let errorMessage = rawError;
+        try {
+            const parsed = JSON.parse(rawError);
+            if (parsed?.error) errorMessage = parsed.error;
+        } catch {
+            // Plain text error body
+        }
+        const message = errorMessage || response.statusText || `HTTP ${response.status}`;
+        toastr.error(message, t`Failed to delete background`);
+        const error = new Error(`Failed to delete background: ${message}`);
+        error.toastShown = true;
+        throw error;
+    }
 
     await THUMBNAIL_STORAGE.removeItem(bg);
     if (THUMBNAIL_BLOBS.has(bg)) {
@@ -1692,6 +1899,7 @@ async function uploadBackground(formData) {
         highlightNewBackground(bg);
     } catch (error) {
         console.error('Error uploading background:', error);
+        toastr.error(t`Failed to upload image`);
     }
 }
 
@@ -1783,26 +1991,23 @@ function highlightSelectedBackground() {
 }
 
 function onBackgroundFilterInput() {
-    const filterValue = String($('#bg-filter').val()).toLowerCase();
-    $('#bg_menu_content > .bg_example, #bg_custom_content > .bg_example').each(function () {
-        const $bg = $(this);
-        const title = $bg.attr('title') || '';
-        const hasMatch = title.toLowerCase().includes(filterValue);
-        $bg.toggle(hasMatch);
+    const filterValue = String($('#bg-filter').val() || '').toLowerCase();
+    document.querySelectorAll('#bg_menu_content > .bg_example, #bg_custom_content > .bg_example').forEach((el) => {
+        const title = el.getAttribute('title') || '';
+        setElementVisible(el, title.toLowerCase().includes(filterValue));
     });
 
     // Show/hide folder tiles based on whether folder name matches the filter
     if (!activeFolderId) {
-        $('#bg_folder_grid .bg_folder_tile').each(function () {
-            const $tile = $(this);
-            const folderId = $tile.attr('data-folder-id');
+        document.querySelectorAll('#bg_folder_grid .bg_folder_tile').forEach((tile) => {
+            const folderId = tile.getAttribute('data-folder-id');
             if (!folderId || !filterValue) {
-                $tile.show();
+                setElementVisible(tile, true);
                 return;
             }
             const folder = folderList.find(f => f.id === folderId);
             const folderName = folder ? folder.name.toLowerCase() : '';
-            $tile.toggle(folderName.includes(filterValue));
+            setElementVisible(tile, folderName.includes(filterValue));
         });
     }
 }
@@ -1827,16 +2032,38 @@ function onBackgroundDrawerStateChange() {
     const drawer = document.getElementById('Backgrounds');
 
     if (!(drawer instanceof HTMLElement) || !drawer.classList.contains('openDrawer')) {
+        if (backgroundDrawerOpenFrame !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+            globalThis.cancelAnimationFrame(backgroundDrawerOpenFrame);
+            backgroundDrawerOpenFrame = null;
+        }
         return;
     }
 
-    console.info('[Backgrounds] Background drawer opened', {
-        currentChatId: getCurrentChatId?.() || null,
-        chatBackgroundCount: (chat_metadata[LIST_METADATA_KEY] || []).length,
-        sampleBackgrounds: summarizeBackgroundListForLog(chat_metadata[LIST_METADATA_KEY] || []),
-        viewport: getBackgroundViewportInfo(),
-    });
-    void getBackgrounds();
+    const triggerLoad = () => {
+        backgroundDrawerOpenFrame = null;
+        if (!drawer.classList.contains('openDrawer')) {
+            return;
+        }
+        console.info('[Backgrounds] Background drawer opened', {
+            currentChatId: getCurrentChatId?.() || null,
+            chatBackgroundCount: (chat_metadata[LIST_METADATA_KEY] || []).length,
+            sampleBackgrounds: summarizeBackgroundListForLog(chat_metadata[LIST_METADATA_KEY] || []),
+            viewport: getBackgroundViewportInfo(),
+        });
+        if (chatBackgroundsDirty) {
+            renderChatBackgrounds();
+        }
+        void getBackgrounds();
+    };
+
+    if (typeof globalThis.requestAnimationFrame === 'function') {
+        if (backgroundDrawerOpenFrame !== null && typeof globalThis.cancelAnimationFrame === 'function') {
+            globalThis.cancelAnimationFrame(backgroundDrawerOpenFrame);
+        }
+        backgroundDrawerOpenFrame = globalThis.requestAnimationFrame(triggerLoad);
+    } else {
+        triggerLoad();
+    }
 }
 
 export function initBackgrounds() {
@@ -2006,18 +2233,17 @@ export function initBackgrounds() {
         await onChatChanged();
     });
 
-    if (!backgroundDrawerObserver) {
-        const drawer = document.getElementById('Backgrounds');
-
-        if (drawer instanceof HTMLElement) {
-            backgroundDrawerObserver = new MutationObserver(mutations => {
-                if (mutations.some(mutation => mutation.type === 'attributes' && mutation.attributeName === 'class')) {
-                    onBackgroundDrawerStateChange();
-                }
-            });
-            backgroundDrawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class'] });
-            onBackgroundDrawerStateChange();
-        }
+    const drawer = document.getElementById('Backgrounds');
+    if (drawer instanceof HTMLElement && observedBackgroundDrawer !== drawer) {
+        backgroundDrawerObserver?.disconnect();
+        observedBackgroundDrawer = drawer;
+        backgroundDrawerObserver = new MutationObserver(mutations => {
+            if (mutations.some(mutation => mutation.type === 'attributes' && mutation.attributeName === 'class')) {
+                onBackgroundDrawerStateChange();
+            }
+        });
+        backgroundDrawerObserver.observe(drawer, { attributes: true, attributeFilter: ['class'] });
+        onBackgroundDrawerStateChange();
     }
 
     Object.values(BG_TABS).forEach(tabId => {

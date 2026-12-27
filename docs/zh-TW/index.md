@@ -7,8 +7,11 @@ hero:
   tagline: 早期劇情的細節在回覆時準確引用、探索上下文並創作正文的 agent 團隊、透過對話即可修改的角色卡
   actions:
     - theme: brand
-      text: 快速開始
-      link: /zh-TW/guide/getting-started
+      text: 快速上手模式
+      link: /zh-TW/getting-started/quick-start?mode=quick&persist=1
+    - theme: alt
+      text: 完整文件
+      link: /zh-TW/getting-started/what-is-luker?mode=full&persist=1
     - theme: alt
       text: GitHub
       link: https://github.com/funnycups/Luker
@@ -24,8 +27,8 @@ features:
     title: 技能
     details: 可重用的知識包，agent 按需讀取，用來代替一份龐大的系統提示詞。相容 Anthropic Claude Skills 格式，並且能隨角色卡和預設一起分發。
   - icon: ✨
-    title: 角色卡編輯助手
-    details: 透過對話修改角色卡和世界書。改動以 diff 形式供你逐條批准；帶 CardApp 的角色卡直接進入完整的工作台。
+    title: 工作台 AI 問問
+    details: 統一的工作台 agent，支援排查請求與即時頁面、創作角色卡、世界書與預設，以及調校記憶圖與多 agent 編排，附帶行級差異與三路無損復原；互動式角色卡可在 CardApp Studio 中開發。
   - icon: 🔍
     title: 搜尋外掛
     details: 角色可以在對話中途聯網搜尋，使用搜尋外掛中設定的 provider——既可以作為模型自行呼叫的工具，也可以作為預請求 agent，在生成前自動搜尋並將結果寫入世界書。

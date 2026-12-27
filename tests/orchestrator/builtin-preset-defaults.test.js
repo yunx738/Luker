@@ -3,9 +3,6 @@
  */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, test, expect, beforeAll, beforeEach, jest } from '@jest/globals';
 import {
     BUILTIN_PRESET_REFS,
@@ -17,19 +14,14 @@ import { registerRunPanelLocaleData } from '../../public/scripts/run-panel/local
 import { registerLocaleData as registerOrchLocaleData } from '../../public/scripts/extensions/orchestrator/i18n.js';
 import { renderTemplateParts } from '../../public/scripts/lens-shared/behavior-summary.js';
 import { attachWorkbench } from '../_wb-ctx.js';
-
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
-const CORE_LOCALES = {
-    'zh-cn': JSON.parse(fs.readFileSync(path.join(ROOT, 'public/locales/zh-cn.json'), 'utf8')),
-    'zh-tw': JSON.parse(fs.readFileSync(path.join(ROOT, 'public/locales/zh-tw.json'), 'utf8')),
-};
+import { createTestResolveTaskAi } from '../_mock-task-ai.js';
 
 let activeLocale = 'en';
 const localeTables = { 'zh-cn': {}, 'zh-tw': {} };
 
 function rebuildLocaleTables() {
-    localeTables['zh-cn'] = { ...CORE_LOCALES['zh-cn'] };
-    localeTables['zh-tw'] = { ...CORE_LOCALES['zh-tw'] };
+    localeTables['zh-cn'] = {};
+    localeTables['zh-tw'] = {};
     const collect = (loc, map) => {
         if (loc === 'zh-cn' || loc === 'zh-tw') {
             Object.assign(localeTables[loc], map);
@@ -76,6 +68,7 @@ const ctxState = attachWorkbench({
     writeExtensionField: async () => {},
     getExtensionApi: () => null,
     registerExtensionApi: () => {},
+    resolveTaskAi: createTestResolveTaskAi(() => ctxState),
     eventSource: { on: () => {}, off: () => {}, emit: async () => {} },
     eventTypes: {},
     addLocaleData: () => {},
@@ -213,81 +206,6 @@ ctxState.Popup = FakePopup;
 ctxState.POPUP_TYPE = { TEXT: 0, INPUT: 1, CONFIRM: 2, DISPLAY: 4 };
 ctxState.POPUP_RESULT = { AFFIRMATIVE: 1, CANCELLED: 0, CUSTOM1: 1001, CUSTOM2: 1002 };
 
-jest.unstable_mockModule('../../public/lib.js', async () => {
-    const { default: lodash } = await import('lodash');
-    return {
-        lodash,
-        showdown: { Converter: class { makeHtml(t) { return String(t || ''); } } },
-        DOMPurify: { sanitize: (h) => h },
-    };
-});
-jest.unstable_mockModule('../../public/scripts/popup.js', () => ({
-    Popup: FakePopup,
-    POPUP_TYPE: { TEXT: 0, INPUT: 1, CONFIRM: 2, DISPLAY: 4 },
-    POPUP_RESULT: { AFFIRMATIVE: 1, CANCELLED: 0, CUSTOM1: 1001, CUSTOM2: 1002 },
-}));
-jest.unstable_mockModule('../../public/scripts/st-context.js', () => ({
-    getContext: () => ctxState,
-}));
-jest.unstable_mockModule('../../public/script.js', () => ({
-    event_types: ctxState.eventTypes,
-    eventSource: ctxState.eventSource,
-    extension_prompt_roles: ctxState.constants.promptRoles,
-    extension_prompt_types: ctxState.constants.promptTypes,
-    saveSettings: ctxState.saveSettings,
-    saveSettingsDebounced: ctxState.saveSettingsDebounced,
-    substituteParams: (s) => s,
-    chat_metadata: {},
-    this_chid: 0,
-    characters: ctxState.characters,
-    getRequestHeaders: () => ({}),
-    saveCharacterDebounced: () => {},
-    menu_type: '',
-    getExtensionPromptByName: () => '',
-    saveMetadata: async () => {},
-    getCurrentChatId: () => 'chat-clocktower',
-    create_save: {},
-    name1: 'User',
-    buildObjectPatchOperations: () => [],
-    buildObjectPatchOperationsAsync: async () => [],
-    requestAsyncDiffForNextSettingsSave: () => {},
-    getOneCharacter: () => null,
-    select_selected_character: () => {},
-    user_avatar: 'user.png',
-    processDroppedFiles: () => {},
-}));
-jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
-    extension_settings: extensionSettingsMock,
-    getContext: () => ctxState,
-    registerExtensionApi: () => {},
-    UNSET_VALUE: ctxState.constants.unset,
-    writeExtensionField: ctxState.writeExtensionField,
-}));
-jest.unstable_mockModule('../../public/scripts/utils.js', () => ({
-    download: () => {},
-    getFileText: () => Promise.resolve(''),
-    getStringHash: () => '',
-    escapeHtml: (s) => String(s || ''),
-    debounce: (fn) => fn,
-    uuidv4: () => 'uuid',
-}));
-jest.unstable_mockModule('../../public/scripts/world-info.js', () => ({
-    world_info_position: ctxState.constants.wiPosition,
-    wi_anchor_position: {},
-}));
-jest.unstable_mockModule('../../public/scripts/i18n.js', () => ({
-    addLocaleData: () => {},
-    translate: (k) => ctxState.translate(k),
-    getCurrentLocale: () => activeLocale,
-    t: (k) => ctxState.translate(k),
-}));
-jest.unstable_mockModule('../../public/scripts/power-user.js', () => ({
-    performFuzzySearch: () => [],
-}));
-jest.unstable_mockModule('../../public/scripts/extensions/connection-manager/profile-resolver.js', () => ({
-    getChatCompletionConnectionProfiles: () => connectionProfilesList.map(p => ({ ...p })),
-}));
-
 let resolverMod;
 let agentResolutionMod;
 let defaultsMod;
@@ -300,12 +218,6 @@ let collectUnembeddedMod;
 let skillResMod;
 let collectSkillsMod;
 let summaryModelsMod;
-let settingsViewMod;
-let inspectorMod;
-let flowViewMod;
-let draftsMod;
-let iterateTargetMod;
-let workbenchSourceMod;
 let clearCurrentRun;
 
 beforeAll(async () => {
@@ -321,12 +233,7 @@ beforeAll(async () => {
     skillResMod = await import('../../public/scripts/extensions/orchestrator/skill-resolution.js');
     collectSkillsMod = await import('../../public/scripts/extensions/orchestrator/collect-active-skills.js');
     summaryModelsMod = await import('../../public/scripts/extensions/orchestrator/lens/model/behavior-summary-models.js');
-    settingsViewMod = await import('../../public/scripts/extensions/orchestrator/lens/views/settings-view.js');
-    inspectorMod = await import('../../public/scripts/extensions/orchestrator/lens/panels/inspector.js');
-    flowViewMod = await import('../../public/scripts/extensions/orchestrator/lens/views/flow-view.js');
-    draftsMod = await import('../../public/scripts/extensions/orchestrator/lens/model/drafts.js');
-    iterateTargetMod = await import('../../public/scripts/extensions/orchestrator/lens/iterate-target.js');
-    workbenchSourceMod = await import('../../public/scripts/extensions/workbench/source-luker.js');
+    await import('../../public/scripts/extensions/workbench/source-luker.js');
     ({ clearCurrentRun } = await import('../../public/scripts/extensions/orchestrator/run-state/store.js'));
 });
 
@@ -340,7 +247,6 @@ beforeEach(() => {
         ...structuredClone(defaultsMod.defaultSettings),
         executionMode: 'spec',
         llmNodePresetName: '',
-        requestLlmPresetName: '',
         includeWorldInfoWithPreset: true,
         nodeIterationMaxRounds: 4,
         reviewRerunMaxRounds: 0,
@@ -487,7 +393,6 @@ describe('pure preset resolution & mode-aware defaults', () => {
 
     test('agent-resolution resolves mode-aware presets while stored defaultSettings stay empty strings', () => {
         expect(defaultsMod.defaultSettings.llmNodePresetName).toBe('');
-        expect(defaultsMod.defaultSettings.requestLlmPresetName).toBe('');
 
         expect(agentResolutionMod.resolveOrchestrationAgentPromptPresetName(
             { executionMode: 'director', llmNodePresetName: '' },
@@ -510,6 +415,24 @@ describe('pure preset resolution & mode-aware defaults', () => {
             { executionMode: 'director', llmNodePresetName: BUILTIN_PRESET_REFS.pluginOnly },
             { promptPresetName: '' },
         )).toEqual({ name: BUILTIN_PRESET_REFS.pluginOnly, preset: null, origin: 'builtin' });
+
+        // Falls back to ctx.extensionSettings.connectionManager.auxiliaryPreset even when connection-manager API is absent
+        extensionSettingsMock.connectionManager = { auxiliaryPreset: 'GlobalAuxPreset' };
+        try {
+            expect(agentResolutionMod.resolveOrchestrationAgentPromptPresetName(
+                { executionMode: 'director', llmNodePresetName: '' },
+                { promptPresetName: '' },
+            )).toEqual({ name: 'GlobalAuxPreset', preset: null, origin: null });
+
+            expect(agentResolutionMod.resolveOrchestrationAgentPromptPresetName(
+                { executionMode: 'director', llmNodePresetName: '' },
+                { promptPresetName: '' },
+                null,
+                { role: 'main' },
+            )).toEqual({ name: BUILTIN_PRESET_REFS.agentDirector, preset: null, origin: 'builtin' });
+        } finally {
+            delete extensionSettingsMock.connectionManager;
+        }
     });
 });
 
@@ -655,29 +578,6 @@ describe('runtime dispatchers resolve mode-aware built-ins and sentinel at runti
     });
 });
 
-describe('iterate-target getNativeAi and Workbench aiTarget cascade', () => {
-    test('empty requestLlmPresetName stays "" in storage and dynamically resolves via Workbench to luker:builtin:plugin-only', () => {
-        const orchTarget = iterateTargetMod.createOrchIterateTarget(() => ctxState, {});
-        extensionSettingsMock.orchestrator.requestLlmPresetName = '';
-        expect(orchTarget.getNativeAi(ctxState)).toEqual({ connection: '', preset: '' });
-
-        const registry = {
-            getIterateTargets: () => [orchTarget],
-            getAskProviders: () => [],
-        };
-
-        expect(workbenchSourceMod.aiTarget('orch', { ai: {} }, registry).llmPresetName).toBe(BUILTIN_PRESET_REFS.pluginOnly);
-        expect(workbenchSourceMod.aiTarget('orch', { ai: { default: { preset: 'SharedPreset' } } }, registry).llmPresetName).toBe('SharedPreset');
-
-        extensionSettingsMock.orchestrator.requestLlmPresetName = CURRENT_PRESET_SENTINEL;
-        expect(workbenchSourceMod.aiTarget('orch', { ai: {} }, registry).llmPresetName).toBe('');
-
-        extensionSettingsMock.orchestrator.requestLlmPresetName = 'MyIterPreset';
-        expect(workbenchSourceMod.aiTarget('orch', { ai: {} }, registry).llmPresetName).toBe('MyIterPreset');
-        expect(workbenchSourceMod.aiTarget('orch', { ai: { orch: { preset: 'OwnOrchPreset' } } }, registry).llmPresetName).toBe('OwnOrchPreset');
-    });
-});
-
 describe('guardrails ignore luker:builtin:* and luker:current-preset', () => {
     test('collectUnembeddedPresets returns [] for built-in refs and luker:current-preset while still flagging literal user copies', () => {
         const resolveByName = jest.fn(resolveByNameImpl);
@@ -805,256 +705,6 @@ describe('behavior summary models & Lens UI surfaces', () => {
         expect(missingModel.rows[0].tokens.llmNodePresetName.tone).toBe('warn');
         expect(missingModel.rows[0].tokens.llmNodePresetName.text).toContain('DeletedUserPreset');
         expect(missingModel.rows[0].tokens.llmNodePresetName.text).toContain('(missing)');
-
-        activeLocale = 'zh-cn';
-        const zhModel = summaryModelsMod.buildOrchDefaultModelSummary({
-            mode: 'director',
-            values: { llmNodeApiPresetName: '', llmNodePresetName: '', includeWorldInfoWithPreset: true },
-            options: { connections: [], presets: [] },
-        });
-        expect(zhModel.rows[0].tokens.llmNodePresetName.text).toBe('默认（内置 agent-director）');
-    });
-
-    function makeUiApp({ mode = 'director', values = {}, profile = null } = {}) {
-        const currentValues = { ...structuredClone(defaultsMod.defaultSettings), ...values };
-        const p = profile || (mode === 'director'
-            ? {
-                mode: 'director',
-                mainAgent: { systemPrompt: 'Main', apiPresetName: '', promptPresetName: '' },
-                subAgents: [{ id: 'scout', description: 'd', systemPrompt: 's', apiPresetName: '', promptPresetName: '' }],
-                maxRounds: 10,
-                maxConcurrentSubagents: 2,
-                maxTotalSubagentRuns: 4,
-            }
-            : {
-                spec: { stages: [{ id: 's1', mode: 'serial', nodes: ['distiller'] }] },
-                presets: { distiller: { systemPrompt: 'Sys', userPromptTemplate: 'Task', apiPresetName: '', promptPresetName: '' } },
-            });
-        const target = { mode, scope: 'global', presetId: 'default', avatar: '', chatKey: '' };
-        const drafts = draftsMod.createDrafts();
-        drafts.setBase(target, p);
-        return {
-            drafts,
-            draftsActive: () => true,
-            canEdit: () => true,
-            canAi: () => false,
-            notify: jest.fn(),
-            showText: jest.fn(),
-            selectAgent: jest.fn(),
-            state: () => ({ selectedAgent: mode === 'director' ? 'main' : 'distiller', view: 'flow', inspectorOpen: true }),
-            run: () => null,
-            modelOptions: () => ({ connections: ['MainAPI'], presets: openAiPresetsList.slice() }),
-            reloadModelOptions: jest.fn(async () => ({ connections: ['MainAPI'], presets: openAiPresetsList.slice() })),
-            snapshot: () => ({ mode, source: 'global', presetName: 'Default', target, profile: p }),
-            flow: () => ({
-                mode,
-                source: 'global',
-                presetName: 'Default',
-                columns: [],
-                agents: {
-                    main: { id: 'main', kind: 'main', systemPrompt: 'Main', userPrompt: '', apiPreset: '', promptPreset: BUILTIN_PRESET_REFS.agentDirector, tools: [] },
-                    distiller: { id: 'distiller', kind: 'worker', systemPrompt: 'Sys', userPrompt: 'Task', apiPreset: '', promptPreset: CURRENT_PRESET_SENTINEL, tools: [] },
-                },
-                limits: [],
-            }),
-            fieldsOf: () => ['description', 'system', 'task', 'api', 'preset'],
-            source: {
-                settings: {
-                    values: () => currentValues,
-                    set: jest.fn((k, v) => { currentValues[k] = v; }),
-                    promptDefaults: () => ({ request: '', spec: '', loop: '', director: '', agenda: '', capsuleCustomInstruction: '' }),
-                    setLimit: jest.fn(),
-                },
-            },
-        };
-    }
-
-    test('settings-view uses built-in selector options, View built-in buttons, and Derive referencePreset without Import/Re-import', async () => {
-        const dirApp = makeUiApp({ mode: 'director' });
-        const view = settingsViewMod.createSettingsView(dirApp);
-        document.body.appendChild(view.el);
-        view.render();
-
-        const llmSelect = view.el.querySelector('[data-field-key="llmNodePresetName"] select');
-        expect([...llmSelect.options].map(o => ({ value: o.value, label: o.textContent }))).toEqual([
-            { value: '', label: 'Default (Built-in agent-director)' },
-            { value: CURRENT_PRESET_SENTINEL, label: 'Follow active main preset' },
-            { value: 'UserAlpha', label: 'UserAlpha' },
-            { value: 'UserBeta', label: 'UserBeta' },
-        ]);
-        expect(view.el.textContent).not.toContain('Import example');
-        expect(view.el.textContent).not.toContain('Re-import example');
-
-        const buttons = [...view.el.querySelectorAll('button')];
-        expect(buttons.some(b => b.textContent === 'View built-in agent-director')).toBe(true);
-        expect(buttons.some(b => b.textContent === 'View built-in plugin-only')).toBe(true);
-
-        // Copying from View built-in agent-director updates setting and reloads model options
-        const origFetch = globalThis.fetch;
-        globalThis.fetch = jest.fn(async () => ({
-            ok: true,
-            json: async () => ({ temperature: 0.85, prompts: [{ identifier: 'main', name: 'Main', role: 'system', content: 'Direct.' }], prompt_order: [{ character_id: 100001, order: [{ identifier: 'main', enabled: true }] }] }),
-        }));
-        popupInputQueue.push('CustomDirectorCopy');
-        globalThis.__onFakePopupShow = (popup) => {
-            const copyBtn = popup.options?.customButtons?.find(b => typeof b.action === 'function');
-            void copyBtn?.action?.();
-        };
-        try {
-            const viewDirectorBtn = buttons.find(b => b.textContent === 'View built-in agent-director');
-            viewDirectorBtn.click();
-            await new Promise(resolve => setTimeout(resolve, 20));
-            expect(dirApp.source.settings.set).toHaveBeenCalledWith('llmNodePresetName', 'CustomDirectorCopy');
-            expect(dirApp.reloadModelOptions).toHaveBeenCalled();
-            expect(openAiPresetsList).toContain('CustomDirectorCopy');
-        } finally {
-            globalThis.fetch = origFetch;
-            delete globalThis.__onFakePopupShow;
-        }
-
-        const deriveButtons = buttons.filter(b => b.textContent === 'Derive from an existing preset');
-        expect(deriveButtons).toHaveLength(2);
-        deriveButtons[0].click();
-        await Promise.resolve();
-        expect(ctxState.workbench.open).toHaveBeenCalledWith({
-            page: 'ai',
-            ws: 'preset',
-            launch: { presetMode: 'orchestrator-optimize', referencePreset: BUILTIN_PRESET_REFS.agentDirector },
-        });
-        deriveButtons[1].click();
-        await Promise.resolve();
-        expect(ctxState.workbench.open).toHaveBeenCalledWith({
-            page: 'ai',
-            ws: 'preset',
-            launch: { presetMode: 'jailbreak-only', referencePreset: BUILTIN_PRESET_REFS.pluginOnly },
-        });
-
-        view.destroy();
-    });
-
-    test('inspector renders inheriting preset dropdown with built-in overrides, View built-in, Derive referencePreset, and formatted read-only chips', async () => {
-        const dirApp = makeUiApp({ mode: 'director' });
-        const insp = inspectorMod.createInspector(dirApp);
-        document.body.appendChild(insp.el);
-        insp.render();
-
-        const select = insp.el.querySelector('dl.ol-routing select[aria-label="Generation preset"]');
-        expect([...select.options].map(o => ({ value: o.value, label: o.textContent }))).toEqual([
-            { value: '', label: 'Follow orchestration default' },
-            { value: BUILTIN_PRESET_REFS.pluginOnly, label: 'Built-in · plugin-only' },
-            { value: BUILTIN_PRESET_REFS.agentDirector, label: 'Built-in · agent-director' },
-            { value: CURRENT_PRESET_SENTINEL, label: 'Follow active main preset' },
-            { value: 'UserAlpha', label: 'UserAlpha' },
-            { value: 'UserBeta', label: 'UserBeta' },
-        ]);
-        expect(insp.el.textContent).not.toContain('Import example');
-        expect(insp.el.textContent).not.toContain('Re-import example');
-
-        const buttons = [...insp.el.querySelectorAll('button')];
-        expect(buttons.some(b => b.textContent === 'View built-in agent-director')).toBe(true);
-        const deriveBtn = buttons.find(b => b.textContent === 'Derive from an existing preset');
-        deriveBtn.click();
-        await Promise.resolve();
-        expect(ctxState.workbench.open).toHaveBeenCalledWith({
-            page: 'ai',
-            ws: 'preset',
-            launch: { presetMode: 'orchestrator-optimize', referencePreset: BUILTIN_PRESET_REFS.agentDirector },
-        });
-
-        // Read-only / single mode inspector formatting (no raw luker:* leaks)
-        const readOnlyApp = {
-            ...makeUiApp({ mode: 'single' }),
-            draftsActive: () => false,
-            state: () => ({ selectedAgent: 'distiller', view: 'flow', inspectorOpen: true }),
-        };
-        const roInsp = inspectorMod.createInspector(readOnlyApp);
-        roInsp.render();
-        expect(roInsp.el.textContent).toContain('Follow active main preset');
-        expect(roInsp.el.textContent).not.toContain(CURRENT_PRESET_SENTINEL);
-
-        // Flow-view chip formats built-in refs and sentinel without raw internal strings
-        const flowApp = {
-            ...makeUiApp({ mode: 'director' }),
-            run: () => null,
-            isCompact: () => false,
-            flow: () => ({
-                mode: 'director',
-                source: 'global',
-                presetName: 'Default',
-                scopeLabel: 'General settings',
-                columns: [{ id: 'main', kind: 'driver', nodes: ['main', 'distiller'] }],
-                agents: {
-                    main: { id: 'main', kind: 'main', systemPrompt: 'Main', userPrompt: '', apiPreset: '', promptPreset: BUILTIN_PRESET_REFS.agentDirector, tools: [] },
-                    distiller: { id: 'distiller', kind: 'worker', systemPrompt: 'Sys', userPrompt: 'Task', apiPreset: '', promptPreset: CURRENT_PRESET_SENTINEL, tools: [] },
-                },
-                limits: [],
-            }),
-        };
-        const fview = flowViewMod.createFlowView(flowApp);
-        fview.render();
-        expect(fview.el.textContent).toContain('Built-in · agent-director');
-        expect(fview.el.textContent).toContain('Follow active main preset');
-        expect(fview.el.textContent).not.toContain(BUILTIN_PRESET_REFS.agentDirector);
-        expect(fview.el.textContent).not.toContain(CURRENT_PRESET_SENTINEL);
-        fview.destroy();
-    });
-
-    test('settings-view guards null modelOptions and omits transient (missing) labels while options are loading', () => {
-        const unloadedApp = {
-            ...makeUiApp({
-                mode: 'spec',
-                values: {
-                    llmNodeApiPresetName: 'MainAPI',
-                    llmNodePresetName: 'UserAlpha',
-                    requestApiPresetName: 'BackupAPI',
-                    requestLlmPresetName: 'UserBeta',
-                },
-            }),
-            modelOptions: () => null,
-            hasModelOptions: () => false,
-        };
-        const view = settingsViewMod.createSettingsView(unloadedApp);
-        document.body.appendChild(view.el);
-        expect(() => view.render()).not.toThrow();
-
-        const llmSelect = view.el.querySelector('[data-field-key="llmNodePresetName"] select');
-        expect([...llmSelect.options].find(o => o.value === 'UserAlpha')?.textContent).toBe('UserAlpha');
-        expect(view.el.textContent).not.toContain('(missing)');
-        view.destroy();
-    });
-
-    test('iterate-target Spec and Loop preview panes format built-in and current-preset tokens without leaking raw IDs', () => {
-        const target = iterateTargetMod.createOrchIterateTarget(() => ctxState);
-        const specPreview = target.renderPreview({
-            base: {
-                spec: { stages: [{ id: 's1', mode: 'serial', nodes: ['distiller'] }] },
-                presets: {
-                    distiller: { promptPresetName: BUILTIN_PRESET_REFS.pluginOnly, apiPresetName: 'MainAPI' },
-                    reviewer: { promptPresetName: CURRENT_PRESET_SENTINEL, apiPresetName: '' },
-                },
-            },
-            ai: null,
-            target: { mode: 'spec', scope: 'global', presetId: 'default' },
-        });
-        expect(specPreview.textContent).toContain('Built-in · plugin-only / MainAPI');
-        expect(specPreview.textContent).toContain('Follow active main preset');
-        expect(specPreview.textContent).not.toContain(BUILTIN_PRESET_REFS.pluginOnly);
-        expect(specPreview.textContent).not.toContain(CURRENT_PRESET_SENTINEL);
-
-        const loopPreview = target.renderPreview({
-            base: {
-                mode: 'loop',
-                promptPresetName: BUILTIN_PRESET_REFS.agentDirector,
-                apiPresetName: 'MainAPI',
-                max_rounds: 6,
-                wall_clock_budget_ms: 120000,
-                system_prompt: 'Research',
-            },
-            ai: null,
-            target: { mode: 'loop', scope: 'global', presetId: 'default' },
-        });
-        expect(loopPreview.textContent).toContain('Built-in · agent-director / MainAPI');
-        expect(loopPreview.textContent).not.toContain(BUILTIN_PRESET_REFS.agentDirector);
     });
 });
 

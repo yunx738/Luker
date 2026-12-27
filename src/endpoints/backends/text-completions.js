@@ -6,15 +6,23 @@ import {
 } from '../../constants.js';
 import { trimV1 } from '../../util.js';
 import { setAdditionalHeaders } from '../../additional-headers.js';
+import { SecretResolutionError } from '../secrets.js';
 import { createHash } from 'node:crypto';
 import { runLukerDispatch } from '../../luker-dispatch/runner.js';
-import { dispatchTextCompletions } from '../../luker-dispatch/providers/text-completions/dispatch.js';
+import { createTextDispatchPipeline } from '../../luker-dispatch/text-pipeline.js';
+import { dispatchTextCompletions, resolveApiServer } from '../../luker-dispatch/providers/text-completions/dispatch.js';
+
+export { resolveApiServer };
 
 export const router = express.Router();
 
 //************** Ooba/OpenAI text completions API
 router.post('/status', async function (request, response) {
     if (!request.body) return response.sendStatus(400);
+
+    const apiServer = resolveApiServer(request.body.api_type, request.body.api_server);
+    if (!apiServer) return response.sendStatus(400);
+    request.body.api_server = apiServer;
 
     try {
         if (request.body.api_server.indexOf('localhost') !== -1) {
@@ -142,16 +150,20 @@ router.post('/status', async function (request, response) {
 
         return response.send({ result, data: data.data });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
 });
 
 router.post('/props', async function (request, response) {
-    if (!request.body.api_server) return response.sendStatus(400);
+    const apiServer = resolveApiServer(request.body?.api_type, request.body?.api_server);
+    if (!apiServer) return response.sendStatus(400);
 
     try {
-        const baseUrl = trimV1(request.body.api_server);
+        const baseUrl = trimV1(apiServer);
         const args = {
             headers: {},
         };
@@ -176,10 +188,15 @@ router.post('/props', async function (request, response) {
         if (apiType === TEXTGEN_TYPES.LLAMACPP && props.chat_template && props.chat_template.endsWith('\u0000')) {
             props.chat_template = props.chat_template.slice(0, -1) + '\n';
         }
-        props.chat_template_hash = createHash('sha256').update(props.chat_template).digest('hex');
+        if (typeof props.chat_template === 'string') {
+            props.chat_template_hash = createHash('sha256').update(props.chat_template).digest('hex');
+        }
         console.debug(`Model properties: ${JSON.stringify(props)}`);
         return response.send(props);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -197,10 +214,28 @@ router.post('/props', async function (request, response) {
  * creates the generation job, hands the request to dispatch, and streams
  * emitted chunks/end/error events out via the standard job replay path.
  */
-router.post('/generate', (req, res) => runLukerDispatch(req, res, {
-    endpoint: 'text-completions',
-    select: () => dispatchTextCompletions,
-}));
+router.post('/generate', (req, res) => {
+    if (!req.body) return res.sendStatus(400);
+
+    const apiServer = resolveApiServer(req.body.api_type, req.body.api_server);
+    if (!apiServer) return res.sendStatus(400);
+    req.body.api_server = apiServer;
+
+    return runLukerDispatch(req, res, {
+        endpoint: 'text-completions',
+        select: () => dispatchTextCompletions,
+        pipeline: createTextDispatchPipeline({ endpoint: 'text-completions' }),
+    });
+});
+
+function withDefaultApiType(request, defaultApiType) {
+    if (request?.body?.api_type) {
+        return request;
+    }
+    return Object.assign(Object.create(request), {
+        body: { ...(request?.body || {}), api_type: defaultApiType },
+    });
+}
 
 const ollama = express.Router();
 
@@ -212,14 +247,17 @@ ollama.post('/download', async function (request, response) {
         const url = String(request.body.api_server).replace(/\/$/, '');
         console.debug('Pulling Ollama model:', name);
 
-        const fetchResponse = await fetch(`${url}/api/pull`, {
+        const args = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 name: name,
                 stream: false,
             }),
-        });
+        };
+        setAdditionalHeaders(withDefaultApiType(request, TEXTGEN_TYPES.OLLAMA), args, url);
+
+        const fetchResponse = await fetch(`${url}/api/pull`, args);
 
         if (!fetchResponse.ok) {
             console.error('Download error:', fetchResponse.status, fetchResponse.statusText);
@@ -229,6 +267,9 @@ ollama.post('/download', async function (request, response) {
         console.debug('Ollama pull response:', await fetchResponse.json());
         return response.send({ ok: true });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -243,7 +284,7 @@ ollama.post('/caption-image', async function (request, response) {
         console.debug('Ollama caption request:', request.body);
         const baseUrl = trimV1(request.body.server_url);
 
-        const fetchResponse = await fetch(`${baseUrl}/api/generate`, {
+        const args = {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -252,7 +293,10 @@ ollama.post('/caption-image', async function (request, response) {
                 images: [request.body.image],
                 stream: false,
             }),
-        });
+        };
+        setAdditionalHeaders(withDefaultApiType(request, TEXTGEN_TYPES.OLLAMA), args, baseUrl);
+
+        const fetchResponse = await fetch(`${baseUrl}/api/generate`, args);
 
         if (!fetchResponse.ok) {
             const errorText = await fetchResponse.text();
@@ -273,6 +317,9 @@ ollama.post('/caption-image', async function (request, response) {
 
         return response.send({ caption });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -289,9 +336,13 @@ llamacpp.post('/props', async function (request, response) {
         console.debug('LlamaCpp props request:', request.body);
         const baseUrl = trimV1(request.body.server_url);
 
-        const fetchResponse = await fetch(`${baseUrl}/props`, {
+        const args = {
             method: 'GET',
-        });
+            headers: {},
+        };
+        setAdditionalHeaders(withDefaultApiType(request, TEXTGEN_TYPES.LLAMACPP), args, baseUrl);
+
+        const fetchResponse = await fetch(`${baseUrl}/props`, args);
 
         if (!fetchResponse.ok) {
             console.error('LlamaCpp props error:', fetchResponse.status, fetchResponse.statusText);
@@ -303,6 +354,9 @@ llamacpp.post('/props', async function (request, response) {
 
         return response.send(data);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -319,12 +373,16 @@ llamacpp.post('/slots', async function (request, response) {
 
         console.debug('LlamaCpp slots request:', request.body);
         const baseUrl = trimV1(request.body.server_url);
+        const typedRequest = withDefaultApiType(request, TEXTGEN_TYPES.LLAMACPP);
 
         let fetchResponse;
         if (request.body.action === 'info') {
-            fetchResponse = await fetch(`${baseUrl}/slots`, {
+            const args = {
                 method: 'GET',
-            });
+                headers: {},
+            };
+            setAdditionalHeaders(typedRequest, args, baseUrl);
+            fetchResponse = await fetch(`${baseUrl}/slots`, args);
         } else {
             if (!/^\d+$/.test(request.body.id_slot)) {
                 return response.sendStatus(400);
@@ -333,13 +391,15 @@ llamacpp.post('/slots', async function (request, response) {
                 return response.sendStatus(400);
             }
 
-            fetchResponse = await fetch(`${baseUrl}/slots/${request.body.id_slot}?action=${request.body.action}`, {
+            const args = {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     filename: request.body.action !== 'erase' ? `${request.body.filename}` : undefined,
                 }),
-            });
+            };
+            setAdditionalHeaders(typedRequest, args, baseUrl);
+            fetchResponse = await fetch(`${baseUrl}/slots/${request.body.id_slot}?action=${request.body.action}`, args);
         }
 
         if (!fetchResponse.ok) {
@@ -352,6 +412,9 @@ llamacpp.post('/slots', async function (request, response) {
 
         return response.send(data);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -361,7 +424,10 @@ const tabby = express.Router();
 
 tabby.post('/download', async function (request, response) {
     try {
-        const baseUrl = String(request.body.api_server).replace(/\/$/, '');
+        const apiServer = resolveApiServer(request.body.api_type, request.body.api_server);
+        if (!apiServer) return response.sendStatus(400);
+
+        const baseUrl = apiServer.replace(/\/$/, '');
 
         const args = {
             method: 'POST',
@@ -398,6 +464,9 @@ tabby.post('/download', async function (request, response) {
 
         return response.send({ ok: true });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }

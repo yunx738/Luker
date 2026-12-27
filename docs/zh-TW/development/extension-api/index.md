@@ -15,8 +15,13 @@
 | [Skill](/zh-TW/development/extension-api/skills) | `context.skills.*` —— 安裝、讀取、寫入、搜尋、遷移作用域、嵌入打包 / 抽取；CardApp ctx 對等 |
 | [角色卡取代流程](/zh-TW/development/extension-api/character-replace-flow) | 取代角色卡時執行的登錄表：卡繫結保護槽位與取代後世界書動作 |
 | [UI 與彈窗](/zh-TW/development/extension-api/ui-and-popups) | 彈窗、載入器、範本、訊息格式化、`context.themes.*` |
-| [工作台 API](/zh-TW/development/extension-api/workbench) | 統一工作台平台 —— 設定宣告、嵌入式工作區、AI 迭代目標、問答資料來源、本機建議規則 |
-| [迭代工具函式庫](/zh-TW/development/extension-api/iteration-studio) | 共享 `iterationLibrary` 模組 —— runner、儲存、差異對比、提案匯流排與世界書 / 技能 / 預設工具 |
+| [工作台 API](/zh-TW/development/extension-api/workbench) | 統一工作台平台 —— 設定宣告、嵌入式工作區、工作台 agent 工具、總覽資料來源、本機建議規則 |
+| [迭代工具函式庫](/zh-TW/development/extension-api/iteration-studio) | 共享 `iterationLibrary` 模組 —— runner、差異對比、衝突處理、提案匯流排與世界書 / 技能 / 預設工具 |
+| [記憶圖 API](/zh-TW/development/extension-api/memory-graph) | 會話門面、讀寫介面、活躍儲存重載與向量同步 |
+| [Edits Library](/zh-TW/development/extension-api/edits-lib) | 結構化無損編輯與逆操作原語 |
+| [訊息接管](/zh-TW/development/extension-api/message-takeover) | 自訂訊息接管算繪與生命週期 |
+| [預設包規範](/zh-TW/development/extension-api/preset-pack-spec) | 編排預設包格式與匯入匯出契約 |
+| [編排工具](/zh-TW/development/extension-api/orchestrator-tools) | 供編排 agent 呼叫的擴充工具註冊契約 |
 | [執行面板](/zh-TW/development/extension-api/run-panel) | 多步 LLM 任務的共享記憶體執行軌跡與懸浮執行面板 —— 輪次、串流分節、停止、匯出 |
 | [外掛整合](/zh-TW/development/extension-api/plugin-integration) | 正則執行時、搜尋工具、擴充 API 註冊表、事件系統、i18n、設定儲存、除錯與 scraper 註冊、tokenization、工具函式、symbols 與常數 |
 | [底層端點](/zh-TW/development/extension-api/low-level-endpoints) | 原始 HTTP 路由（僅供進階 / 除錯場景使用） |
@@ -41,7 +46,7 @@ const context = Luker.getContext();
 
 | 命名空間 | 內容 |
 |------|------|
-| `context.presets` | `builtins.*`、`list`、`getSelected`、`getLive`、`getStored`、`save`、`resolve`、`readExtensions`、`writeExtensions`、`state.*` |
+| `context.presets` | `builtins.*`、`list`、`getSelected`、`getLive`、`getStored`、`getGroups`、`save`、`rename`、`deleteBatch`、`restoreDefault`、`resolve`、`readExtensions`、`writeExtensions`、`state.*` |
 | `context.connectionProfiles` | `list`、`resolve`（不推薦直接使用） |
 | `context.variables.local` | `get`、`set`、`add`、`inc`、`dec`、`del`、`has` |
 | `context.variables.global` | `get`、`set`、`add`、`inc`、`dec`、`del`、`has` |
@@ -50,10 +55,12 @@ const context = Luker.getContext();
 | `context.constants` | `unset`、`promptRoles`、`promptTypes`、`wiAnchor`、`wiPosition` |
 | `context.macros` | `register`、`registerAlias`、`registry`、`engine`、`category`、`envBuilder` |
 | `context.loader` | `show`、`hide`、`active`、`get`、`isBlocking`、`ToastMode`、`Handle` |
-| `context.themes` | `list`、`getActive`、`delete` |
-| `getExtensionApi('workbench')` | `registerWorkspace`、`registerIterateTarget`、`registerAskProvider`、`registerSuggestRuleProvider`、`open`、`openPresetPackModal`、`registerSettings`、`getWorkspaces`、`getIterateTargets`、`getAskProviders`、`getSuggestRuleProviders`、`subscribe` |
+| `context.themes` | `list`、`getActive`、`rename`、`delete`、`deleteBatch`、`restore` |
+| `context.regex` | `testScript` 與執行時期正則腳本輔助函式 |
+| `context.aiBridge` | 伺服端 AI 宿主橋接輔助介面 |
+| `getExtensionApi('workbench')` | `registerWorkspace`、`registerAgentTool`、`unregisterAgentTool`、`listAgentTools`、`registerAskProvider`、`registerSuggestRuleProvider`、`open`、`openPresetPackModal`、`registerSettings`、`getWorkspaces`、`getAskProviders`、`getSuggestRuleProviders`、`subscribe` |
 | `context.runPanel` | `createRunStore`、`createRunPanel`、`attachDock`、`openRunDock`、`toggleRunDock`、`getRunRecorder`、`events`、`withRound`、`withStreamingSection` |
-| `context.iterationLibrary` | `applyEdits`、`inverseEdit`、`registerOp`、`runner`、`storage`、`proposalBus`、`tools`、`render`、`textDiff`、`zoomOverlay`、`ui` |
+| `context.iterationLibrary` | `applyEdits`、`inverseEdit`、`registerOp`、`BUILT_IN_OPS`、`showConflictResolution`、`runner`、`proposalBus`、`tools`、`render`、`textDiff`、`zoomOverlay`、`ui` |
 | `context.skills` | `list`、`get`、`readFile`、`listFiles`、`search`、`writeFile`、`editFile`、`deleteFile`、`install`、`delete`、`rename`、`moveScope`、`importBundled`、`listBundledManifest`、`packForEmbed`、`previewExtractEmbed`、`executeExtractEmbed`、`importFromUrl` |
 | `context.imageGeneration` | `isAvailable`、`generate`、`getCapabilities`、`listPresets`、`getCurrentPreset`、`switchPreset`、`getAvailableLoras` |
 | `context.worldInfoEntry` | `template`、`create`、`delete`、`setButtonClass`、`setGlobalSelection`、`getSorted` |
@@ -92,5 +99,5 @@ Luker 基於 SillyTavern 建構，但在 API 層面有以下主要差異：
 
 - [前端外掛開發](/zh-TW/development/frontend-plugin) —— 外掛結構、事件系統、UI 整合
 - [角色卡開發](/zh-TW/development/card-developers) —— 角色卡擴充功能欄位和 CardApp
-- [增量同步](/zh-TW/improvements/incremental-sync) —— 增量儲存的技術細節
-- [預設解耦](/zh-TW/improvements/preset-decoupling) —— 預設與 API 選擇的解耦機制
+- [增量同步](/zh-TW/operations/architecture/incremental-sync) —— 增量儲存的技術細節
+- [預設解耦](/zh-TW/operations/architecture/preset-decoupling) —— 預設與 API 選擇的解耦機制

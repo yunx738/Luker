@@ -2,7 +2,8 @@ import fetch from 'node-fetch';
 import express from 'express';
 import { AIHorde, ModelGenerationInputStableSamplers, ModelInterrogationFormTypes, HordeAsyncRequestStates } from '@zeldafan0225/ai_horde';
 import { getVersion, delay, Cache } from '../util.js';
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { resolveRequestSecret, SecretResolutionError, SECRET_KEYS } from './secrets.js';
+import { attachInspectionEndpoint, completeInspection, failInspection, startInspection } from '../request-inspector.js';
 
 const ANONYMOUS_KEY = '0000000000';
 const HORDE_TEXT_MODEL_METADATA_URL = 'https://raw.githubusercontent.com/db0/AI-Horde-text-model-reference/main/db.json';
@@ -181,12 +182,25 @@ router.post('/task-status', async (request, response) => {
 });
 
 router.post('/generate-text', async (request, response) => {
-    const apiKey = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
-    const url = 'https://aihorde.net/api/v2/generate/text/async';
-    const agent = await getClientAgent();
-
-    console.debug(request.body);
+    const inspectReq = Object.assign(Object.create(request), {
+        body: {
+            api_type: 'koboldhorde',
+            model: Array.isArray(request.body?.models) ? request.body.models.join(', ') : '',
+            messages: typeof request.body?.prompt === 'string'
+                ? [{ role: 'user', content: request.body.prompt }]
+                : [],
+            max_tokens: request.body?.params?.max_length ?? null,
+            stream: false,
+        },
+    });
+    startInspection(inspectReq);
     try {
+        const apiKey = resolveRequestSecret(request, SECRET_KEYS.HORDE, { required: false }) || ANONYMOUS_KEY;
+        const url = 'https://aihorde.net/api/v2/generate/text/async';
+        const agent = await getClientAgent();
+
+        attachInspectionEndpoint(inspectReq, url, apiKey);
+        console.debug(request.body);
         const result = await fetch(url, {
             method: 'POST',
             body: JSON.stringify(request.body),
@@ -199,13 +213,19 @@ router.post('/generate-text', async (request, response) => {
 
         if (!result.ok) {
             const message = await result.text();
+            failInspection(inspectReq, message, result.status);
             console.error('Horde returned an error:', message);
             return response.send({ error: { message } });
         }
 
         const data = await result.json();
+        completeInspection(inspectReq, data, data);
         return response.send(data);
     } catch (error) {
+        failInspection(inspectReq, String(error?.message || error), error?.status || 500);
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.send({ error: true });
     }
@@ -234,7 +254,7 @@ router.post('/sd-models', async (_, response) => {
 
 router.post('/caption-image', async (request, response) => {
     try {
-        const api_key_horde = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
+        const api_key_horde = resolveRequestSecret(request, SECRET_KEYS.HORDE, { required: false }) || ANONYMOUS_KEY;
         const ai_horde = await getHordeClient();
         const result = await ai_horde.postAsyncInterrogate({
             source_image: request.body.image,
@@ -277,19 +297,22 @@ router.post('/caption-image', async (request, response) => {
             }
         }
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         response.sendStatus(500);
     }
 });
 
 router.post('/user-info', async (request, response) => {
-    const api_key_horde = readSecret(request.user.directories, SECRET_KEYS.HORDE);
-
-    if (!api_key_horde) {
-        return response.send({ anonymous: true });
-    }
-
     try {
+        const api_key_horde = resolveRequestSecret(request, SECRET_KEYS.HORDE, { required: false });
+
+        if (!api_key_horde) {
+            return response.send({ anonymous: true });
+        }
+
         const ai_horde = await getHordeClient();
         const sharedKey = await (async () => {
             try {
@@ -301,6 +324,9 @@ router.post('/user-info', async (request, response) => {
         const user = await ai_horde.findUser({ token: api_key_horde });
         return response.send({ user, sharedKey, anonymous: false });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }
@@ -333,7 +359,7 @@ router.post('/generate-image', async (request, response) => {
             request.body.prompt = sanitized;
         }
 
-        const api_key_horde = readSecret(request.user.directories, SECRET_KEYS.HORDE) || ANONYMOUS_KEY;
+        const api_key_horde = resolveRequestSecret(request, SECRET_KEYS.HORDE, { required: false }) || ANONYMOUS_KEY;
         console.debug('Stable Horde request:', request.body);
 
         const ai_horde = await getHordeClient();
@@ -357,7 +383,7 @@ router.post('/generate-image', async (request, response) => {
                     n: 1,
                 },
                 r2: false,
-                nsfw: request.body.nfsw,
+                nsfw: Boolean(request.body.nsfw),
                 models: [request.body.model],
             },
             { token: api_key_horde });
@@ -402,6 +428,9 @@ router.post('/generate-image', async (request, response) => {
 
         return response.sendStatus(504);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error(error);
         return response.sendStatus(500);
     }

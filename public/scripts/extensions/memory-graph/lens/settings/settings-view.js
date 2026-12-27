@@ -11,7 +11,7 @@ import { escapeHtml } from '../../../../lib/html-escape.js';
 import { createCodeEditor } from '../../../../lib/code-editor.js';
 import { renderFieldHelpButtonElement } from '../../../../lib/field-help-button.js';
 import { createBehaviorSummary, createExternalFieldFocuser } from '../../../../lens-shared/behavior-summary.js';
-import { CONFIG_FIELDS } from '../../config-iteration/fields.js';
+import { CONFIG_FIELDS } from '../../settings-fields.js';
 import { resolveStartSeqFromFloor } from '../../primitives.js';
 import { i18n, i18nFormat } from '../i18n.js';
 import { button, checkRow, sectionTitle, segmented, switchControl } from '../ui/components.js';
@@ -38,7 +38,9 @@ import { typeDisplayName } from '../schema/schema-model.js';
 import { createCadenceVisualizer } from './cadence-visualizer.js';
 import { BUILTIN_PRESET_IDS, BUILTIN_PRESET_REFS } from '../../../../lib/builtin-presets.js';
 import { buildPluginGroupedPresetModel } from '../../../../lens-shared/preset-selectors.js';
-import { createGroupedPresetSelect, isGroupedPresetSelectActive } from '../../../../lens-shared/grouped-preset-select.js';
+import { createGroupedPresetSelect } from '../../../../lens-shared/grouped-preset-select.js';
+import { destroyLukerSelectsIn, isLukerSelectActive } from '../../../../lens-shared/select.js';
+import { getWorkbenchApi } from '../../../../lens-shared/workbench-api.js';
 import { openBuiltinPresetViewer, openPresetDerivation } from '../../../../lens-shared/preset-examples.js';
 
 const REPAINT_KEYS = new Set(['recallMethod', 'ragUseRerank', 'ragUseQueryRewrite', 'recallInjectPosition']);
@@ -165,6 +167,19 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         needsReload = true;
         if (!el.isConnected || editingHere() || busy) return;
         if (dirtyCount() === 0) {
+            if (view) {
+                try {
+                    const latest = source.settings.read();
+                    if (JSON.stringify(latest?.values) === JSON.stringify(view.values)
+                        && JSON.stringify(latest?.advanced?.values) === JSON.stringify(savedAdvanced)
+                        && JSON.stringify(latest?.options) === JSON.stringify(view.options)) {
+                        needsReload = false;
+                        return;
+                    }
+                } catch {
+                    // Fall through to reload() so surfaceError renders the failure state.
+                }
+            }
             reload();
         } else {
             refreshOptionsOnly();
@@ -274,7 +289,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         },
     }));
 
-    const connectionOptions = (key) => withMissing(view.options.connections, view.values[key], i18n('(Current API config)'), i18n('(missing)'));
+    const connectionOptions = (key) => withMissing(view.options.connections, view.values[key], i18n('Follow Background Helper API'), i18n('(missing)'));
     const embeddingProfileOptions = () => withMissingProfiles(view.options.embeddingProfiles, view.values.embeddingProfileId, i18n('(unset)'), i18n('(missing)'));
     const rerankProfileOptions = () => withMissingProfiles(view.options.rerankProfiles, view.values.rerankProfileId, i18n('(unset)'), i18n('(missing)'));
 
@@ -543,7 +558,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
                     pick('embeddingProfileId', i18n('Embedding profile'), embeddingProfileOptions()),
                     number('vectorTopK', i18n('Vector pre-filter Top-K'), 5, 100),
                     number('hybridMaxResults', i18n('Max recall results'), 3, 50),
-                    number('ragDefaultPerTypeK', i18n('Default per-type quota'), 0, 50)) : null,
+                    number('ragDefaultPerTypeK', i18n('Default per-type quota'), 0)) : null,
                 rag ? toggle('ragUseRerank', i18n('Enable rerank')) : null,
                 rag && values.ragUseRerank ? pick('rerankProfileId', i18n('Rerank profile'), rerankProfileOptions()) : null,
                 rag ? toggle('ragUseQueryRewrite', i18n('Enable query rewrite (extra LLM call)')) : null,
@@ -620,7 +635,8 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         const assistantFloors = Array.isArray(range.assistantFloors) ? range.assistantFloors : [];
 
         let mode = 'recent';
-        let recentValue = String(Math.min(20, latest)); // cap-ok: initial default input value clamped to available chat turns; max is latest
+        // downstream-limit(ui-layout): pre-filled input default cannot exceed existing assistant turn count (latest) or form validation rejects it
+        let recentValue = String(Math.min(20, latest));
         let floorValue = String(maxFloor);
 
         const modeOptions = [
@@ -763,9 +779,11 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         });
 
         let cleanedUp = false;
+        let modalContent = null;
         function cleanupModal() {
             if (cleanedUp) return;
             cleanedUp = true;
+            destroyLukerSelectsIn(modalContent);
             modalSummary.destroy();
             if (activeModalCleanup === cleanupModal) activeModalCleanup = null;
         }
@@ -850,6 +868,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
             roundLimitField,
             roundsField,
             typesField);
+        modalContent = content;
         modalSummary.bindScope(content);
         syncModalState();
 
@@ -991,9 +1010,12 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
                 }),
                 action(i18n('Edit graph JSON'), askRawEdit),
                 action(i18n('Reset Chat'), () => confirmText(app, { title: i18n('Reset Chat'), lines: [i18n('Reset current chat memory graph? This cannot be undone.')], okLabel: i18n('Reset'), danger: true, onOk: () => { void run(ops.reset); } }), { className: 'ml-btn-danger' })),
-            actions(
-                button(i18n('AI Edit Memory Graph Config'), () => openStudio(ops.openConfigStudio), { iconName: 'sparkle', disabled: busy }),
-                button(i18n('AI Edit Memory Graph Content'), () => openStudio(ops.openGraphStudio), { iconName: 'sparkle', disabled: busy })));
+            typeof getWorkbenchApi()?.open === 'function'
+                ? actions(
+                    button(i18n('AI Edit Memory Graph Config'), () => openStudio(ops.openConfigStudio), { iconName: 'sparkle', disabled: busy }),
+                    button(i18n('AI Edit Memory Graph Content'), () => openStudio(ops.openGraphStudio), { iconName: 'sparkle', disabled: busy }),
+                )
+                : null);
     }
 
     // ---- Section 5: Technical Tuning & Custom Prompts (collapsed) --------
@@ -1053,9 +1075,6 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         h('summary', { class: 'ml-settings-summary' }, h('span', { text: i18n('Technical Tuning & Custom Prompts') })),
         h('div', { class: 'ml-settings-details-body' },
             technicalSummary.el,
-            fields(
-                pick('requestApiPresetName', i18n('Iteration AI API preset (Connection profile)'), connectionOptions('requestApiPresetName')),
-                presetField('requestLlmPresetName', i18n('Iteration AI prompt preset (params + prompt)'))),
             fields(...visible.filter(field => field.kind === 'int').map(technicalControl)),
             visible.filter(field => field.kind === 'bool').map(technicalControl),
             visible.filter(field => field.kind === 'text').map(technicalControl)));
@@ -1162,6 +1181,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         const scroll = el.scrollTop;
         statusEl.textContent = source.ops.status();
         syncErrorBanner();
+        destroyLukerSelectsIn(el);
         clear(el);
         const masterHidden = Boolean(view.values.enabled);
         masterSummary.el.hidden = masterHidden;
@@ -1171,7 +1191,9 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
             statusEl,
             errorEl,
             busy ? button(i18n('Stop'), () => source.ops.stop(), { iconName: 'x', className: 'ml-btn-danger' }) : null,
-            h('p', { class: 'ml-settings-note', text: i18n('The AI Workbench uses to edit these settings is selected in Workbench → Settings.') }),
+            typeof getWorkbenchApi()?.open === 'function'
+                ? h('p', { class: 'ml-settings-note', text: i18n('The AI Workbench uses to edit these settings is selected in Workbench → Settings.') })
+                : null,
         );
         const sec1 = extractionSection();
         const sec2 = extractionModeSection();
@@ -1199,7 +1221,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         el.scrollTop = scroll;
     }
 
-    const editingHere = () => isGroupedPresetSelectActive(el, { includeFocus: true })
+    const editingHere = () => isLukerSelectActive(el, { includeFocus: true })
         || (el.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName));
 
     return {
@@ -1212,6 +1234,7 @@ export function createSettingsView(app, source, { onDirtyChange = null } = {}) {
         dirtyCount,
         destroy() {
             activeModalCleanup?.();
+            destroyLukerSelectsIn(el);
             masterSummary.destroy();
             extractionSummary.destroy();
             extractionModeSummary.destroy();

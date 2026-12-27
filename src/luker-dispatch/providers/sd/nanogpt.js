@@ -19,15 +19,21 @@ import { dispatchLog as console } from '../../logging.js';
 //   • signal:ctx.signal threaded through the upstream POST — the legacy
 //     handler ignored aborts.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { attachDispatchHttpStatus } from '../../context.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import { NANOGPT_HOST } from '../../../nanogpt-host.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { downloadGeneratedImageBuffer } from './download-image.js';
 import {
+    buildSdAuthHeaders,
+    handleSdDispatchError,
     rejectUnsupportedReferences,
+    resolveSdApiUrl,
     resolveSdSecret,
     stripInternalSdDispatchFields,
 } from './sd-auth.js';
 
-const DEFAULT_API_URL = 'https://nano-gpt.com/api/generate-image';
+const DEFAULT_API_URL = `${NANOGPT_HOST}/api/generate-image`;
 
 function resolveNanoGptUrl(rawApiUrl) {
     const trimmed = String(rawApiUrl || '').trim().replace(/\/+$/, '');
@@ -48,23 +54,26 @@ export async function dispatchSdNanoGpt(ctx) {
     try {
         rejectUnsupportedReferences('NanoGPT', body.references);
     } catch (err) {
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
+    const customApiUrl = resolveSdApiUrl(body);
     let key;
     try {
-        key = resolveSdSecret(ctx, [SECRET_KEYS.NANOGPT]);
+        key = resolveSdSecret(ctx, [SECRET_KEYS.NANOGPT], { allowEmpty: Boolean(customApiUrl) });
     } catch (err) {
         console.warn('NanoGPT key not found.');
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
     try {
-        const apiUrl = resolveNanoGptUrl(body.api_url);
+        const apiUrl = resolveNanoGptUrl(resolveSdApiUrl(body));
         const outgoing = stripInternalSdDispatchFields(body);
         console.debug('NanoGPT request:', outgoing);
 
@@ -73,7 +82,7 @@ export async function dispatchSdNanoGpt(ctx) {
             method: 'POST',
             body: JSON.stringify(outgoing),
             headers: {
-                'x-api-key': key,
+                ...buildSdAuthHeaders(ctx, key, { mode: 'header', name: 'x-api-key' }),
                 'Content-Type': 'application/json',
             },
             signal: ctx.signal,
@@ -101,7 +110,15 @@ export async function dispatchSdNanoGpt(ctx) {
 
         /** @type {any} */
         const data = await result.json();
-        const image = data?.data?.[0]?.b64_json;
+        const choice = data?.data?.[0];
+        let image = choice?.b64_json;
+
+        // Large images are returned as a download URL instead of inline base64.
+        if (!image && choice?.url) {
+            const buffer = await downloadGeneratedImageBuffer(choice.url, apiUrl, ctx);
+            image = buffer.toString('base64');
+        }
+
         if (!image) {
             console.warn('NanoGPT returned invalid data.');
             const err = new Error('NanoGPT returned invalid data');
@@ -116,8 +133,6 @@ export async function dispatchSdNanoGpt(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify({ image })));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

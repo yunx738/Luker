@@ -12,7 +12,7 @@ import { NamedDocRepo } from '../../../src/storage/repositories/named-doc-repo.j
 import { GroupRepo } from '../../../src/storage/repositories/group-repo.js';
 import { StatsRepo } from '../../../src/storage/repositories/stats-repo.js';
 import { isReadOnly, setReadOnly } from '../../../src/storage/read-only-mode.js';
-import { CONTRACT_HARNESSES, makeMultiHandleFsEngine } from '../harness/contract-harness.js';
+import { makeTempFsEngineHarness, makeMultiHandleFsEngine } from '../harness/contract-harness.js';
 
 // Bind a full RepoSet to the given engine — used by tests that only need a
 // MigrationRunner instance to inspect constructor wiring (no Repo I/O).
@@ -546,7 +546,7 @@ describe('MigrationRunner: constructor validation', () => {
     });
 
     test('constructor accepts categories option with all-true default', async () => {
-        const harness = await CONTRACT_HARNESSES[0].make(); // fs harness
+        const harness = await makeTempFsEngineHarness(); // fs harness
         try {
             const repos = buildReposForTest(harness.engine);
             const runner = new MigrationRunner({
@@ -564,7 +564,7 @@ describe('MigrationRunner: constructor validation', () => {
     });
 
     test('constructor accepts categories option with explicit values', async () => {
-        const harness = await CONTRACT_HARNESSES[0].make();
+        const harness = await makeTempFsEngineHarness();
         try {
             const repos = buildReposForTest(harness.engine);
             const runner = new MigrationRunner({
@@ -586,7 +586,7 @@ describe('MigrationRunner: constructor validation', () => {
         // against the canonical DEFAULT_CATEGORIES shape, so a typo like
         // `chts: true` is dropped rather than enabling a non-existent
         // section. Without this guard a typo silently turns a section off.
-        const harness = await CONTRACT_HARNESSES[0].make();
+        const harness = await makeTempFsEngineHarness();
         try {
             const repos = buildReposForTest(harness.engine);
             const runner = new MigrationRunner({
@@ -610,8 +610,8 @@ describe('MigrationRunner: constructor validation', () => {
 
 describe('MigrationRunner: categories filter', () => {
     test('chats:true only copies chats, skips others', async () => {
-        const srcHarness = await CONTRACT_HARNESSES[0].make();
-        const dstHarness = await CONTRACT_HARNESSES[0].make();
+        const srcHarness = await makeTempFsEngineHarness();
+        const dstHarness = await makeTempFsEngineHarness();
         try {
             const srcRepos = buildReposForTest(srcHarness.engine);
             const dstRepos = buildReposForTest(dstHarness.engine);
@@ -657,8 +657,8 @@ describe('MigrationRunner: categories filter', () => {
     });
 
     test('presets:false ALSO skips preset_states', async () => {
-        const srcHarness = await CONTRACT_HARNESSES[0].make();
-        const dstHarness = await CONTRACT_HARNESSES[0].make();
+        const srcHarness = await makeTempFsEngineHarness();
+        const dstHarness = await makeTempFsEngineHarness();
         try {
             const srcRepos = buildReposForTest(srcHarness.engine);
             const dstRepos = buildReposForTest(dstHarness.engine);
@@ -681,9 +681,9 @@ describe('MigrationRunner: categories filter', () => {
     });
 
     test('settings category gates globalStates independently of namedDocs', async () => {
-        const srcHarness = await CONTRACT_HARNESSES[0].make();
-        const dstSettingsOnly = await CONTRACT_HARNESSES[0].make();
-        const dstPresetsOnly = await CONTRACT_HARNESSES[0].make();
+        const srcHarness = await makeTempFsEngineHarness();
+        const dstSettingsOnly = await makeTempFsEngineHarness();
+        const dstPresetsOnly = await makeTempFsEngineHarness();
         try {
             const srcRepos = buildReposForTest(srcHarness.engine);
             const dstSettingsRepos = buildReposForTest(dstSettingsOnly.engine);
@@ -768,8 +768,8 @@ describe('MigrationRunner: destHandle', () => {
     });
 
     test('omitted destHandle defaults to srcHandle (backward compat)', async () => {
-        const srcHarness = await CONTRACT_HARNESSES[0].make();
-        const dstHarness = await CONTRACT_HARNESSES[0].make();
+        const srcHarness = await makeTempFsEngineHarness();
+        const dstHarness = await makeTempFsEngineHarness();
         try {
             const srcRepos = buildReposForTest(srcHarness.engine);
             const dstRepos = buildReposForTest(dstHarness.engine);
@@ -846,5 +846,179 @@ describe('MigrationRunner: destHandle', () => {
             fs.rmSync(srcRoot, { recursive: true, force: true });
             fs.rmSync(dstRoot, { recursive: true, force: true });
         }
+    });
+
+    test('supports independent globalStates flag without breaking 7-key callers', async () => {
+        const allFalse = {
+            settings: false, presets: false, namedDocs: false,
+            worlds: false, chats: false, groups: false, stats: false,
+        };
+        const makeCaseRepos = () => {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-gs-split-'));
+            const srcHarness = makeMultiHandleFsEngine({ root: path.join(root, 'src') });
+            const dstHarness = makeMultiHandleFsEngine({ root: path.join(root, 'dst') });
+            srcHarness.dirsForHandle('u');
+            dstHarness.dirsForHandle('u');
+            return {
+                root,
+                srcRepos: buildReposForTest(srcHarness.engine),
+                dstRepos: buildReposForTest(dstHarness.engine),
+                backupRoot: path.join(root, '_backups'),
+                srcRoot: path.join(root, 'src', 'u'),
+            };
+        };
+
+        // Case 1: settings=true, globalStates=false copies settings only.
+        const c1 = makeCaseRepos();
+        try {
+            await c1.srcRepos.settings.save('u', { marker: 'src-settings' });
+            await c1.srcRepos.namedDoc.save('u', 'globalStates', 'gs1', { marker: 'src-gs' });
+            await c1.dstRepos.namedDoc.save('u', 'globalStates', 'gs1', { marker: 'dst-gs' });
+            const runner = new MigrationRunner({
+                sourceRepos: c1.srcRepos,
+                destRepos: c1.dstRepos,
+                snapshotPaths: { backupRoot: c1.backupRoot, getUserRoot: () => c1.srcRoot },
+                categories: { ...allFalse, settings: true, globalStates: false },
+                skipInternalSnapshot: true,
+            });
+            await runner.migrateUser('u');
+            expect(await c1.dstRepos.settings.get('u')).toEqual({ marker: 'src-settings' });
+            expect(await c1.dstRepos.namedDoc.get('u', 'globalStates', 'gs1')).toEqual({ marker: 'dst-gs' });
+        } finally {
+            fs.rmSync(c1.root, { recursive: true, force: true });
+        }
+
+        // Case 2: settings=false, globalStates=true copies globalStates only.
+        const c2 = makeCaseRepos();
+        try {
+            await c2.srcRepos.settings.save('u', { marker: 'src-settings' });
+            await c2.dstRepos.settings.save('u', { marker: 'dst-settings' });
+            await c2.srcRepos.namedDoc.save('u', 'globalStates', 'gs1', { marker: 'src-gs' });
+            const runner = new MigrationRunner({
+                sourceRepos: c2.srcRepos,
+                destRepos: c2.dstRepos,
+                snapshotPaths: { backupRoot: c2.backupRoot, getUserRoot: () => c2.srcRoot },
+                categories: { ...allFalse, settings: false, globalStates: true },
+                skipInternalSnapshot: true,
+            });
+            await runner.migrateUser('u');
+            expect(await c2.dstRepos.settings.get('u')).toEqual({ marker: 'dst-settings' });
+            expect(await c2.dstRepos.namedDoc.get('u', 'globalStates', 'gs1')).toEqual({ marker: 'src-gs' });
+        } finally {
+            fs.rmSync(c2.root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe.each([
+    ['fs', 'sqlite'],
+    ['sqlite', 'fs'],
+])('MigrationRunner standalone preset states and orphan group chats (%s -> %s)', (srcKind, dstKind) => {
+    let tmpRoot, src, dst;
+
+    beforeEach(() => {
+        tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `luker-runner-${srcKind}2${dstKind}-`));
+        src = buildHarness(srcKind, path.join(tmpRoot, 'src'));
+        dst = buildHarness(dstKind, path.join(tmpRoot, 'dst'));
+    });
+
+    afterEach(() => {
+        setReadOnly(false);
+        src.cleanup();
+        dst.cleanup();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    });
+
+    test('preserves character-bound preset states without parent presets and unreferenced group chats with sidecars', async () => {
+        await src.repos.preset.save(src.handle, 'openai', 'Default', { temperature: 0.8 });
+        await src.repos.preset.setState(src.handle, 'openai', 'Default', 'workbench', { turns: 2 });
+        // Character-bound preset states stored under synthetic keys with no parent preset row.
+        await src.repos.preset.setState(src.handle, 'openai', '__char_bound__Alice.png', 'cpa_iter', {
+            sessions: [{ id: 's1', draft: 'bound-alice' }],
+        });
+        await src.repos.preset.setState(src.handle, 'kobold', '__char_bound__Bob.png', 'cpa_iter', {
+            sessions: [{ id: 's2', draft: 'bound-bob' }],
+        });
+
+        // Group referencing gc-linked (with duplicate entry to verify deduplication) plus an orphan group chat not listed in any group doc.
+        await src.repos.group.save(src.handle, 'grp-linked', {
+            id: 'grp-linked',
+            name: 'Linked Group',
+            chats: ['gc-linked', 'gc-linked'],
+        });
+        await src.repos.chat.save(
+            src.handle, null, 'gc-linked',
+            { chat_metadata: { note: 'linked' }, user_name: 'U' },
+            [{ name: 'U', mes: 'linked message' }],
+            null,
+            { isGroup: true, groupId: 'gc-linked' },
+        );
+        await src.repos.chat.setState(
+            src.handle, null, 'gc-linked', 'memory-graph',
+            { nodes: ['linked-node'] },
+            { isGroup: true, groupId: 'gc-linked' },
+        );
+
+        await src.repos.chat.save(
+            src.handle, null, 'gc-orphan',
+            { chat_metadata: { note: 'orphan' }, user_name: 'U' },
+            [{ name: 'U', mes: 'orphan group message' }],
+            null,
+            { isGroup: true, groupId: 'gc-orphan' },
+        );
+        await src.repos.chat.setState(
+            src.handle, null, 'gc-orphan', 'memory-graph',
+            { nodes: ['orphan-node'] },
+            { isGroup: true, groupId: 'gc-orphan' },
+        );
+
+        const listAllCalls = [];
+        const origListAll = src.repos.chat.listAll.bind(src.repos.chat);
+        src.repos.chat.listAll = async (...args) => {
+            listAllCalls.push(args);
+            return origListAll(...args);
+        };
+
+        const backupRoot = path.join(tmpRoot, '_storage-migrations');
+        const runner = new MigrationRunner({
+            sourceRepos: src.repos,
+            destRepos: dst.repos,
+            snapshotPaths: {
+                dataRoot: tmpRoot,
+                backupRoot,
+                getUserRoot: () => src.userDir,
+            },
+        });
+
+        const result = await runner.migrateUser(src.handle);
+        expect(result.verified).toBe(true);
+        expect(result.presets).toBe(1);
+        expect(result.preset_states).toBe(3);
+        expect(result.chats).toBe(2);
+        expect(result.chat_states).toBe(2);
+
+        // Uncapped chat enumeration without arbitrary limit parameter.
+        expect(listAllCalls).toEqual([[src.handle]]);
+
+        // Standalone preset states exist on destination without creating phantom parent presets.
+        expect(await dst.repos.preset.get(dst.handle, 'openai', '__char_bound__Alice.png')).toBeNull();
+        expect(await dst.repos.preset.getState(dst.handle, 'openai', '__char_bound__Alice.png', 'cpa_iter')).toEqual({
+            sessions: [{ id: 's1', draft: 'bound-alice' }],
+        });
+        expect(await dst.repos.preset.getState(dst.handle, 'koboldhorde', '__char_bound__Bob.png', 'cpa_iter')).toEqual({
+            sessions: [{ id: 's2', draft: 'bound-bob' }],
+        });
+
+        // Orphan group chat and its sidecar are preserved alongside linked group chat.
+        const dstOrphanChat = await dst.repos.chat.get(
+            dst.handle, null, 'gc-orphan',
+            { isGroup: true, groupId: 'gc-orphan' },
+        );
+        expect(dstOrphanChat).not.toBeNull();
+        expect(dstOrphanChat.body).toEqual([{ name: 'U', mes: 'orphan group message' }]);
+        expect(await dst.repos.chat.getState(
+            dst.handle, null, 'gc-orphan', 'memory-graph',
+            { isGroup: true, groupId: 'gc-orphan' },
+        )).toEqual({ nodes: ['orphan-node'] });
     });
 });

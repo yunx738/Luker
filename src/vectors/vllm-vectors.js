@@ -1,10 +1,16 @@
-import fetch from 'node-fetch';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
+
+const fetch = guardAbortedFetch(rawFetch);
 import urlJoin from 'url-join';
 import { setAdditionalHeadersByType } from '../additional-headers.js';
 import { TEXTGEN_TYPES } from '../constants.js';
+import { parseRequestedSecretId, parseStrictSecretId } from '../secrets/manager.js';
 import { trimV1 } from '../util.js';
 import { normalizeProviderBaseUrl } from '../util/base-url.js';
+import { resolveReverseProxyUrl } from '../util/upstream-endpoint.js';
 import { attachInspectionEndpoint, getInspectionAbortSignal } from '../request-inspector.js';
+import { parseVectorJsonResponse, resolveVectorFetch } from './errors.js';
 
 /**
  * Gets the vector for the given text from VLLM
@@ -20,25 +26,32 @@ export async function getVllmBatchVector(texts, apiUrl, model, directories, sour
     const settings = sourceSettings || {};
     const reverseProxy = typeof settings.reverseProxy === 'string' ? settings.reverseProxy.trim() : '';
     const proxyPassword = typeof settings.proxyPassword === 'string' ? settings.proxyPassword : '';
-    const secretId = typeof settings.secretId === 'string' && settings.secretId.trim()
-        ? settings.secretId.trim()
-        : null;
+    const secretId = settings.secretId || (request ? parseRequestedSecretId(request) : '');
+    const strictSecretId = parseStrictSecretId(settings.strictSecretId)
+        || parseStrictSecretId(settings.strict_secret_id)
+        || parseStrictSecretId(request);
 
-    const baseUrl = normalizeProviderBaseUrl('vllm', reverseProxy || apiUrl);
+    const baseUrl = reverseProxy
+        ? resolveReverseProxyUrl('vllm', reverseProxy)
+        : normalizeProviderBaseUrl('vllm', apiUrl);
     const url = new URL(urlJoin(trimV1(baseUrl), '/v1/embeddings'));
 
     const headers = {};
-    if (reverseProxy && proxyPassword) {
-        headers['Authorization'] = `Bearer ${proxyPassword}`;
+    if (reverseProxy) {
+        if (proxyPassword) {
+            headers['Authorization'] = `Bearer ${proxyPassword}`;
+        }
+        setAdditionalHeadersByType(headers, null, baseUrl, directories, null);
     } else {
-        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.VLLM, baseUrl, directories, secretId);
+        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.VLLM, baseUrl, directories, secretId, strictSecretId);
     }
 
     const body = { input: texts, model };
     const authForFingerprint = headers['Authorization'] || '';
     if (request) attachInspectionEndpoint(request, url.toString(), String(authForFingerprint), body);
 
-    const response = await fetch(url, {
+    const fetchImpl = resolveVectorFetch(fetch, request);
+    const response = await fetchImpl(url, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -54,7 +67,7 @@ export async function getVllmBatchVector(texts, apiUrl, model, directories, sour
     }
 
     /** @type {any} */
-    const data = await response.json();
+    const data = await parseVectorJsonResponse(response, 'vllm');
 
     if (!Array.isArray(data?.data)) {
         throw new Error('API response was not an array');

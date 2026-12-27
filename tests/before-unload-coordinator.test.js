@@ -352,8 +352,8 @@ describe('before-unload-coordinator + settings-save-coordinator refresh/unload f
             }, { once: true });
         }));
 
-        const settingsRead = readResourceText('/api/settings/fields?account=u1');
-        const fieldRead = readResourceText('/api/settings/field?account=u1&path=%2Fswipes');
+        const settingsRead = readResourceText('/api/settings/fields?account=u1', { retryOnInvalidation: false });
+        const fieldRead = readResourceText('/api/settings/field?account=u1&path=%2Fswipes', { retryOnInvalidation: false });
         const themeRead = readResourceText('/api/themes/list?account=u1');
 
         invalidateSettingsResourceReads();

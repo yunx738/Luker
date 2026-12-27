@@ -2,8 +2,9 @@
 //
 // Small building blocks shared by workbench pages, built on top of lens-shared/ui.js.
 
-import { i18n } from '../i18n.js';
+import { i18n, translate } from '../i18n.js';
 import { h } from '../../../lens-shared/util.js';
+import { openNativePopupDialog } from '../../../lib/popup-dialog.js';
 import {
     button as sharedButton,
     iconButton as sharedIconButton,
@@ -114,9 +115,34 @@ export function segmented(options, value, onChange, { ariaLabel = '', className 
     return sharedSegmented(options, value, onChange, { ariaLabel, className, renderIcon: icon });
 }
 
-/** <select> with plain-text options. `follow` greys it out when the first option is picked. */
-export function select(options, value, onChange, { ariaLabel = '', follow = false, className = '', disabled = false } = {}) {
-    return selectInput(options, value, onChange, { ariaLabel, follow, className, disabled });
+/** Unified luker-select with plain-text options. `follow` greys it out when the first option is picked. */
+export function select(options, value, onChange, {
+    ariaLabel = '',
+    follow = false,
+    className = '',
+    disabled = false,
+    dataset = null,
+    searchable = 'auto',
+    allowClear = false,
+    placeholder = '',
+    searchPlaceholder = '',
+    emptyText = '',
+    dropdownClassName = '',
+} = {}) {
+    return selectInput(options, value, onChange, {
+        ariaLabel,
+        follow,
+        className,
+        disabled,
+        dataset,
+        searchable,
+        allowClear,
+        placeholder,
+        searchPlaceholder,
+        emptyText,
+        dropdownClassName,
+        translate: i18n,
+    });
 }
 
 /**
@@ -128,7 +154,7 @@ export function select(options, value, onChange, { ariaLabel = '', follow = fals
 export function simpleNavBar({ activeTab = 'simple', onSelectTab, onSwitchAdvanced }) {
     const tabs = [
         { id: 'simple', label: i18n('Quick Setup'), iconName: 'home' },
-        { id: 'ask', label: i18n('Q&A'), iconName: 'ask' },
+        { id: 'ask', label: translate('AI Assistant', 'wb_ai_assistant'), iconName: 'ask' },
         { id: 'hist', label: i18n('Change history'), shortLabel: i18n('History'), iconName: 'history' },
         { id: 'api', label: i18n('API & Presets'), shortLabel: i18n('API'), iconName: 'plug' },
     ];
@@ -206,6 +232,12 @@ export function helpButton(title, items) {
             if (!doc?.body) return;
 
             for (const existing of doc.querySelectorAll('dialog.wb-help-dialog')) {
+                if (typeof existing.__wbCancelImport === 'function') {
+                    try {
+                        existing.__wbCancelImport();
+                        continue;
+                    } catch { /* ignore */ }
+                }
                 try {
                     if (typeof existing.close === 'function' && existing.open) existing.close();
                 } catch { /* ignore */ }
@@ -214,30 +246,9 @@ export function helpButton(title, items) {
 
             const dlgTitle = resolveTitle();
             const listItems = resolveItems();
-            const dlg = h('dialog', {
-                class: 'wb-help-dialog lw-surface',
-                dataset: { theme: detectHelpDialogTheme(doc) },
-                'aria-label': dlgTitle,
-            });
+            let dialogHandle = null;
 
-            let closed = false;
-            const close = ({ restoreFocus = true } = {}) => {
-                if (closed) return;
-                closed = true;
-                try {
-                    if (typeof dlg.close === 'function' && dlg.open) dlg.close();
-                } catch { /* ignore */ }
-                dlg.remove();
-                if (restoreFocus && triggerEl?.isConnected && typeof triggerEl.focus === 'function') {
-                    try {
-                        triggerEl.focus({ preventScroll: true });
-                    } catch {
-                        triggerEl.focus();
-                    }
-                }
-            };
-
-            const closeBtn = iconButton('x', i18n('Close'), () => close(), {
+            const closeBtn = iconButton('x', i18n('Close'), () => dialogHandle?.close?.(), {
                 className: 'wb-help-close',
                 size: 15,
             });
@@ -257,39 +268,15 @@ export function helpButton(title, items) {
                     h('span', { class: 'wb-help-text', text: String(entry.text || '') }));
             }));
 
-            dlg.append(head, body);
-            dlg.addEventListener('click', (e) => {
-                if (e.target === dlg) close();
+            dialogHandle = openNativePopupDialog({
+                content: [head, body],
+                className: 'wb-help-dialog lw-surface',
+                ariaLabel: dlgTitle,
+                host: doc.body,
+                initialFocus: () => closeBtn,
             });
-            dlg.addEventListener('cancel', (e) => {
-                e.preventDefault();
-                close();
-            });
-            dlg.addEventListener('keydown', (e) => {
-                if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    close();
-                }
-            });
-
-            doc.body.appendChild(dlg);
-            if (typeof dlg.showModal === 'function') {
-                try {
-                    dlg.showModal();
-                } catch {
-                    dlg.setAttribute('open', '');
-                }
-            } else {
-                dlg.setAttribute('open', '');
-            }
-            if (typeof closeBtn?.focus === 'function') {
-                try {
-                    closeBtn.focus({ preventScroll: true });
-                } catch {
-                    closeBtn.focus();
-                }
-            }
+            dialogHandle.dlg.dataset.theme = detectHelpDialogTheme(doc);
+            dialogHandle.dlg.__wbCancelImport = () => dialogHandle?.close?.();
         },
     }, '?');
 }

@@ -53,6 +53,7 @@ const SOURCE_RULES = {
     // https://platform.claude.com/docs/en/api/overview
     claude: { basePath: '/v1' },
     // https://docs.mistral.ai/api/
+    mistralai: { basePath: '/v1' },
     mistral: { basePath: '/v1' },
     // https://api-docs.deepseek.com/ (base_url is the host; /v1 is an alias)
     deepseek: { basePath: '' },
@@ -68,7 +69,22 @@ const SOURCE_RULES = {
     // https://docs.cloud.google.com/gemini-enterprise-agent-platform/reference/models/inference
     vertexai: { basePath: '', stripVersion: true, stripModelEndpoint: true },
     // https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/chat
+    azure_openai: { basePath: '' },
     azure: { basePath: '' },
+    // https://platform.minimax.io/docs/api-reference/text-post
+    minimax: { basePath: '/v1' },
+    // https://console.groq.com/docs/openai
+    groq: { basePath: '/openai/v1' },
+    // https://docs.fireworks.ai/api-reference/introduction
+    fireworks: { basePath: '/inference/v1' },
+    // https://docs.aimlapi.com/api-references/text-models-llm
+    aimlapi: { basePath: '/v1' },
+    // https://enter.pollinations.ai/api/docs
+    pollinations: { basePath: '/v1' },
+    // https://docs.perplexity.ai/api-reference/chat-completions-post
+    perplexity: { basePath: '' },
+    // https://docs.ai21.com/reference/jamba-15-api-ref
+    ai21: { basePath: '/studio/v1' },
 
     // Embeddings.
     // https://github.com/openai/openai-openapi
@@ -163,4 +179,66 @@ function stripEndpointSuffix(path) {
         }
     }
     return path;
+}
+
+const SINGLE_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+const MULTI_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+
+/**
+ * Builds an HTTPS URL by interpolating a validated DNS label (or dot-separated
+ * labels) before a fixed trusted domain suffix, then re-validates the parsed
+ * URL to prevent authority/userinfo/host hijacking.
+ *
+ * @param {object} options
+ * @param {unknown} options.subdomain Untrusted subdomain label(s)
+ * @param {string} options.suffix Trusted domain suffix starting with `.` (e.g. `.chutes.ai`)
+ * @param {string} [options.path=''] URL path beginning with `/`
+ * @param {boolean} [options.allowMultipleLabels=false] Allow dot-separated DNS labels
+ * @param {string} [options.fieldName='subdomain'] Field name for 400 error reporting
+ * @returns {string}
+ */
+export function buildValidatedSubdomainUrl({
+    subdomain,
+    suffix,
+    path = '',
+    allowMultipleLabels = false,
+    fieldName = 'subdomain',
+}) {
+    const raw = typeof subdomain === 'string' ? subdomain.trim() : '';
+    const pattern = allowMultipleLabels ? MULTI_DNS_LABEL_RE : SINGLE_DNS_LABEL_RE;
+    if (!raw || !pattern.test(raw)) {
+        throw Object.assign(new Error(`Invalid ${fieldName}.`), {
+            status: 400,
+            code: 'invalid_url',
+        });
+    }
+
+    const candidateUrl = `https://${raw}${suffix}${path}`;
+    let parsed;
+    try {
+        parsed = new URL(candidateUrl);
+    } catch {
+        throw Object.assign(new Error(`Invalid ${fieldName}.`), {
+            status: 400,
+            code: 'invalid_url',
+        });
+    }
+
+    // RFC 1035 limits DNS hostnames to 253 ASCII characters.
+    const expectedSuffix = suffix.toLowerCase();
+    if (
+        parsed.protocol !== 'https:'
+        || !parsed.hostname.toLowerCase().endsWith(expectedSuffix)
+        || parsed.hostname.length > 253
+        || parsed.username !== ''
+        || parsed.password !== ''
+        || parsed.port !== ''
+    ) {
+        throw Object.assign(new Error(`Invalid ${fieldName}.`), {
+            status: 400,
+            code: 'invalid_url',
+        });
+    }
+
+    return parsed.toString().replace(/\/$/, '');
 }

@@ -5,11 +5,14 @@ import { fileURLToPath } from 'node:url';
 import isDocker from 'is-docker';
 import { applyYamlChanges, materializeSeed, parseYamlConfigDocument } from './seed.js';
 import { SETTINGS_ONBOARDING_IDS } from '../../public/scripts/lib/settings-onboarding-state.js';
+import { resolveLatestBundleOutputDir } from '../../src/frontend-bundles/prebuilt.js';
 
 const repository = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const mapping = value => value !== null && typeof value === 'object' && !Array.isArray(value)
     && (Object.getPrototypeOf(value) === null || Object.getPrototypeOf(Object.getPrototypeOf(value)) === null);
-const READY_TIMEOUT_MS = 60_000;
+// Cold dual-stage frontend bundling (Webpack 5 + Rollup WASM) on 4-vCPU CI runners
+// can exceed 60s under parallel workers, matching the 120s fixture/Playwright budgets.
+const READY_TIMEOUT_MS = 120_000;
 // eslint-disable-next-line no-control-regex
 const ANSI_ESCAPE = /\u001b\[[0-9;]*[a-zA-Z]/g;
 
@@ -117,6 +120,7 @@ export async function startServer(options = {}) {
             cwd: repository,
             env: extraEnv,
             readyLine: { pattern: '\\[[^\\]]+\\] Luker is listening on .+' },
+            readyTimeoutMs: READY_TIMEOUT_MS,
         });
         const actual = /\bIPv([46]):\s+(\S+)/.exec(normalizeReadinessLine(lease.readyLine));
         if (!actual) {
@@ -200,8 +204,5 @@ export async function startServer(options = {}) {
 
 export function resolveWarmupBundlesDir(dataRoot) {
     const cache = isDocker() ? path.join(repository, 'dist', '_webpack') : path.join(dataRoot, '_webpack');
-    if (!fs.existsSync(cache)) return null;
-    return fs.readdirSync(cache)
-        .map(name => path.join(cache, name, 'output'))
-        .find(directory => fs.existsSync(path.join(directory, 'lib.core.bundle.js'))) || null;
+    return resolveLatestBundleOutputDir(cache).dir;
 }

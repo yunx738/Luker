@@ -22,6 +22,7 @@
  *     scope. The character's `avatar` is the characterFile id.
  *   - PRESET_DELETED → cascade-delete every preset-scope skill keyed on the
  *     deleted preset's `name`.
+ *   - PRESET_RENAMED → migrate the per-preset prompt flag from old name to new name.
  *
  * Card-bound preset materialization to character scope: if a
  * character card embeds BOTH its own skills payload AND a card-bound preset
@@ -98,44 +99,6 @@ export function mergePayloads(payloads) {
 }
 
 /**
- * Cascade-delete all skills in a scope. Used by the character and preset
- * delete hooks. Failures on individual deletions are swallowed (logged)
- * so a single broken skill can't block the rest of the cleanup.
- *
- * @param {object} opts
- * @param {object} opts.context
- * @param {object} opts.scope
- * @returns {Promise<{deleted: number, failed: number}>}
- */
-export async function cascadeDeleteSkillsInScope({ context, scope } = {}) {
-    if (!context || !context.skills) return { deleted: 0, failed: 0 };
-    if (!scope || typeof scope !== 'object') return { deleted: 0, failed: 0 };
-    let list;
-    try {
-        list = await context.skills.list({ scope });
-    } catch (e) {
-        // eslint-disable-next-line no-console
-        console.warn('[skill-embed-lifecycle] cascade-delete list failed:', e?.message || e);
-        return { deleted: 0, failed: 0 };
-    }
-    if (!Array.isArray(list) || list.length === 0) return { deleted: 0, failed: 0 };
-    let deleted = 0;
-    let failed = 0;
-    for (const skill of list) {
-        if (!skill || typeof skill.name !== 'string') continue;
-        try {
-            await context.skills.delete(scope, skill.name);
-            deleted += 1;
-        } catch (e) {
-            // eslint-disable-next-line no-console
-            console.warn(`[skill-embed-lifecycle] cascade-delete failed for ${skill.name}:`, e?.message || e);
-            failed += 1;
-        }
-    }
-    return { deleted, failed };
-}
-
-/**
  * Per-character-import check, mounted on CHAT_CHANGED. Runs the import
  * dialog if the active character has an embedded skills payload and the
  * user hasn't already responded to it for this avatar.
@@ -160,18 +123,24 @@ export async function checkCharEmbeddedSkills({ context, t = (s) => s } = {}) {
     if (accountStorage && accountStorage.getItem && accountStorage.getItem(promptKey)) {
         return;
     }
-    if (accountStorage && accountStorage.setItem) {
-        accountStorage.setItem(promptKey, 'true');
-    }
 
     const merged = mergePayloads(payloads);
     if (!merged) return;
     const targetScope = { kind: 'character', characterFile: avatar };
     try {
-        await runEmbedImportFlow({ context, payload: merged, targetScope, t });
+        const result = await runEmbedImportFlow({ context, payload: merged, targetScope, t });
+        if (result?.error) {
+            // eslint-disable-next-line no-console
+            console.error('[skill-embed-lifecycle] character embed import failed:', result.error);
+            return;
+        }
+        if (accountStorage && accountStorage.setItem) {
+            accountStorage.setItem(promptKey, 'true');
+        }
     } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn('[skill-embed-lifecycle] character embed import failed:', e?.message || e);
+        console.error('[skill-embed-lifecycle] character embed import failed:', e);
+        globalThis.toastr?.error?.(String(e?.message || e));
     }
 }
 
@@ -199,16 +168,22 @@ export async function checkPresetEmbeddedSkills(event, { context, t = (s) => s }
     if (accountStorage && accountStorage.getItem && accountStorage.getItem(promptKey)) {
         return;
     }
-    if (accountStorage && accountStorage.setItem) {
-        accountStorage.setItem(promptKey, 'true');
-    }
 
     const targetScope = { kind: 'preset', name: presetName };
     try {
-        await runEmbedImportFlow({ context, payload, targetScope, t });
+        const result = await runEmbedImportFlow({ context, payload, targetScope, t });
+        if (result?.error) {
+            // eslint-disable-next-line no-console
+            console.error('[skill-embed-lifecycle] preset embed import failed:', result.error);
+            return;
+        }
+        if (accountStorage && accountStorage.setItem) {
+            accountStorage.setItem(promptKey, 'true');
+        }
     } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn('[skill-embed-lifecycle] preset embed import failed:', e?.message || e);
+        console.error('[skill-embed-lifecycle] preset embed import failed:', e);
+        globalThis.toastr?.error?.(String(e?.message || e));
     }
 }
 
@@ -227,16 +202,12 @@ export async function onCharacterDeletedCascade(event, { context } = {}) {
     if (accountStorage && accountStorage.removeItem) {
         accountStorage.removeItem(CHARACTER_PROMPT_KEY(avatar));
     }
-    await cascadeDeleteSkillsInScope({
-        context,
-        scope: { kind: 'character', characterFile: avatar },
-    });
 }
 
 /**
- * Character rename handler. Migrates the per-character prompt flag and moves
- * character-scope skills to the new avatar filename so renaming or replacing
- * a card with a new display name keeps installed skills and does not re-prompt.
+ * Character rename handler. Migrates the per-character prompt flag synchronously
+ * without issuing a redundant network scope rename (the server atomic rename
+ * already moves character-scope skills and invalidates the skill memory index).
  *
  * @param {string} oldAvatar
  * @param {string} newAvatar
@@ -256,43 +227,56 @@ export async function onCharacterRenamedCascade(oldAvatar, newAvatar, { context 
             accountStorage.removeItem(oldKey);
         }
     }
-    if (!context.skills?.renameScope) return;
-    try {
-        await context.skills.renameScope({ kind: 'character', characterFile: from }, to);
-    } catch (e) {
-        if (e?.status !== 404) {
-            // eslint-disable-next-line no-console
-            console.warn('[skill-embed-lifecycle] character skills rename failed:', e?.message || e);
-        }
-    }
 }
 
 /**
- * Preset delete handler. Removes preset-scope skills keyed on the deleted
- * preset's `name` + clears the "prompted for this preset" memory.
+ * Preset delete handler. Clears the "prompted for this preset" memory
+ * synchronously without issuing a redundant network skill cascade (the
+ * server atomic preset delete already moves or deletes preset-scope skills).
  *
  * @param {object} event - { name } (other fields like apiId are accepted but ignored)
  * @param {object} opts - { context }
  */
 export async function onPresetDeletedCascade(event, { context } = {}) {
+    if (event?.origin?.kind === 'character') return;
     const name = String(event?.name || '').trim();
     if (!name || !context) return;
     const accountStorage = context.accountStorage || globalThis.accountStorage;
     if (accountStorage && accountStorage.removeItem) {
         accountStorage.removeItem(PRESET_PROMPT_KEY(name));
     }
-    await cascadeDeleteSkillsInScope({
-        context,
-        scope: { kind: 'preset', name },
-    });
+}
+
+/**
+ * Preset rename handler. Migrates the "prompted for this preset" memory
+ * synchronously after server-confirmed preset rename without issuing a
+ * redundant network scope rename (the server atomic preset rename already
+ * moves preset-scope skills and invalidates the skill memory index).
+ *
+ * @param {object} event - { oldName, newName, origin? }
+ * @param {{ context?: object }} [opts]
+ */
+export async function onPresetRenamedCascade(event, { context } = {}) {
+    if (event?.origin?.kind === 'character') return;
+    const from = String(event?.oldName || '').trim();
+    const to = String(event?.newName || '').trim();
+    if (!from || !to || from === to || !context) return;
+    const accountStorage = context.accountStorage || globalThis.accountStorage;
+    if (accountStorage && accountStorage.getItem && accountStorage.setItem && accountStorage.removeItem) {
+        const oldKey = PRESET_PROMPT_KEY(from);
+        const newKey = PRESET_PROMPT_KEY(to);
+        const existing = accountStorage.getItem(oldKey);
+        if (existing !== null) {
+            accountStorage.setItem(newKey, existing);
+            accountStorage.removeItem(oldKey);
+        }
+    }
 }
 
 /**
  * Cascade-delete orch-preset-scope skills when the corresponding
  * orchestrator preset (mode, name) is removed. Uses the atomic scope-level
- * DELETE endpoint (Task 2's `deleteScope` client method), which is
- * one round-trip vs the per-skill loop `cascadeDeleteSkillsInScope`
- * uses for the older OAI-preset path.
+ * DELETE endpoint (Task 2's `deleteScope` client method).
  *
  * @param {{mode: string, name: string}} event
  * @param {{context: object}} deps
@@ -341,16 +325,22 @@ export async function checkOrchPresetEmbeddedSkills(event, { context, t = (s) =>
     if (accountStorage && accountStorage.getItem && accountStorage.getItem(promptKey)) {
         return;
     }
-    if (accountStorage && accountStorage.setItem) {
-        accountStorage.setItem(promptKey, 'true');
-    }
 
     const targetScope = { kind: 'orch-preset', mode, name };
     try {
-        await runEmbedImportFlow({ context, payload, targetScope, t });
+        const result = await runEmbedImportFlow({ context, payload, targetScope, t });
+        if (result?.error) {
+            // eslint-disable-next-line no-console
+            console.error('[skill-embed-lifecycle] orch-preset embed import failed:', result.error);
+            return;
+        }
+        if (accountStorage && accountStorage.setItem) {
+            accountStorage.setItem(promptKey, 'true');
+        }
     } catch (e) {
         // eslint-disable-next-line no-console
-        console.warn('[skill-embed-lifecycle] orch-preset embed import failed:', e?.message || e);
+        console.error('[skill-embed-lifecycle] orch-preset embed import failed:', e);
+        globalThis.toastr?.error?.(String(e?.message || e));
     }
 }
 
@@ -426,6 +416,16 @@ export function registerSkillEmbedLifecycle({ context, t = (s) => s } = {}) {
             } catch (err) {
                 // eslint-disable-next-line no-console
                 console.warn('[skill-embed-lifecycle] PRESET_DELETED cascade failed:', err?.message || err);
+            }
+        });
+    }
+    if (et.PRESET_RENAMED) {
+        ev.on(et.PRESET_RENAMED, async (event) => {
+            try {
+                await onPresetRenamedCascade(event, { context });
+            } catch (err) {
+                // eslint-disable-next-line no-console
+                console.warn('[skill-embed-lifecycle] PRESET_RENAMED cascade failed:', err?.message || err);
             }
         });
     }

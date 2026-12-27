@@ -102,6 +102,55 @@ describe('dispatchDeepSeek', () => {
         expect(ctx.fetch).not.toHaveBeenCalled();
     });
 
+    test('keyless reverse_proxy preserves /custom/v2 verbatim and never falls back to stored secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'official-secret',
+            body: {
+                reverse_proxy: 'https://proxy.example/custom/v2',
+                proxy_password: '',
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://proxy.example/custom/v2/chat/completions');
+        expect(ctx.secrets.read).not.toHaveBeenCalled();
+        expect(JSON.stringify(init.headers)).not.toContain('official-secret');
+    });
+
+    test('base_url normalizes /v1/chat/completions, ignores stale proxy_password, and uses saved secret', async () => {
+        const ctx = fakeCtx({
+            secret: 'saved-key',
+            body: {
+                base_url: 'https://gw.example/v1/chat/completions',
+                proxy_password: 'stale-pw',
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://gw.example/v1/chat/completions');
+        expect(init.headers['Authorization']).toBe('Bearer saved-key');
+    });
+
+    test('keyless base_url succeeds without 400 and omits Authorization header', async () => {
+        const ctx = fakeCtx({
+            secret: '',
+            body: {
+                base_url: 'https://local-gw.example',
+            },
+        });
+        await dispatchDeepSeek(ctx);
+
+        expect(ctx._emitted.filter(e => e.kind === 'error')).toHaveLength(0);
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const [url, init] = ctx.fetch.mock.calls[0];
+        expect(String(url)).toBe('https://local-gw.example/chat/completions');
+        expect('Authorization' in init.headers).toBe(false);
+    });
+
     test('streaming: forwards upstream SSE chunks verbatim then end', async () => {
         const sseBody =
             'data: {"choices":[{"delta":{"content":"he"}}]}\n\n' +
@@ -299,5 +348,50 @@ describe('dispatchDeepSeek', () => {
             prefix: true,
             reasoning_content: ' ',
         });
+    });
+
+    test('hoists image_url tool results before stripping non-user images, preserves assistant tool_calls and tool messages, and avoids mutating body.messages on json_schema', async () => {
+        const originalMessages = [
+            { role: 'user', content: 'inspect image tool' },
+            {
+                role: 'assistant',
+                content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
+                tool_calls: [{ id: 'call_img', type: 'function', function: { name: 'snap', arguments: '{}' } }],
+            },
+            {
+                role: 'tool',
+                tool_call_id: 'call_img',
+                content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } }],
+            },
+        ];
+        const ctx = fakeCtx({
+            body: {
+                tools: [{ type: 'function', function: { name: 'snap', parameters: { type: 'object', required: [] } } }],
+                json_schema: { value: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+                messages: originalMessages,
+            },
+        });
+
+        await dispatchDeepSeek(ctx);
+
+        expect(originalMessages).toHaveLength(3);
+        const wireBody = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(wireBody.messages.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'user']);
+        expect(wireBody.messages[1]).toMatchObject({
+            role: 'assistant',
+            content: '',
+            reasoning_content: ' ',
+            tool_calls: [{ id: 'call_img', type: 'function', function: { name: 'snap', arguments: '{}' } }],
+        });
+        expect(wireBody.messages[2]).toEqual({
+            role: 'tool',
+            tool_call_id: 'call_img',
+            content: '',
+        });
+        expect(wireBody.messages[3].role).toBe('user');
+        expect(wireBody.messages[3].content).toEqual([
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } },
+            expect.objectContaining({ type: 'text', text: expect.stringContaining('JSON schema for the response:') }),
+        ]);
     });
 });

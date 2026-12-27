@@ -1,17 +1,37 @@
 import { ConflictError, NotFoundError } from '../errors.js';
 import { assertSafeRepoNameShape } from '../name-validation.js';
-import { chatHeaderWithIntegrity, chatLocation, parseChatDocument, parseChatJson } from './chat-record.js';
+import {
+    chatHeaderWithIntegrity,
+    chatLocation,
+    normalizeChatTimestampMs,
+    parseChatDocument,
+    parseChatJson,
+} from './chat-record.js';
 import { registerSqlChatMove } from './chat-move.js';
+import { toSqlJsonPath } from './json-field-path.js';
 import { jsonTypeOf } from './json-value.js';
 import { randomUUID } from 'node:crypto';
 import { findNameMatch } from '../../util.js';
 
 export class SqliteTransaction {
-    constructor({ db, handle, directoriesByHandle, engine = null }) {
+    constructor({
+        db,
+        handle,
+        directoriesByHandle,
+        settingsCache = null,
+        getSettingsWriteEpoch = null,
+        presetCache = null,
+        getPresetWriteEpoch = null,
+    }) {
         this._db = db;
         this._handle = handle;
         this._directoriesByHandle = directoriesByHandle;
-        this._engine = engine;
+        this._settingsCache = settingsCache;
+        this._getSettingsWriteEpoch = getSettingsWriteEpoch;
+        this._settingsMutated = false;
+        this._presetCache = presetCache;
+        this._getPresetWriteEpoch = getPresetWriteEpoch;
+        this._mutatedPresetKeys = new Set();
         this._handlers = new Map();
         registerChatHandler(this);
         registerSettingsHandler(this);
@@ -110,8 +130,8 @@ export function registerChatHandler(tx) {
                 header: parsed.header,
                 body: parsed.body,
                 integrity: row.integrity ?? '',
-                updatedAt: row.updated_at,
-                createdAt: row.created_at,
+                updatedAt: normalizeChatTimestampMs(row.updated_at),
+                createdAt: normalizeChatTimestampMs(row.created_at),
             };
         },
         put(key, record, { ifAbsent = false } = {}) {
@@ -127,8 +147,8 @@ export function registerChatHandler(tx) {
             // Preserve existing created_at on upsert; only set fresh on first insert.
             const existing = stmt.get.get(p.handle, p.char_dir, p.name, p.is_group, p.group_id);
             const now = Date.now();
-            const updatedAt = record.updatedAt ?? now;
-            const createdAt = record.createdAt ?? existing?.created_at ?? now;
+            const updatedAt = normalizeChatTimestampMs(record.updatedAt ?? now);
+            const createdAt = normalizeChatTimestampMs(record.createdAt ?? existing?.created_at ?? now);
             if (ifAbsent) return stmt.insert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt).changes > 0;
             stmt.upsert.run(p.handle, p.char_dir, p.name, p.is_group, p.group_id, doc, updatedAt, createdAt);
         },
@@ -174,9 +194,12 @@ export function registerChatHandler(tx) {
                 header: undefined,
                 body: undefined,
                 integrity: undefined,
-                updatedAt: row.updated_at,
-                createdAt: row.created_at,
+                updatedAt: normalizeChatTimestampMs(row.updated_at),
+                createdAt: normalizeChatTimestampMs(row.created_at),
             }));
+            if (filter.orderBy !== 'name') {
+                out.sort((a, b) => b.updatedAt - a.updatedAt);
+            }
             if (typeof filter.limit === 'number') return out.slice(0, filter.limit);
             return out;
         },
@@ -240,22 +263,57 @@ export function registerSettingsHandler(tx) {
     const db = tx._db;
     const stmt = {
         get: db.prepare('SELECT doc FROM settings WHERE handle = ?'),
+        field: db.prepare('SELECT json_type(doc, ?) AS type, json_extract(doc, ?) AS value FROM settings WHERE handle = ?'),
+        fieldType: db.prepare('SELECT json_type(doc, ?) AS type FROM settings WHERE handle = ?'),
         upsert: db.prepare(`INSERT INTO settings (handle, doc, updated_at) VALUES (?, ?, ?)
                             ON CONFLICT(handle) DO UPDATE SET doc = excluded.doc, updated_at = excluded.updated_at`),
         del: db.prepare('DELETE FROM settings WHERE handle = ?'),
     };
-    function readCachedEntry(handle) {
-        if (tx._engine) {
-            return tx._engine._readCachedSettingsEntry(handle, db, () => stmt.get.get(handle));
+    function readSettingsCacheEntry(handle) {
+        if (!tx._settingsCache || tx._settingsMutated) {
+            const row = stmt.get.get(handle);
+            if (!row) return null;
+            try {
+                return { value: JSON.parse(row.doc), cacheEntry: null };
+            } catch (err) {
+                throw new SyntaxError(`Corrupt settings JSON for handle "${handle}": ${err.message}`, { cause: err });
+            }
+        }
+        const dataVersion = db.pragma('data_version', { simple: true });
+        const writeEpoch = tx._getSettingsWriteEpoch ? tx._getSettingsWriteEpoch() : 0;
+        const cached = tx._settingsCache.get(handle);
+        if (cached && cached.dataVersion === dataVersion && cached.writeEpoch === writeEpoch) {
+            return cached;
         }
         const row = stmt.get.get(handle);
-        if (!row) return null;
+        if (!row) {
+            tx._settingsCache.delete(handle);
+            return null;
+        }
+        let value;
         try {
-            return { value: JSON.parse(row.doc), cacheEntry: null };
+            value = JSON.parse(row.doc);
         } catch (err) {
+            tx._settingsCache.delete(handle);
             throw new SyntaxError(`Corrupt settings JSON for handle "${handle}": ${err.message}`, { cause: err });
         }
+        return tx._settingsCache.store(handle, { dataVersion, writeEpoch, value });
     }
+
+    function walkObjectField(doc, segments) {
+        let current = doc;
+        let parentType;
+        for (const segment of segments) {
+            if (current === null || typeof current !== 'object' || Array.isArray(current)
+                || !Object.prototype.hasOwnProperty.call(current, segment)) {
+                return { exists: false };
+            }
+            parentType = jsonTypeOf(current);
+            current = current[segment];
+        }
+        return { exists: true, value: current, type: jsonTypeOf(current), parentType };
+    }
+
     tx._handlers.set('settings', {
         get(key) {
             const row = stmt.get.get(key.handle);
@@ -267,45 +325,60 @@ export function registerSettingsHandler(tx) {
             }
         },
         read(key) {
-            const entry = readCachedEntry(key.handle);
+            const entry = readSettingsCacheEntry(key.handle);
             if (!entry) return { exists: false };
             return { exists: true, valid: true, value: entry.value, cacheEntry: entry.cacheEntry };
         },
         getResourceField(key, segments) {
-            const entry = readCachedEntry(key.handle);
-            if (!entry) return { exists: false };
-            let current = entry.value;
-            let parentType;
-            for (const segment of segments) {
-                if (current === null || typeof current !== 'object' || Array.isArray(current)
-                    || !Object.prototype.hasOwnProperty.call(current, segment)) {
-                    return { exists: false };
-                }
-                parentType = jsonTypeOf(current);
-                current = Object.getOwnPropertyDescriptor(current, segment).value;
+            if (tx._settingsCache && !tx._settingsMutated) {
+                const entry = readSettingsCacheEntry(key.handle);
+                if (!entry) return { exists: false };
+                const resolved = walkObjectField(entry.value, segments);
+                if (!resolved.exists) return { exists: false };
+                return { ...resolved, cacheEntry: entry.cacheEntry };
             }
-            return { exists: true, value: current, type: jsonTypeOf(current), parentType, cacheEntry: entry.cacheEntry };
+            const path = toSqlJsonPath(segments);
+            const row = stmt.field.get(path, path, key.handle);
+            if (!row || row.type == null) return { exists: false };
+            let value = row.value;
+            if (row.type === 'null') value = null;
+            else if (row.type === 'true') value = true;
+            else if (row.type === 'false') value = false;
+            else if (row.type === 'object' || row.type === 'array') value = JSON.parse(value);
+            const type = row.type === 'true' || row.type === 'false'
+                ? 'boolean'
+                : (row.type === 'integer' || row.type === 'real'
+                    ? 'number'
+                    : (row.type === 'text' ? 'string' : row.type));
+            return { exists: true, value, type };
         },
         getResourceFieldType(key, segments) {
-            const entry = readCachedEntry(key.handle);
-            if (!entry) return { exists: false };
-            let current = entry.value;
-            for (const segment of segments) {
-                if (current === null || typeof current !== 'object' || Array.isArray(current)
-                    || !Object.prototype.hasOwnProperty.call(current, segment)) {
-                    return { exists: false };
-                }
-                current = Object.getOwnPropertyDescriptor(current, segment).value;
+            if (tx._settingsCache && !tx._settingsMutated) {
+                const entry = readSettingsCacheEntry(key.handle);
+                if (!entry) return { exists: false };
+                const resolved = walkObjectField(entry.value, segments);
+                if (!resolved.exists) return { exists: false };
+                return { exists: true, type: resolved.type };
             }
-            return { exists: true, type: jsonTypeOf(current) };
+            const path = toSqlJsonPath(segments);
+            const row = stmt.fieldType.get(path, key.handle);
+            if (!row || row.type == null) return { exists: false };
+            const type = row.type === 'true' || row.type === 'false'
+                ? 'boolean'
+                : (row.type === 'integer' || row.type === 'real'
+                    ? 'number'
+                    : (row.type === 'text' ? 'string' : row.type));
+            return { exists: true, type };
         },
         put(key, record) {
             stmt.upsert.run(key.handle, JSON.stringify(record.doc), Date.now());
-            tx._engine?._invalidateSettingsCache(key.handle);
+            tx._settingsMutated = true;
         },
         delete(key) {
             const result = stmt.del.run(key.handle);
-            tx._engine?._invalidateSettingsCache(key.handle);
+            if (result.changes > 0) {
+                tx._settingsMutated = true;
+            }
             return result.changes > 0;
         },
         list() { throw new Error('SqliteTransaction.list: settings is a singleton'); },
@@ -316,6 +389,10 @@ export function registerSettingsHandler(tx) {
 
 function presetKeyToParams(key) {
     return { handle: key.handle, dir_key: key.dirKey, name: key.name };
+}
+
+function presetCacheKey(p) {
+    return `${p.handle}\0${p.dir_key}\0${p.name}`;
 }
 
 export function registerPresetHandler(tx) {
@@ -334,41 +411,85 @@ export function registerPresetHandler(tx) {
         delSidecar: db.prepare('DELETE FROM preset_states WHERE handle=? AND dir_key=? AND name=? AND namespace=?'),
         listSidecars: db.prepare('SELECT namespace FROM preset_states WHERE handle=? AND dir_key=? AND name=?'),
     };
-    tx._handlers.set('preset', {
-        get(key) {
-            const p = presetKeyToParams(key);
-            const row = stmt.get.get(p.handle, p.dir_key, p.name);
-            if (!row) return null;
-            try {
-                const parsed = JSON.parse(row.doc);
-                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-                return null;
-            } catch { return null; }
-        },
-        read(key) {
-            const p = presetKeyToParams(key);
+    function readPresetCacheEntry(p) {
+        const cacheKey = presetCacheKey(p);
+        if (!tx._presetCache || tx._mutatedPresetKeys.has(cacheKey)) {
             const row = stmt.get.get(p.handle, p.dir_key, p.name);
             if (!row) return { exists: false };
             try {
                 const parsed = JSON.parse(row.doc);
                 if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                    return { exists: true, valid: true, value: parsed };
+                    return { exists: true, valid: true, value: parsed, cacheEntry: null };
                 }
                 return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
             } catch {
                 return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
             }
+        }
+        const dataVersion = db.pragma('data_version', { simple: true });
+        const writeEpoch = tx._getPresetWriteEpoch ? tx._getPresetWriteEpoch() : 0;
+        const cached = tx._presetCache.get(cacheKey);
+        if (cached && cached.dataVersion === dataVersion && cached.writeEpoch === writeEpoch) {
+            return { exists: true, valid: true, value: cached.value, cacheEntry: cached.cacheEntry };
+        }
+        const row = stmt.get.get(p.handle, p.dir_key, p.name);
+        if (!row) {
+            tx._presetCache.delete(cacheKey);
+            return { exists: false };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(row.doc);
+        } catch {
+            tx._presetCache.delete(cacheKey);
+            return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            tx._presetCache.delete(cacheKey);
+            return { exists: true, valid: false, detail: 'Preset document is not valid JSON.' };
+        }
+        const stored = tx._presetCache.store(cacheKey, { dataVersion, writeEpoch, value: parsed });
+        return { exists: true, valid: true, value: stored.value, cacheEntry: stored.cacheEntry };
+    }
+    tx._handlers.set('preset', {
+        get(key) {
+            const p = presetKeyToParams(key);
+            const row = stmt.get.get(p.handle, p.dir_key, p.name);
+            if (!row) return null;
+            let parsed;
+            try {
+                parsed = JSON.parse(row.doc);
+            } catch {
+                throw Object.assign(
+                    new Error(`Invalid preset JSON for ${p.dir_key}/${p.name}; restore or import this resource`),
+                    { code: 'PRESET_DOCUMENT_INVALID' },
+                );
+            }
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw Object.assign(
+                    new Error(`Unsupported preset document shape for ${p.dir_key}/${p.name}; expected an object`),
+                    { code: 'PRESET_DOCUMENT_INVALID' },
+                );
+            }
+            return parsed;
+        },
+        read(key) {
+            return readPresetCacheEntry(presetKeyToParams(key));
         },
         put(key, record) {
             assertSafeRepoNameShape(key.name, { field: 'preset.name' });
             const p = presetKeyToParams(key);
             stmt.upsert.run(p.handle, p.dir_key, p.name, JSON.stringify(record.doc), Date.now());
+            tx._mutatedPresetKeys.add(presetCacheKey(p));
         },
         delete(key) {
             const p = presetKeyToParams(key);
             // Cascade sidecars manually (no FK).
             stmt.delSidecarsForPreset.run(p.handle, p.dir_key, p.name);
             const result = stmt.del.run(p.handle, p.dir_key, p.name);
+            if (result.changes > 0) {
+                tx._mutatedPresetKeys.add(presetCacheKey(p));
+            }
             return result.changes > 0;
         },
         list(filter) {
@@ -383,11 +504,22 @@ export function registerPresetHandler(tx) {
         const p = presetKeyToParams(key);
         const row = stmt.getSidecar.get(p.handle, p.dir_key, p.name, namespace);
         if (!row) return null;
+        let parsed;
         try {
-            const parsed = JSON.parse(row.doc);
-            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
-            return null;
-        } catch { return null; }
+            parsed = JSON.parse(row.doc);
+        } catch {
+            throw Object.assign(
+                new Error(`Invalid preset JSON for ${p.dir_key}/${p.name} [${namespace}]; restore or import this resource`),
+                { code: 'PRESET_DOCUMENT_INVALID' },
+            );
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw Object.assign(
+                new Error(`Unsupported preset document shape for ${p.dir_key}/${p.name} [${namespace}]; expected an object`),
+                { code: 'PRESET_DOCUMENT_INVALID' },
+            );
+        }
+        return parsed;
     };
 
     tx.putPresetState = (key, namespace, doc) => {
@@ -591,7 +723,7 @@ export function registerGroupHandler(tx) {
         // file here — best available proxy is length() of the serialized JSON doc.
         // The numbers DO NOT match FS; the frontend uses chat_size as a rough size
         // indicator only (not load-bearing).
-        listGroupChats: db.prepare(`SELECT group_id, updated_at, length(doc) AS doc_len
+        listGroupChats: db.prepare(`SELECT group_id, updated_at, octet_length(doc) AS doc_len
                                     FROM chats WHERE handle=? AND is_group=1`),
     };
 
@@ -658,12 +790,18 @@ export function registerGroupHandler(tx) {
             let chat_size = 0;
             let date_last_chat = 0;
             if (Array.isArray(group.chats)) {
-                for (const chatId of group.chats) {
-                    const matches = chatByGroupId.get(String(chatId));
+                const memberChats = new Set(
+                    group.chats
+                        .map((id) => String(id ?? '').trim().replace(/\.jsonl$/i, ''))
+                        .filter(Boolean),
+                );
+                for (const chatId of memberChats) {
+                    const matches = chatByGroupId.get(chatId);
                     if (!matches) continue;
                     for (const c of matches) {
                         chat_size += c.doc_len;
-                        if (c.updated_at > date_last_chat) date_last_chat = c.updated_at;
+                        const updatedAtMs = normalizeChatTimestampMs(c.updated_at);
+                        if (updatedAtMs > date_last_chat) date_last_chat = updatedAtMs;
                     }
                 }
             }

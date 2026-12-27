@@ -4,8 +4,8 @@
 // in-place restoration. Shared by Workbench Preset Packs, Config Snapshot
 // Backups, and extension `hooks.backup` / `hooks.presetPack` implementations.
 
-// Guards V8 JS call stack against pathological nesting in untrusted JSON imports.
-export const MAX_PARSE_DEPTH = 32; // cap-ok: V8 call-stack guard for untrusted JSON nesting
+// downstream-limit(hardware): bounds recursive traversal of untrusted JSON imports to prevent V8 JS call-stack overflow
+export const MAX_PARSE_DEPTH = 32;
 
 export const PROTOTYPE_POLLUTION_KEYS = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 
@@ -40,7 +40,7 @@ export const SECRET_KEY_RE = new RegExp([
 /**
  * Host-local API connection and profile bindings stripped when exporting packs
  * or backups. Portable prompt preset references (`extractPresetName`,
- * `promptPresetName`, `llmPresetName`, `agentPresetName`, `requestLlmPresetName`)
+ * `promptPresetName`, `llmPresetName`, `agentPresetName`)
  * are intentionally preserved so bundled feature presets can be remapped cleanly.
  */
 export const LOCAL_BINDING_KEY_RE = /^(?:connection|connection[_-]?id|connectionId|connection[_-]?profile|connectionProfile|selected[_-]?profile|selectedProfile|auxiliary[_-]?profile|auxiliaryProfile|profile[_-]?id|profileId|.*ApiPresetName|.*ApiProfile(?:Name|Id)?|.*ConnectionProfile(?:Name|Id)?|.*ProfileId)$/i;

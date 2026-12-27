@@ -19,11 +19,15 @@ import { dispatchLog as console } from '../../logging.js';
 //   • signal:ctx.signal threaded through the upstream POST — the legacy
 //     handler ignored aborts.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { attachDispatchHttpStatus } from '../../context.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { extractImageMeta } from '../../../request-inspector.js';
 import {
+    buildSdAuthHeaders,
+    handleSdDispatchError,
     normalizeImagesBaseUrl,
     rejectUnsupportedReferences,
+    resolveSdApiUrl,
     resolveSdSecret,
 } from './sd-auth.js';
 
@@ -40,23 +44,26 @@ export async function dispatchSdElectronHub(ctx) {
     try {
         rejectUnsupportedReferences('Electron Hub', body.references);
     } catch (err) {
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
+    const customApiUrl = resolveSdApiUrl(body);
     let key;
     try {
-        key = resolveSdSecret(ctx, [SECRET_KEYS.ELECTRONHUB]);
+        key = resolveSdSecret(ctx, [SECRET_KEYS.ELECTRONHUB], { allowEmpty: Boolean(customApiUrl) });
     } catch (err) {
         console.warn('Electron Hub key not found.');
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
     try {
-        const apiUrl = `${normalizeImagesBaseUrl(body.api_url, DEFAULT_BASE_URL)}/images/generations`;
+        const apiUrl = `${normalizeImagesBaseUrl(resolveSdApiUrl(body), DEFAULT_BASE_URL)}/images/generations`;
         const bodyParams = {
             model: body.model,
             prompt: body.prompt,
@@ -71,7 +78,7 @@ export async function dispatchSdElectronHub(ctx) {
         const result = await ctx.fetch(apiUrl, {
             method: 'POST',
             headers: {
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(ctx, key),
                 'Content-Type': 'application/json',
             },
             body: JSON.stringify(bodyParams),
@@ -115,8 +122,6 @@ export async function dispatchSdElectronHub(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify({ image })));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

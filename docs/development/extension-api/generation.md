@@ -4,7 +4,7 @@ APIs for sending LLM requests, registering tools into the global tool registry, 
 
 ## Sending LLM Requests
 
-The recommended API is `context.generateTask` — a one-stop function that handles profile resolution, world-info activation, prompt assembly, dispatch, and response normalization in a single call. Built-in extensions (search-tools, completion-preset-assistant, character-editor-assistant, memory-graph, orchestrator) all route through it. Third-party extensions should use it too instead of stitching together `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve` themselves.
+The recommended API is `context.generateTask` — a one-stop function that handles profile resolution, world-info activation, prompt assembly, dispatch, and response normalization in a single call. Built-in extensions (workbench, card-app, search-tools, memory-graph, orchestrator) all route through it. Third-party extensions should use it too instead of stitching together `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve` themselves.
 
 ::: info Why one API
 Manual stitching means every extension reimplements profile resolution, world-info activation, family dispatch (openai vs kobold/novel/textgen), and response parsing. `generateTask` consolidates all of that and returns a normalized result shape regardless of the underlying API family.
@@ -62,7 +62,7 @@ context.generateTask({
 }>
 ```
 
-`assistantText` is post-processed before `generateTask` resolves: rules with `pluginLanes: ['reply']` rewrite the returned text in place after normalization. See [Regex Rule Scope](/features/regex-scope).
+`assistantText` is post-processed before `generateTask` resolves: rules with `pluginLanes: ['reply']` rewrite the returned text in place after normalization. See [Regex Rule Scope](/extensions/regex/scope).
 
 ### `worldInfoSource` modes
 
@@ -79,7 +79,7 @@ If you already have a resolved WI snapshot (e.g., cached across retries), pass `
 
 ### Macro Substitution
 
-When `substituteMacros` is `true` (the default), `generateTask` runs `substituteParams` over each task message's string `content` before assembly. This lets plugin requests resolve the same <span v-pre>`{{...}}`</span> macros the main chat path resolves — Luker built-ins (<span v-pre>`{{user}}`</span>, <span v-pre>`{{char}}`</span>, <span v-pre>`{{persona}}`</span>, <span v-pre>`{{datetime}}`</span>, <span v-pre>`{{random:a,b}}`</span>, ...) and any extension-registered macros that flow through the same engine (e.g. MagVarUpdate's <span v-pre>`{{getvar::}}`</span> family).
+When `substituteMacros` is `true` (the default), `generateTask` runs `substituteParams` over each task message's string `content` before assembly. This lets plugin requests resolve the same <span v-pre>`{{...}}`</span> macros the main chat path resolves — Luker built-ins (<span v-pre>`{{user}}`</span>, <span v-pre>`{{char}}`</span>, <span v-pre>`{{persona}}`</span>, <span v-pre>`{{datetime}}`</span>, <span v-pre>`{{random:a,b}}`</span>, <span v-pre>`{{getvar::}}`</span>, ...) and any extension-registered macros added via `MacroRegistry.registerMacro`.
 
 Side-effect macros (<span v-pre>`{{setvar::}}`</span>, <span v-pre>`{{addvar::}}`</span>, <span v-pre>`{{incvar::}}`</span>, <span v-pre>`{{decvar::}}`</span>, <span v-pre>`{{deletevar::}}`</span>) are stripped via `skipSideEffects: true`. Without this, every plugin request would re-fire those mutations and corrupt `chat_metadata.variables` on each dispatch.
 
@@ -332,7 +332,7 @@ context.resolveTaskAi(options?: {
 }
 ```
 
-- **`role: 'auxiliary'` (default)** — for background tasks (memory extraction, search, AI iteration, etc.):
+- **`role: 'auxiliary'` (default)** — for background tasks (memory extraction, search, Workbench AI Assistant, etc.):
   - Connection resolves in order: `ownConnection` → `pluginConnection` → `fallbackConnection` → global background auxiliary model (`connectionManager.auxiliaryProfile`) → current main chat connection (`''`, `connectionSource: 'main'`).
   - Preset resolves in order: `ownPreset` → `pluginPreset` → `fallbackPreset` → global background preset override (`connectionManager.auxiliaryPreset`) → built-in clean template (`defaultBuiltin` or `plugin-only`), preventing background tasks from accidentally inheriting the user's main RP preset.
 - **`role: 'main'`** — for primary writing/director tasks:
@@ -452,9 +452,9 @@ const calls = result.toolCalls.filter(c => allowedNames.has(c.name));
 
 ### Caveats
 
-- `generateTask` always sets `requestScope: 'extension_internal'` internally — you no longer need to pass it.
+- `generateTask` always sets `requestScope: 'extension_internal'` internally, so callers do not pass it.
 - `replaceTools: true` is implied when you pass `tools`. There's no separate flag.
-- The old `apiSettingsOverride` path is gone from the recommended API. If you still need raw override (advanced), use `connectionProfiles.resolve` and the low-level dispatcher (see [Low-Level Reference](#low-level-reference)).
+- Raw overrides require `connectionProfiles.resolve` paired with the low-level dispatcher (see [Low-Level Reference](#low-level-reference)).
 
 ## Tool Registration
 
@@ -499,12 +499,35 @@ Utility methods:
 |--------|------------|
 | `context.registerFunctionTool(tool)` | Register a tool to the global registry |
 | `context.unregisterFunctionTool(name)` | Remove a tool from the global registry |
+| `context.toolResult(parts)` | Build a tool result that carries text and image content parts |
 | `context.isToolCallingSupported()` | Check if the current API/model supports tool calling |
 | `context.canPerformToolCalls(type)` | Check if tool calls can be performed for a given request type |
 
 ::: warning Global vs Per-Request Tools
 `registerFunctionTool` adds tools to the **global registry** — they are available in the main chat for the model to call. The `tools` parameter in `generateTask` provides tools for **that specific request only** and does not affect the global registry.
 :::
+
+### Tool Results with Images
+
+A tool `action` can return an image alongside text by passing an array of content parts to `context.toolResult`:
+
+```js
+action: async (args) => {
+    const dataUrl = await captureScreenshot(args);
+    const [header, data] = dataUrl.split(',');
+    const mimeType = header.slice(5, header.indexOf(';'));
+    return context.toolResult([
+        { type: 'text', text: 'Screenshot captured.' },
+        { type: 'image', data, mimeType },
+    ]);
+},
+```
+
+Text parts use `{ type: 'text', text }`. Image parts use `{ type: 'image', data, mimeType }`, where `data` is base64 and `mimeType` is an `image/*` media type. `data` and `mimeType` are both required.
+
+Returning a string or any other JSON value keeps the existing behavior. `toolResult` is only needed when the model should receive image content.
+
+Provider adapters translate the parts into the request format: Claude and Gemini carry them inside the tool result, OpenAI Responses carries them on the tool output, OpenAI Chat Completions-compatible providers receive the images in a user message immediately after the tool result, and plain-text tool calling attaches the images on the formatted user message. The same tool works across these providers without provider-specific code.
 
 ## Low-Level Reference
 

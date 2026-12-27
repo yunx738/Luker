@@ -1,7 +1,7 @@
 import {
     moment,
 } from '../lib.js';
-import { chat, closeMessageEditor, event_types, eventSource, main_api, messageFormatting, saveChatConditional, saveChatDebounced, saveSettingsDebounced, substituteParams, syncMesToSwipe, updateMessageBlock } from '../script.js';
+import { addCopyToCodeBlocks, chat, closeMessageEditor, event_types, eventSource, main_api, messageFormatting, saveChatConditional, saveChatDebounced, saveSettingsDebounced, substituteParams, syncMesToSwipe, updateMessageBlock } from '../script.js';
 import { getRegexedString, regex_placement } from './extensions/regex/engine.js';
 import { getCurrentLocale, t, translate } from './i18n.js';
 import { macros, MacroCategory } from './macros/macro-system.js';
@@ -19,6 +19,8 @@ import { applyStreamFadeIn } from './util/stream-fadein.js';
 import { copyText, escapeRegex, isFalseBoolean, isTrueBoolean, setDatasetProperty, stringToRange, trimSpaces } from './utils.js';
 import { isSummaryResourceEntry, readPresetDocument } from './named-resource-read.js';
 import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
+import { joinReasoningDetailsText } from './lib/reasoning-details.js';
+import { applyCodeBlockWrapSafety } from './lib/code-block-wrap.js';
 
 /**
  * @typedef {object} ReasoningTemplate
@@ -159,6 +161,33 @@ function toggleReasoningAutoExpand() {
 }
 
 /**
+ * Extracts normalized reasoning text from an OpenAI-shape `choices[0].message`
+ * payload (populated either directly by an upstream provider or by the shared
+ * protocol parser).
+ * @param {object} data
+ * @param {{ preferPlainReasoning?: boolean }} [options]
+ * @returns {string}
+ */
+function extractNormalizedChoiceReasoning(data, { preferPlainReasoning = false } = {}) {
+    const message = data?.choices?.[0]?.message;
+    if (!message || typeof message !== 'object') {
+        return '';
+    }
+    const orderedKeys = preferPlainReasoning
+        ? ['reasoning', 'reasoning_content']
+        : ['reasoning_content', 'reasoning'];
+    for (const key of orderedKeys) {
+        if (typeof message[key] === 'string' && message[key].length > 0) {
+            return message[key];
+        }
+    }
+    if (Array.isArray(message.reasoning_details) && message.reasoning_details.length > 0) {
+        return joinReasoningDetailsText(message.reasoning_details);
+    }
+    return '';
+}
+
+/**
  * Extracts the reasoning from the response data.
  * @param {object} data Response data
  * @returns {string} Extracted reasoning
@@ -183,14 +212,8 @@ export function extractReasoningFromData(data, {
             if (!ignoreShowThoughts && !oai_settings.show_thoughts) break;
 
             switch (chatCompletionSource ?? oai_settings.chat_completion_source) {
-                case chat_completion_sources.DEEPSEEK:
-                    return data?.choices?.[0]?.message?.reasoning_content ?? '';
-                case chat_completion_sources.XAI:
-                    return data?.choices?.[0]?.message?.reasoning_content ?? '';
                 case chat_completion_sources.OPENROUTER:
-                    return data?.choices?.[0]?.message?.reasoning
-                        ?? data?.choices?.[0]?.message?.reasoning_content
-                        ?? '';
+                    return extractNormalizedChoiceReasoning(data, { preferPlainReasoning: true });
                 case chat_completion_sources.MAKERSUITE:
                 case chat_completion_sources.VERTEXAI: {
                     const hasChoices = Array.isArray(data?.choices)
@@ -198,9 +221,7 @@ export function extractReasoningFromData(data, {
                         && data.choices[0]?.message
                         && typeof data.choices[0].message === 'object';
                     if (hasChoices) {
-                        return data.choices[0].message.reasoning_content
-                            ?? data.choices[0].message.reasoning
-                            ?? '';
+                        return extractNormalizedChoiceReasoning(data);
                     }
                     return data?.responseContent?.parts?.filter(part => part.thought)?.map(part => part.text)?.join('\n\n')
                         ?? data?.candidates?.[0]?.content?.parts?.filter(part => part.thought)?.map(part => part.text)?.join('\n\n')
@@ -212,21 +233,20 @@ export function extractReasoningFromData(data, {
                         && data.choices[0]?.message
                         && typeof data.choices[0].message === 'object';
                     if (hasChoices) {
-                        return data.choices[0].message.reasoning_content
-                            ?? data.choices[0].message.reasoning
-                            ?? '';
+                        return extractNormalizedChoiceReasoning(data);
                     }
                     return data?.content?.filter(part => part.type === 'thinking')?.map(part => part.thinking)?.join('\n\n')
                         ?? '';
                 }
-                case chat_completion_sources.MISTRALAI:
-                    return data?.choices?.[0]?.message?.reasoning_content
-                        ?? data?.choices?.[0]?.message?.content?.[0]?.thinking?.map(part => part.text)?.filter(x => x)?.join('\n\n')
+                case chat_completion_sources.MISTRALAI: {
+                    const normalized = extractNormalizedChoiceReasoning(data);
+                    if (normalized) return normalized;
+                    return data?.choices?.[0]?.message?.content?.[0]?.thinking?.map(part => part.text)?.filter(x => x)?.join('\n\n')
                         ?? '';
+                }
                 case chat_completion_sources.COHERE: {
-                    const normalized = data?.choices?.[0]?.message?.reasoning_content
-                        ?? data?.choices?.[0]?.message?.reasoning;
-                    if (typeof normalized === 'string' && normalized) return normalized;
+                    const normalized = extractNormalizedChoiceReasoning(data);
+                    if (normalized) return normalized;
                     if (Array.isArray(data?.message?.content)) {
                         const thinking = data.message.content
                             .filter(part => part?.type === 'thinking' && typeof part.thinking === 'string')
@@ -236,11 +256,33 @@ export function extractReasoningFromData(data, {
                     }
                     return '';
                 }
+                case chat_completion_sources.OPENAI_RESPONSES: {
+                    const normalized = extractNormalizedChoiceReasoning(data);
+                    if (normalized) return normalized;
+                    if (Array.isArray(data?.output)) {
+                        const summaryText = data.output
+                            .filter(item => item?.type === 'reasoning')
+                            .flatMap(item => [
+                                ...(Array.isArray(item.summary) ? item.summary : []),
+                                ...(Array.isArray(item.content) ? item.content : []),
+                            ])
+                            .map(part => (typeof part?.text === 'string' ? part.text : ''))
+                            .filter(Boolean)
+                            .join('\n\n');
+                        if (summaryText) return summaryText;
+                    }
+                    return '';
+                }
+                case chat_completion_sources.DEEPSEEK:
+                case chat_completion_sources.XAI:
+                case chat_completion_sources.GROQ:
+                case chat_completion_sources.PERPLEXITY:
+                case chat_completion_sources.OPENAI:
+                case chat_completion_sources.AZURE_OPENAI:
                 case chat_completion_sources.MINIMAX:
                 case chat_completion_sources.AIMLAPI:
                 case chat_completion_sources.POLLINATIONS:
                 case chat_completion_sources.MOONSHOT:
-                case chat_completion_sources.COMETAPI:
                 case chat_completion_sources.CHUTES:
                 case chat_completion_sources.ELECTRONHUB:
                 case chat_completion_sources.NANOGPT:
@@ -249,13 +291,9 @@ export function extractReasoningFromData(data, {
                 case chat_completion_sources.WORKERS_AI:
                 case chat_completion_sources.FIREWORKS:
                 case chat_completion_sources.CUSTOM:
-                case chat_completion_sources.OPENAI_RESPONSES: {
-                    return data?.choices?.[0]?.message?.reasoning_content
-                        ?? data?.choices?.[0]?.message?.reasoning
-                        ?? '';
-                }
+                default:
+                    return extractNormalizedChoiceReasoning(data);
             }
-            break;
     }
 
     return '';
@@ -371,26 +409,17 @@ export function extractReasoningSignatureFromData(data, {
         }
     }
 
-    // Direct Gemini format: extract from responseContent.parts or native candidates[0].content.parts
+    // Direct Gemini format: extract from responseContent.parts or native candidates[0].content.parts (text parts only)
     if (isGemini) {
         const parts = Array.isArray(data?.responseContent?.parts)
             ? data.responseContent.parts
             : (Array.isArray(data?.candidates?.[0]?.content?.parts) ? data.candidates[0].content.parts : null);
         if (parts) {
-            let fallbackSig = null;
-            for (const part of parts) {
-                if (!part || typeof part.thoughtSignature !== 'string' || !part.thoughtSignature) {
-                    continue;
-                }
-                if (typeof part.text === 'string') {
-                    return part.thoughtSignature;
-                }
-                if (!fallbackSig) {
-                    fallbackSig = part.thoughtSignature;
-                }
-            }
-            if (fallbackSig) {
-                return fallbackSig;
+            const signedTextPart = parts.findLast(
+                part => part && typeof part.thoughtSignature === 'string' && part.thoughtSignature && typeof part.text === 'string',
+            );
+            if (signedTextPart) {
+                return signedTextPart.thoughtSignature;
             }
         }
         const msgSig = data?.choices?.[0]?.message?.signature;
@@ -726,6 +755,10 @@ export class ReasoningHandler {
 
         const parseTarget = promptReasoning?.prefixIncomplete ? (promptReasoning.prefixReasoningFormatted + message.mes) : message.mes;
 
+        // Tags are matched case-insensitively, the same way parseReasoningFromString() does it
+        const prefix = power_user.reasoning.prefix;
+        const suffix = power_user.reasoning.suffix;
+
         // If we are done with reasoning parse, we just split the message correctly so the reasoning doesn't show up inside of it.
         if (this.#parsingReasoningMesStartIndex) {
             message.mes = trimSpaces(parseTarget.slice(this.#parsingReasoningMesStartIndex));
@@ -734,7 +767,7 @@ export class ReasoningHandler {
 
         if (this.state === ReasoningState.None || this.#isHiddenReasoningModel) {
             // If streamed message starts with the opening, cut it out and put all inside reasoning
-            if (parseTarget.startsWith(power_user.reasoning.prefix) && parseTarget.length > power_user.reasoning.prefix.length) {
+            if (parseTarget.toLowerCase().startsWith(prefix.toLowerCase()) && parseTarget.length > prefix.length) {
                 this.#isParsingReasoning = true;
 
                 // Manually set starting state here, as we might already have received the ending suffix
@@ -748,13 +781,14 @@ export class ReasoningHandler {
             return mesChanged;
 
         // If we are in manual parsing mode, all currently streaming mes tokens will go to the reasoning block
-        this.reasoning = parseTarget.slice(power_user.reasoning.prefix.length);
+        this.reasoning = parseTarget.slice(prefix.length);
         message.mes = '';
 
         // If the reasoning contains the ending suffix, we cut that off and continue as message streaming
-        if (this.reasoning.includes(power_user.reasoning.suffix)) {
-            this.reasoning = this.reasoning.slice(0, this.reasoning.indexOf(power_user.reasoning.suffix));
-            this.#parsingReasoningMesStartIndex = parseTarget.indexOf(power_user.reasoning.suffix) + power_user.reasoning.suffix.length;
+        const suffixIndex = this.reasoning.toLowerCase().indexOf(suffix.toLowerCase());
+        if (suffixIndex !== -1) {
+            this.reasoning = this.reasoning.slice(0, suffixIndex);
+            this.#parsingReasoningMesStartIndex = prefix.length + suffixIndex + suffix.length;
             message.mes = trimSpaces(parseTarget.slice(this.#parsingReasoningMesStartIndex));
             this.#isParsingReasoning = false;
         }
@@ -820,6 +854,11 @@ export class ReasoningHandler {
             applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
         } else {
             this.messageReasoningContentDom.innerHTML = displayReasoning;
+        }
+        if (this.state === ReasoningState.Thinking) {
+            applyCodeBlockWrapSafety(this.messageReasoningContentDom);
+        } else if (this.state !== ReasoningState.None && hasReasoningContent) {
+            addCopyToCodeBlocks(this.messageReasoningContentDom);
         }
 
         // Update tooltip for hidden reasoning edit
@@ -1135,19 +1174,34 @@ function loadReasoningSettings() {
 }
 
 function selectReasoningTemplateCallback(args, name) {
-    if (!name) {
-        return power_user.reasoning.name ?? '';
+    const force = isTrueBoolean(String(args?.force ?? false));
+    const trimmedName = String(name ?? '').trim();
+
+    if (!trimmedName) {
+        if (!force) {
+            return power_user.reasoning.name ?? '';
+        }
+        power_user.reasoning.name = '';
+        power_user.reasoning.prefix = '';
+        power_user.reasoning.suffix = '';
+        power_user.reasoning.separator = '';
+        UI.$select.val('');
+        UI.$prefix.val('');
+        UI.$suffix.val('');
+        UI.$separator.val('');
+        saveSettingsDebounced();
+        return '';
     }
 
     const quiet = isTrueBoolean(args?.quiet);
     const templateNames = reasoning_templates.map(preset => preset.name);
-    let foundName = templateNames.find(x => x.toLowerCase() === name.toLowerCase());
+    let foundName = templateNames.find(x => x.toLowerCase() === trimmedName.toLowerCase());
 
     if (!foundName) {
-        const result = performFuzzySearch('reasoning-templates', templateNames, [], name);
+        const result = performFuzzySearch('reasoning-templates', templateNames, [], trimmedName);
 
         if (result.length === 0) {
-            !quiet && toastr.warning(`Reasoning template "${name}" not found`);
+            !quiet && toastr.warning(`Reasoning template "${trimmedName}" not found`);
             return '';
         }
 
@@ -1347,6 +1401,13 @@ export function registerReasoningSlashCommands() {
             SlashCommandNamedArgument.fromProps({
                 name: 'quiet',
                 description: 'Suppress the toast message on template change',
+                typeList: [ARGUMENT_TYPE.BOOLEAN],
+                defaultValue: 'false',
+                enumList: commonEnumProviders.boolean('trueFalse')(),
+            }),
+            SlashCommandNamedArgument.fromProps({
+                name: 'force',
+                description: t`force set an empty value`,
                 typeList: [ARGUMENT_TYPE.BOOLEAN],
                 defaultValue: 'false',
                 enumList: commonEnumProviders.boolean('trueFalse')(),
@@ -1591,7 +1652,7 @@ function setReasoningEventHandlers() {
         }
         updateReasoningFromValue(message, newReasoning);
         await saveChatConditional();
-        updateMessageBlock(messageId, message);
+        updateMessageBlock(messageId, message, { rerenderMessage: !messageBlock.find('.edit_textarea').length });
         closeReasoningDetailsWithoutContent(messageBlock);
 
         messageBlock.find('.mes_edit_done:visible').trigger('click');
@@ -1661,7 +1722,7 @@ function setReasoningEventHandlers() {
         delete message.extra.reasoning_duration;
         clearNativeReplayBlocks(message);
         await saveChatConditional();
-        updateMessageBlock(messageId, message);
+        updateMessageBlock(messageId, message, { rerenderMessage: !messageBlock.find('.edit_textarea').length });
         const textarea = messageBlock.find('.reasoning_edit_textarea');
         textarea.remove();
         await eventSource.emit(event_types.MESSAGE_REASONING_DELETED, messageId);
@@ -1744,7 +1805,7 @@ export function parseReasoningFromString(str, { strict = true } = {}, template =
     }
 
     try {
-        const regex = new RegExp(`${(strict ? '^\\s*?' : '')}${escapeRegex(template.prefix)}(.*?)${escapeRegex(template.suffix)}`, 's');
+        const regex = new RegExp(`${(strict ? '^\\s*?' : '')}${escapeRegex(template.prefix)}(.*?)${escapeRegex(template.suffix)}`, 'si');
 
         let didReplace = false;
         let reasoning = '';

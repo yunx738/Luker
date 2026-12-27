@@ -43,10 +43,13 @@ import {
     clearAllCharacterBoundPresets,
 } from './presets.js';
 import { getCurrentPresetBodyForBinding, maybeApplyCharacterBoundPreset } from '/scripts/openai.js';
-import { decodeCardBoundOptionValue } from '../lib/preset-ref-codec.js';
+import { decodeCardBoundOptionValue, encodeCardBoundOptionValue } from '../lib/preset-ref-codec.js';
+import { escapeHtml } from '../lib/html-escape.js';
+import { equalsIgnoreCaseAndAccents, getSanitizedFilename } from '../utils.js';
 import { lookupPresetInRawList } from '../util/preset-hydration.js';
 import { buildGroupedPresetModel, getOpenAIPresetGroups } from '../lens-shared/preset-selectors.js';
 import { destroyGroupedPresetSelect, enhanceGroupedPresetSelect } from '../lens-shared/grouped-preset-select.js';
+import { showUndoToast } from '../undo-toast.js';
 
 const DIALOG_ID = 'luker_manage_bound_presets_dialog';
 const CLEAR_DIALOG_ID = 'luker_clear_bound_presets_dialog';
@@ -67,7 +70,6 @@ function getLocalPresetNames() {
         : Array.from(document.querySelectorAll('#settings_preset_openai option'));
     const names = [];
     for (const el of options) {
-        if (el.dataset?.presetGroupHeader === 'true') continue;
         const value = String(el.value ?? '');
         if (decodeCardBoundOptionValue(value)) continue;
         const text = String(el.textContent ?? '').replace(/^\u00A0+/, '').trim();
@@ -85,8 +87,92 @@ async function getLocalPresetBody(name) {
     return body && typeof body === 'object' ? structuredClone(body) : null;
 }
 
-function escapeHtml(s) {
-    return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;' }[c]));
+function buildBoundPresetStateRef(character, name) {
+    const avatar = String(character?.avatar || '').trim();
+    const presetName = String(name || '').trim();
+    if (!avatar || !presetName) return null;
+    return { collection: 'openai', name: presetName, origin: { kind: 'character', avatar } };
+}
+
+async function snapshotBoundPresetStates(character, slotName) {
+    const stateApi = getContext()?.presets?.state;
+    const ref = buildBoundPresetStateRef(character, slotName);
+    if (!ref || typeof stateApi?.list !== 'function' || typeof stateApi?.getBatch !== 'function') {
+        return null;
+    }
+    const listed = await stateApi.list({ target: ref });
+    if (!listed?.ok || !Array.isArray(listed.namespaces) || listed.namespaces.length === 0) {
+        return null;
+    }
+    const batch = await stateApi.getBatch(listed.namespaces, { target: ref });
+    if (!batch?.ok || !(batch.results instanceof Map)) {
+        return null;
+    }
+    /** @type {Record<string, any>} */
+    const snapshot = {};
+    for (const [ns, entry] of batch.results.entries()) {
+        if (entry?.ok && entry.state !== null && entry.state !== undefined) {
+            snapshot[ns] = structuredClone(entry.state);
+        }
+    }
+    return Object.keys(snapshot).length > 0 ? snapshot : null;
+}
+
+async function restoreBoundPresetStates(character, slotName, states) {
+    if (!states || typeof states !== 'object') return;
+    const stateApi = getContext()?.presets?.state;
+    const ref = buildBoundPresetStateRef(character, slotName);
+    if (!ref || typeof stateApi?.update !== 'function') return;
+    for (const [ns, stateValue] of Object.entries(states)) {
+        const res = await stateApi.update(ns, () => structuredClone(stateValue), { target: ref });
+        if (res && res.ok === false) {
+            console.error(`manage-bound-presets: failed to restore state namespace "${ns}" for "${slotName}"`, res);
+        }
+    }
+}
+
+/**
+ * Restores previously discarded card-bound preset snapshots when the user clicks Undo.
+ *
+ * @param {object} character
+ * @param {Array<{ name: string, preset: object, isDefault: boolean, states?: Record<string, any> | null }>} discardedSlots
+ * @param {{ onRendered?: () => void }} [options]
+ */
+async function restoreDiscardedCardBoundSlots(character, discardedSlots, { onRendered } = {}) {
+    if (!character || !Array.isArray(discardedSlots) || discardedSlots.length === 0) {
+        return;
+    }
+    try {
+        const currentItems = listCharacterBoundPresets(character);
+        const existingNames = new Set(currentItems.map(it => it.name));
+        const conflict = discardedSlots.find(slot => existingNames.has(slot.name));
+        if (conflict) {
+            toastr.error(t`Cannot undo deletion because ${conflict.name} already exists.`);
+            return;
+        }
+
+        const wasEmptyBeforeRestore = currentItems.length === 0;
+        const hadExplicitDefault = currentItems.some(it => it.isDefault);
+        for (const slot of discardedSlots) {
+            await addCharacterBoundPreset(character, slot.name, JSON.parse(JSON.stringify(slot.preset)));
+            if (slot.states) {
+                await restoreBoundPresetStates(character, slot.name, slot.states);
+            }
+        }
+
+        const restoredDefaultSlot = discardedSlots.find(slot => slot.isDefault);
+        if (restoredDefaultSlot && !hadExplicitDefault) {
+            await setCharacterBoundDefault(character, restoredDefaultSlot.name);
+        } else if (!restoredDefaultSlot && wasEmptyBeforeRestore && !hadExplicitDefault) {
+            await setCharacterBoundDefault(character, null);
+        }
+
+        await maybeApplyCharacterBoundPreset();
+        onRendered?.();
+    } catch (err) {
+        console.error('manage-bound-presets: undo restore failed', err);
+        toastr.error(t`Failed to restore preset.`);
+    }
 }
 
 function renderRow(item, localPresetNames) {
@@ -161,10 +247,8 @@ async function promoteCardSnapshotToGlobal(slotName, presetBody) {
     }
 
     let candidate = String(slotName || '').trim();
-    // Loop to handle Rename-then-collide-again cycles.
-    // Cap at a modest number — the user cancelling always exits, this cap
-    // only guards against a UI bug that would otherwise spin the popup.
-    for (let i = 0; i < 32; i++) {
+    // Loop until the user saves a non-colliding name, overwrites, or cancels.
+    while (true) {
         const raw = await Popup.show.input(
             t`Save to Global Preset`,
             t`Enter a name for the global preset. The card-bound slot will be removed after saving.`,
@@ -188,7 +272,7 @@ async function promoteCardSnapshotToGlobal(slotName, presetBody) {
 
         const action = await Popup.show.confirm(
             t`Preset name already exists`,
-            t`A global preset named '${proposed}' already exists.`,
+            escapeHtml(t`A global preset named '${proposed}' already exists.`),
             {
                 okButton: t`Overwrite`,
                 cancelButton: t`Cancel`,
@@ -217,8 +301,6 @@ async function promoteCardSnapshotToGlobal(slotName, presetBody) {
         // CANCELLED / NEGATIVE — user backed out.
         return null;
     }
-    toastr.warning(t`Save to global preset cancelled.`);
-    return null;
 }
 
 /**
@@ -298,25 +380,38 @@ export async function openClearWithSalvageDialog(character) {
         const localNames = new Set(getLocalPresetNames());
         const collisions = [];
         const saveRows = [];
+        const seenTargets = new Set();
+        let validationFailed = false;
         for (const slot of slots) {
             const pick = picks.get(slot.name);
             if (pick.action !== 'save') continue;
             const target = String(pick.globalName || '').trim();
             if (!target) {
                 toastr.error(t`Empty global preset name for slot '${slot.name}'.`);
-                continue;
+                validationFailed = true;
+                break;
             }
+            const targetKey = target.toLowerCase();
+            if (seenTargets.has(targetKey)) {
+                toastr.error(t`Duplicate global preset name '${target}'.`);
+                validationFailed = true;
+                break;
+            }
+            seenTargets.add(targetKey);
             saveRows.push({ slotName: slot.name, targetName: target });
             if (localNames.has(target)) {
                 collisions.push({ slotName: slot.name, targetName: target });
             }
+        }
+        if (validationFailed) {
+            continue;
         }
 
         if (collisions.length > 0) {
             const collisionList = collisions.map(c => `• ${c.targetName}`).join('\n');
             const action = await Popup.show.confirm(
                 t`Overwrite existing global presets?`,
-                t`The following global presets already exist and will be overwritten if you continue.\n\n${collisionList}`,
+                escapeHtml(t`The following global presets already exist and will be overwritten if you continue.\n\n${collisionList}`),
                 {
                     okButton: t`Overwrite all`,
                     cancelButton: t`Cancel`,
@@ -357,6 +452,22 @@ export async function openClearWithSalvageDialog(character) {
             }
         }
 
+        const discardedSlots = [];
+        for (const slot of slots) {
+            const pick = picks.get(slot.name);
+            if (pick?.action !== 'discard') continue;
+            const snapshot = getCharacterBoundPreset(character, slot.name);
+            if (snapshot?.preset && typeof snapshot.preset === 'object') {
+                const states = await snapshotBoundPresetStates(character, slot.name);
+                discardedSlots.push({
+                    name: slot.name,
+                    preset: JSON.parse(JSON.stringify(snapshot.preset)),
+                    isDefault: Boolean(slot.isDefault),
+                    states,
+                });
+            }
+        }
+
         try {
             await clearAllCharacterBoundPresets(character);
             await maybeApplyCharacterBoundPreset();
@@ -368,10 +479,16 @@ export async function openClearWithSalvageDialog(character) {
 
         const savedCount = saveRows.length;
         const characterName = getCharacterName(character);
-        if (savedCount > 0) {
-            toastr.success(t`Cleared ${slots.length} card-bound preset(s) from '${characterName}'. ${savedCount} saved to global preset library.`, '', { escapeHtml: true });
+        const clearedMessage = savedCount > 0
+            ? t`Cleared ${slots.length} card-bound preset(s) from '${characterName}'. ${savedCount} saved to global preset library.`
+            : t`Cleared ${slots.length} card-bound preset(s) from '${characterName}'.`;
+        if (discardedSlots.length > 0) {
+            showUndoToast({
+                message: clearedMessage,
+                onUndo: () => restoreDiscardedCardBoundSlots(character, discardedSlots),
+            });
         } else {
-            toastr.success(t`Cleared ${slots.length} card-bound preset(s) from '${characterName}'.`, '', { escapeHtml: true });
+            toastr.success(clearedMessage, '', { escapeHtml: true });
         }
         return true;
     }
@@ -620,17 +737,25 @@ export async function openManageBoundPresetsDialog(character) {
                 t`Enter a new name:`,
                 oldName,
             );
-            const newName = String(newNameRaw || '').trim();
+            const newName = await getSanitizedFilename(String(newNameRaw || ''));
             if (!newName || newName === oldName) return;
+            if (equalsIgnoreCaseAndAccents(oldName, newName)) {
+                toastr.warning(t`Name not accepted, as it is the same as before (ignoring case and accents).`, t`Rename Preset`);
+                return;
+            }
+            const currentSelectVal = String(window.jQuery?.('#settings_preset_openai').val?.() ?? '');
+            const decodedCurrent = decodeCardBoundOptionValue(currentSelectVal);
+            const wasSelected = Boolean(
+                decodedCurrent
+                && decodedCurrent.avatar === character?.avatar
+                && decodedCurrent.name === oldName,
+            );
             try {
                 await renameCharacterBoundPreset(character, oldName, newName);
-                // Rebuild ghost optgroup + preserve selection. See the
-                // twin comment in preset-manager.js's card-bound rename
-                // dispatch: `maybeApplyCharacterBoundPreset` refreshes
-                // both the DOM options (encoded via
-                // encodeCardBoundOptionValue) and the runtimeOptions Map
-                // in one pass — hand-patching the DOM would desync them.
-                await maybeApplyCharacterBoundPreset();
+                await maybeApplyCharacterBoundPreset({
+                    preserveSelectionForSameContext: true,
+                    reselectOptionValue: wasSelected ? encodeCardBoundOptionValue(character.avatar, newName) : '',
+                });
                 toastr.success(t`Card-bound preset renamed`);
                 rerender();
             } catch (err) {
@@ -653,7 +778,7 @@ export async function openManageBoundPresetsDialog(character) {
             // snapshot to a global preset instead.
             const choice = await Popup.show.confirm(
                 t`Delete Bound Preset`,
-                t`Delete card-bound preset '${name}'. What should happen to its current contents?`,
+                escapeHtml(t`Delete card-bound preset '${name}'. What should happen to its current contents?`),
                 {
                     okButton: t`Save to global preset`,
                     cancelButton: t`Cancel`,
@@ -693,11 +818,32 @@ export async function openManageBoundPresetsDialog(character) {
                 return;
             }
 
-            // choice === CUSTOM1 → Discard (legacy behavior).
+            // choice === CUSTOM1 → Discard with Undo snapshot recovery.
+            const targetItem = listCharacterBoundPresets(character).find(it => it.name === name);
+            const discardedSlot = snapshotBody
+                ? {
+                    name,
+                    preset: JSON.parse(JSON.stringify(snapshotBody)),
+                    isDefault: Boolean(targetItem?.isDefault),
+                    states: await snapshotBoundPresetStates(character, name),
+                }
+                : null;
             try {
                 await removeCharacterBoundPreset(character, name);
                 await maybeApplyCharacterBoundPreset();
                 rerender();
+                if (discardedSlot) {
+                    showUndoToast({
+                        message: t`Preset deleted`,
+                        onUndo: () => restoreDiscardedCardBoundSlots(character, [discardedSlot], {
+                            onRendered: () => {
+                                if (popup.dlg?.isConnected) {
+                                    rerender();
+                                }
+                            },
+                        }),
+                    });
+                }
             } catch (err) {
                 console.error('manage-bound-presets: remove failed', err);
                 toastr.error(String(err?.message || err));

@@ -24,6 +24,13 @@
 | `getPluginLanes(script)` | 函式 | 擷取腳本正規化後的 `'request'` 與 `'reply'` 外掛通道清單 |
 | `omitLegacyPluginScope(script)` | 函式 | 回傳剝離舊版 `pluginOnly` 欄位後的淺拷貝物件 |
 | `normalizePluginScriptRecord(script)` | 函式 | 正規化腳本記錄並補齊 `pluginLanes` 欄位 |
+| `isScopedAllowed()` | 函式 | 回傳目前角色卡作用域正則腳本是否允許執行 |
+| `setScopedAllowed(allowed)` | 函式 | 開啟或關閉目前角色卡作用域正則腳本的執行授權 |
+| `isPresetAllowed()` | 函式 | 回傳目前預設作用域正則腳本是否允許執行 |
+| `setPresetAllowed(allowed)` | 函式 | 開啟或關閉目前預設作用域正則腳本的執行授權 |
+| `isScriptPaused(scriptId)` | 函式 | 回傳指定正則腳本目前是否因 ReDoS 效能保護被暫停 |
+| `refreshPanel()` | 函式 | 依目前正則腳本狀態重新渲染原生正則設定面板 |
+| `testScript({ script, sampleText?, signal?, createWorker?, macroDeps?, characterOverride? })` | 函式 | 在隔離 WebWorker 執行緒中附帶巨集前處理與 `AbortSignal` 取消支援測試單條正則腳本，回傳 `{ ok, status, matched, matchCount?, output, preparedFindRegex, elapsedMs, error, errorCode?, aborted? }` |
 
 ### registerRegexProvider
 
@@ -120,7 +127,7 @@ if (globalThis?.Luker?.searchTools) {
 }
 ```
 
-完整簽章參見[搜尋外掛](/zh-TW/features/search-tools)與[圖像生成 API](/zh-TW/development/extension-api/image-generation)。
+完整簽章參見[搜尋外掛](/zh-TW/extensions/search-tools)與[圖像生成 API](/zh-TW/development/extension-api/image-generation)。
 
 ## 擴充功能間通訊
 
@@ -417,6 +424,49 @@ context.saveSettings(loopCounter?: number, options?: object): Promise<SettingsSa
 
 預設擴充功能寫入使用設定的 JSON 傳輸表示，確認儲存內容、繼續角色卡寫入並發布讀取快取。物件中的 `undefined` 欄位省略，陣列中的空缺或 `undefined` 元素轉換為 `null`，非有限數字轉換為 `null`。條件寫入保留擷取來源的所有權與其他欄位。
 
+### flushPendingSettingsSave
+
+```ts
+context.flushPendingSettingsSave(): Promise<void>
+```
+
+立即刷出尚未落盤的防抖設定儲存，並等待進行中的設定持久化完成。呼叫會讀寫伺服端持久化設定的原子介面之前執行此方法，避免本地未儲存修改被陳舊讀取覆寫。
+
+### reconcileServerSettingsDelta
+
+```ts
+context.reconcileServerSettingsDelta(operations: Array<object> | null | undefined): void
+```
+
+將伺服端原子介面傳回的 RFC 6902 JSON Patch 增量直接套用到前端記憶體中的即時設定鏡像與基線快照，且不觸發 `saveSettingsDebounced`。
+
+### createIdempotencyHeaders
+
+```ts
+context.createIdempotencyHeaders(
+    baseHeaders?: Record<string, string> | Headers | null,
+    key?: string | null,
+): Record<string, string>
+```
+
+複製 `baseHeaders` 為一般請求標頭物件並附帶 `X-Idempotency-Key`。未顯式傳入 `key` 時產生新的 RFC 4122 v4 冪等鍵，同時清除 `baseHeaders` 中殘留的舊冪等鍵。Layer 1 由 `/scripts/lib/idempotency.js` 匯出，與 `lukerContext.createIdempotencyHeaders` 及 `getContext().createIdempotencyHeaders` 保持同一參照。
+
+### restoreTrashToken / commitTrashToken
+
+```ts
+context.restoreTrashToken(
+    tokenId: string,
+    options?: { getRequestHeaders?: () => Record<string, string>, idempotencyKey?: string, fetchImpl?: typeof fetch },
+): Promise<object>
+
+context.commitTrashToken(
+    tokenId: string,
+    options?: { getRequestHeaders?: () => Record<string, string>, fetchImpl?: typeof fetch },
+): Promise<object>
+```
+
+還原或永久清理可復原刪除操作在伺服端暫存的短期回收站項目，分別請求 `POST /api/trash/restore` 與 `POST /api/trash/commit`。還原請求會自動附帶 `X-Idempotency-Key`，兩者預設綁定 `context.getRequestHeaders` 以攜帶 CSRF 請求標頭；請求失敗時拋出攜帶 `status`、`code`、`conflicts` 與 `payload` 的結構化錯誤。
+
 ### saveMetadataDebounced
 
 ```ts
@@ -459,6 +509,40 @@ const ctx = Luker.getContext();
 ctx.accountStorage.setItem('my-extension:last-seen', String(Date.now()));
 const lastSeen = ctx.accountStorage.getItem('my-extension:last-seen');
 ```
+
+### getTaskAiAssignment / writeTaskAiAssignment
+
+```ts
+context.getTaskAiAssignment(taskId: string): {
+    connection: string,
+    preset: string,
+    defaultConnection: string,
+    defaultPreset: string,
+}
+
+context.writeTaskAiAssignment(
+    taskId: string,
+    patch: { connection?: string, preset?: string },
+): {
+    connection: string,
+    preset: string,
+    defaultConnection: string,
+    defaultPreset: string,
+}
+```
+
+讀取或更新持久化於 `extensionSettings.workbench.ai` 的平台任務 AI 指派，支援 `'memory'`、`'memory_graph'`、`'orch'`、`'card'`、`'world'`、`'preset'`、`'card-app-studio'`、`'sd'`、`'ask'` 與 `'default'`。讀寫前自動執行冪等遷移，寫入後排程設定持久化，在 `/scripts/lens-shared/model/task-ai-assignment.js`、`lukerContext` 與 `getContext()` 保持一致。
+
+## AI 頁面橋接（`context.aiBridge`）
+
+平台層 WebSocket 橋接介面，將目前線上瀏覽器分頁連線至 Luker 伺服端 AI 虛擬檔案系統與頁面橋接端點（`/api/ai/ws-bridge`），用於在伺服端寫入後即時更新前端快取並回應跨分頁頁面操作。
+
+| 方法 | 簽名 | 說明 |
+|------|------|------|
+| `getTabId()` | `() => string` | 回傳目前瀏覽器分頁的橋接工作階段 ID |
+| `isConnected()` | `() => boolean` | 回傳頁面橋接 WebSocket 目前是否已連線 |
+| `flushPendingWrites()` | `() => Promise<void>` | 立即寫入待處理的防抖設定、角色卡與聊天儲存佇列，確保伺服端儲存與介面狀態一致 |
+| `connect()` | `() => void` | 在未連線時主動建立或重連頁面橋接 WebSocket |
 
 ## 除錯函式
 

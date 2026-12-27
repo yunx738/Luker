@@ -30,12 +30,17 @@ import { dispatchLog as console } from '../../logging.js';
 //     absent in the legacy handler and is added here for consistency
 //     with the other 11 orphan dispatches.
 
+import { attachDispatchHttpStatus } from '../../context.js';
 import { AIMLAPI_HEADERS } from '../../../constants.js';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { downloadGeneratedImageBuffer } from './download-image.js';
 import {
+    buildSdAuthHeaders,
+    handleSdDispatchError,
     normalizeImagesBaseUrl,
     rejectUnsupportedReferences,
+    resolveSdApiUrl,
     resolveSdSecret,
     stripInternalSdDispatchFields,
 } from './sd-auth.js';
@@ -53,23 +58,26 @@ export async function dispatchSdAimlapi(ctx) {
     try {
         rejectUnsupportedReferences('AI/ML API', body.references);
     } catch (err) {
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
+    const customApiUrl = resolveSdApiUrl(body);
     let key;
     try {
-        key = resolveSdSecret(ctx, [SECRET_KEYS.AIMLAPI]);
+        key = resolveSdSecret(ctx, [SECRET_KEYS.AIMLAPI], { allowEmpty: Boolean(customApiUrl) });
     } catch (err) {
         console.warn('AI/ML API key not found.');
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
     try {
-        const apiUrl = `${normalizeImagesBaseUrl(body.api_url, DEFAULT_BASE_URL)}/images/generations`;
+        const apiUrl = `${normalizeImagesBaseUrl(resolveSdApiUrl(body), DEFAULT_BASE_URL)}/images/generations`;
         const outgoing = stripInternalSdDispatchFields(body);
         console.debug('AI/ML API image request:', outgoing);
 
@@ -78,7 +86,7 @@ export async function dispatchSdAimlapi(ctx) {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(ctx, key),
                 ...AIMLAPI_HEADERS,
             },
             body: JSON.stringify(outgoing),
@@ -119,10 +127,8 @@ export async function dispatchSdAimlapi(ctx) {
         if (imgObj.b64_json || imgObj.base64) {
             base64 = imgObj.b64_json || imgObj.base64;
         } else if (imgObj.url) {
-            const blobRes = await ctx.fetch(imgObj.url, { signal: ctx.signal });
-            if (!blobRes.ok) throw new Error('Failed to fetch image URL');
-            const buffer = await blobRes.arrayBuffer();
-            base64 = Buffer.from(buffer).toString('base64');
+            const buffer = await downloadGeneratedImageBuffer(imgObj.url, apiUrl, ctx);
+            base64 = buffer.toString('base64');
         } else {
             throw new Error('Unsupported image format');
         }
@@ -133,8 +139,6 @@ export async function dispatchSdAimlapi(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify({ format: 'png', data: base64 })));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error, 'AI/ML API');
     }
 }

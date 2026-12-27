@@ -101,6 +101,9 @@ export function createCaptionController({
 
         await withCaptionActivity(async () => {
             const imageData = await fetchImpl(mediaAttachment.url);
+            if (!imageData.ok) {
+                throw new Error(`Failed to fetch media (${imageData.status}): ${mediaAttachment.url}`);
+            }
             const blob = await imageData.blob();
             const fileName = mediaAttachment.url.split('/').pop().split('?')[0] || 'image.jpg';
             const file = new File([blob], fileName, { type: blob.type });
@@ -138,26 +141,29 @@ export function createCaptionController({
             if (Array.isArray(message?.extra?.media) && message.extra.media.length > 0) {
                 const mediaAttachment = message.extra.media[index] || message.extra.media[0];
                 if (!mediaAttachment || !mediaAttachment.url) {
-                    getToastr()?.error('The specified message does not contain an image.');
+                    getToastr()?.error(t`The specified message does not contain an image.`);
                     return '';
                 }
                 if (mediaAttachment.type === MEDIA_TYPE.AUDIO) {
-                    getToastr()?.error('The specified media is an audio file. Captioning audio files is not supported.');
+                    getToastr()?.error(t`The specified media is an audio file. Captioning audio files is not supported.`);
                     return '';
                 }
                 if (mediaAttachment.type === MEDIA_TYPE.VIDEO && !isVideoCaptioningAvailable()) {
-                    getToastr()?.error('The specified media is a video. Captioning videos is not supported for the current source.');
+                    getToastr()?.error(t`The specified media is a video. Captioning videos is not supported for the current source.`);
                     return '';
                 }
                 return await withCaptionActivity(async () => {
                     try {
                         const fetchResult = await fetchImpl(mediaAttachment.url);
+                        if (!fetchResult.ok) {
+                            throw new Error(`Failed to fetch media (${fetchResult.status}): ${mediaAttachment.url}`);
+                        }
                         const blob = await fetchResult.blob();
                         const fileName = mediaAttachment.url.split('/').pop().split('?')[0] || 'image.jpg';
                         const file = new File([blob], fileName, { type: blob.type });
                         return await getCaptionForFile(file, prompt, quiet);
                     } catch (error) {
-                        getToastr()?.error('Failed to get image from the message. Make sure the image is accessible.');
+                        getToastr()?.error(t`Failed to get image from the message. Make sure the image is accessible.`);
                         return '';
                     }
                 });

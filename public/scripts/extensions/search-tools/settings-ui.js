@@ -13,7 +13,6 @@ import { BUILTIN_PRESET_REFS } from '../../lib/builtin-presets.js';
 import { normalizeToolCallRetryMax } from '../../lib/iter-tool-calling.js';
 import { createBehaviorSummary, createExternalFieldFocuser, summaryModelToLines } from '../../lens-shared/behavior-summary.js';
 import { openBuiltinPresetViewer, openPresetDerivation } from '../../lens-shared/preset-examples.js';
-import { confirmDialog } from '../../lens-shared/ui.js';
 import { createEmitter } from '../../lens-shared/settings-schema/core.js';
 import { mountExtensionSettings } from '../../lens-shared/settings-schema/index.js';
 import { onActivate } from '../../lens-shared/settings-schema/native.js';
@@ -85,6 +84,7 @@ export function createSearchToolsSettingsUi(deps) {
     const {
         DEFAULT_SETTINGS,
         MODULE_NAME,
+        SECRET_KEYS,
         UI_BLOCK_ID,
         clampInteger,
         ensureSharedLorebook,
@@ -350,14 +350,15 @@ export function createSearchToolsSettingsUi(deps) {
                     const cfg = typeof confirmConfig === 'string'
                         ? { title: i18n('Manage stored search entries'), message: confirmConfig, okLabel: i18n('Delete') }
                         : confirmConfig;
-                    const dialogHost = popup.dlg || popup.content?.closest?.('dialog') || document.body;
-                    const approved = await confirmDialog(dialogHost, {
-                        title: cfg.title || i18n('Manage stored search entries'),
-                        message: cfg.message || '',
-                        okLabel: cfg.okLabel || i18n('Delete'),
-                        cancelLabel: i18n('Cancel'),
+                    const confirmTitle = escapeHtml(cfg.title || i18n('Manage stored search entries'));
+                    const confirmBody = cfg.message ? `<p>${escapeHtml(cfg.message)}</p>` : '';
+                    const confirmPopup = new Popup(`<h3>${confirmTitle}</h3>${confirmBody}`, POPUP_TYPE.CONFIRM, '', {
+                        okButton: cfg.okLabel || i18n('Delete'),
+                        cancelButton: i18n('Cancel'),
                         danger: true,
+                        closeOnBackdropClick: true,
                     });
+                    const approved = await confirmPopup.show();
                     if (!approved) return;
                 }
                 await mutationFn();
@@ -480,7 +481,7 @@ export function createSearchToolsSettingsUi(deps) {
         } else if (path === 'defaultMaxResults') {
             settings.defaultMaxResults = clampInteger(raw, 1, 20, DEFAULT_SETTINGS.defaultMaxResults);
         } else if (path === 'defaultVisitMaxChars') {
-            settings.defaultVisitMaxChars = clampInteger(raw, 0, 50000, DEFAULT_SETTINGS.defaultVisitMaxChars);
+            settings.defaultVisitMaxChars = clampInteger(raw, 0, Number.MAX_SAFE_INTEGER, DEFAULT_SETTINGS.defaultVisitMaxChars);
         } else if (path === 'agentApiPresetName' || path === 'agentPresetName') {
             settings[path] = normalizeWhitespace(raw);
         } else if (path === 'toolCallRetryMax') {
@@ -523,8 +524,27 @@ export function createSearchToolsSettingsUi(deps) {
         subscribe(listener) {
             const off = emitter.subscribe(listener);
             const c = getContext();
-            const events = [c?.eventTypes?.SETTINGS_UPDATED, c?.eventTypes?.MAIN_API_CHANGED, c?.eventTypes?.CHATCOMPLETION_SOURCE_CHANGED, c?.eventTypes?.SECRET_WRITTEN, c?.eventTypes?.SECRET_DELETED].filter(Boolean);
+            const events = [
+                c?.eventTypes?.SETTINGS_UPDATED,
+                c?.eventTypes?.MAIN_API_CHANGED,
+                c?.eventTypes?.CHATCOMPLETION_SOURCE_CHANGED,
+                c?.eventTypes?.CONNECTION_PROFILE_LOADED,
+            ].filter(Boolean);
             for (const evt of events) c.eventSource?.on?.(evt, listener);
+            const searchSecretKeys = new Set(
+                SEARCH_PROVIDERS.map(provider => provider.secretKey).filter(Boolean),
+            );
+            const secretEvents = [
+                c?.eventTypes?.SECRET_WRITTEN,
+                c?.eventTypes?.SECRET_DELETED,
+                c?.eventTypes?.SECRET_ROTATED,
+            ].filter(Boolean);
+            const onSecretEvent = (key) => {
+                if (!key || key === SECRET_KEYS?.BRAVE_SEARCH || searchSecretKeys.has(key)) {
+                    listener();
+                }
+            };
+            for (const evt of secretEvents) c.eventSource?.on?.(evt, onSecretEvent);
             const offDock = c?.runPanel?.subscribeRunDockPrefs?.(listener) || null;
             const handledDomEvents = new WeakSet();
             const onChatSettingDomEvent = (event) => {
@@ -552,6 +572,7 @@ export function createSearchToolsSettingsUi(deps) {
             return () => {
                 off();
                 for (const evt of events) c.eventSource?.removeListener?.(evt, listener);
+                for (const evt of secretEvents) c.eventSource?.removeListener?.(evt, onSecretEvent);
                 if (typeof offDock === 'function') offDock();
                 for (const node of directTargets) {
                     node.removeEventListener('change', onChatSettingDomEvent);
@@ -766,7 +787,7 @@ export function createSearchToolsSettingsUi(deps) {
                     collapsed: true,
                     fields: [
                         { key: 'defaultMaxResults', type: 'number', label: T('Default max results'), min: 1, max: 20 },
-                        { key: 'defaultVisitMaxChars', type: 'number', label: T('Max characters read per page'), min: 0, max: 50000 },
+                        { key: 'defaultVisitMaxChars', type: 'number', label: T('Max characters read per page'), min: 0 },
                         ...providerFields(),
                     ],
                 },

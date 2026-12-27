@@ -12,6 +12,7 @@ import { downloadFromServer } from './luker-download.js';
 import { openDataWindow } from './data-window.js';
 import { resetResourceReads } from './resource-read.js';
 import { invalidateSettingsResourceReads } from './settings-resource-read.js';
+import { resetLiveReconcileSeqTracking } from './sync-status.js';
 
 /**
  * @type {import('../../src/users.js').UserViewModel} Logged in user
@@ -200,6 +201,7 @@ export async function getCurrentUser() {
         const nextUser = await response.json();
         if (currentUser?.handle && currentUser.handle !== nextUser?.handle) {
             resetResourceReads();
+            resetLiveReconcileSeqTracking();
         }
         currentUser = nextUser;
         $('#admin_button').toggle(isAdmin());
@@ -238,25 +240,31 @@ export function clientBackupTimestamp() {
 }
 
 /**
- * Streams a user's backup ZIP from the server into a download.
+ * Streams a user's backup ZIP from the server through the host's native
+ * download pipeline using a single-use server download ticket.
  * @param {string} handle Handle of the user to backup
  * @param {Record<string, boolean>} selection Backup category selection
  * @param {object} [options]
  * @param {(progress: { loaded: number, total: number }) => void} [options.onProgress] Download progress; total is 0 when unknown
- * @returns {Promise<{ fileName: string, size: number }>} Saved file name and byte count (0 when the Android bridge saves it)
+ * @param {AbortSignal|null} [options.signal] Optional abort signal for status polling
+ * @returns {Promise<{ fileName: string, size: number, via?: 'android'|'browser' }>} Saved file name and byte count (0 when the Android bridge saves it)
  */
-export async function downloadUserBackup(handle, selection, { onProgress = null } = {}) {
-    const fileName = `${handle}-${clientBackupTimestamp()}.zip`;
+export async function downloadUserBackup(handle, selection, { onProgress = null, signal = null } = {}) {
+    const fallbackFileName = `${handle}-${clientBackupTimestamp()}.zip`;
     const result = await downloadFromServer({
-        url: '/api/users/backup',
-        fileName,
+        ticketUrl: '/api/users/backup/ticket',
+        fileName: fallbackFileName,
         mimeType: 'application/zip',
-        method: 'POST',
         headers: getRequestHeaders(),
         body: JSON.stringify({ handle, selection }),
         onProgress,
+        signal,
     });
-    return { fileName, size: Number(result?.size || 0) };
+    return {
+        fileName: result?.fileName || fallbackFileName,
+        size: Number(result?.size || 0),
+        via: result?.via,
+    };
 }
 
 export async function restoreUserData(uploadId, handle, selection, mode, callback, { onPhaseProgress = null, scratchCreds = null } = {}) {
@@ -1063,6 +1071,46 @@ export async function requestSaveAdminSettings(payload) {
 }
 
 /**
+ * Reads structured runtime config state from config.yaml with override and restart metadata.
+ * @returns {Promise<{
+ *   path: string,
+ *   values: Record<string, unknown>,
+ *   effectiveValues: Record<string, unknown>,
+ *   envOverrides: Record<string, { envKey: string, value?: unknown, redacted?: true }>,
+ *   cliOverrides: Record<string, { flag: string, value?: unknown, redacted?: true }>,
+ *   pendingRestart: Array<{ key: string, runningValue?: unknown, pendingValue?: unknown, redacted?: true }>,
+ *   safetyContext: { securityOverride: boolean },
+ * }>} Structured config state
+ */
+export async function fetchStructuredConfig() {
+    const response = await postUserApi('/api/users/config/structured/get', {});
+    return response.json();
+}
+
+/**
+ * Saves structured runtime config changes. Preserves `error.data.fieldErrors` and localizes safety codes.
+ * @param {Record<string, unknown>} changes Map of managed dot-keys to updated values
+ * @returns {Promise<{
+ *   ok: boolean,
+ *   appliedKeys: string[],
+ *   restartRequired: boolean,
+ *   restartKeys: string[],
+ *   overriddenKeys: string[],
+ *   state: any,
+ * }>} Save result
+ */
+export async function requestSaveStructuredConfig(changes) {
+    try {
+        const response = await postUserApi('/api/users/config/structured/save', { changes });
+        return response.json();
+    } catch (error) {
+        const localized = localizeConfigValidationCodes(error.data?.codes);
+        if (localized) error.message = localized;
+        throw error;
+    }
+}
+
+/**
  * Reads config.yaml.
  * @returns {Promise<{path: string, content: string}>} Config file
  */
@@ -1308,6 +1356,7 @@ export async function requestStorageMigrationReset() {
  */
 async function logout() {
     resetResourceReads();
+    resetLiveReconcileSeqTracking();
     await fetch('/api/users/logout', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),

@@ -11,7 +11,6 @@ import { ensureShadowRepo, getShadowPaths } from '../../../src/sync/shadow.js';
 import { readCommitFiles } from '../../../src/sync/pipeline/git-tree.js';
 import { atomicFs } from '../../../src/sync/pipeline/atomic-fs.js';
 import { incomingRefFor } from '../../../src/sync/backends/lan/incoming.js';
-import { THROWPOINTS } from '../../../src/sync/pipeline/failpoints.js';
 import { registerSyncHooks } from '../../../src/sync/pipeline/sync-hooks.js';
 import { syncService } from '../../../src/sync/sync-service.js';
 import { commitFiles } from '../_lib/commits.js';
@@ -63,12 +62,12 @@ describe('authenticated /session/offer', () => {
         expect(await readRegistry({ userRoot: A.userRoot })).toEqual(before);
     });
 
-    test('an offer for a peer this user does not have gets 404 PEER_FORGOTTEN', async () => {
-        expect(await A.offer(body({ peerId: 'u@ffffffff' }), { secret: SECRET })).toMatchObject({ status: 404, body: { code: 'PEER_FORGOTTEN' } });
+    test('an offer for a peer this user does not have gets 401 PEER_AUTH_FAILED', async () => {
+        expect(await A.offer(body({ peerId: 'u@ffffffff' }), { secret: SECRET })).toMatchObject({ status: 401, body: { code: 'PEER_AUTH_FAILED' } });
     });
 
-    test('an unknown peer gets 404 PEER_FORGOTTEN before any secret check', async () => {
-        expect(await A.offer(body({ peerId: 'u@ffffffff' }), { secret: 'b'.repeat(64) })).toMatchObject({ status: 404, body: { code: 'PEER_FORGOTTEN' } });
+    test('an unknown peer gets 401 PEER_AUTH_FAILED without disclosing registration', async () => {
+        expect(await A.offer(body({ peerId: 'u@ffffffff' }), { secret: 'b'.repeat(64) })).toMatchObject({ status: 401, body: { code: 'PEER_AUTH_FAILED' } });
     });
 
     test('a pair code for an unknown peer gets 404 PEER_FORGOTTEN and stays usable', async () => {
@@ -81,8 +80,8 @@ describe('authenticated /session/offer', () => {
         expect(paired.body.syncSecret).toMatch(/^[a-f0-9]{64}$/);
     });
 
-    test('an offer for another handle gets 412 HANDLE_MISMATCH', async () => {
-        expect(await A.offer(body({ peerId: 'bob@0a1b2c3d' }), { secret: SECRET })).toMatchObject({ status: 412, body: { code: 'HANDLE_MISMATCH', gotHandle: 'bob', expectedHandle: 'u' } });
+    test('an unauthenticated offer for another handle gets 401 PEER_AUTH_FAILED', async () => {
+        expect(await A.offer(body({ peerId: 'bob@0a1b2c3d' }), { secret: SECRET })).toMatchObject({ status: 401, body: { code: 'PEER_AUTH_FAILED' } });
     });
 
     test('a pair code is traded once for a durable secret', async () => {
@@ -109,6 +108,19 @@ describe('authenticated /session/offer', () => {
         expect((await readRegistry({ userRoot: A.userRoot })).backends[PEER].lan.peerBaseUrl).toBe(B.baseUrl);
     });
 
+    test('a non-pairing offer preserves reverse-proxy and domain peerBaseUrl while still tracking direct IP changes', async () => {
+        for (const preserved of ['https://luker.example.com', 'http://127.0.0.1:1', 'https://127.0.0.1:8443']) {
+            await upsertLanBackend({ userRoot: A.userRoot, backendId: PEER, label: 'Phone', categories: ['worlds'], syncSecret: SECRET, peerBaseUrl: preserved });
+            expect((await A.offer(body(), { secret: SECRET })).status).toBe(200);
+            expect((await readRegistry({ userRoot: A.userRoot })).backends[PEER].lan.peerBaseUrl).toBe(preserved);
+        }
+
+        const port = new URL(B.baseUrl).port;
+        await upsertLanBackend({ userRoot: A.userRoot, backendId: PEER, label: 'Phone', categories: ['worlds'], syncSecret: SECRET, peerBaseUrl: `http://192.0.2.10:${port}` });
+        expect((await A.offer(body(), { secret: SECRET })).status).toBe(200);
+        expect((await readRegistry({ userRoot: A.userRoot })).backends[PEER].lan.peerBaseUrl).toBe(B.baseUrl);
+    });
+
     test('an offer merges a pending incoming push into live before returning', async () => {
         const { gitDir } = await ensureShadowRepo({ userRoot: A.userRoot, peerId: PEER });
         const pushed = await commitFiles(gitDir, { 'worlds/pushed.json': '{"from":"B"}' });
@@ -122,16 +134,16 @@ describe('authenticated /session/offer', () => {
         const pushed = await commitFiles(gitDir, { 'worlds/pushed.json': '{"from":"B"}' });
         await git.writeRef({ fs: atomicFs, gitdir: gitDir, ref: incomingRefFor(PEER), value: pushed, force: true });
         const code = createPairingCode({ handle: 'u', peerId: PEER });
-        process.env.LUKER_SYNC_THROWPOINT = THROWPOINTS.RECONCILE_WRITE;
-        process.env.LUKER_SYNC_THROWPOINT_MATCH = 'worlds/pushed.json';
+        const worldsDir = path.join(A.userRoot, 'worlds');
+        fs.mkdirSync(worldsDir, { recursive: true });
+        fs.chmodSync(worldsDir, 0o555);
         let failed;
         try {
             failed = await A.offer(body(), { pairCode: code });
         } finally {
-            delete process.env.LUKER_SYNC_THROWPOINT;
-            delete process.env.LUKER_SYNC_THROWPOINT_MATCH;
+            fs.chmodSync(worldsDir, 0o755);
         }
-        expect(failed).toMatchObject({ status: 500, body: { code: 'THROWPOINT' } });
+        expect(failed).toMatchObject({ status: 500, body: { code: expect.stringMatching(/^E(ACCES|PERM)$/) } });
         expect(failed.body.syncSecret).toBeUndefined();
         expect((await readRegistry({ userRoot: A.userRoot })).backends[PEER].lan.syncSecret).toBe(SECRET);
 
@@ -228,8 +240,8 @@ describe('authenticated /session/offer', () => {
         const code = createPairingCode({ handle: 'u', peerId: PEER });
         expect((await A.call('DELETE', `/backends/${PEER}`)).status).toBe(204);
         expect(await A.offer(body(), { pairCode: code })).toMatchObject({
-            status: 404,
-            body: { code: 'PEER_FORGOTTEN' },
+            status: 401,
+            body: { code: 'PAIR_CODE_EXPIRED' },
         });
         expect(consumePairingCode(code, { handle: 'u', peerId: PEER })).toBeNull();
     });

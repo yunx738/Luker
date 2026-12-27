@@ -22,13 +22,17 @@ import { dispatchLog as console } from '../../logging.js';
 //   • signal:ctx.signal threaded through the upstream POST — the legacy
 //     handler ignored aborts.
 
+import { attachDispatchHttpStatus } from '../../context.js';
 import mime from 'mime-types';
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
 import {
     buildMultipartImageEditsPayload,
+    buildSdAuthHeaders,
+    handleSdDispatchError,
     normalizeImagesBaseUrl,
+    resolveSdApiUrl,
     resolveSdSecret,
 } from './sd-auth.js';
 
@@ -48,19 +52,21 @@ export async function dispatchSdXai(ctx) {
     const body = ctx.body || {};
     ctx.inspection.startImage(extractImageMeta('xai', body));
 
+    const customApiUrl = resolveSdApiUrl(body);
     let key;
     try {
-        key = resolveSdSecret(ctx, [SECRET_KEYS.XAI]);
+        key = resolveSdSecret(ctx, [SECRET_KEYS.XAI], { allowEmpty: Boolean(customApiUrl) });
     } catch (err) {
         console.warn('xAI key not found.');
-        ctx.inspection.failImage(err, 400);
-        ctx.emit.error(err);
+        const tagged = attachDispatchHttpStatus(err, 400);
+        ctx.inspection.failImage(tagged, tagged.status);
+        ctx.emit.error(tagged);
         return;
     }
 
     try {
         const loadedRefs = await loadReferenceInputs(ctx.user?.directories, body.references);
-        const baseUrl = normalizeImagesBaseUrl(body.api_url, DEFAULT_XAI_BASE);
+        const baseUrl = normalizeImagesBaseUrl(resolveSdApiUrl(body), DEFAULT_XAI_BASE);
 
         let targetUrl;
         let fetchOptions;
@@ -82,7 +88,7 @@ export async function dispatchSdXai(ctx) {
                 body: multipart.body,
                 headers: {
                     ...multipart.headers,
-                    'Authorization': `Bearer ${key}`,
+                    ...buildSdAuthHeaders(ctx, key),
                 },
                 signal: ctx.signal,
             };
@@ -101,7 +107,7 @@ export async function dispatchSdXai(ctx) {
                 body: JSON.stringify(requestBody),
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${key}`,
+                    ...buildSdAuthHeaders(ctx, key),
                 },
                 signal: ctx.signal,
             };
@@ -152,8 +158,6 @@ export async function dispatchSdXai(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify({ image, format })));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error('Error communicating with xAI', error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error, 'Error communicating with xAI');
     }
 }

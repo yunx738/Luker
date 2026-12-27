@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { DEFAULT_USER } from './constants.js';
+import { defaultAiService } from './ai/service.js';
 import {
     CharacterDomainError,
     CharacterForbiddenError,
@@ -10,9 +11,11 @@ import {
     CharacterValidationError,
 } from './characters/errors.js';
 import {
+    batchDuplicateCharacters,
     bulkMergeCharacterAttributes,
     createCharacter,
     deleteCharacter,
+    deleteCharactersBatch,
     deleteCharacterState,
     duplicateCharacter,
     editCharacter,
@@ -28,10 +31,12 @@ import {
     getCharacterStateBatch,
     importCharacter,
     listCharacterChats,
+    listCharacterStateNamespaces,
     mergeCharacterAttributes,
     patchCharacter,
     patchCharacterState,
     renameCharacter,
+    renameCharacterAtomic,
     resolveUniqueCharacterName,
     setCharacterState,
     writeCharacterCard,
@@ -45,8 +50,12 @@ import {
 } from './chats/errors.js';
 import {
     appendMessages,
+    branchChatAtomic,
+    convertSoloChatToGroup,
     deleteChat,
+    deleteChatAtomic,
     deleteChatState,
+    deleteGroupAtomic,
     exportChat,
     getChat,
     getChatState,
@@ -55,12 +64,15 @@ import {
     getRecentChats,
     importCharacterChats,
     importGroupChat,
+    listChatStateNamespaces,
+    listGroupChats,
     mergeChats,
     patchChatState,
     patchMessages,
     patchMetadata,
     renameCharacterChats,
     renameChat,
+    renameChatAtomic,
     resolveChatTarget,
     saveChat,
     searchChats,
@@ -68,12 +80,81 @@ import {
     splitChat,
     updateMetadata,
 } from './chats/service.js';
-import { SECRET_KEYS, SECRETS_FILE, SecretManager } from './endpoints/secrets.js';
+import {
+    GroupDomainError,
+    GroupNotFoundError,
+    GroupValidationError,
+} from './groups/errors.js';
+import {
+    createGroup,
+    deleteGroup,
+    editGroup,
+    getGroup,
+    getGroupsSnapshot,
+    listGroups,
+    saveGroupChatAndRegister,
+} from './groups/service.js';
+import {
+    PresetConflictError,
+    PresetDomainError,
+    PresetNotFoundError,
+    PresetValidationError,
+} from './presets/errors.js';
+import {
+    deleteAllPresetStates,
+    deletePreset,
+    deletePresetsBatch,
+    deletePresetState,
+    getDefaultPreset,
+    getPreset,
+    getPresetEnvelope,
+    getPresetExtension,
+    getPresetState,
+    listPresets,
+    listPresetStateNamespaces,
+    patchPreset,
+    patchPresetState,
+    renamePreset,
+    renamePresetStates,
+    restoreDefaultPreset,
+    savePreset,
+    setPresetState,
+} from './presets/service.js';
+import {
+    HOST_SECRET_PREFIX,
+    SECRET_KEYS,
+    SECRETS_FILE,
+    SecretManager,
+    SecretResolutionError,
+    getHostSecretKey,
+    parseRequestedSecretId,
+    requireRequestSecret,
+    resolveRequestSecret,
+    resolveSecretValue,
+} from './secrets/manager.js';
 import { HAS_WASM, IS_MOBILE_RUNTIME } from './runtime-capabilities.js';
 import { serverDirectory } from './server-directory.js';
 import { EVENT_NAMES, serverEvents } from './server-events.js';
-import { invalidateSkillMemoryIndex } from './server-startup.js';
-import { createSkillRepository } from './skills/repository.js';
+import {
+    SettingsDomainError,
+    SettingsNotFoundError,
+    SettingsValidationError,
+} from './settings/errors.js';
+import {
+    buildSettingsResponse,
+    getSettings,
+    listSettingsSnapshots,
+    loadOrInitializeSettings,
+    loadSettingsSnapshot,
+    makeSettingsSnapshot,
+    patchSettings,
+    resetSettings,
+    restoreSettingsSnapshot,
+    saveSettings,
+} from './settings/service.js';
+import { tryEnsureBundledSkillsPopulated } from './skills/bundled.js';
+import { invalidateSkillMemoryIndex } from './skills/index-invalidation.js';
+import { SKILL_REFUSAL_CODES, createSkillRepository } from './skills/repository.js';
 import {
     ConflictError,
     InvalidArgumentError,
@@ -101,6 +182,50 @@ import { BUCKET_TO_DIR } from './storage/repositories/named-doc-repo.js';
 import { PRESET_FOLDER_BY_API_ID } from './storage/repositories/preset-repo.js';
 import { runGatedWrite } from './sync/in-progress-gate.js';
 import {
+    FontDomainError,
+    FontImportError,
+    FontNotFoundError,
+    FontValidationError,
+} from './fonts/errors.js';
+import {
+    deleteFont,
+    importRemoteFont,
+    listFonts,
+    renameFont,
+    uploadFont,
+} from './fonts/service.js';
+import {
+    ThemeConflictError,
+    ThemeDomainError,
+    ThemeNotFoundError,
+    ThemeReadOnlyError,
+    ThemeValidationError,
+} from './themes/errors.js';
+import {
+    deleteTheme,
+    deleteThemesBatch,
+    getTheme,
+    getThemeDirectory,
+    listThemes,
+    loadThemesForSettings,
+    patchTheme,
+    renameTheme,
+    saveTheme,
+} from './themes/service.js';
+import {
+    TrashConflictError,
+    TrashError,
+    TrashNotFoundError,
+    TrashValidationError,
+} from './trash/errors.js';
+import {
+    commitTrashEntry,
+    purgeUserTrash,
+    restoreTrashEntry,
+    stageTrashEntry,
+    withOptionalSyncGate,
+} from './trash/service.js';
+import {
     ENABLE_ACCOUNTS,
     getAllEnabledUsers,
     getUserByHandle,
@@ -108,11 +233,35 @@ import {
     requireAdminMiddleware,
 } from './users.js';
 import { getConfigValue, getVersion } from './util.js';
+import {
+    WorldInfoBoundError,
+    WorldInfoConflictError,
+    WorldInfoDomainError,
+    WorldInfoNotFoundError,
+    WorldInfoValidationError,
+} from './worldinfo/errors.js';
+import {
+    deleteWorldInfo,
+    deleteWorldInfoBatch,
+    findMatchingWorldInfoFilename,
+    getWorldInfo,
+    getWorldInfoBatch,
+    getWorldInfoListWithMetadata,
+    importWorldInfo,
+    listWorldInfo,
+    listWorldInfoWithMetadata,
+    normalizeWorldInfoFile,
+    patchWorldInfo,
+    renameWorldInfo,
+    sanitizeImportedWorldInfoFilename,
+    saveWorldInfo,
+} from './worldinfo/service.js';
 
 export const SERVER_PLUGIN_API_VERSION = 1;
 
 const WORLD_INFO_READ_METHODS = [
     'get',
+    'read',
     'getVersion',
     'exists',
     'captureIdentity',
@@ -133,12 +282,14 @@ const PRESET_READ_METHODS = [
     'list',
     'listWithDocs',
     'listStateNamespaces',
+    'listStateRecords',
 ];
 const PRESET_WRITE_METHODS = [
     'save',
     'delete',
     'patch',
     'setState',
+    'patchState',
     'deleteState',
     'deleteAllStates',
     'renameStates',
@@ -152,6 +303,7 @@ const NAMED_DOC_WRITE_METHODS = ['save', 'delete', 'patch'];
 
 const SKILL_READ_METHODS = [
     'list',
+    'inspect',
     'get',
     'previewInstall',
     'readFile',
@@ -206,6 +358,55 @@ const CHARACTER_ERRORS = Object.freeze({
     CharacterForbiddenError,
 });
 
+const TRASH_ERRORS = Object.freeze({
+    TrashError,
+    TrashNotFoundError,
+    TrashValidationError,
+    TrashConflictError,
+});
+
+const WORLD_INFO_ERRORS = Object.freeze({
+    WorldInfoDomainError,
+    WorldInfoValidationError,
+    WorldInfoNotFoundError,
+    WorldInfoConflictError,
+    WorldInfoBoundError,
+});
+
+const PRESET_ERRORS = Object.freeze({
+    PresetDomainError,
+    PresetValidationError,
+    PresetNotFoundError,
+    PresetConflictError,
+});
+
+const THEME_ERRORS = Object.freeze({
+    ThemeDomainError,
+    ThemeValidationError,
+    ThemeNotFoundError,
+    ThemeReadOnlyError,
+    ThemeConflictError,
+});
+
+const FONT_ERRORS = Object.freeze({
+    FontDomainError,
+    FontValidationError,
+    FontNotFoundError,
+    FontImportError,
+});
+
+const SETTINGS_ERRORS = Object.freeze({
+    SettingsDomainError,
+    SettingsValidationError,
+    SettingsNotFoundError,
+});
+
+const GROUP_ERRORS = Object.freeze({
+    GroupDomainError,
+    GroupValidationError,
+    GroupNotFoundError,
+});
+
 const CHATS_API = Object.freeze({
     resolveChatTarget,
     getChat,
@@ -215,6 +416,7 @@ const CHATS_API = Object.freeze({
     exportChat,
     getChatState,
     getChatStateBatch,
+    listChatStateNamespaces,
     saveChat,
     appendMessages,
     patchMessages,
@@ -223,8 +425,14 @@ const CHATS_API = Object.freeze({
     mergeChats,
     splitChat,
     renameChat,
+    renameChatAtomic,
     renameCharacterChats,
     deleteChat,
+    deleteChatAtomic,
+    deleteGroupAtomic,
+    listGroupChats,
+    branchChatAtomic,
+    convertSoloChatToGroup,
     importCharacterChats,
     importGroupChat,
     patchChatState,
@@ -244,9 +452,11 @@ const CHARACTERS_API = Object.freeze({
     listCharacterChats,
     getCharacterState,
     getCharacterStateBatch,
+    listCharacterStateNamespaces,
     exportCharacter,
     createCharacter,
     renameCharacter,
+    renameCharacterAtomic,
     patchCharacter,
     editCharacter,
     editCharacterAvatar,
@@ -254,12 +464,149 @@ const CHARACTERS_API = Object.freeze({
     mergeCharacterAttributes,
     bulkMergeCharacterAttributes,
     deleteCharacter,
+    deleteCharactersBatch,
     duplicateCharacter,
+    batchDuplicateCharacters,
     importCharacter,
     setCharacterState,
     patchCharacterState,
     deleteCharacterState,
     errors: CHARACTER_ERRORS,
+});
+
+const TRASH_API = Object.freeze({
+    stageTrashEntry(owner, spec, { syncGate = true } = {}) {
+        const hasFsMoves = Array.isArray(spec?.fsMoves) && spec.fsMoves.length > 0;
+        return withOptionalSyncGate(owner, syncGate, () => stageTrashEntry(owner, spec), { dirty: hasFsMoves });
+    },
+    restoreTrashEntry,
+    commitTrashEntry,
+    purgeUserTrash,
+    errors: TRASH_ERRORS,
+});
+
+const WORLD_INFO_API = Object.freeze({
+    normalizeWorldInfoFile,
+    sanitizeImportedWorldInfoFilename,
+    findMatchingWorldInfoFilename,
+    listWorldInfo,
+    listWorldInfoWithMetadata,
+    getWorldInfoListWithMetadata,
+    getWorldInfo,
+    getWorldInfoBatch,
+    saveWorldInfo,
+    patchWorldInfo,
+    importWorldInfo,
+    renameWorldInfo,
+    deleteWorldInfo,
+    deleteWorldInfoBatch,
+    errors: WORLD_INFO_ERRORS,
+});
+
+const PRESETS_API = Object.freeze({
+    listPresets,
+    getPreset,
+    getPresetEnvelope,
+    getPresetExtension,
+    savePreset,
+    patchPreset,
+    renamePreset,
+    deletePreset,
+    deletePresetsBatch,
+    getDefaultPreset,
+    restoreDefaultPreset,
+    getPresetState,
+    setPresetState,
+    patchPresetState,
+    deletePresetState,
+    deleteAllPresetStates,
+    renamePresetStates,
+    listPresetStateNamespaces,
+    errors: PRESET_ERRORS,
+});
+
+const THEMES_API = Object.freeze({
+    getThemeDirectory,
+    listThemes,
+    getTheme,
+    loadThemesForSettings,
+    saveTheme,
+    patchTheme,
+    renameTheme,
+    deleteTheme,
+    deleteThemesBatch,
+    errors: THEME_ERRORS,
+});
+
+const FONTS_API = Object.freeze({
+    listFonts,
+    uploadFont,
+    importRemoteFont,
+    renameFont,
+    deleteFont,
+    errors: FONT_ERRORS,
+});
+
+const SETTINGS_API = Object.freeze({
+    getSettings,
+    loadOrInitializeSettings,
+    saveSettings,
+    patchSettings,
+    resetSettings,
+    buildSettingsResponse,
+    listSettingsSnapshots,
+    makeSettingsSnapshot,
+    loadSettingsSnapshot,
+    restoreSettingsSnapshot,
+    errors: SETTINGS_ERRORS,
+});
+
+const GROUPS_API = Object.freeze({
+    listGroups,
+    getGroupsSnapshot,
+    getGroup,
+    createGroup,
+    editGroup,
+    deleteGroup,
+    saveGroupChatAndRegister,
+    convertSoloChatToGroup,
+    deleteGroupAtomic,
+    importGroupChat,
+    listGroupChats,
+    errors: GROUP_ERRORS,
+});
+
+const AI_API = Object.freeze({
+    beginTurn(owner, params) {
+        return defaultAiService.beginTurn(owner, params);
+    },
+    finalizeTurn(owner, params) {
+        return defaultAiService.finalizeTurn(owner, params);
+    },
+    revertTurn(owner, params) {
+        return defaultAiService.revertTurn(owner, params);
+    },
+    execBash(owner, params) {
+        return defaultAiService.execBash(owner, params);
+    },
+    readFile(owner, params) {
+        return defaultAiService.readFile(owner, params);
+    },
+    editFile(owner, params) {
+        return defaultAiService.editFile(owner, params);
+    },
+    writeFile(owner, params) {
+        return defaultAiService.writeFile(owner, params);
+    },
+    requestPageAction(owner, params) {
+        return defaultAiService.requestPageAction(owner, params);
+    },
+    getActivePageContext(owner, params) {
+        return defaultAiService.getActivePageContext(owner, params);
+    },
+    deleteSession(owner, params) {
+        return defaultAiService.deleteSession(owner, params);
+    },
 });
 
 function sanitizeUserProfile(profile) {
@@ -593,18 +940,32 @@ export function createPluginContext({ host, pluginInfo, pluginDir = null, regist
         settings,
         namedDocs,
         pluginState,
+        async listGlobalStateNamespaces(ownerOrHandle) {
+            const entries = await namedDocs.list(ownerOrHandle, GLOBAL_STATE_BUCKET);
+            return entries
+                .map(entry => entry?.key?.name)
+                .filter(name => typeof name === 'string' && name.length > 0)
+                .sort();
+        },
         errors: STORAGE_ERRORS,
     });
 
     const secrets = Object.freeze({
         SECRET_KEYS: FROZEN_SECRET_KEYS,
+        HOST_SECRET_PREFIX,
+        SecretResolutionError,
+        getHostSecretKey,
+        parseRequestedSecretId,
+        resolveSecretValue,
+        resolveRequestSecret,
+        requireRequestSecret,
         async read(owner, key, id = null) {
             assertOwnerRoot(owner, 'secrets.read');
             return new SecretManager(owner.directories).readSecret(key, id);
         },
-        async write(owner, key, value, label = 'Unlabeled') {
+        async write(owner, key, value, label = 'Unlabeled', options) {
             const { userRoot, handle } = assertOwnerRoot(owner, 'secrets.write');
-            return runGatedWrite({ userRoot, handle }, () => new SecretManager(owner.directories).writeSecret(key, value, label));
+            return runGatedWrite({ userRoot, handle }, () => new SecretManager(owner.directories).writeSecret(key, value, label, options));
         },
         async delete(owner, key, id = null) {
             const { userRoot, handle } = assertOwnerRoot(owner, 'secrets.delete');
@@ -621,7 +982,8 @@ export function createPluginContext({ host, pluginInfo, pluginDir = null, regist
         async getState(owner) {
             const { userRoot } = assertOwnerRoot(owner, 'secrets.getState');
             const secretsFilePath = path.join(userRoot, SECRETS_FILE);
-            if (!fs.existsSync(secretsFilePath)) {
+            const exists = await fs.promises.access(secretsFilePath).then(() => true, () => false);
+            if (!exists) {
                 return buildEmptySecretStateMap();
             }
             return new SecretManager(owner.directories).getSecretState();
@@ -629,13 +991,17 @@ export function createPluginContext({ host, pluginInfo, pluginDir = null, regist
     });
 
     const skills = Object.freeze({
+        SKILL_REFUSAL_CODES,
         forOwner(owner) {
             const { userRoot, handle } = assertOwnerRoot(owner, 'skills.forOwner');
             const repo = createSkillRepository(userRoot);
             const wrapped = {};
 
             for (const method of SKILL_READ_METHODS) {
-                wrapped[method] = (...args) => repo[method](...args);
+                wrapped[method] = async (...args) => {
+                    await tryEnsureBundledSkillsPopulated({ handle, userRoot });
+                    return await repo[method](...args);
+                };
             }
 
             for (const method of SKILL_WRITE_METHODS) {
@@ -669,9 +1035,17 @@ export function createPluginContext({ host, pluginInfo, pluginDir = null, regist
         users,
         chats: CHATS_API,
         characters: CHARACTERS_API,
+        trash: TRASH_API,
+        worldInfo: WORLD_INFO_API,
+        presets: PRESETS_API,
+        themes: THEMES_API,
+        fonts: FONTS_API,
+        settings: SETTINGS_API,
+        groups: GROUPS_API,
         storage,
         secrets,
         skills,
         sync,
+        ai: AI_API,
     });
 }

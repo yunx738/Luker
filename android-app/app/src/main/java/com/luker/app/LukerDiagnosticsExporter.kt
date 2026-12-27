@@ -9,8 +9,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Debug
+import android.webkit.CookieManager
 import androidx.core.content.FileProvider
 import androidx.webkit.WebViewCompat
+import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -28,6 +30,88 @@ object LukerDiagnosticsExporter {
     private const val MAX_BOOTSTRAP_LOG_BYTES = 512 * 1024
 
     data class ExportResult(val zip: File, val shareUri: Uri, val intent: Intent)
+
+    internal data class NodeMemoryFetchResult(val bytes: ByteArray?, val error: String?)
+
+    internal data class MemorySnapshot(
+        val pssTotalKb: Int?,
+        val pssDalvikKb: Int?,
+        val pssNativeKb: Int?,
+        val pssOtherKb: Int?,
+        val pssError: String?,
+        val jvmUsedBytes: Long?,
+        val jvmTotalBytes: Long?,
+        val jvmMaxBytes: Long?,
+        val sysAvailBytes: Long?,
+        val sysTotalBytes: Long?,
+        val sysThresholdBytes: Long?,
+        val sysLowMemory: Boolean?,
+        val systemError: String?,
+    ) {
+        fun toSummaryText(): String {
+            if (pssError != null) {
+                return "processMemory=<error: $pssError>\n"
+            }
+            val sb = StringBuilder()
+            sb.append("pssKb=total:").append(pssTotalKb)
+                .append(", dalvik:").append(pssDalvikKb)
+                .append(", native:").append(pssNativeKb)
+                .append(", other:").append(pssOtherKb).append('\n')
+            sb.append("jvmHeapBytes=used:").append(jvmUsedBytes)
+                .append(", total:").append(jvmTotalBytes)
+                .append(", max:").append(jvmMaxBytes).append('\n')
+            if (sysAvailBytes != null && sysTotalBytes != null && sysThresholdBytes != null && sysLowMemory != null) {
+                sb.append("systemMemoryBytes=avail:").append(sysAvailBytes)
+                    .append(", total:").append(sysTotalBytes)
+                    .append(", threshold:").append(sysThresholdBytes)
+                    .append(", lowMemory:").append(sysLowMemory).append('\n')
+            } else if (systemError != null) {
+                sb.append("systemMemory=<error: ").append(systemError).append(">\n")
+            }
+            return sb.toString()
+        }
+
+        fun toCompactLine(): String {
+            if (pssError != null) {
+                return "mem=<error: $pssError>"
+            }
+            val sysPart = if (sysAvailBytes != null && sysLowMemory != null) {
+                " sysAvailBytes=$sysAvailBytes lowMem=$sysLowMemory"
+            } else {
+                ""
+            }
+            return "pssKb=total:$pssTotalKb,native:$pssNativeKb,other:$pssOtherKb$sysPart"
+        }
+
+        fun toProcessMemoryJson(): JSONObject? {
+            if (pssError != null) {
+                return null
+            }
+            val pssKb = JSONObject()
+                .put("total", pssTotalKb)
+                .put("dalvik", pssDalvikKb)
+                .put("native", pssNativeKb)
+                .put("other", pssOtherKb)
+            val jvmHeapBytes = JSONObject()
+                .put("used", jvmUsedBytes)
+                .put("total", jvmTotalBytes)
+                .put("max", jvmMaxBytes)
+            return JSONObject()
+                .put("pssKb", pssKb)
+                .put("jvmHeapBytes", jvmHeapBytes)
+        }
+
+        fun toSystemMemoryJson(): JSONObject? {
+            if (sysAvailBytes == null || sysTotalBytes == null || sysThresholdBytes == null || sysLowMemory == null) {
+                return null
+            }
+            return JSONObject()
+                .put("avail", sysAvailBytes)
+                .put("total", sysTotalBytes)
+                .put("threshold", sysThresholdBytes)
+                .put("lowMemory", sysLowMemory)
+        }
+    }
 
     /**
      * Bundles every diagnostic artifact Luker knows how to find into one zip
@@ -81,8 +165,14 @@ object LukerDiagnosticsExporter {
                     writeFileEntry(zip, "node/${file.name}", file)
                 }
 
-                fetchLocalNodeMemoryJson()?.let { memoryJson ->
-                    writeEntry(zip, "node/memory.json", memoryJson)
+                if (LukerRuntimeManager.isNodeRunningSafe()) {
+                    val memoryResult = fetchLocalNodeMemory()
+                    if (memoryResult.bytes != null) {
+                        writeEntry(zip, "node/memory.json", memoryResult.bytes)
+                    } else if (memoryResult.error != null) {
+                        LukerDebugTrail.append("native", "diagnostics node-memory-fetch-failed ${memoryResult.error}")
+                        writeEntry(zip, "node/memory-error.txt", memoryResult.error.toByteArray(Charsets.UTF_8))
+                    }
                 }
             }
 
@@ -170,37 +260,92 @@ object LukerDiagnosticsExporter {
         sb.append("cdpRingLastSize=").append(if (last?.isFile == true) last.length() else 0L).append('\n')
         val crashSnap = File(context.filesDir, LukerCdpCollector.CRASH_SNAPSHOT_FILE_NAME)
         sb.append("cdpCrashSnapshots=").append(if (crashSnap.isFile) 1 else 0).append('\n')
+        val latestTrace = collectLatestTraceFile(File(context.filesDir, LukerCdpCollector.CDP_DIR_NAME))
+        if (latestTrace != null) {
+            val modifiedAt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+                .format(Date(latestTrace.lastModified()))
+            sb.append("cdpLatestTrace=").append(latestTrace.name)
+                .append(" (bytes=").append(latestTrace.length())
+                .append(", modifiedAt=").append(modifiedAt).append(")\n")
+        } else {
+            sb.append("cdpLatestTrace=<none>\n")
+        }
         sb.append('\n')
         sb.append("--- process memory ---\n")
-        runCatching {
-            val memInfo = Debug.MemoryInfo()
-            Debug.getMemoryInfo(memInfo)
-            sb.append("pssKb=total:").append(memInfo.totalPss)
-                .append(", dalvik:").append(memInfo.dalvikPss)
-                .append(", native:").append(memInfo.nativePss)
-                .append(", other:").append(memInfo.otherPss).append('\n')
-            val rt = Runtime.getRuntime()
-            sb.append("jvmHeapBytes=used:").append(rt.totalMemory() - rt.freeMemory())
-                .append(", total:").append(rt.totalMemory())
-                .append(", max:").append(rt.maxMemory()).append('\n')
-            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            if (am != null) {
-                val sysMem = ActivityManager.MemoryInfo()
-                am.getMemoryInfo(sysMem)
-                sb.append("systemMemoryBytes=avail:").append(sysMem.availMem)
-                    .append(", total:").append(sysMem.totalMem)
-                    .append(", threshold:").append(sysMem.threshold)
-                    .append(", lowMemory:").append(sysMem.lowMemory).append('\n')
-            }
-        }.onFailure {
-            sb.append("processMemory=<error: ").append(it.message ?: it.javaClass.simpleName).append(">\n")
-        }
+        sb.append(collectProcessMemorySummary(context))
         sb.append('\n')
         sb.append("--- runtime diagnostics ---\n")
         runCatching { sb.append(LukerRuntimeManager.collectDiagnostics(context)) }
             .onFailure { sb.append("<failed: ").append(it.message).append('>') }
         return sb.toString()
     }
+
+    internal fun collectMemorySnapshot(context: Context): MemorySnapshot {
+        var pssTotalKb: Int? = null
+        var pssDalvikKb: Int? = null
+        var pssNativeKb: Int? = null
+        var pssOtherKb: Int? = null
+        var pssError: String? = null
+        var jvmUsedBytes: Long? = null
+        var jvmTotalBytes: Long? = null
+        var jvmMaxBytes: Long? = null
+        runCatching {
+            val memInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memInfo)
+            pssTotalKb = memInfo.totalPss
+            pssDalvikKb = memInfo.dalvikPss
+            pssNativeKb = memInfo.nativePss
+            pssOtherKb = memInfo.otherPss
+            val rt = Runtime.getRuntime()
+            jvmTotalBytes = rt.totalMemory()
+            jvmUsedBytes = jvmTotalBytes!! - rt.freeMemory()
+            jvmMaxBytes = rt.maxMemory()
+        }.onFailure { t ->
+            pssError = t.message ?: t.javaClass.simpleName
+            LukerDebugTrail.append("native", "native-health process-mem-collect-fail err=$pssError")
+        }
+
+        var sysAvailBytes: Long? = null
+        var sysTotalBytes: Long? = null
+        var sysThresholdBytes: Long? = null
+        var sysLowMemory: Boolean? = null
+        var systemError: String? = null
+        runCatching {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return@runCatching
+            val sysMem = ActivityManager.MemoryInfo()
+            am.getMemoryInfo(sysMem)
+            sysAvailBytes = sysMem.availMem
+            sysTotalBytes = sysMem.totalMem
+            sysThresholdBytes = sysMem.threshold
+            sysLowMemory = sysMem.lowMemory
+        }.onFailure { t ->
+            systemError = t.message ?: t.javaClass.simpleName
+            LukerDebugTrail.append("native", "native-health system-mem-collect-fail err=$systemError")
+        }
+
+        return MemorySnapshot(
+            pssTotalKb = pssTotalKb,
+            pssDalvikKb = pssDalvikKb,
+            pssNativeKb = pssNativeKb,
+            pssOtherKb = pssOtherKb,
+            pssError = pssError,
+            jvmUsedBytes = jvmUsedBytes,
+            jvmTotalBytes = jvmTotalBytes,
+            jvmMaxBytes = jvmMaxBytes,
+            sysAvailBytes = sysAvailBytes,
+            sysTotalBytes = sysTotalBytes,
+            sysThresholdBytes = sysThresholdBytes,
+            sysLowMemory = sysLowMemory,
+            systemError = systemError,
+        )
+    }
+
+    internal fun collectProcessMemorySummary(context: Context): String =
+        collectMemorySnapshot(context).toSummaryText()
+
+    internal fun collectCompactMemoryLine(context: Context): String =
+        collectMemorySnapshot(context).toCompactLine()
 
     private fun collectCrashReportsFromFilesDir(context: Context): List<File> {
         val candidates = listOf(
@@ -209,36 +354,66 @@ object LukerDiagnosticsExporter {
             "luker-last-webview-crash-report.txt",
             "luker-last-native-tombstone.pb",
             "luker-runtime-last-error.txt",
-            "luker-last-crash-full-report.txt",
+            MainActivity.FULL_REPORT_FILE_NAME,
             "luker-last-crash-cdp.jsonl",
         )
-        return candidates.mapNotNull { name ->
+        val present = candidates.mapNotNull { name ->
             val f = File(context.filesDir, name)
             if (f.isFile) f else null
         }
+        return deduplicateCrashReports(present)
     }
 
-    private fun fetchLocalNodeMemoryJson(): ByteArray? {
-        if (BuildConfig.IS_LITE || !LukerRuntimeManager.isNodeRunningSafe()) {
-            return null
+    internal fun deduplicateCrashReports(files: List<File>): List<File> {
+        val fullReport = files.firstOrNull { it.name == MainActivity.FULL_REPORT_FILE_NAME } ?: return files
+        val primaries = files.filter { it !== fullReport }
+        if (primaries.isEmpty()) return files
+        val fullLen = fullReport.length()
+        val sameLengthPrimaries = primaries.filter { it.length() == fullLen }
+        if (sameLengthPrimaries.isEmpty()) return files
+        val fullBytes = runCatching { fullReport.readBytes() }.getOrNull() ?: return files
+        val isDuplicate = sameLengthPrimaries.any { primary ->
+            runCatching { primary.readBytes().contentEquals(fullBytes) }.getOrDefault(false)
         }
-        return runCatching {
-            val conn = (URL("${LukerRuntimeManager.SERVER_URL}/api/debug/capture/memory").openConnection() as HttpURLConnection).apply {
+        return if (isDuplicate) primaries else files
+    }
+
+    private fun readWebViewCookie(url: String): String? =
+        CookieManager.getInstance().getCookie(url)
+
+    internal fun fetchLocalNodeMemory(
+        endpointUrl: String = "${LukerRuntimeManager.SERVER_URL}/api/debug/capture/memory",
+        cookieProvider: (String) -> String? = ::readWebViewCookie,
+    ): NodeMemoryFetchResult {
+        return try {
+            val conn = (URL(endpointUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 1500
                 readTimeout = 1500
                 setRequestProperty("Accept", "application/json")
+                val cookies = cookieProvider(endpointUrl)
+                if (!cookies.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookies)
+                }
             }
             try {
-                if (conn.responseCode in 200..299) {
-                    conn.inputStream.use { it.readBytes() }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    NodeMemoryFetchResult(bytes = conn.inputStream.use { it.readBytes() }, error = null)
                 } else {
-                    null
+                    val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: ""
+                    val suffix = if (reason.isNotEmpty()) " $reason" else ""
+                    NodeMemoryFetchResult(bytes = null, error = "HTTP $code$suffix from $endpointUrl")
                 }
             } finally {
                 conn.disconnect()
             }
-        }.getOrNull()
+        } catch (t: Throwable) {
+            NodeMemoryFetchResult(
+                bytes = null,
+                error = "${t.javaClass.simpleName}: ${t.message ?: "<no message>"}",
+            )
+        }
     }
 
     private fun writeEntry(zip: ZipOutputStream, name: String, bytes: ByteArray) {

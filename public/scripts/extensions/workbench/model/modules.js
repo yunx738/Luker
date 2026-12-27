@@ -438,7 +438,7 @@ export function hasRunPanelProducer(registry = null) {
 
 /**
  * Every AI slot declared by extensions, with current values.
- * @returns {{ id: string, moduleId: string, label: string, tone: string, connection: null | { kind: string, value: string }, preset: null | { value: string } }[]}
+ * @returns {{ id: string, moduleId: string, label: string, tone: string, connection: null | { kind: string, value: string, emptyLabel: string }, preset: null | { value: string, emptyLabel: string } }[]}
  */
 export function listAiSlots(registry = null) {
     const out = [];
@@ -459,8 +459,15 @@ export function listAiSlots(registry = null) {
                 note: resolveText(slot.note),
                 presetDefault: slot.preset?.builtinDefault === 'agent-director' ? 'agent-director' : 'plugin-only',
                 tone: def.tone || 'other',
-                connection: slot.connection ? { kind: slot.connection.kind || 'chat', value: read(slot.connection.key) } : null,
-                preset: slot.preset ? { value: read(slot.preset.key) } : null,
+                connection: slot.connection ? {
+                    kind: slot.connection.kind || 'chat',
+                    value: read(slot.connection.key),
+                    emptyLabel: slot.connection.emptyLabel ? resolveText(slot.connection.emptyLabel) : '',
+                } : null,
+                preset: slot.preset ? {
+                    value: read(slot.preset.key),
+                    emptyLabel: slot.preset.emptyLabel ? resolveText(slot.preset.emptyLabel) : '',
+                } : null,
             });
         }
     }
@@ -476,39 +483,6 @@ export async function writeAiSlot(slotId, part, value, registry = null) {
         return true;
     }
     return false;
-}
-
-/** Clears every connection slot that points at any deleted profile id or name. */
-export async function clearAiSlotsReferencing(profileIdsOrNames, registry = null) {
-    const rawList = Array.isArray(profileIdsOrNames) ? profileIdsOrNames : [profileIdsOrNames];
-    const needles = new Set(rawList.map(v => String(v || '').trim()).filter(Boolean));
-    if (needles.size === 0) return 0;
-    let cleared = 0;
-    for (const slot of listAiSlots(registry)) {
-        const cur = String(slot.connection?.value || '').trim();
-        if (cur && needles.has(cur)) {
-            await writeAiSlot(slot.id, 'connection', '', registry);
-            cleared++;
-        }
-    }
-    return cleared;
-}
-
-export async function renameAiSlotsReferencing(oldName, newName, registry = null) {
-    const prev = String(oldName || '').trim();
-    const next = String(newName || '').trim();
-    if (!prev || !next || prev === next) return 0;
-    let updated = 0;
-    for (const slot of listAiSlots(registry)) {
-        const kind = slot.connection?.kind || 'chat';
-        if (kind !== 'chat') continue;
-        const cur = String(slot.connection?.value || '').trim();
-        if (cur === prev) {
-            await writeAiSlot(slot.id, 'connection', next, registry);
-            updated++;
-        }
-    }
-    return updated;
 }
 
 // ---------------------------------------------------------------------------

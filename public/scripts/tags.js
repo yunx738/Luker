@@ -19,11 +19,11 @@ import { FILTER_TYPES, FILTER_STATES, DEFAULT_FILTER_STATE, isFilterState, Filte
 
 import { groupCandidatesFilter, groupMembersFilter, groups, selected_group } from './group-chats.js';
 import { download, onlyUnique, parseJsonFile, uuidv4, getSortableDelay, flashHighlight, equalsIgnoreCaseAndAccents, includesIgnoreCaseAndAccents, removeFromArray, getFreeName, debounce, findChar, escapeHtml } from './utils.js';
+import { destroyLukerSelect, enhanceLukerSelect, syncLukerSelect } from './lens-shared/select.js';
 import { power_user } from './power-user.js';
 import { SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
 import { ARGUMENT_TYPE, SlashCommandArgument, SlashCommandNamedArgument } from './slash-commands/SlashCommandArgument.js';
-import { isMobile } from './RossAscends-mods.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { debounce_timeout } from './constants.js';
 import { INTERACTABLE_CONTROL_CLASS } from './keyboard.js';
@@ -714,6 +714,12 @@ export function getTagKeyForEntity(entityOrKey) {
         return x;
     }
 
+    // Uninitialized group tag map
+    if (!character && !(x in tag_map) && groups.some(g => String(g?.id) === String(x))) {
+        tag_map[x] = [];
+        return x;
+    }
+
     // We should hopefully have a key now. Let's check
     if (x in tag_map) {
         return x;
@@ -1072,6 +1078,7 @@ async function showTagImportPopup(character, existingTags, newTags, folderTags) 
             if (!setting) return;
             power_user.tag_import_setting = setting;
             $('#tag_import_setting').val(power_user.tag_import_setting);
+            syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('tag_import_setting')));
             saveSettingsDebounced();
             console.log('Remembered tag import setting:', Object.entries(tag_import_setting).find(x => x[1] === setting)[0], setting);
         }
@@ -1686,7 +1693,7 @@ export function applyTagsOnGroupSelect(groupId = null) {
         return;
     }
 
-    groupId = groupId ?? (selected_group ? Number(selected_group) : undefined);
+    groupId = groupId ?? (selected_group || undefined);
     printTagList($('#groupTagList'), { forEntityOrKey: groupId, tagOptions: { removable: true } });
     printTagFilters(tag_filter_type.group_candidates_list);
     printTagFilters(tag_filter_type.group_members_list);
@@ -1747,7 +1754,7 @@ function makeTagListDraggable(tagContainer) {
         if (power_user.tag_sort_mode !== tag_sort_mode.MANUAL) {
             power_user.tag_sort_mode = tag_sort_mode.MANUAL;
             $('#tag_sort_mode_select').val(tag_sort_mode.MANUAL);
-            toastr.info('Switched to Manual sorting mode.');
+            toastr.info(t`Switched to Manual sorting mode.`);
         }
 
         // If the order of tags in display has changed, we need to redraw some UI elements. Do it debounced so it doesn't block and you can drag multiple tags.
@@ -1821,13 +1828,13 @@ async function onTagRestoreFileSelect(e) {
     const data = await parseJsonFile(file);
 
     if (!data) {
-        toastr.warning('Empty file data', 'Tag Restore');
+        toastr.warning(t`Empty file data`, 'Tag Restore');
         console.log('Tag restore: File data empty.');
         return;
     }
 
     if (!data.tags || !data.tag_map || !Array.isArray(data.tags) || typeof data.tag_map !== 'object') {
-        toastr.warning('Invalid file format', 'Tag Restore');
+        toastr.warning(t`Invalid file format`, 'Tag Restore');
         console.log('Tag restore: Invalid file format.');
         return;
     }
@@ -1908,13 +1915,13 @@ async function onTagRestoreFileSelect(e) {
     }
 
     if (warnings.length) {
-        toastr.warning('Tags restored with warnings. Check console or click on this message for details.', 'Tag Restore', {
+        toastr.warning(t`Tags restored with warnings. Check console or click on this message for details.`, 'Tag Restore', {
             timeOut: toastr.options.timeOut * 2, // Display double the time
             onclick: () => Popup.show.text('Tag Restore Warnings', `<samp class="justifyLeft">${DOMPurify.sanitize(warnings.join('\n'))}<samp>`, { allowVerticalScrolling: true }),
         });
         console.warn(`TAG RESTORE REPORT\n====================\n${warnings.join('\n')}`);
     } else {
-        toastr.success('Tags restored successfully.', 'Tag Restore');
+        toastr.success(t`Tags restored successfully.`, 'Tag Restore');
     }
 
     $('#tag_view_restore_input').val('');
@@ -1994,7 +2001,7 @@ function onTagCreateClick() {
     printCharactersDebounced();
     saveSettingsDebounced();
 
-    toastr.success('Tag created', 'Create Tag');
+    toastr.success(t`Tag created`, 'Create Tag');
 }
 
 /**
@@ -2062,22 +2069,6 @@ function appendViewTagToList(list, tag, count) {
 
     list.append(template);
 
-    // We prevent the popup from auto-close on Escape press on the color pickups. If the user really wants to, he can hit it again
-    // Not the "cleanest" way, that would be actually using and observer, remembering whether the popup was open just before, but eh
-    // Not gonna invest too much time into this small control here
-    let lastHit = 0;
-    template.on('keydown', (evt) => {
-        if (evt.key === 'Escape') {
-            if (evt.target === primaryColorPicker[0] || evt.target === secondaryColorPicker[0]) {
-                if (Date.now() - lastHit < 5000) // If user hits it twice in five seconds
-                    return;
-                lastHit = Date.now();
-                evt.stopPropagation();
-                evt.preventDefault();
-            }
-        }
-    });
-
     updateDrawTagFolder(template, tag);
 }
 
@@ -2125,23 +2116,45 @@ async function onTagDeleteClick() {
 
     appendTagToList(popupContent.find('#tag_to_delete'), tag);
 
-    // Make the select control more fancy on not mobile
-    if (!isMobile()) {
-        // Delete the empty option in the dropdown, and make the select2 be empty by default
-        popupContent.find('#merge_tag_select option[value=""]').remove();
-        popupContent.find('#merge_tag_select').select2({
-            width: '50%',
-            placeholder: 'Select tag to merge into',
-            allowClear: true,
-        }).val(null).trigger('change');
+    // Delete the empty option in the dropdown, and leave the select unselected by default.
+    // deleteTag.html has no wrapper root, so `#merge_tag_select` is a top-level sibling.
+    const initialSelect = popupContent.filter('#merge_tag_select').add(popupContent.find('#merge_tag_select'))[0];
+    if (initialSelect instanceof HTMLSelectElement) {
+        initialSelect.querySelector('option[value=""]')?.remove();
+        initialSelect.selectedIndex = -1;
     }
 
-    const result = await callGenericPopup(popupContent, POPUP_TYPE.CONFIRM);
+    let mergeTagId = null;
+    const popup = new Popup(popupContent, POPUP_TYPE.CONFIRM, '', {
+        onOpen: (activePopup) => {
+            const mergeTagSelect = activePopup.dlg.querySelector('#merge_tag_select');
+            if (mergeTagSelect instanceof HTMLSelectElement) {
+                const mergeTagHandle = enhanceLukerSelect(mergeTagSelect, {
+                    placeholder: 'Select tag to merge into',
+                    allowClear: true,
+                });
+                mergeTagHandle.el.style.width = '50%';
+            }
+        },
+        onClosing: (activePopup) => {
+            const mergeTagSelect = activePopup.dlg.querySelector('#merge_tag_select');
+            mergeTagId = mergeTagSelect instanceof HTMLSelectElement && mergeTagSelect.value
+                ? String(mergeTagSelect.value)
+                : null;
+            return true;
+        },
+        onClose: (activePopup) => {
+            const mergeTagSelect = activePopup.dlg.querySelector('#merge_tag_select');
+            if (mergeTagSelect instanceof HTMLSelectElement) {
+                destroyLukerSelect(mergeTagSelect);
+            }
+        },
+    });
+
+    const result = await popup.show();
     if (result !== POPUP_RESULT.AFFIRMATIVE) {
         return;
     }
-
-    const mergeTagId = $('#merge_tag_select').val() ? String($('#merge_tag_select').val()) : null;
 
     // Remove the tag from all entities that use it
     // If we have a replacement tag, add that one instead
@@ -2336,7 +2349,7 @@ function registerTagsSlashCommands() {
      */
     function paraGetTag(tagName, { allowCreate = false } = {}) {
         if (!tagName) {
-            toastr.warning('Tag name must be provided.');
+            toastr.warning(t`Tag name must be provided.`);
             return null;
         }
         let tag = getTag(tagName);

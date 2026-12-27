@@ -2,15 +2,31 @@
  * Per-theme UI font, reading font, and reading typography overrides.
  *
  * Persists sparsely under `power_user.theme_overrides[themeKey]` (`ui_font`,
- * `reading_font`, `typography`) via injected `getOverride` / `patchOverride`
- * callbacks. All defaults are zero-injection: when an option follows the active
- * theme, its corresponding root attribute and CSS variable are omitted entirely.
+ * `reading_font`, `typography`, `reading_roles`) via injected `getOverride` /
+ * `patchOverride` callbacks. All defaults are zero-injection: when an option
+ * follows the active theme or base layer, its corresponding root attribute and
+ * CSS variable are omitted entirely.
  */
+
+import {
+    extractUserFontId,
+    getUserFontById,
+    getUserFontCssStack,
+    getUserFonts,
+    isUserFontPresetId,
+    isUserFontsLoaded,
+    onUserFontsChanged,
+} from './font-library.js';
 
 export const THEME_APPEARANCE_DRAWER_ID = 'theme-appearance-drawer';
 export const THEME_APPEARANCE_BADGE_ID = 'theme-appearance-badge';
 export const THEME_APPEARANCE_PANEL_ID = 'theme-appearance-panel';
 export const THEME_APPEARANCE_RESET_BTN_ID = 'theme-appearance-reset-btn';
+export const THEME_READING_ROLE_RESET_BTN_ID = 'theme-reading-role-reset-btn';
+export const THEME_MANAGE_FONTS_BTN_ID = 'theme-manage-fonts-btn';
+export const THEME_READING_PREVIEW_ID = 'theme-reading-preview';
+
+export const READING_ROLES = Object.freeze(['all', 'assistant', 'user']);
 
 const UI_FONT_SELECT_ID = 'theme_ui_font_preset';
 const UI_FONT_CUSTOM_ID = 'theme_ui_font_custom';
@@ -20,18 +36,53 @@ const READING_FONT_CUSTOM_ID = 'theme_reading_font_custom';
 const READING_FONT_STATUS_ID = 'theme_reading_font_status';
 
 const UI_FONT_ATTR = 'data-ui-font';
-const READING_FONT_ATTR = 'data-reading-font';
-const READING_SIZE_ATTR = 'data-reading-size';
-const READING_WEIGHT_ATTR = 'data-reading-weight';
-const READING_LINE_HEIGHT_ATTR = 'data-reading-line-height';
-const READING_PARA_SPACING_ATTR = 'data-reading-para-spacing';
-
 const UI_FONT_CSS_VAR = '--luker-ui-font';
-const READING_FONT_CSS_VAR = '--luker-reading-font';
-const READING_SIZE_CSS_VAR = '--luker-reading-size';
-const READING_WEIGHT_CSS_VAR = '--luker-reading-weight';
-const READING_LINE_HEIGHT_CSS_VAR = '--luker-reading-line-height';
-const READING_PARA_SPACING_CSS_VAR = '--luker-reading-para-spacing';
+const UI_FONT_FALLBACK_STACK = 'var(--luker-ui-font, var(--mainFontFamily))';
+
+const ROLE_DOM_BINDINGS = Object.freeze({
+    all: Object.freeze({
+        fontAttr: 'data-reading-font',
+        fontVar: '--luker-reading-font',
+        sizeAttr: 'data-reading-size',
+        sizeVar: '--luker-reading-size',
+        weightAttr: 'data-reading-weight',
+        weightVar: '--luker-reading-weight',
+        lineHeightAttr: 'data-reading-line-height',
+        lineHeightVar: '--luker-reading-line-height',
+        paraSpacingAttr: 'data-reading-para-spacing',
+        paraSpacingVar: '--luker-reading-para-spacing',
+    }),
+    assistant: Object.freeze({
+        fontAttr: 'data-assistant-reading-font',
+        fontVar: '--luker-assistant-reading-font',
+        sizeAttr: 'data-assistant-reading-size',
+        sizeVar: '--luker-assistant-reading-size',
+        weightAttr: 'data-assistant-reading-weight',
+        weightVar: '--luker-assistant-reading-weight',
+        lineHeightAttr: 'data-assistant-reading-line-height',
+        lineHeightVar: '--luker-assistant-reading-line-height',
+        paraSpacingAttr: 'data-assistant-reading-para-spacing',
+        paraSpacingVar: '--luker-assistant-reading-para-spacing',
+    }),
+    user: Object.freeze({
+        fontAttr: 'data-user-reading-font',
+        fontVar: '--luker-user-reading-font',
+        sizeAttr: 'data-user-reading-size',
+        sizeVar: '--luker-user-reading-size',
+        weightAttr: 'data-user-reading-weight',
+        weightVar: '--luker-user-reading-weight',
+        lineHeightAttr: 'data-user-reading-line-height',
+        lineHeightVar: '--luker-user-reading-line-height',
+        paraSpacingAttr: 'data-user-reading-para-spacing',
+        paraSpacingVar: '--luker-user-reading-para-spacing',
+    }),
+});
+
+const ROLE_TAB_LABELS = Object.freeze({
+    all: 'All',
+    assistant: 'Assistant',
+    user: 'User',
+});
 
 const UNSAFE_CSS_VALUE_PATTERN = /[;{}@\\"'<>()[\]\r\n,]|url\s*\(|expression\s*\(|javascript:|@import/i;
 const SAFE_FONT_NAME_PATTERN = /^[\p{L}\p{N}\s._-]+$/u;
@@ -127,29 +178,53 @@ const WEIGHT_LABELS = Object.freeze({
     500: { text: 'Medium', i18nKey: 'font_weight_medium' },
 });
 
+function createEmptyTypography() {
+    return {
+        font_size_offset: null,
+        font_weight: null,
+        line_height: null,
+        para_spacing: null,
+    };
+}
+
+function createEmptyRoleState() {
+    return {
+        reading_font: { preset: 'inherit', custom_family: '' },
+        typography: createEmptyTypography(),
+    };
+}
+
 let activeThemeKey = '';
+/** @type {'all'|'assistant'|'user'} */
+let activeReadingRole = 'all';
 /** @type {{ preset: string, custom_family: string }} */
 let activeUiFont = { preset: 'theme', custom_family: '' };
-/** @type {{ preset: string, custom_family: string }} */
-let activeReadingFont = { preset: 'inherit', custom_family: '' };
-/** @type {{ font_size_offset: number | null, font_weight: number | null, line_height: number | null, para_spacing: number | null }} */
-let activeTypography = {
-    font_size_offset: null,
-    font_weight: null,
-    line_height: null,
-    para_spacing: null,
+/** @type {Record<'all'|'assistant'|'user', { reading_font: { preset: string, custom_family: string }, typography: { font_size_offset: number | null, font_weight: number | null, line_height: number | null, para_spacing: number | null } }>} */
+let activeReadingRoles = {
+    all: createEmptyRoleState(),
+    assistant: createEmptyRoleState(),
+    user: createEmptyRoleState(),
 };
 
 let getOverrideCallback = null;
 let patchOverrideCallback = null;
 let onUiFontChangeCallback = null;
 let translateCallback = null;
+let openFontManagerCallback = null;
 
 /** @type {WeakSet<Element>} */
 let boundPanels = new WeakSet();
 
 function isPlainObject(value) {
     return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isValidReadingRole(role) {
+    return role === 'all' || role === 'assistant' || role === 'user';
+}
+
+function isSubRole(role) {
+    return role === 'assistant' || role === 'user';
 }
 
 function parseFiniteNumber(value) {
@@ -227,15 +302,22 @@ function buildCustomFontStack(cleanName) {
  * Normalizes a persisted font override entry for either UI or reading font slot.
  * @param {unknown} rawFont
  * @param {'theme'|'inherit'} defaultPreset
+ * @param {{ allowUiOptOut?: boolean }} [options]
  * @returns {{ preset: string, custom_family: string }}
  */
-export function normalizeFontOverride(rawFont, defaultPreset = 'theme') {
+export function normalizeFontOverride(rawFont, defaultPreset = 'theme', { allowUiOptOut = false } = {}) {
     if (!isPlainObject(rawFont)) {
         return { preset: defaultPreset, custom_family: '' };
     }
     const rawPreset = typeof rawFont.preset === 'string' ? rawFont.preset.trim() : '';
     if (rawPreset === defaultPreset) {
         return { preset: defaultPreset, custom_family: '' };
+    }
+    if (allowUiOptOut && rawPreset === 'ui') {
+        return { preset: 'ui', custom_family: '' };
+    }
+    if (isUserFontPresetId(rawPreset)) {
+        return { preset: rawPreset, custom_family: '' };
     }
     if (!FONT_PRESET_MAP.has(rawPreset)) {
         return { preset: defaultPreset, custom_family: '' };
@@ -246,9 +328,15 @@ export function normalizeFontOverride(rawFont, defaultPreset = 'theme') {
     return { preset: rawPreset, custom_family: '' };
 }
 
-function resolveFontStack(fontConfig, defaultPreset) {
+function resolveFontStack(fontConfig, defaultPreset, { allowUiOptOut = false } = {}) {
     if (!fontConfig || fontConfig.preset === defaultPreset) {
         return null;
+    }
+    if (allowUiOptOut && fontConfig.preset === 'ui') {
+        return UI_FONT_FALLBACK_STACK;
+    }
+    if (isUserFontPresetId(fontConfig.preset)) {
+        return getUserFontCssStack(extractUserFontId(fontConfig.preset));
     }
     if (fontConfig.preset === 'custom-local') {
         const clean = sanitizeCustomFontName(fontConfig.custom_family);
@@ -257,9 +345,15 @@ function resolveFontStack(fontConfig, defaultPreset) {
     return FONT_PRESET_MAP.get(fontConfig.preset)?.stack || null;
 }
 
-function serializeFontOverride(fontConfig, defaultPreset) {
+function serializeFontOverride(fontConfig, defaultPreset, { allowUiOptOut = false } = {}) {
     if (!fontConfig || fontConfig.preset === defaultPreset) {
         return null;
+    }
+    if (allowUiOptOut && fontConfig.preset === 'ui') {
+        return { preset: 'ui' };
+    }
+    if (isUserFontPresetId(fontConfig.preset)) {
+        return { preset: fontConfig.preset };
     }
     if (fontConfig.preset === 'custom-local') {
         const clean = sanitizeCustomFontName(fontConfig.custom_family);
@@ -271,16 +365,15 @@ function serializeFontOverride(fontConfig, defaultPreset) {
 /**
  * Normalizes a persisted sparse reading typography override map.
  * Any missing, invalid, or default value resolves to `null` (zero-injection).
+ * When `allowZeroSizeOffset` is true (role-specific overrides), explicit `0` is
+ * preserved distinctly from `null` so a role can revert to base size while `all`
+ * carries a non-zero offset.
  * @param {unknown} raw
+ * @param {{ allowZeroSizeOffset?: boolean }} [options]
  * @returns {{ font_size_offset: number | null, font_weight: number | null, line_height: number | null, para_spacing: number | null }}
  */
-export function normalizeTypographyOverride(raw) {
-    const out = {
-        font_size_offset: null,
-        font_weight: null,
-        line_height: null,
-        para_spacing: null,
-    };
+export function normalizeTypographyOverride(raw, { allowZeroSizeOffset = false } = {}) {
+    const out = createEmptyTypography();
     if (!isPlainObject(raw)) {
         return out;
     }
@@ -289,7 +382,11 @@ export function normalizeTypographyOverride(raw) {
     if (sizeNum !== null) {
         const spec = TYPOGRAPHY_CONTROLS.font_size_offset;
         const snapped = roundToStep(clamp(sizeNum, spec.min, spec.max), spec.min, spec.step);
-        out.font_size_offset = nearlyEqual(snapped, 0) ? null : snapped;
+        if (nearlyEqual(snapped, 0)) {
+            out.font_size_offset = allowZeroSizeOffset ? 0 : null;
+        } else {
+            out.font_size_offset = snapped;
+        }
     }
 
     const weightNum = parseFiniteNumber(raw.font_weight);
@@ -315,11 +412,38 @@ export function normalizeTypographyOverride(raw) {
     return out;
 }
 
-function buildSparseTypographyPayload(values = activeTypography) {
+/**
+ * Normalizes a single per-role reading override (`assistant` or `user`).
+ * @param {unknown} raw
+ * @returns {{ reading_font: { preset: string, custom_family: string }, typography: { font_size_offset: number | null, font_weight: number | null, line_height: number | null, para_spacing: number | null } }}
+ */
+export function normalizeReadingRoleOverride(raw) {
+    if (!isPlainObject(raw)) {
+        return createEmptyRoleState();
+    }
+    return {
+        reading_font: normalizeFontOverride(raw.reading_font, 'inherit', { allowUiOptOut: true }),
+        typography: normalizeTypographyOverride(raw.typography, { allowZeroSizeOffset: true }),
+    };
+}
+
+/**
+ * Normalizes the `reading_roles` override map for `assistant` and `user`.
+ * @param {unknown} raw
+ * @returns {{ assistant: ReturnType<typeof normalizeReadingRoleOverride>, user: ReturnType<typeof normalizeReadingRoleOverride> }}
+ */
+export function normalizeReadingRolesMap(raw) {
+    return {
+        assistant: normalizeReadingRoleOverride(isPlainObject(raw) ? raw.assistant : null),
+        user: normalizeReadingRoleOverride(isPlainObject(raw) ? raw.user : null),
+    };
+}
+
+function buildSparseTypographyPayload(values, { allowZeroSizeOffset = false } = {}) {
     /** @type {Record<string, number>} */
     const sparse = {};
-    if (values.font_size_offset !== null && !nearlyEqual(values.font_size_offset, 0)) {
-        sparse.font_size_offset = values.font_size_offset;
+    if (values.font_size_offset !== null && (allowZeroSizeOffset || !nearlyEqual(values.font_size_offset, 0))) {
+        sparse.font_size_offset = nearlyEqual(values.font_size_offset, 0) ? 0 : values.font_size_offset;
     }
     if (values.font_weight !== null) {
         sparse.font_weight = values.font_weight;
@@ -333,21 +457,65 @@ function buildSparseTypographyPayload(values = activeTypography) {
     return Object.keys(sparse).length > 0 ? sparse : null;
 }
 
+function buildSparseRoleEntry(roleState) {
+    const font = serializeFontOverride(roleState.reading_font, 'inherit', { allowUiOptOut: true });
+    const typo = buildSparseTypographyPayload(roleState.typography, { allowZeroSizeOffset: true });
+    if (!font && !typo) {
+        return null;
+    }
+    /** @type {Record<string, any>} */
+    const entry = {};
+    if (font) entry.reading_font = font;
+    if (typo) entry.typography = typo;
+    return entry;
+}
+
+function buildSparseReadingRolesPayload(roles = activeReadingRoles) {
+    const assistant = buildSparseRoleEntry(roles.assistant);
+    const user = buildSparseRoleEntry(roles.user);
+    if (!assistant && !user) {
+        return null;
+    }
+    /** @type {Record<string, any>} */
+    const out = {};
+    if (assistant) out.assistant = assistant;
+    if (user) out.user = user;
+    return out;
+}
+
+function hasRoleOverride(role, roles = activeReadingRoles) {
+    if (role === 'all') {
+        return Boolean(
+            serializeFontOverride(roles.all.reading_font, 'inherit')
+            || buildSparseTypographyPayload(roles.all.typography, { allowZeroSizeOffset: false }),
+        );
+    }
+    return Boolean(buildSparseRoleEntry(roles[role]));
+}
+
+function hasActiveAllReadingFont() {
+    return Boolean(serializeFontOverride(activeReadingRoles.all.reading_font, 'inherit'));
+}
+
 function clearAppearanceDom() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const root = document.documentElement;
     root.removeAttribute(UI_FONT_ATTR);
-    root.removeAttribute(READING_FONT_ATTR);
-    root.removeAttribute(READING_SIZE_ATTR);
-    root.removeAttribute(READING_WEIGHT_ATTR);
-    root.removeAttribute(READING_LINE_HEIGHT_ATTR);
-    root.removeAttribute(READING_PARA_SPACING_ATTR);
     root.style.removeProperty(UI_FONT_CSS_VAR);
-    root.style.removeProperty(READING_FONT_CSS_VAR);
-    root.style.removeProperty(READING_SIZE_CSS_VAR);
-    root.style.removeProperty(READING_WEIGHT_CSS_VAR);
-    root.style.removeProperty(READING_LINE_HEIGHT_CSS_VAR);
-    root.style.removeProperty(READING_PARA_SPACING_CSS_VAR);
+
+    for (const role of READING_ROLES) {
+        const b = ROLE_DOM_BINDINGS[role];
+        root.removeAttribute(b.fontAttr);
+        root.removeAttribute(b.sizeAttr);
+        root.removeAttribute(b.weightAttr);
+        root.removeAttribute(b.lineHeightAttr);
+        root.removeAttribute(b.paraSpacingAttr);
+        root.style.removeProperty(b.fontVar);
+        root.style.removeProperty(b.sizeVar);
+        root.style.removeProperty(b.weightVar);
+        root.style.removeProperty(b.lineHeightVar);
+        root.style.removeProperty(b.paraSpacingVar);
+    }
 }
 
 function applyUiFontDom(fontConfig) {
@@ -363,62 +531,79 @@ function applyUiFontDom(fontConfig) {
     }
 }
 
-function applyReadingFontDom(fontConfig) {
+function applyRoleReadingFontDom(role, fontConfig) {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const root = document.documentElement;
-    const stack = resolveFontStack(fontConfig, 'inherit');
+    const b = ROLE_DOM_BINDINGS[role];
+    const stack = resolveFontStack(fontConfig, 'inherit', { allowUiOptOut: isSubRole(role) });
     if (stack) {
-        root.style.setProperty(READING_FONT_CSS_VAR, stack);
-        root.setAttribute(READING_FONT_ATTR, 'custom');
+        root.style.setProperty(b.fontVar, stack);
+        root.setAttribute(b.fontAttr, 'custom');
     } else {
-        root.removeAttribute(READING_FONT_ATTR);
-        root.style.removeProperty(READING_FONT_CSS_VAR);
+        root.removeAttribute(b.fontAttr);
+        root.style.removeProperty(b.fontVar);
     }
 }
 
-function applyTypographyDom(values = activeTypography) {
+function applyRoleTypographyDom(role, values) {
     if (typeof document === 'undefined' || !document.documentElement) return;
     const root = document.documentElement;
+    const b = ROLE_DOM_BINDINGS[role];
+    const allowZero = isSubRole(role);
 
-    if (values.font_size_offset !== null && !nearlyEqual(values.font_size_offset, 0)) {
+    if (values.font_size_offset !== null && (allowZero || !nearlyEqual(values.font_size_offset, 0))) {
         const spec = TYPOGRAPHY_CONTROLS.font_size_offset;
-        const sign = values.font_size_offset > 0 ? '+' : '-';
-        const abs = formatNumber(Math.abs(values.font_size_offset));
-        root.style.setProperty(
-            READING_SIZE_CSS_VAR,
-            `clamp(${spec.clampMinPx}px, calc(var(--mainFontSize) ${sign} ${abs}px), ${spec.clampMaxPx}px)`,
-        );
-        root.setAttribute(READING_SIZE_ATTR, 'custom');
+        if (nearlyEqual(values.font_size_offset, 0)) {
+            root.style.setProperty(
+                b.sizeVar,
+                `clamp(${spec.clampMinPx}px, var(--mainFontSize), ${spec.clampMaxPx}px)`,
+            );
+        } else {
+            const sign = values.font_size_offset > 0 ? '+' : '-';
+            const abs = formatNumber(Math.abs(values.font_size_offset));
+            root.style.setProperty(
+                b.sizeVar,
+                `clamp(${spec.clampMinPx}px, calc(var(--mainFontSize) ${sign} ${abs}px), ${spec.clampMaxPx}px)`,
+            );
+        }
+        root.setAttribute(b.sizeAttr, 'custom');
     } else {
-        root.removeAttribute(READING_SIZE_ATTR);
-        root.style.removeProperty(READING_SIZE_CSS_VAR);
+        root.removeAttribute(b.sizeAttr);
+        root.style.removeProperty(b.sizeVar);
     }
 
     if (values.font_weight !== null) {
-        root.style.setProperty(READING_WEIGHT_CSS_VAR, String(values.font_weight));
-        root.setAttribute(READING_WEIGHT_ATTR, 'custom');
+        root.style.setProperty(b.weightVar, String(values.font_weight));
+        root.setAttribute(b.weightAttr, 'custom');
     } else {
-        root.removeAttribute(READING_WEIGHT_ATTR);
-        root.style.removeProperty(READING_WEIGHT_CSS_VAR);
+        root.removeAttribute(b.weightAttr);
+        root.style.removeProperty(b.weightVar);
     }
 
     if (values.line_height !== null) {
-        root.style.setProperty(READING_LINE_HEIGHT_CSS_VAR, formatNumber(values.line_height));
-        root.setAttribute(READING_LINE_HEIGHT_ATTR, 'custom');
+        root.style.setProperty(b.lineHeightVar, formatNumber(values.line_height));
+        root.setAttribute(b.lineHeightAttr, 'custom');
     } else {
-        root.removeAttribute(READING_LINE_HEIGHT_ATTR);
-        root.style.removeProperty(READING_LINE_HEIGHT_CSS_VAR);
+        root.removeAttribute(b.lineHeightAttr);
+        root.style.removeProperty(b.lineHeightVar);
     }
 
     if (values.para_spacing !== null) {
         root.style.setProperty(
-            READING_PARA_SPACING_CSS_VAR,
+            b.paraSpacingVar,
             `${formatNumber(values.para_spacing)}${TYPOGRAPHY_CONTROLS.para_spacing.unit}`,
         );
-        root.setAttribute(READING_PARA_SPACING_ATTR, 'custom');
+        root.setAttribute(b.paraSpacingAttr, 'custom');
     } else {
-        root.removeAttribute(READING_PARA_SPACING_ATTR);
-        root.style.removeProperty(READING_PARA_SPACING_CSS_VAR);
+        root.removeAttribute(b.paraSpacingAttr);
+        root.style.removeProperty(b.paraSpacingVar);
+    }
+}
+
+function applyAllReadingDom() {
+    for (const role of READING_ROLES) {
+        applyRoleReadingFontDom(role, activeReadingRoles[role].reading_font);
+        applyRoleTypographyDom(role, activeReadingRoles[role].typography);
     }
 }
 
@@ -459,17 +644,55 @@ function getBaseMainFontSizePx() {
     return 15;
 }
 
-function formatSizeReadout(offset) {
+function computeRoundedEffectivePx(basePx, offset) {
+    const spec = TYPOGRAPHY_CONTROLS.font_size_offset;
+    const effectivePx = clamp(Math.round((basePx + offset) * 100) / 100, spec.clampMinPx, spec.clampMaxPx);
+    return Math.round((effectivePx + 1e-9) * 10) / 10;
+}
+
+function formatSizeReadout(offset, role = activeReadingRole) {
     const basePx = getBaseMainFontSizePx();
-    if (offset === null || nearlyEqual(offset, 0)) {
+    if (offset === null || (!isSubRole(role) && nearlyEqual(offset, 0))) {
+        if (isSubRole(role) && activeReadingRoles.all.typography.font_size_offset !== null) {
+            const allPx = computeRoundedEffectivePx(basePx, activeReadingRoles.all.typography.font_size_offset);
+            return `${allPx}px · ${tr('Follow All')}`;
+        }
         const roundedBase = Math.round((basePx + 1e-9) * 10) / 10;
         return `${roundedBase}px · ${tr('Follow Theme')}`;
     }
-    const spec = TYPOGRAPHY_CONTROLS.font_size_offset;
-    const effectivePx = clamp(Math.round((basePx + offset) * 100) / 100, spec.clampMinPx, spec.clampMaxPx);
-    const roundedPx = Math.round((effectivePx + 1e-9) * 10) / 10;
-    const sign = offset > 0 ? '+' : '';
-    return `${roundedPx}px (${sign}${formatNumber(offset)})`;
+    const roundedPx = computeRoundedEffectivePx(basePx, offset);
+    const normalizedOffset = nearlyEqual(offset, 0) ? 0 : offset;
+    const sign = normalizedOffset >= 0 ? '+' : '';
+    return `${roundedPx}px (${sign}${formatNumber(normalizedOffset)})`;
+}
+
+function updateRoleTabsUi() {
+    if (typeof document === 'undefined') return;
+    const panel = document.getElementById(THEME_APPEARANCE_PANEL_ID);
+    if (!panel) return;
+    const tabs = Array.from(panel.querySelectorAll('.theme-role-tab'));
+    for (const tab of tabs) {
+        const role = tab.dataset.readingRole;
+        if (!isValidReadingRole(role)) continue;
+        const isSelected = role === activeReadingRole;
+        tab.classList.toggle('is-active', isSelected);
+        tab.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        tab.setAttribute('tabindex', isSelected ? '0' : '-1');
+        const dot = tab.querySelector('.theme-role-tab-dot');
+        if (dot) {
+            dot.hidden = !hasRoleOverride(role);
+        }
+    }
+    const roleResetBtn = /** @type {HTMLButtonElement|null} */ (document.getElementById(THEME_READING_ROLE_RESET_BTN_ID));
+    if (roleResetBtn) {
+        const hasCurrent = hasRoleOverride(activeReadingRole);
+        roleResetBtn.disabled = !hasCurrent;
+        roleResetBtn.setAttribute('aria-disabled', String(!hasCurrent));
+    }
+    const previewEl = document.getElementById(THEME_READING_PREVIEW_ID);
+    if (previewEl) {
+        previewEl.dataset.activeRole = activeReadingRole;
+    }
 }
 
 function updateBadgeAndResetUi() {
@@ -484,12 +707,38 @@ function updateBadgeAndResetUi() {
         resetBtn.disabled = !hasCustom;
         resetBtn.setAttribute('aria-disabled', String(!hasCustom));
     }
+    updateRoleTabsUi();
 }
 
 function updateCustomFontStatus(statusId, presetId, rawInput) {
     if (typeof document === 'undefined') return;
     const statusEl = document.getElementById(statusId);
     if (!statusEl) return;
+    if (isUserFontPresetId(presetId)) {
+        if (!isUserFontsLoaded()) {
+            statusEl.hidden = true;
+            statusEl.textContent = '';
+            delete statusEl.dataset.status;
+            return;
+        }
+        const entry = getUserFontById(extractUserFontId(presetId));
+        if (!entry) {
+            statusEl.hidden = false;
+            statusEl.dataset.status = 'warn';
+            statusEl.textContent = tr('Selected custom font is unavailable');
+            return;
+        }
+        if (entry.valid !== true) {
+            statusEl.hidden = false;
+            statusEl.dataset.status = 'warn';
+            statusEl.textContent = entry.error || tr('Selected custom font is unavailable');
+            return;
+        }
+        statusEl.hidden = true;
+        statusEl.textContent = '';
+        delete statusEl.dataset.status;
+        return;
+    }
     if (presetId !== 'custom-local') {
         statusEl.hidden = true;
         statusEl.textContent = '';
@@ -515,6 +764,37 @@ function updateCustomFontStatus(statusId, presetId, rawInput) {
     delete statusEl.dataset.status;
 }
 
+function syncReadingFontSelectOptionsForRole(role = activeReadingRole) {
+    if (typeof document === 'undefined') return;
+    const select = /** @type {HTMLSelectElement|null} */ (document.getElementById(READING_FONT_SELECT_ID));
+    if (!select) return;
+
+    const inheritOption = select.querySelector('option[value="inherit"]');
+    const showAllInherit = isSubRole(role) && hasActiveAllReadingFont();
+    const inheritLabelKey = showAllInherit ? 'Follow All' : 'Follow UI Font';
+    if (inheritOption) {
+        inheritOption.setAttribute('data-i18n', escapeI18nKey(inheritLabelKey));
+        inheritOption.textContent = tr(inheritLabelKey);
+    }
+
+    const currentPreset = activeReadingRoles[role].reading_font.preset;
+    const shouldShowUiOptOut = isSubRole(role) && (hasActiveAllReadingFont() || currentPreset === 'ui');
+    let uiOption = select.querySelector('option[value="ui"]');
+    if (shouldShowUiOptOut && !uiOption) {
+        uiOption = document.createElement('option');
+        uiOption.value = 'ui';
+        uiOption.setAttribute('data-i18n', escapeI18nKey('Follow UI Font'));
+        uiOption.textContent = tr('Follow UI Font');
+        if (inheritOption && inheritOption.nextSibling) {
+            select.insertBefore(uiOption, inheritOption.nextSibling);
+        } else {
+            select.appendChild(uiOption);
+        }
+    } else if (!shouldShowUiOptOut && uiOption) {
+        uiOption.remove();
+    }
+}
+
 function updateWeightButtonsUi(weight) {
     if (typeof document === 'undefined') return;
     const panel = document.getElementById(THEME_APPEARANCE_PANEL_ID);
@@ -534,79 +814,314 @@ function updateWeightButtonsUi(weight) {
     }
 }
 
-function updateRangeControlUi(key) {
+function updateRangeControlUi(key, role = activeReadingRole) {
     if (typeof document === 'undefined') return;
     const panel = document.getElementById(THEME_APPEARANCE_PANEL_ID);
     if (!panel) return;
     const input = /** @type {HTMLInputElement|null} */ (panel.querySelector(`input[data-typography-key="${key}"]`));
     const readout = panel.querySelector(`[data-typography-readout="${key}"]`);
     const clearBtn = /** @type {HTMLButtonElement|null} */ (panel.querySelector(`button[data-typography-clear="${key}"]`));
-    const value = activeTypography[key];
+    const typo = activeReadingRoles[role].typography;
+    const allTypo = activeReadingRoles.all.typography;
+    const value = typo[key];
 
     if (key === 'font_size_offset') {
-        if (input) input.value = String(value ?? 0);
-        if (readout) readout.textContent = formatSizeReadout(value);
+        const fallback = isSubRole(role) && allTypo.font_size_offset !== null ? allTypo.font_size_offset : 0;
+        if (input) input.value = String(value ?? fallback);
+        if (readout) readout.textContent = formatSizeReadout(value, role);
         if (clearBtn) clearBtn.hidden = value === null;
         return;
     }
 
     if (key === 'line_height') {
-        if (input) input.value = String(value ?? TYPOGRAPHY_CONTROLS.line_height.fallbackSliderValue);
-        if (readout) readout.textContent = value === null ? tr('Follow Theme') : formatNumber(value, 2);
+        const inherited = isSubRole(role) ? allTypo.line_height : null;
+        const fallback = inherited ?? TYPOGRAPHY_CONTROLS.line_height.fallbackSliderValue;
+        if (input) input.value = String(value ?? fallback);
+        if (readout) {
+            if (value !== null) {
+                readout.textContent = formatNumber(value, 2);
+            } else if (inherited !== null) {
+                readout.textContent = `${formatNumber(inherited, 2)} · ${tr('Follow All')}`;
+            } else {
+                readout.textContent = tr('Follow Theme');
+            }
+        }
         if (clearBtn) clearBtn.hidden = value === null;
         return;
     }
 
     if (key === 'para_spacing') {
-        if (input) input.value = String(value ?? TYPOGRAPHY_CONTROLS.para_spacing.fallbackSliderValue);
-        if (readout) readout.textContent = value === null
-            ? tr('Follow Theme')
-            : `${formatNumber(value, 1)}${TYPOGRAPHY_CONTROLS.para_spacing.unit}`;
+        const inherited = isSubRole(role) ? allTypo.para_spacing : null;
+        const fallback = inherited ?? TYPOGRAPHY_CONTROLS.para_spacing.fallbackSliderValue;
+        if (input) input.value = String(value ?? fallback);
+        if (readout) {
+            if (value !== null) {
+                readout.textContent = `${formatNumber(value, 1)}${TYPOGRAPHY_CONTROLS.para_spacing.unit}`;
+            } else if (inherited !== null) {
+                readout.textContent = `${formatNumber(inherited, 1)}${TYPOGRAPHY_CONTROLS.para_spacing.unit} · ${tr('Follow All')}`;
+            } else {
+                readout.textContent = tr('Follow Theme');
+            }
+        }
         if (clearBtn) clearBtn.hidden = value === null;
     }
 }
 
-function persistTypography() {
+function syncUserFontOptgroupInSelect(select, selectedPreset) {
+    if (!select) return;
+    let group = select.querySelector('optgroup[data-font-group="user-fonts"]');
+    const validFonts = getUserFonts().filter((entry) => entry && entry.valid === true);
+    const hasMissingSelected = isUserFontPresetId(selectedPreset)
+        && !validFonts.some((entry) => `user-font:${entry.id}` === selectedPreset);
+
+    if (validFonts.length === 0 && !hasMissingSelected) {
+        if (group) group.remove();
+        return;
+    }
+
+    if (!group) {
+        group = document.createElement('optgroup');
+        group.dataset.fontGroup = 'user-fonts';
+        group.label = tr('Custom Fonts');
+        group.setAttribute('data-i18n', '[label]Custom Fonts');
+        const firstOptgroup = select.querySelector('optgroup');
+        if (firstOptgroup) {
+            select.insertBefore(group, firstOptgroup);
+        } else {
+            select.appendChild(group);
+        }
+    } else {
+        group.label = tr('Custom Fonts');
+    }
+
+    group.replaceChildren();
+    for (const entry of validFonts) {
+        const option = document.createElement('option');
+        option.value = `user-font:${entry.id}`;
+        option.textContent = entry.name || entry.id;
+        group.appendChild(option);
+    }
+
+    if (hasMissingSelected) {
+        const missingId = extractUserFontId(selectedPreset);
+        const existingBroken = getUserFontById(missingId);
+        const option = document.createElement('option');
+        option.value = selectedPreset;
+        const labelBase = existingBroken?.name || missingId;
+        option.textContent = `${labelBase} (${tr('Unavailable')})`;
+        group.appendChild(option);
+    }
+}
+
+function syncUserFontOptionsAndDom() {
     if (!activeThemeKey) return;
-    patchOverrideCallback?.(activeThemeKey, { typography: buildSparseTypographyPayload() });
+    applyUiFontDom(activeUiFont);
+    applyAllReadingDom();
+
+    if (typeof document !== 'undefined') {
+        const uiSelect = /** @type {HTMLSelectElement|null} */ (document.getElementById(UI_FONT_SELECT_ID));
+        if (uiSelect) {
+            syncUserFontOptgroupInSelect(uiSelect, activeUiFont.preset);
+            uiSelect.value = activeUiFont.preset;
+        }
+        updateCustomFontStatus(UI_FONT_STATUS_ID, activeUiFont.preset, activeUiFont.custom_family);
+        syncActiveRoleControlsUi();
+    }
     updateBadgeAndResetUi();
 }
 
-function setTypographyValue(key, rawValue, { persist = true } = {}) {
+function syncActiveRoleControlsUi() {
+    if (typeof document === 'undefined') return;
+    const role = activeReadingRole;
+    const roleState = activeReadingRoles[role];
+
+    syncReadingFontSelectOptionsForRole(role);
+
+    const readingSelect = /** @type {HTMLSelectElement|null} */ (document.getElementById(READING_FONT_SELECT_ID));
+    const readingCustom = /** @type {HTMLInputElement|null} */ (document.getElementById(READING_FONT_CUSTOM_ID));
+    if (readingSelect) {
+        syncUserFontOptgroupInSelect(readingSelect, roleState.reading_font.preset);
+        readingSelect.value = roleState.reading_font.preset;
+    }
+    if (readingCustom) {
+        const isCustom = roleState.reading_font.preset === 'custom-local';
+        readingCustom.hidden = !isCustom;
+        readingCustom.value = isCustom ? roleState.reading_font.custom_family : '';
+    }
+    updateCustomFontStatus(READING_FONT_STATUS_ID, roleState.reading_font.preset, roleState.reading_font.custom_family);
+
+    updateWeightButtonsUi(roleState.typography.font_weight);
+    updateRangeControlUi('font_size_offset', role);
+    updateRangeControlUi('line_height', role);
+    updateRangeControlUi('para_spacing', role);
+    updateRoleTabsUi();
+}
+
+function setActiveReadingRole(role) {
+    if (!isValidReadingRole(role) || role === activeReadingRole) return;
+    activeReadingRole = role;
+    syncActiveRoleControlsUi();
+}
+
+function persistReadingRole(role) {
+    if (!activeThemeKey) return;
+    if (role === 'all') {
+        patchOverrideCallback?.(activeThemeKey, {
+            reading_font: serializeFontOverride(activeReadingRoles.all.reading_font, 'inherit'),
+            typography: buildSparseTypographyPayload(activeReadingRoles.all.typography, { allowZeroSizeOffset: false }),
+        });
+    } else {
+        patchOverrideCallback?.(activeThemeKey, {
+            reading_roles: buildSparseReadingRolesPayload(activeReadingRoles),
+        });
+    }
+    updateBadgeAndResetUi();
+}
+
+function persistTypographyForRole(role) {
+    if (!activeThemeKey) return;
+    if (role === 'all') {
+        patchOverrideCallback?.(activeThemeKey, {
+            typography: buildSparseTypographyPayload(activeReadingRoles.all.typography, { allowZeroSizeOffset: false }),
+        });
+    } else {
+        patchOverrideCallback?.(activeThemeKey, {
+            reading_roles: buildSparseReadingRolesPayload(activeReadingRoles),
+        });
+    }
+    updateBadgeAndResetUi();
+}
+
+function setTypographyValue(key, rawValue, { persist = true, role = activeReadingRole } = {}) {
+    const targetTypo = activeReadingRoles[role].typography;
+    const allowZero = isSubRole(role);
+
     if (key === 'font_weight') {
         if (rawValue === null || rawValue === 'default') {
-            activeTypography.font_weight = null;
+            targetTypo.font_weight = null;
         } else {
             const num = parseFiniteNumber(rawValue);
             const rounded = num !== null ? Math.round(num) : null;
-            activeTypography.font_weight = rounded !== null && TYPOGRAPHY_CONTROLS.font_weight.options.includes(rounded)
+            targetTypo.font_weight = rounded !== null && TYPOGRAPHY_CONTROLS.font_weight.options.includes(rounded)
                 ? rounded
                 : null;
         }
-        applyTypographyDom();
-        updateWeightButtonsUi(activeTypography.font_weight);
-        if (persist) persistTypography();
+        applyRoleTypographyDom(role, targetTypo);
+        if (role === activeReadingRole) {
+            updateWeightButtonsUi(targetTypo.font_weight);
+        }
+        if (persist) persistTypographyForRole(role);
         else updateBadgeAndResetUi();
         return;
     }
 
     if (rawValue === null) {
-        activeTypography[key] = null;
+        targetTypo[key] = null;
     } else {
         const num = parseFiniteNumber(rawValue);
         if (num === null) {
-            activeTypography[key] = null;
+            targetTypo[key] = null;
         } else {
             const spec = TYPOGRAPHY_CONTROLS[key];
             const snapped = roundToStep(clamp(num, spec.min, spec.max), spec.min, spec.step);
-            activeTypography[key] = (key === 'font_size_offset' && nearlyEqual(snapped, 0)) ? null : snapped;
+            if (key === 'font_size_offset' && nearlyEqual(snapped, 0)) {
+                targetTypo[key] = allowZero ? 0 : null;
+            } else {
+                targetTypo[key] = snapped;
+            }
         }
     }
 
-    applyTypographyDom();
-    updateRangeControlUi(key);
-    if (persist) persistTypography();
+    applyRoleTypographyDom(role, targetTypo);
+    if (role === activeReadingRole) {
+        updateRangeControlUi(key, role);
+    }
+    if (persist) persistTypographyForRole(role);
     else updateBadgeAndResetUi();
+}
+
+function buildReadingPreviewCard() {
+    const preview = document.createElement('div');
+    preview.id = THEME_READING_PREVIEW_ID;
+    preview.className = 'theme-reading-preview';
+    preview.dataset.activeRole = activeReadingRole;
+    preview.setAttribute('aria-label', tr('Reading Preview'));
+    preview.setAttribute('data-i18n', '[aria-label]Reading Preview');
+
+    const bindPreviewRoleSwitch = (el, role) => {
+        el.setAttribute('role', 'button');
+        el.setAttribute('tabindex', '0');
+        el.addEventListener('click', () => setActiveReadingRole(role));
+        el.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setActiveReadingRole(role);
+            }
+        });
+    };
+
+    // User sample message
+    const userMsg = document.createElement('div');
+    userMsg.className = 'theme-preview-msg';
+    userMsg.dataset.previewRole = 'user';
+    bindPreviewRoleSwitch(userMsg, 'user');
+
+    const userLabel = document.createElement('div');
+    userLabel.className = 'theme-preview-role-label';
+    userLabel.setAttribute('data-i18n', 'User');
+    userLabel.textContent = tr('User');
+
+    const userText = document.createElement('div');
+    userText.className = 'theme-preview-text';
+    const userP = document.createElement('p');
+    const userLineKey = 'reading_preview_user_line';
+    userP.setAttribute('data-i18n', userLineKey);
+    userP.textContent = tr('The evening breeze is getting chilly — put this coat on.', userLineKey);
+    userText.appendChild(userP);
+    userMsg.append(userLabel, userText);
+
+    // Assistant sample message (2 paragraphs with narration, emphasis, and dialogue quote)
+    const assistantMsg = document.createElement('div');
+    assistantMsg.className = 'theme-preview-msg';
+    assistantMsg.dataset.previewRole = 'assistant';
+    bindPreviewRoleSwitch(assistantMsg, 'assistant');
+
+    const assistantLabel = document.createElement('div');
+    assistantLabel.className = 'theme-preview-role-label';
+    assistantLabel.setAttribute('data-i18n', 'Assistant');
+    assistantLabel.textContent = tr('Assistant');
+
+    const assistantText = document.createElement('div');
+    assistantText.className = 'theme-preview-text';
+
+    const assistantP1 = document.createElement('p');
+    const narrSpan = document.createElement('span');
+    const narrKey = 'reading_preview_assistant_narration';
+    narrSpan.setAttribute('data-i18n', narrKey);
+    narrSpan.textContent = tr('She drapes the coat over her shoulders, ', narrKey);
+
+    const emEl = document.createElement('em');
+    const emKey = 'reading_preview_assistant_em';
+    emEl.setAttribute('data-i18n', emKey);
+    emEl.textContent = tr('her fingertips lightly brushing the collar.', emKey);
+
+    const quoteEl = document.createElement('q');
+    const quoteKey = 'reading_preview_assistant_quote';
+    quoteEl.setAttribute('data-i18n', quoteKey);
+    quoteEl.textContent = tr('Thank you — it is much warmer than I expected.', quoteKey);
+
+    assistantP1.append(narrSpan, emEl, ' ', quoteEl);
+
+    const assistantP2 = document.createElement('p');
+    const p2Key = 'reading_preview_assistant_p2';
+    assistantP2.setAttribute('data-i18n', p2Key);
+    assistantP2.textContent = tr('Streetlamps soften into quiet halos along the stone lane as the two of you walk slowly home.', p2Key);
+
+    assistantText.append(assistantP1, assistantP2);
+    assistantMsg.append(assistantLabel, assistantText);
+
+    preview.append(userMsg, assistantMsg);
+    return preview;
 }
 
 function buildFontSelect(selectId, defaultPreset, defaultLabelKey) {
@@ -714,11 +1229,55 @@ function handleWeightGroupKeyDown(event) {
     }
 }
 
+function handleRoleTabsKeyDown(event) {
+    const group = event.currentTarget;
+    const tabs = Array.from(group.querySelectorAll('.theme-role-tab'));
+    if (tabs.length === 0) return;
+
+    const currentIndex = tabs.indexOf(event.target.closest?.('.theme-role-tab'));
+    if (currentIndex === -1) return;
+
+    let nextIndex = -1;
+    switch (event.key) {
+        case 'ArrowRight':
+        case 'ArrowDown':
+            nextIndex = (currentIndex + 1) % tabs.length;
+            break;
+        case 'ArrowLeft':
+        case 'ArrowUp':
+            nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+            break;
+        case 'Home':
+            nextIndex = 0;
+            break;
+        case 'End':
+            nextIndex = tabs.length - 1;
+            break;
+        default:
+            return;
+    }
+
+    event.preventDefault();
+    const target = tabs[nextIndex];
+    const role = target.dataset.readingRole;
+    if (isValidReadingRole(role)) {
+        setActiveReadingRole(role);
+        target.focus();
+    }
+}
+
 function handleFontSlotSelectChange(slot, selectEl, customInputEl) {
     const defaultPreset = slot === 'ui' ? 'theme' : 'inherit';
     const statusId = slot === 'ui' ? UI_FONT_STATUS_ID : READING_FONT_STATUS_ID;
+    const role = activeReadingRole;
+    const allowUiOptOut = slot === 'reading' && isSubRole(role);
     const rawValue = selectEl.value;
-    const preset = (rawValue === defaultPreset || FONT_PRESET_MAP.has(rawValue)) ? rawValue : defaultPreset;
+    const preset = (
+        rawValue === defaultPreset
+        || (allowUiOptOut && rawValue === 'ui')
+        || isUserFontPresetId(rawValue)
+        || FONT_PRESET_MAP.has(rawValue)
+    ) ? rawValue : defaultPreset;
     const isCustom = preset === 'custom-local';
     customInputEl.hidden = !isCustom;
 
@@ -733,10 +1292,18 @@ function handleFontSlotSelectChange(slot, selectEl, customInputEl) {
             patchOverrideCallback?.(activeThemeKey, { ui_font: serializeFontOverride(activeUiFont, 'theme') });
         }
     } else {
-        activeReadingFont = nextConfig;
-        applyReadingFontDom(activeReadingFont);
+        activeReadingRoles[role].reading_font = nextConfig;
+        applyRoleReadingFontDom(role, nextConfig);
         if (activeThemeKey) {
-            patchOverrideCallback?.(activeThemeKey, { reading_font: serializeFontOverride(activeReadingFont, 'inherit') });
+            if (role === 'all') {
+                patchOverrideCallback?.(activeThemeKey, {
+                    reading_font: serializeFontOverride(nextConfig, 'inherit'),
+                });
+            } else {
+                patchOverrideCallback?.(activeThemeKey, {
+                    reading_roles: buildSparseReadingRolesPayload(activeReadingRoles),
+                });
+            }
         }
     }
 
@@ -753,7 +1320,8 @@ function commitCustomFontSlot(slot, selectEl, customInputEl) {
         customInputEl.value = clean;
     }
 
-    const prev = slot === 'ui' ? activeUiFont : activeReadingFont;
+    const role = activeReadingRole;
+    const prev = slot === 'ui' ? activeUiFont : activeReadingRoles[role].reading_font;
     const nextConfig = { preset: 'custom-local', custom_family: clean };
     const changed = prev.preset !== nextConfig.preset || prev.custom_family !== nextConfig.custom_family;
 
@@ -767,11 +1335,19 @@ function commitCustomFontSlot(slot, selectEl, customInputEl) {
             }
         }
     } else {
-        activeReadingFont = nextConfig;
+        activeReadingRoles[role].reading_font = nextConfig;
         if (changed) {
-            applyReadingFontDom(activeReadingFont);
+            applyRoleReadingFontDom(role, nextConfig);
             if (activeThemeKey) {
-                patchOverrideCallback?.(activeThemeKey, { reading_font: serializeFontOverride(activeReadingFont, 'inherit') });
+                if (role === 'all') {
+                    patchOverrideCallback?.(activeThemeKey, {
+                        reading_font: serializeFontOverride(nextConfig, 'inherit'),
+                    });
+                } else {
+                    patchOverrideCallback?.(activeThemeKey, {
+                        reading_roles: buildSparseReadingRolesPayload(activeReadingRoles),
+                    });
+                }
             }
         }
     }
@@ -788,7 +1364,7 @@ function ensurePanelRendered() {
     if (!panel.querySelector(`#${UI_FONT_SELECT_ID}`)) {
         panel.replaceChildren();
 
-        // Top actions row with one-click reset
+        // Top actions row with one-click full reset
         const topHeader = document.createElement('div');
         topHeader.className = 'theme-appearance-header';
 
@@ -796,6 +1372,29 @@ function ensurePanelRendered() {
         fontsTitle.className = 'theme-appearance-section-title';
         fontsTitle.setAttribute('data-i18n', 'Fonts');
         fontsTitle.textContent = tr('Fonts');
+
+        const headerActions = document.createElement('div');
+        headerActions.className = 'theme-appearance-header-actions';
+
+        const manageFontsBtn = document.createElement('button');
+        manageFontsBtn.type = 'button';
+        manageFontsBtn.id = THEME_MANAGE_FONTS_BTN_ID;
+        manageFontsBtn.className = 'menu_button menu_button_icon theme-manage-fonts-btn';
+        manageFontsBtn.setAttribute('title', tr('Manage Fonts'));
+        manageFontsBtn.setAttribute('aria-label', tr('Manage Fonts'));
+        manageFontsBtn.setAttribute('data-i18n', '[title]Manage Fonts;[aria-label]Manage Fonts');
+
+        const manageFontsIcon = document.createElement('i');
+        manageFontsIcon.className = 'fa-solid fa-font';
+        manageFontsIcon.setAttribute('aria-hidden', 'true');
+        const manageFontsLabel = document.createElement('span');
+        manageFontsLabel.setAttribute('data-i18n', 'Manage Fonts');
+        manageFontsLabel.textContent = tr('Manage Fonts');
+        manageFontsBtn.append(manageFontsIcon, manageFontsLabel);
+        manageFontsBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            openFontManagerCallback?.();
+        });
 
         const resetBtn = document.createElement('button');
         resetBtn.type = 'button';
@@ -814,9 +1413,10 @@ function ensurePanelRendered() {
             resetThemeAppearance();
         });
 
-        topHeader.append(fontsTitle, resetBtn);
+        headerActions.append(manageFontsBtn, resetBtn);
+        topHeader.append(fontsTitle, headerActions);
 
-        // Fonts section
+        // UI Font section
         const fontsSection = document.createElement('section');
         fontsSection.className = 'theme-appearance-section';
         fontsSection.append(
@@ -829,6 +1429,78 @@ function ensurePanelRendered() {
                 defaultPreset: 'theme',
                 defaultLabelKey: 'Follow Theme',
             }),
+        );
+
+        // Reading font & typography section (per-role tabs: All / Assistant / User)
+        const typoSection = document.createElement('section');
+        typoSection.className = 'theme-appearance-section';
+
+        const typoHeader = document.createElement('div');
+        typoHeader.className = 'theme-appearance-header';
+
+        const typoTitle = document.createElement('span');
+        typoTitle.className = 'theme-appearance-section-title';
+        typoTitle.setAttribute('data-i18n', 'Reading Typography');
+        typoTitle.textContent = tr('Reading Typography');
+
+        const roleResetBtn = document.createElement('button');
+        roleResetBtn.type = 'button';
+        roleResetBtn.id = THEME_READING_ROLE_RESET_BTN_ID;
+        roleResetBtn.className = 'menu_button menu_button_icon theme-appearance-reset-btn';
+        roleResetBtn.setAttribute('title', tr('Reset current target'));
+        roleResetBtn.setAttribute('aria-label', tr('Reset current target'));
+        roleResetBtn.setAttribute('data-i18n', '[title]Reset current target;[aria-label]Reset current target');
+
+        const roleResetIcon = document.createElement('i');
+        roleResetIcon.className = 'fa-solid fa-rotate-left';
+        roleResetIcon.setAttribute('aria-hidden', 'true');
+        roleResetBtn.appendChild(roleResetIcon);
+        roleResetBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            resetReadingRoleAppearance(activeReadingRole);
+        });
+
+        typoHeader.append(typoTitle, roleResetBtn);
+        typoSection.appendChild(typoHeader);
+
+        // Live dual-message reading preview card
+        typoSection.appendChild(buildReadingPreviewCard());
+
+        // Role tablist
+        const roleTabs = document.createElement('div');
+        roleTabs.className = 'theme-role-tabs';
+        roleTabs.setAttribute('role', 'tablist');
+        roleTabs.setAttribute('aria-label', tr('Reading target'));
+        roleTabs.setAttribute('data-i18n', '[aria-label]Reading target');
+        roleTabs.addEventListener('keydown', handleRoleTabsKeyDown);
+
+        for (const role of READING_ROLES) {
+            const tab = document.createElement('button');
+            tab.type = 'button';
+            tab.className = 'theme-role-tab';
+            tab.dataset.readingRole = role;
+            tab.setAttribute('role', 'tab');
+            tab.setAttribute('aria-selected', role === activeReadingRole ? 'true' : 'false');
+            tab.setAttribute('tabindex', role === activeReadingRole ? '0' : '-1');
+
+            const tabLabel = document.createElement('span');
+            const labelKey = ROLE_TAB_LABELS[role];
+            tabLabel.setAttribute('data-i18n', labelKey);
+            tabLabel.textContent = tr(labelKey);
+
+            const dot = document.createElement('span');
+            dot.className = 'theme-role-tab-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            dot.hidden = true;
+
+            tab.append(tabLabel, dot);
+            tab.addEventListener('click', () => setActiveReadingRole(role));
+            roleTabs.appendChild(tab);
+        }
+        typoSection.appendChild(roleTabs);
+
+        // Reading Font field inside role tabpanel
+        typoSection.appendChild(
             buildFontControlField({
                 labelKey: 'Reading Font',
                 selectId: READING_FONT_SELECT_ID,
@@ -838,16 +1510,6 @@ function ensurePanelRendered() {
                 defaultLabelKey: 'Follow UI Font',
             }),
         );
-
-        // Reading typography section
-        const typoSection = document.createElement('section');
-        typoSection.className = 'theme-appearance-section';
-
-        const typoTitle = document.createElement('span');
-        typoTitle.className = 'theme-appearance-section-title';
-        typoTitle.setAttribute('data-i18n', 'Reading Typography');
-        typoTitle.textContent = tr('Reading Typography');
-        typoSection.appendChild(typoTitle);
 
         // Font weight radiogroup
         const weightField = document.createElement('div');
@@ -1024,31 +1686,46 @@ function ensurePanelRendered() {
 
 /**
  * Configures callbacks for the theme appearance controller.
+ * Passing `null` explicitly clears a previously registered callback; omitting a key preserves it.
  * @param {object} [options]
- * @param {(themeKey: string) => Record<string, any> | null | undefined} [options.getOverride]
- * @param {(themeKey: string, patch: Record<string, any>) => void} [options.patchOverride]
- * @param {() => void} [options.onUiFontChange]
- * @param {(text: string, key?: string | null) => string} [options.translate]
+ * @param {((themeKey: string) => Record<string, any> | null | undefined) | null} [options.getOverride]
+ * @param {((themeKey: string, patch: Record<string, any>) => void) | null} [options.patchOverride]
+ * @param {(() => void) | null} [options.onUiFontChange]
+ * @param {((text: string, key?: string | null) => string) | null} [options.translate]
  */
 export function initThemeAppearance({
     getOverride,
     patchOverride,
     onUiFontChange,
     translate,
+    openFontManager,
 } = {}) {
-    if (typeof getOverride === 'function') getOverrideCallback = getOverride;
-    if (typeof patchOverride === 'function') patchOverrideCallback = patchOverride;
-    if (typeof onUiFontChange === 'function') onUiFontChangeCallback = onUiFontChange;
-    if (typeof translate === 'function') translateCallback = translate;
+    if (getOverride !== undefined) {
+        getOverrideCallback = typeof getOverride === 'function' ? getOverride : null;
+    }
+    if (patchOverride !== undefined) {
+        patchOverrideCallback = typeof patchOverride === 'function' ? patchOverride : null;
+    }
+    if (onUiFontChange !== undefined) {
+        onUiFontChangeCallback = typeof onUiFontChange === 'function' ? onUiFontChange : null;
+    }
+    if (translate !== undefined) {
+        translateCallback = typeof translate === 'function' ? translate : null;
+    }
+    if (openFontManager !== undefined) {
+        openFontManagerCallback = typeof openFontManager === 'function' ? openFontManager : null;
+    }
+    onUserFontsChanged(syncUserFontOptionsAndDom);
 }
 
 /**
- * Synchronizes UI font, reading font, and reading typography controls and DOM overrides
+ * Synchronizes UI font, reading font, and per-role reading typography controls and DOM overrides
  * for the active theme. Clears previous theme injections before applying incoming overrides.
  * @param {string} themeKey Active theme override key.
  */
 export function syncThemeAppearance(themeKey) {
     activeThemeKey = typeof themeKey === 'string' ? themeKey : '';
+    activeReadingRole = 'all';
     clearAppearanceDom();
 
     const drawer = typeof document !== 'undefined' ? document.getElementById(THEME_APPEARANCE_DRAWER_ID) : null;
@@ -1056,8 +1733,11 @@ export function syncThemeAppearance(themeKey) {
 
     if (!hasTheme) {
         activeUiFont = { preset: 'theme', custom_family: '' };
-        activeReadingFont = { preset: 'inherit', custom_family: '' };
-        activeTypography = normalizeTypographyOverride(null);
+        activeReadingRoles = {
+            all: createEmptyRoleState(),
+            assistant: createEmptyRoleState(),
+            user: createEmptyRoleState(),
+        };
         if (drawer) drawer.hidden = true;
         updateBadgeAndResetUi();
         return;
@@ -1068,17 +1748,26 @@ export function syncThemeAppearance(themeKey) {
 
     const override = getOverrideCallback?.(activeThemeKey) || null;
     activeUiFont = normalizeFontOverride(override?.ui_font, 'theme');
-    activeReadingFont = normalizeFontOverride(override?.reading_font, 'inherit');
-    activeTypography = normalizeTypographyOverride(override?.typography);
+    const subRoles = normalizeReadingRolesMap(override?.reading_roles);
+    activeReadingRoles = {
+        all: {
+            reading_font: normalizeFontOverride(override?.reading_font, 'inherit'),
+            typography: normalizeTypographyOverride(override?.typography, { allowZeroSizeOffset: false }),
+        },
+        assistant: subRoles.assistant,
+        user: subRoles.user,
+    };
 
     applyUiFontDom(activeUiFont);
-    applyReadingFontDom(activeReadingFont);
-    applyTypographyDom(activeTypography);
+    applyAllReadingDom();
 
     if (typeof document !== 'undefined') {
         const uiSelect = /** @type {HTMLSelectElement|null} */ (document.getElementById(UI_FONT_SELECT_ID));
         const uiCustom = /** @type {HTMLInputElement|null} */ (document.getElementById(UI_FONT_CUSTOM_ID));
-        if (uiSelect) uiSelect.value = activeUiFont.preset;
+        if (uiSelect) {
+            syncUserFontOptgroupInSelect(uiSelect, activeUiFont.preset);
+            uiSelect.value = activeUiFont.preset;
+        }
         if (uiCustom) {
             const isCustom = activeUiFont.preset === 'custom-local';
             uiCustom.hidden = !isCustom;
@@ -1086,20 +1775,7 @@ export function syncThemeAppearance(themeKey) {
         }
         updateCustomFontStatus(UI_FONT_STATUS_ID, activeUiFont.preset, activeUiFont.custom_family);
 
-        const readingSelect = /** @type {HTMLSelectElement|null} */ (document.getElementById(READING_FONT_SELECT_ID));
-        const readingCustom = /** @type {HTMLInputElement|null} */ (document.getElementById(READING_FONT_CUSTOM_ID));
-        if (readingSelect) readingSelect.value = activeReadingFont.preset;
-        if (readingCustom) {
-            const isCustom = activeReadingFont.preset === 'custom-local';
-            readingCustom.hidden = !isCustom;
-            readingCustom.value = isCustom ? activeReadingFont.custom_family : '';
-        }
-        updateCustomFontStatus(READING_FONT_STATUS_ID, activeReadingFont.preset, activeReadingFont.custom_family);
-
-        updateWeightButtonsUi(activeTypography.font_weight);
-        updateRangeControlUi('font_size_offset');
-        updateRangeControlUi('line_height');
-        updateRangeControlUi('para_spacing');
+        syncActiveRoleControlsUi();
     }
 
     updateBadgeAndResetUi();
@@ -1127,19 +1803,39 @@ export function rebindActiveThemeAppearanceKey(nextThemeKey) {
  */
 export function refreshTypographySizeReadout() {
     if (!activeThemeKey) return;
-    updateRangeControlUi('font_size_offset');
+    updateRangeControlUi('font_size_offset', activeReadingRole);
 }
 
 /**
- * Resets all UI font, reading font, and reading typography overrides for the active theme.
+ * Resets reading font and typography overrides for a single role (`all`, `assistant`, or `user`).
+ * @param {'all'|'assistant'|'user'} [role]
+ * @returns {boolean} True if reset was performed for an active theme.
+ */
+export function resetReadingRoleAppearance(role = activeReadingRole) {
+    if (!activeThemeKey || !isValidReadingRole(role)) return false;
+    activeReadingRoles[role] = createEmptyRoleState();
+    applyRoleReadingFontDom(role, activeReadingRoles[role].reading_font);
+    applyRoleTypographyDom(role, activeReadingRoles[role].typography);
+    if (role === activeReadingRole || (role === 'all' && isSubRole(activeReadingRole))) {
+        syncActiveRoleControlsUi();
+    }
+    persistReadingRole(role);
+    return true;
+}
+
+/**
+ * Resets all UI font, reading font, and per-role reading typography overrides for the active theme.
  * @returns {boolean} True if reset was performed for an active theme.
  */
 export function resetThemeAppearance() {
     if (!activeThemeKey) return false;
     const hadUiFont = Boolean(resolveFontStack(activeUiFont, 'theme'));
     activeUiFont = { preset: 'theme', custom_family: '' };
-    activeReadingFont = { preset: 'inherit', custom_family: '' };
-    activeTypography = normalizeTypographyOverride(null);
+    activeReadingRoles = {
+        all: createEmptyRoleState(),
+        assistant: createEmptyRoleState(),
+        user: createEmptyRoleState(),
+    };
     clearAppearanceDom();
 
     if (typeof document !== 'undefined') {
@@ -1152,25 +1848,14 @@ export function resetThemeAppearance() {
         }
         updateCustomFontStatus(UI_FONT_STATUS_ID, 'theme', '');
 
-        const readingSelect = /** @type {HTMLSelectElement|null} */ (document.getElementById(READING_FONT_SELECT_ID));
-        const readingCustom = /** @type {HTMLInputElement|null} */ (document.getElementById(READING_FONT_CUSTOM_ID));
-        if (readingSelect) readingSelect.value = 'inherit';
-        if (readingCustom) {
-            readingCustom.hidden = true;
-            readingCustom.value = '';
-        }
-        updateCustomFontStatus(READING_FONT_STATUS_ID, 'inherit', '');
-
-        updateWeightButtonsUi(null);
-        updateRangeControlUi('font_size_offset');
-        updateRangeControlUi('line_height');
-        updateRangeControlUi('para_spacing');
+        syncActiveRoleControlsUi();
     }
 
     patchOverrideCallback?.(activeThemeKey, {
         ui_font: null,
         reading_font: null,
         typography: null,
+        reading_roles: null,
     });
     if (hadUiFont) {
         onUiFontChangeCallback?.();
@@ -1181,7 +1866,7 @@ export function resetThemeAppearance() {
 
 /**
  * Returns whether the specified theme (or active theme if omitted) has any active
- * UI font, reading font, or reading typography override.
+ * UI font, reading font, or per-role reading typography override.
  * @param {string} [themeKey]
  * @returns {boolean}
  */
@@ -1191,34 +1876,22 @@ export function hasActiveAppearanceOverride(themeKey = activeThemeKey) {
     if (key === activeThemeKey) {
         return Boolean(
             serializeFontOverride(activeUiFont, 'theme')
-            || serializeFontOverride(activeReadingFont, 'inherit')
-            || buildSparseTypographyPayload(activeTypography),
+            || hasRoleOverride('all', activeReadingRoles)
+            || hasRoleOverride('assistant', activeReadingRoles)
+            || hasRoleOverride('user', activeReadingRoles),
         );
     }
     const override = getOverrideCallback?.(key);
     if (!isPlainObject(override)) return false;
     const uiFont = normalizeFontOverride(override.ui_font, 'theme');
-    const readingFont = normalizeFontOverride(override.reading_font, 'inherit');
-    const typo = normalizeTypographyOverride(override.typography);
+    const allFont = normalizeFontOverride(override.reading_font, 'inherit');
+    const allTypo = normalizeTypographyOverride(override.typography, { allowZeroSizeOffset: false });
+    const subRoles = normalizeReadingRolesMap(override.reading_roles);
     return Boolean(
         serializeFontOverride(uiFont, 'theme')
-        || serializeFontOverride(readingFont, 'inherit')
-        || buildSparseTypographyPayload(typo),
+        || serializeFontOverride(allFont, 'inherit')
+        || buildSparseTypographyPayload(allTypo, { allowZeroSizeOffset: false })
+        || buildSparseRoleEntry(subRoles.assistant)
+        || buildSparseRoleEntry(subRoles.user),
     );
-}
-
-/**
- * Resets internal module state and clears injected root attributes/variables for tests.
- */
-export function __resetThemeAppearanceForTests() {
-    clearAppearanceDom();
-    activeThemeKey = '';
-    activeUiFont = { preset: 'theme', custom_family: '' };
-    activeReadingFont = { preset: 'inherit', custom_family: '' };
-    activeTypography = normalizeTypographyOverride(null);
-    getOverrideCallback = null;
-    patchOverrideCallback = null;
-    onUiFontChangeCallback = null;
-    translateCallback = null;
-    boundPanels = new WeakSet();
 }

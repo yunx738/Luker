@@ -6,7 +6,7 @@ import {
     RERANK_MODE,
     EMBEDDING_SOURCE_DEFS,
     RERANK_SOURCE_DEFS,
-    compactProfile,
+    normalizeEmbedRerankProfile,
 } from './embed-rerank-core.js';
 import {
     CC_PROFILE_DEFAULTS,
@@ -16,7 +16,17 @@ import {
     clampRpmLimit,
     normalizeNetworkProxyUrl,
     parseProfileBoolean,
+    resolveLegacyProxyEntry,
 } from './profile-normalization.js';
+import { normalizeCustomEndpoint, validateCustomSnapshot } from '../../custom-connection.js';
+import {
+    getProfileCustomConnection,
+    reconcileCustomCredential,
+    resolveLegacyCustomConnection,
+} from '../../custom-providers.js';
+import { getNanoGptDefaultApiUrl } from '../../lib/provider-host-config.js';
+
+export { resolveLegacyProxyEntry };
 
 const NONE_PROFILE_NAME = '<None>';
 
@@ -24,19 +34,16 @@ const EXCLUDED_QUICK_SOURCES = new Set([
     'azure_openai',
     'vertexai',
     'workers_ai',
-    'cometapi',
 ]);
 
 const CHAT_NO_MODEL_LIST_SOURCES = new Set([
     'perplexity',
     'ai21',
-    'zai',
     'minimax',
 ]);
 
 const EMBED_NO_MODEL_LIST_SOURCES = new Set([
     'transformers',
-    'mistral',
     'nomicai',
     'koboldcpp',
 ]);
@@ -141,12 +148,12 @@ const CHAT_QUICK_PROVIDER_SPECS = [
         id: 'openrouter',
         label: 'OpenRouter',
         secretKeyName: 'OPENROUTER',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://openrouter.ai/api/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'xai',
@@ -174,12 +181,12 @@ const CHAT_QUICK_PROVIDER_SPECS = [
         id: 'groq',
         label: 'Groq',
         secretKeyName: 'GROQ',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.groq.com/openai/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'moonshot',
@@ -196,89 +203,89 @@ const CHAT_QUICK_PROVIDER_SPECS = [
         id: 'cohere',
         label: 'Cohere',
         secretKeyName: 'COHERE',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.cohere.ai/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'siliconflow',
         label: 'SiliconFlow',
         secretKeyName: 'SILICONFLOW',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.siliconflow.com/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'chutes',
         label: 'Chutes',
         secretKeyName: 'CHUTES',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://llm.chutes.ai/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'electronhub',
         label: 'Electron Hub',
         secretKeyName: 'ELECTRONHUB',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.electronhub.ai/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'nanogpt',
         label: 'NanoGPT',
         secretKeyName: 'NANOGPT',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
-        defaultUrl: 'https://nano-gpt.com/api/v1',
+        defaultUrl: '',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'fireworks',
         label: 'Fireworks AI',
         secretKeyName: 'FIREWORKS',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.fireworks.ai/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'aimlapi',
         label: 'AI/ML API',
         secretKeyName: 'AIMLAPI',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.aimlapi.com/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'pollinations',
         label: 'Pollinations',
         secretKeyName: 'POLLINATIONS',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://gen.pollinations.ai/text',
         requiresKey: false,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'zai',
@@ -295,34 +302,34 @@ const CHAT_QUICK_PROVIDER_SPECS = [
         id: 'minimax',
         label: 'MiniMax',
         secretKeyName: 'MINIMAX',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.minimax.io/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'perplexity',
         label: 'Perplexity',
         secretKeyName: 'PERPLEXITY',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.perplexity.ai',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
     {
         id: 'ai21',
         label: 'AI21',
         secretKeyName: 'AI21',
-        supportsUrlOverride: false,
+        supportsUrlOverride: true,
         requiresUrl: false,
         defaultUrl: 'https://api.ai21.com/studio/v1',
         requiresKey: true,
-        urlProfileField: '',
-        probeUrlField: '',
+        urlProfileField: 'base-url',
+        probeUrlField: 'base_url',
     },
 ];
 
@@ -336,7 +343,6 @@ const EMBED_DEFAULT_URLS = {
     openrouter: 'https://openrouter.ai/api/v1',
     electronhub: 'https://api.electronhub.ai/v1',
     chutes: 'https://api.chutes.ai',
-    nanogpt: 'https://nano-gpt.com/api/v1',
     siliconflow: 'https://api.siliconflow.com/v1',
     palm: 'https://generativelanguage.googleapis.com',
 };
@@ -356,7 +362,8 @@ function getWebLlmEmbeddingModelsDefault() {
     }));
 }
 
-function buildQuickCatalog(mode, secretKeys) {
+function buildQuickCatalog(mode, secretKeys, getNanoGptDefaultUrl = getNanoGptDefaultApiUrl) {
+    const nanogptDefaultUrl = String(getNanoGptDefaultUrl?.() || '').trim();
     if (mode === 'chat') {
         return CHAT_QUICK_PROVIDER_SPECS
             .filter((entry) => !EXCLUDED_QUICK_SOURCES.has(entry.id))
@@ -366,7 +373,7 @@ function buildQuickCatalog(mode, secretKeys) {
                 secretKey: secretKeys[entry.secretKeyName] || null,
                 supportsUrlOverride: entry.supportsUrlOverride,
                 requiresUrl: entry.requiresUrl,
-                defaultUrl: entry.defaultUrl,
+                defaultUrl: entry.id === 'nanogpt' ? nanogptDefaultUrl : entry.defaultUrl,
                 requiresKey: entry.requiresKey,
                 supportsModelList: !CHAT_NO_MODEL_LIST_SOURCES.has(entry.id),
                 defaultModel: '',
@@ -385,7 +392,9 @@ function buildQuickCatalog(mode, secretKeys) {
                 secretKey: def.secretKey ?? null,
                 supportsUrlOverride: Boolean(def.needsUrl || def.urlOptional),
                 requiresUrl: Boolean(def.needsUrl && !def.urlOptional),
-                defaultUrl: defaultUrls[def.id] || '',
+                defaultUrl: mode === EMBED_MODE && def.id === 'nanogpt'
+                    ? nanogptDefaultUrl
+                    : (defaultUrls[def.id] || ''),
                 requiresKey: Boolean(def.needsKey),
                 supportsModelList: mode === EMBED_MODE ? !EMBED_NO_MODEL_LIST_SOURCES.has(def.id) : true,
                 defaultModel: String(def.defaultModel || ''),
@@ -446,32 +455,44 @@ export function isHttpUrl(raw) {
     }
 }
 
-export function resolveLegacyProxyEntry(profile, proxyPresets = null) {
-    const proxyUrl = String(profile?.['proxy-url'] || '').trim();
-    const proxyPassword = String(profile?.['proxy-password'] || '');
-    const proxyName = String(profile?.proxy || '').trim();
-    const presetList = Array.isArray(proxyPresets) ? proxyPresets : null;
-    const proxyPreset = proxyName && presetList
-        ? presetList.find((item) => String(item?.name || '').trim() === proxyName) || null
-        : null;
-    if (proxyPreset) {
-        const presetUrl = String(proxyPreset.url || '').trim();
-        const presetPassword = String(proxyPreset.password || '');
-        if (proxyName !== 'None' || (!proxyUrl && !proxyPassword)) {
-            return { url: presetUrl, password: presetPassword, fromPreset: true };
-        }
-    }
-    return { url: proxyUrl, password: proxyPassword, fromPreset: false };
-}
-
 function resolveExistingChatHttpUrl(profile, legacyProxyUrl = '') {
     const rawBaseUrl = String(profile?.['base-url'] || '').trim();
     if (isHttpUrl(rawBaseUrl)) return rawBaseUrl;
     const rawApiUrl = String(profile?.['api-url'] || '').trim();
     if (isHttpUrl(rawApiUrl)) return rawApiUrl;
+    const rawCustomField = String(profile?.custom_url || '').trim();
+    if (profile?.api === 'custom' && isHttpUrl(rawCustomField)) return rawCustomField;
+    const rawCustomUrl = String(profile?.['custom-connection']?.settings?.custom_url || '').trim();
+    if (profile?.api === 'custom' && isHttpUrl(rawCustomUrl)) return rawCustomUrl;
     const cleanLegacy = String(legacyProxyUrl || '').trim();
     if (isHttpUrl(cleanLegacy)) return cleanLegacy;
     return '';
+}
+
+function buildLegacyCustomProfileSnapshot(profile, existingHttpUrl = '') {
+    const rawPost = String(profile?.['prompt-post-processing'] ?? profile?.custom_prompt_post_processing ?? '').trim();
+    const normalizedPost = rawPost === 'none' ? '' : rawPost;
+    const oldSecretId = String(profile?.['secret-id'] || '').trim() || null;
+    const manualBaselineSettings = {
+        custom_url: String(existingHttpUrl || profile?.['api-url'] || profile?.custom_url || ''),
+        custom_model: String(profile?.model ?? profile?.custom_model ?? ''),
+        custom_include_headers: String(profile?.['custom-include-headers'] ?? profile?.custom_include_headers ?? ''),
+        custom_include_body: String(profile?.['custom-include-body'] ?? profile?.custom_include_body ?? ''),
+        custom_exclude_body: String(profile?.['custom-exclude-body'] ?? profile?.custom_exclude_body ?? ''),
+        custom_prompt_post_processing: normalizedPost,
+        custom_provider_state: {
+            version: 1,
+            active: {
+                provider: null,
+                models: { mode: 'discover', suggestions: [] },
+                auth: { mode: 'bearer', required: false },
+                credential: { mode: 'legacy-custom', id: oldSecretId },
+            },
+            manual: null,
+            drafts: {},
+        },
+    };
+    return resolveLegacyCustomConnection(manualBaselineSettings, profile, {}, oldSecretId);
 }
 
 /**
@@ -499,10 +520,16 @@ export function serializePublicProfile(profile, settings = null, { resolvedMode 
     const apiUrl = isChatMode
         ? resolveExistingChatHttpUrl(profile, legacyProxy.url)
         : (isHttpUrl(profile?.['api-url']) ? String(profile['api-url']).trim() : '');
+    const customCred = profile?.['custom-connection']?.credential;
+    const hasCustomSnapshotSecret = api === 'custom' && Boolean(
+        customCred?.mode === 'reference'
+        || (customCred?.mode === 'legacy-custom' && customCred.id),
+    );
     const hasSecret = Boolean(
         String(profile?.['secret-id'] || '').trim()
         || String(profile?.['proxy-password'] || '').trim()
-        || (isChatMode && String(legacyProxy.password || '').trim()),
+        || (isChatMode && String(legacyProxy.password || '').trim())
+        || hasCustomSnapshotSecret,
     );
     return {
         id,
@@ -523,24 +550,6 @@ export function serializePublicProfile(profile, settings = null, { resolvedMode 
         requestTimeout: isChatMode ? clampRequestTimeout(profile?.['request-timeout']) : 0,
         networkProxy: isCc ? String(profile?.['network-proxy'] || '').trim() : '',
     };
-}
-
-function isLoopbackUrl(rawUrl) {
-    const trimmed = String(rawUrl || '').trim();
-    if (!trimmed) return false;
-    let hostname;
-    try {
-        hostname = new URL(trimmed).hostname;
-    } catch {
-        return false;
-    }
-    const bare = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-    if (!bare) return false;
-    if (bare === 'localhost' || bare.endsWith('.localhost') || bare === 'ip6-localhost' || bare === 'ip6-loopback') {
-        return true;
-    }
-    if (bare === '::1' || bare === '::' || bare === '0.0.0.0') return true;
-    return /^127\.(?:\d{1,3}\.){2}\d{1,3}$/.test(bare);
 }
 
 function resolveEntryMode(profile) {
@@ -819,12 +828,14 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         refreshProfiles,
         refreshEmbedSelect,
         refreshRerankSelect,
+        onAuxiliaryConfigChanged,
         notifyWorkbench,
         getProxyPresets,
+        getNanoGptDefaultUrl = getNanoGptDefaultApiUrl,
     } = deps;
 
     function getQuickProviderCatalog(mode) {
-        return buildQuickCatalog(String(mode || '').trim(), SECRET_KEYS);
+        return buildQuickCatalog(String(mode || '').trim(), SECRET_KEYS, getNanoGptDefaultUrl);
     }
 
     async function selectMainProfile(profileId) {
@@ -866,7 +877,8 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
 
         const saveOutcome = await trySaveSettings(saveSettings);
         if (!saveOutcome.ok) {
-            if (prevSelectedId !== (cm.selectedProfile ?? null)) {
+            const expectedSelectedId = nextId || null;
+            if ((cm.selectedProfile ?? null) === expectedSelectedId && prevSelectedId !== expectedSelectedId) {
                 try {
                     await applySelectedMainProfile(prevSelectedId || '', { syncSelect: true, throwOnError: true });
                 } catch {
@@ -910,6 +922,7 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         }
 
         await emitEvent(eventSource, event_types.SETTINGS_UPDATED);
+        onAuxiliaryConfigChanged?.();
         notifyWorkbench?.();
         return { ok: true };
     }
@@ -935,6 +948,14 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
 
         if (mode === 'chat') {
             const chatSpec = CHAT_QUICK_PROVIDER_SPECS.find((entry) => entry.id === source);
+            let normalizedCustomEndpoint = '';
+            if (source === 'custom') {
+                try {
+                    normalizedCustomEndpoint = normalizeCustomEndpoint(apiUrl);
+                } catch (error) {
+                    return { ok: false, error: String(error?.message || error) };
+                }
+            }
             let secretId = '';
             if (apiKey && provider.secretKey) {
                 const secretRes = await writeProfileSecret(writeSecret, provider.secretKey, apiKey, name, assignAs === 'main');
@@ -953,6 +974,31 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 ...(model ? { model } : {}),
                 ...(apiUrl && chatSpec?.urlProfileField ? { [chatSpec.urlProfileField]: apiUrl } : {}),
                 ...(secretId ? { 'secret-id': secretId } : {}),
+                ...(apiUrl && !secretId ? { 'strict-secret-id': true } : {}),
+                ...(source === 'custom' ? {
+                    'custom-connection': {
+                        version: 1,
+                        settings: {
+                            custom_url: normalizedCustomEndpoint,
+                            custom_model: model || '',
+                            custom_include_headers: '',
+                            custom_include_body: '',
+                            custom_exclude_body: '',
+                            custom_prompt_post_processing: '',
+                        },
+                        provider: null,
+                        models: { mode: 'discover', suggestions: [] },
+                        auth: { mode: 'bearer', required: false },
+                        credential: secretId
+                            ? {
+                                mode: 'reference',
+                                key: provider.secretKey,
+                                id: secretId,
+                                endpoint: normalizedCustomEndpoint,
+                            }
+                            : { mode: 'none' },
+                    },
+                } : {}),
             };
             applyChatAdvancedOptions(profile, advanced, { isChatCompletion: true });
 
@@ -1007,16 +1053,14 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
             secretId = secretRes.secretId;
         }
 
-        const profile = compactProfile({
-            id,
-            mode,
+        const profile = normalizeEmbedRerankProfile(mode, {
             name,
             source,
-            ...(model ? { model } : {}),
-            ...(apiUrl ? { 'api-url': apiUrl } : {}),
-            ...(apiUrl && apiKey ? { 'proxy-password': apiKey } : {}),
-            ...(secretId ? { 'secret-id': secretId } : {}),
-        }, mode);
+            model,
+            'api-url': apiUrl,
+            'proxy-password': apiUrl && apiKey ? apiKey : '',
+            'secret-id': secretId,
+        }, { id });
 
         cm.profiles.push(profile);
         const saveOutcome = await trySaveSettings(saveSettings);
@@ -1072,8 +1116,6 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
 
         const previousName = String(target.name || '').trim();
         const renamed = previousName !== name;
-        const oldProfile = structuredClone(target);
-        const prevAuxiliary = cm.auxiliaryProfile;
 
         if (mode === 'chat') {
             const entryMode = resolveEntryMode(target);
@@ -1090,21 +1132,43 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 return advancedCheck;
             }
 
-            const model = Object.hasOwn(spec, 'model') ? String(spec.model ?? '').trim() : String(target.model || '').trim();
+            const hasExplicitModel = Object.hasOwn(spec, 'model');
+            const requestedModel = hasExplicitModel ? String(spec.model ?? '').trim() : '';
+            let oldProfile;
+            let prevAuxiliary;
 
             if (isCatalogEditable) {
                 const chatSpec = CHAT_QUICK_PROVIDER_SPECS.find((entry) => entry.id === requestedProvider.id);
                 const proxyPresets = typeof getProxyPresets === 'function' ? getProxyPresets() : null;
                 const legacyProxy = resolveLegacyProxyEntry(target, proxyPresets);
                 const legacyProxyUrl = isHttpUrl(legacyProxy.url) ? legacyProxy.url : '';
-                const legacyProxyPassword = String(legacyProxy.password || '');
                 const existingHttpUrl = resolveExistingChatHttpUrl(target, legacyProxyUrl);
+                let existingCustomSnapshot = null;
+                let existingCustomExcluded = false;
+                if (existingSource === 'custom') {
+                    try {
+                        const resolvedExisting = getProfileCustomConnection(target);
+                        if (resolvedExisting === null) {
+                            existingCustomExcluded = true;
+                        } else if (resolvedExisting !== undefined) {
+                            existingCustomSnapshot = resolvedExisting;
+                        } else if (requestedProvider.id === 'custom') {
+                            existingCustomSnapshot = buildLegacyCustomProfileSnapshot(target, existingHttpUrl);
+                        }
+                    } catch (error) {
+                        return { ok: false, error: String(error?.message || error) };
+                    }
+                }
+                const isExcludedCustomEdit = existingCustomExcluded && requestedProvider.id === 'custom';
+
                 const hasExplicitApiUrl = Object.hasOwn(spec, 'apiUrl');
-                const apiUrl = hasExplicitApiUrl
-                    ? String(spec.apiUrl ?? '').trim()
-                    : existingHttpUrl;
-                const apiUrlChanged = hasExplicitApiUrl && apiUrl !== existingHttpUrl;
-                if (requestedProvider.requiresUrl && !apiUrl) {
+                const apiUrl = isExcludedCustomEdit
+                    ? ''
+                    : (hasExplicitApiUrl
+                        ? String(spec.apiUrl ?? '').trim()
+                        : existingHttpUrl);
+                const apiUrlChanged = !isExcludedCustomEdit && hasExplicitApiUrl && apiUrl !== existingHttpUrl;
+                if (!isExcludedCustomEdit && requestedProvider.requiresUrl && !apiUrl) {
                     return { ok: false, error: `Server URL is required for ${requestedProvider.label}.` };
                 }
                 if (apiUrl && !requestedProvider.supportsUrlOverride) {
@@ -1116,31 +1180,52 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                         return { ok: false, error: urlCheck.error };
                     }
                 }
-
-                const apiKey = typeof spec.apiKey === 'string'
-                    ? spec.apiKey.trim()
-                    : String(spec.apiKey ?? '').trim();
-                const isMain = cm.selectedProfile === target.id;
-                let nextSecretId = '';
-                if (apiKey && requestedProvider.secretKey) {
-                    const secretRes = await writeProfileSecret(writeSecret, requestedProvider.secretKey, apiKey, name, isMain);
-                    if (!secretRes.ok) {
-                        return { ok: false, error: secretRes.error };
+                let normalizedCustomEndpoint = '';
+                if (requestedProvider.id === 'custom' && !isExcludedCustomEdit) {
+                    try {
+                        normalizedCustomEndpoint = normalizeCustomEndpoint(apiUrl);
+                    } catch (error) {
+                        return { ok: false, error: String(error?.message || error) };
                     }
-                    nextSecretId = secretRes.secretId;
-                } else if (
-                    existingProvider?.secretKey
-                    && existingProvider.secretKey === requestedProvider.secretKey
-                    && String(target['secret-id'] || '').trim()
-                ) {
-                    nextSecretId = String(target['secret-id']).trim();
-                } else if (!apiUrlChanged && legacyProxyPassword && requestedProvider.secretKey) {
-                    const secretRes = await writeProfileSecret(writeSecret, requestedProvider.secretKey, legacyProxyPassword, name, isMain);
-                    if (!secretRes.ok) {
-                        return { ok: false, error: secretRes.error };
-                    }
-                    nextSecretId = secretRes.secretId;
                 }
+
+                const proxyName = String(target.proxy || '').trim();
+                const isUnmigratedLegacyProxy = !isExcludedCustomEdit
+                    && !String(target['base-url'] || '').trim()
+                    && Boolean(
+                        (proxyName && proxyName !== 'None')
+                        || String(target['proxy-url'] || '').trim()
+                        || String(target['proxy-password'] || '').trim(),
+                    );
+                const apiKey = isExcludedCustomEdit
+                    ? ''
+                    : (typeof spec.apiKey === 'string'
+                        ? spec.apiKey.trim()
+                        : String(spec.apiKey ?? '').trim());
+                const isSameSource = existingSource === requestedProvider.id;
+                const keepLegacyProxy = isUnmigratedLegacyProxy && isSameSource && !apiUrlChanged && !apiKey;
+                const isMain = cm.selectedProfile === target.id;
+                const wroteNewSecret = Boolean(!isExcludedCustomEdit && !keepLegacyProxy && apiKey && requestedProvider.secretKey);
+
+                let nextSecretId = '';
+                if (!keepLegacyProxy) {
+                    if (wroteNewSecret) {
+                        const secretRes = await writeProfileSecret(writeSecret, requestedProvider.secretKey, apiKey, name, isMain);
+                        if (!secretRes.ok) {
+                            return { ok: false, error: secretRes.error };
+                        }
+                        nextSecretId = secretRes.secretId;
+                    } else if (
+                        existingProvider?.secretKey
+                        && existingProvider.secretKey === requestedProvider.secretKey
+                        && String(target['secret-id'] || '').trim()
+                    ) {
+                        nextSecretId = String(target['secret-id']).trim();
+                    }
+                }
+
+                oldProfile = structuredClone(target);
+                prevAuxiliary = cm.auxiliaryProfile;
 
                 for (const [k, v] of Object.entries(CC_PROFILE_DEFAULTS)) {
                     if (target[k] === undefined || target[k] === null) {
@@ -1148,45 +1233,132 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                     }
                 }
                 delete target.exclude;
+                delete target.custom_url;
+                delete target.custom_model;
                 target.mode = 'cc';
                 target.name = name;
                 target.api = requestedProvider.id;
 
-                if (model) {
-                    target.model = model;
-                } else {
+                if (isExcludedCustomEdit) {
                     delete target.model;
+                } else if (hasExplicitModel) {
+                    if (requestedModel) {
+                        target.model = requestedModel;
+                    } else {
+                        delete target.model;
+                    }
+                } else if (!target.model && existingCustomSnapshot?.settings?.custom_model) {
+                    target.model = existingCustomSnapshot.settings.custom_model;
                 }
 
-                const isSameSource = existingSource === requestedProvider.id;
-                const existingRawApiUrl = String(target['api-url'] || '').trim();
-                const preservedEndpointToken = isSameSource
-                    && existingRawApiUrl
-                    && !isHttpUrl(existingRawApiUrl)
-                    && chatSpec?.urlProfileField !== 'api-url'
-                    ? existingRawApiUrl
-                    : '';
+                if (!keepLegacyProxy) {
+                    const existingRawApiUrl = String(target['api-url'] || '').trim();
+                    const preservedEndpointToken = isSameSource
+                        && existingRawApiUrl
+                        && !isHttpUrl(existingRawApiUrl)
+                        && chatSpec?.urlProfileField !== 'api-url'
+                        ? existingRawApiUrl
+                        : '';
 
-                delete target['api-url'];
-                delete target['base-url'];
-                delete target.proxy;
-                delete target['proxy-url'];
-                delete target['proxy-password'];
+                    delete target['api-url'];
+                    delete target['base-url'];
+                    delete target.proxy;
+                    delete target['proxy-url'];
+                    delete target['proxy-password'];
 
-                if (preservedEndpointToken) {
-                    target['api-url'] = preservedEndpointToken;
-                }
-                if (apiUrl && chatSpec?.urlProfileField) {
-                    target[chatSpec.urlProfileField] = apiUrl;
-                }
+                    if (preservedEndpointToken) {
+                        target['api-url'] = preservedEndpointToken;
+                    }
+                    if (apiUrl && chatSpec?.urlProfileField) {
+                        target[chatSpec.urlProfileField] = apiUrl;
+                    }
 
-                if (nextSecretId) {
-                    target['secret-id'] = nextSecretId;
-                } else {
-                    delete target['secret-id'];
+                    if (nextSecretId) {
+                        target['secret-id'] = nextSecretId;
+                        delete target['strict-secret-id'];
+                    } else {
+                        delete target['secret-id'];
+                        if (apiUrl) {
+                            target['strict-secret-id'] = true;
+                        } else {
+                            delete target['strict-secret-id'];
+                        }
+                    }
                 }
                 applyChatAdvancedOptions(target, advancedCheck.value, { isChatCompletion: true });
+
+                if (isExcludedCustomEdit) {
+                    target['custom-connection'] = { version: 1, excluded: true };
+                    delete target['secret-id'];
+                    delete target['strict-secret-id'];
+                    delete target['api-url'];
+                } else if (requestedProvider.id === 'custom') {
+                    const baseSettings = existingCustomSnapshot?.settings;
+                    let nextAuth = existingCustomSnapshot
+                        ? structuredClone(existingCustomSnapshot.auth)
+                        : { mode: 'bearer', required: false };
+                    if (wroteNewSecret && nextAuth.mode === 'none') {
+                        nextAuth = { mode: 'bearer', required: false };
+                    }
+
+                    let nextCredential;
+                    if (wroteNewSecret && nextSecretId) {
+                        nextCredential = {
+                            mode: 'reference',
+                            key: requestedProvider.secretKey,
+                            id: nextSecretId,
+                            endpoint: normalizedCustomEndpoint,
+                        };
+                    } else {
+                        const existingCredential = existingCustomSnapshot
+                            ? existingCustomSnapshot.credential
+                            : { mode: 'none' };
+                        nextCredential = reconcileCustomCredential(nextAuth, existingCredential, normalizedCustomEndpoint);
+                    }
+
+                    const nextSnapshot = validateCustomSnapshot({
+                        version: 1,
+                        settings: {
+                            custom_url: normalizedCustomEndpoint,
+                            custom_model: String(target.model || ''),
+                            custom_include_headers: baseSettings ? baseSettings.custom_include_headers : '',
+                            custom_include_body: baseSettings ? baseSettings.custom_include_body : '',
+                            custom_exclude_body: baseSettings ? baseSettings.custom_exclude_body : '',
+                            custom_prompt_post_processing: baseSettings ? baseSettings.custom_prompt_post_processing : '',
+                        },
+                        provider: existingCustomSnapshot ? structuredClone(existingCustomSnapshot.provider) : null,
+                        models: existingCustomSnapshot
+                            ? structuredClone(existingCustomSnapshot.models)
+                            : { mode: 'discover', suggestions: [] },
+                        auth: nextAuth,
+                        credential: nextCredential,
+                    });
+                    target['custom-connection'] = nextSnapshot;
+                    target['custom-include-headers'] = nextSnapshot.settings.custom_include_headers;
+                    target['custom-include-body'] = nextSnapshot.settings.custom_include_body;
+                    target['custom-exclude-body'] = nextSnapshot.settings.custom_exclude_body;
+                    target['prompt-post-processing'] = nextSnapshot.settings.custom_prompt_post_processing;
+
+                    if (
+                        (nextCredential.mode === 'legacy-custom' && nextCredential.id)
+                        || (nextCredential.mode === 'reference' && nextCredential.key === requestedProvider.secretKey)
+                    ) {
+                        target['secret-id'] = nextCredential.id;
+                        delete target['strict-secret-id'];
+                    } else {
+                        delete target['secret-id'];
+                        if (normalizedCustomEndpoint && !String(nextCredential.id || '').trim()) {
+                            target['strict-secret-id'] = true;
+                        } else {
+                            delete target['strict-secret-id'];
+                        }
+                    }
+                } else {
+                    delete target['custom-connection'];
+                }
             } else {
+                oldProfile = structuredClone(target);
+                prevAuxiliary = cm.auxiliaryProfile;
                 // Non-catalog chat source (e.g. vertexai, azure_openai) or tc profile:
                 // safely update name, optional model, and compatible advanced knobs without
                 // disturbing provider-specific endpoint or credential fields.
@@ -1199,9 +1371,9 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 }
                 delete target.exclude;
                 target.name = name;
-                if (Object.hasOwn(spec, 'model')) {
-                    if (model) {
-                        target.model = model;
+                if (hasExplicitModel) {
+                    if (requestedModel) {
+                        target.model = requestedModel;
                     } else {
                         delete target.model;
                     }
@@ -1270,14 +1442,20 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         const apiKey = typeof spec.apiKey === 'string'
             ? spec.apiKey.trim()
             : String(spec.apiKey ?? '').trim();
-        const model = Object.hasOwn(spec, 'model')
-            ? String(spec.model ?? '').trim()
-            : String(target.model || '').trim();
+        const hasExplicitModel = Object.hasOwn(spec, 'model');
 
         let nextSecretId = '';
         let nextProxyPassword = '';
         if (apiUrl) {
             nextProxyPassword = apiKey || String(target['proxy-password'] || '').trim();
+            if (
+                !nextProxyPassword
+                && existingProvider?.secretKey
+                && existingProvider.secretKey === provider.secretKey
+                && String(target['secret-id'] || '').trim()
+            ) {
+                nextSecretId = String(target['secret-id']).trim();
+            }
         } else if (apiKey && provider.secretKey) {
             const secretRes = await writeProfileSecret(writeSecret, provider.secretKey, apiKey, name, false);
             if (!secretRes.ok) {
@@ -1292,19 +1470,19 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
             nextSecretId = String(target['secret-id']).trim();
         }
 
-        const merged = {
-            ...target,
-            id: target.id,
-            mode,
+        const oldProfile = structuredClone(target);
+        const model = hasExplicitModel
+            ? String(spec.model ?? '').trim()
+            : String(target.model || '').trim();
+
+        const compacted = normalizeEmbedRerankProfile(mode, {
             name,
             source,
             model,
             'api-url': apiUrl,
             'proxy-password': nextProxyPassword,
             'secret-id': nextSecretId,
-        };
-        delete merged.exclude;
-        const compacted = compactProfile(merged, mode);
+        }, target);
         restoreObjectInPlace(target, compacted);
 
         const saveOutcome = await trySaveSettings(saveSettings);
@@ -1400,14 +1578,14 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         if (!provider) {
             return { ok: false, code: 'unsupported_source', message: `Unsupported provider source: ${source || '(empty)'}.` };
         }
-        if (!provider.supportsModelList) {
-            return { ok: false, code: 'unsupported_source', message: `Model listing is not supported for ${provider.label}.` };
-        }
-
         const apiUrl = String(spec?.apiUrl ?? '').trim();
         const apiKey = typeof spec?.apiKey === 'string'
             ? spec.apiKey.trim()
             : String(spec?.apiKey ?? '').trim();
+
+        if (!provider.supportsModelList && !apiUrl) {
+            return { ok: false, code: 'unsupported_source', message: `Model listing is not supported for ${provider.label}.` };
+        }
 
         if (provider.requiresUrl && !apiUrl) {
             return { ok: false, code: 'invalid_request', message: `Server URL is required for ${provider.label}.` };
@@ -1423,17 +1601,14 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         }
 
         const isOfficialCloudDefault = !apiUrl && Boolean(provider.secretKey) && Boolean(provider.defaultUrl);
-        const draftNoAuth = !apiKey && !isOfficialCloudDefault && (
-            !provider.secretKey
-            || isLoopbackUrl(apiUrl)
-            || Boolean(provider.requiresUrl)
-            || !provider.requiresKey
-        );
+        const draftNoAuth = !apiKey && !isOfficialCloudDefault;
 
         const profileId = String(spec?.profileId ?? '').trim();
         let savedSecretId = '';
         let savedProxyPassword = '';
         let matchedSavedProfile = null;
+        let matchedLegacyProxy = { url: '', password: '' };
+        let apiUrlChanged = false;
         if (!apiKey && profileId) {
             let cmProfiles = [];
             try {
@@ -1453,9 +1628,17 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 const candidateUrl = mode === 'chat'
                     ? resolveExistingChatHttpUrl(candidate, isHttpUrl(legacyProxy.url) ? legacyProxy.url : '')
                     : String(candidate['api-url'] || '').trim();
-                if (candidateSource === source && candidateUrl === apiUrl) {
+                if (candidateSource === source) {
                     matchedSavedProfile = candidate;
-                    savedSecretId = String(candidate['secret-id'] || '').trim();
+                    matchedLegacyProxy = legacyProxy;
+                    apiUrlChanged = candidateUrl !== apiUrl;
+                    const customCred = candidate['custom-connection']?.credential;
+                    const customSnapshotSecretId = mode === 'chat'
+                        && source === 'custom'
+                        && ((customCred?.mode === 'reference' && customCred.key === provider.secretKey) || customCred?.mode === 'legacy-custom')
+                        ? String(customCred.id || '').trim()
+                        : '';
+                    savedSecretId = String(candidate['secret-id'] || '').trim() || customSnapshotSecretId;
                     savedProxyPassword = mode === 'chat'
                         ? String(legacyProxy.password || '').trim()
                         : String(candidate['proxy-password'] || '').trim();
@@ -1464,9 +1647,32 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         }
 
         if (mode === 'chat') {
+            const rawNetworkProxy = Object.hasOwn(spec || {}, 'networkProxy')
+                ? String(spec.networkProxy ?? '').trim()
+                : String(matchedSavedProfile?.['network-proxy'] ?? '').trim();
+            let networkProxy = '';
+            if (rawNetworkProxy) {
+                try {
+                    networkProxy = normalizeNetworkProxyUrl(rawNetworkProxy);
+                } catch (error) {
+                    return {
+                        ok: false,
+                        code: 'invalid_request',
+                        message: String(error?.message || error),
+                    };
+                }
+            }
             const chatSpec = CHAT_QUICK_PROVIDER_SPECS.find((entry) => entry.id === source);
-            const useSavedSecretId = !apiKey && Boolean(savedSecretId);
+            const hasLegacyProxyForProbe = Boolean(matchedSavedProfile)
+                && chatSpec?.probeUrlField === 'base_url'
+                && !String(matchedSavedProfile['base-url'] || '').trim()
+                && Boolean(apiUrl)
+                && isHttpUrl(matchedLegacyProxy.url)
+                && (!apiUrlChanged || !savedSecretId);
+            const useLegacyProxyProbe = !apiKey && hasLegacyProxyForProbe;
+            const useSavedSecretId = !apiKey && !useLegacyProxyProbe && Boolean(savedSecretId);
             const useSavedProxyPassword = !apiKey && !useSavedSecretId && Boolean(savedProxyPassword);
+            const isLegacyProxyProbe = useLegacyProxyProbe || (useSavedProxyPassword && chatSpec?.probeUrlField === 'base_url');
             const hasSavedCredential = useSavedSecretId || useSavedProxyPassword;
             const extraChatFields = {};
             if (matchedSavedProfile) {
@@ -1474,6 +1680,8 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 if (rawToken && !isHttpUrl(rawToken)) {
                     if (source === 'siliconflow') extraChatFields.siliconflow_endpoint = rawToken;
                     if (source === 'pollinations') extraChatFields.pollinations_endpoint = rawToken;
+                    if (source === 'zai') extraChatFields.zai_endpoint = rawToken;
+                    if (source === 'minimax') extraChatFields.minimax_endpoint = rawToken;
                 }
             }
             const payload = {
@@ -1481,12 +1689,19 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
                 draft_probe: true,
                 ...(apiKey
                     ? { draft_api_key: apiKey }
-                    : (useSavedSecretId
-                        ? { secret_id: savedSecretId }
-                        : (useSavedProxyPassword
-                            ? { proxy_password: savedProxyPassword }
-                            : (draftNoAuth && !hasSavedCredential ? { draft_no_auth: true } : {})))),
-                ...(apiUrl && chatSpec?.probeUrlField ? { [chatSpec.probeUrlField]: apiUrl } : {}),
+                    : (isLegacyProxyProbe
+                        ? { proxy_password: savedProxyPassword }
+                        : (useSavedSecretId
+                            ? { secret_id: savedSecretId }
+                            : (useSavedProxyPassword
+                                ? { draft_api_key: savedProxyPassword }
+                                : (draftNoAuth && !hasSavedCredential ? { draft_no_auth: true } : {}))))),
+                ...(apiUrl
+                    ? (isLegacyProxyProbe
+                        ? { reverse_proxy: apiUrl }
+                        : (chatSpec?.probeUrlField ? { [chatSpec.probeUrlField]: apiUrl } : {}))
+                    : {}),
+                ...(networkProxy ? { network_proxy: networkProxy } : {}),
                 ...extraChatFields,
             };
 
@@ -1587,7 +1802,7 @@ export function createConnectionManagerWorkbenchApi(deps = {}) {
         }
 
         const useSavedProxyPassword = !apiKey && Boolean(apiUrl && savedProxyPassword);
-        const useSavedSecretId = !apiKey && Boolean(!apiUrl && savedSecretId);
+        const useSavedSecretId = !apiKey && !savedProxyPassword && Boolean(savedSecretId);
         const hasSavedVectorCredential = useSavedProxyPassword || useSavedSecretId;
         const siliconflowEndpoint = mode === 'embed' && source === 'siliconflow' && matchedSavedProfile?.['siliconflow-endpoint']
             ? String(matchedSavedProfile['siliconflow-endpoint']).trim()

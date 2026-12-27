@@ -1,5 +1,5 @@
 import { describe, expect, test } from '@jest/globals';
-import { GenerateTaskError, resolveProfile, resolveWorldInfo, assembleMessages, renderForApi, generateTask, applyMacroSubstitution, resolveOpenAiStreamFlag } from '../../public/scripts/generate-task.js';
+import { GenerateTaskError, buildTextCompletionOverrideFromProfile, resolveProfile, resolveWorldInfo, assembleMessages, renderForApi, generateTask, applyMacroSubstitution, resolveOpenAiStreamFlag } from '../../public/scripts/generate-task.js';
 
 describe('GenerateTaskError', () => {
     test('stores code, message, cause, details', () => {
@@ -45,6 +45,36 @@ describe('resolveProfile', () => {
         expect(result.apiSettingsOverride).toEqual({ reverse_proxy: 'http://x' });
     });
 
+    test('throws explicit GenerateTaskError when non-empty apiPresetName does not resolve to a valid cc profile', () => {
+        const missingResolver = () => ({
+            profile: null,
+            requestApi: 'openai',
+            apiSettingsOverride: null,
+            notFoundReason: 'not_found',
+            matchedMode: '',
+        });
+        expect(() => resolveProfile('Deleted Profile', { resolver: missingResolver, defaultApi: 'openai' }))
+            .toThrow(expect.objectContaining({
+                name: 'GenerateTaskError',
+                code: 'invalid_input',
+                message: expect.stringMatching(/Deleted Profile/),
+            }));
+
+        const tcModeResolver = () => ({
+            profile: null,
+            requestApi: 'openai',
+            apiSettingsOverride: null,
+            notFoundReason: 'unsupported_mode',
+            matchedMode: 'tc',
+        });
+        expect(() => resolveProfile('Local Ooba TC', { resolver: tcModeResolver, defaultApi: 'openai' }))
+            .toThrow(expect.objectContaining({
+                name: 'GenerateTaskError',
+                code: 'invalid_input',
+                message: expect.stringMatching(/Local Ooba TC.*tc/i),
+            }));
+    });
+
     test('throws GenerateTaskError when no resolver available and SillyTavern absent', () => {
         // jest.setup.js installs a SillyTavern stub by default; this test
         // needs the no-host fallback path, so clear it for the duration.
@@ -56,6 +86,46 @@ describe('resolveProfile', () => {
         } finally {
             Object.assign(globalThis, prev);
         }
+    });
+
+    test('buildTextCompletionOverrideFromProfile and resolveProfile build isolated tc snapshots with secret_id and network_proxy', () => {
+        const tcProfile = {
+            name: 'Local vLLM TC',
+            mode: 'tc',
+            api: 'vllm',
+            'api-url': 'http://127.0.0.1:8000',
+            model: 'qwen-32b',
+            'secret-id': 'sec-vllm-1',
+            'network-proxy': 'http://127.0.0.1:7890',
+        };
+        const connectApiMap = {
+            vllm: { selected: 'textgenerationwebui', type: 'vllm' },
+        };
+
+        const built = buildTextCompletionOverrideFromProfile(tcProfile, connectApiMap);
+        expect(built).toEqual({
+            requestApi: 'textgenerationwebui',
+            apiSettingsOverride: {
+                api_type: 'vllm',
+                api_server: 'http://127.0.0.1:8000',
+                model: 'qwen-32b',
+                secret_id: 'sec-vllm-1',
+                network_proxy: 'http://127.0.0.1:7890',
+            },
+        });
+
+        const resolved = resolveProfile('Local vLLM TC', {
+            resolver: () => ({
+                profile: null,
+                requestApi: 'openai',
+                apiSettingsOverride: null,
+                notFoundReason: 'unsupported_mode',
+                matchedMode: 'tc',
+            }),
+            tcProfileLookup: (name) => (name === 'Local vLLM TC' ? tcProfile : null),
+            connectApiMap,
+        });
+        expect(resolved).toEqual(built);
     });
 });
 
@@ -273,7 +343,7 @@ describe('generateTask — input validation', () => {
             apiPresetName: 'X',
         }, {
             _injected: {
-                profileResolver: () => ({ requestApi: 'openai', apiSettingsOverride: null }),
+                profileResolver: () => ({ profile: { name: 'X', mode: 'cc' }, requestApi: 'openai', apiSettingsOverride: null }),
                 builder: () => [{ role: 'user', content: 'x' }],
                 senders: { sendOpenAIRequest: async () => ({ choices: [{ message: { content: 'ok' } }] }) },
             },
@@ -291,7 +361,7 @@ describe('generateTask — input validation', () => {
                 apiPresetName: 'KoboldProfile',
             }, {
                 _injected: {
-                    profileResolver: () => ({ requestApi: 'kobold', apiSettingsOverride: null }),
+                    profileResolver: () => ({ profile: { name: 'KoboldProfile' }, requestApi: 'kobold', apiSettingsOverride: null }),
                     worldInfoResolver: async () => ({}),
                     builder: ({ messages }) => messages,
                     rawPromptBuilder: () => 'folded',

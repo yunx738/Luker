@@ -1,11 +1,16 @@
 import { promises as fs } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { createHash } from 'node:crypto';
+import { dirname, join, resolve } from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import writeFileAtomic from 'write-file-atomic';
 import { parseSkillFrontmatter } from './frontmatter-parser.js';
-import { encodeScopePath, scopeLabel } from './scope.js';
+import { encodeScopePath, isValidScope, scopeLabel } from './scope.js';
+import { isPathUnderParent } from '../util.js';
+import { assertWritable } from '../storage/read-only-mode.js';
+import { swapDirectoryInto } from '../sync/staging.js';
 
 const SKILL_MD = 'SKILL.md';
 
+// downstream-limit(storage): bounds unpacked skill archive and single-file buffers held in memory per repository call
 const LIMITS = {
     perFile: 4 * 1024 * 1024,         // 4 MB
     perSkill: 16 * 1024 * 1024,       // 16 MB
@@ -134,7 +139,8 @@ export function createSkillRepository(dataRoot) {
                 const handle = await fs.open(join(abs, entry.name), 'r');
                 let isBinary = false;
                 try {
-                    const sample = Buffer.alloc(Math.min(512, stat.size)); // cap-ok: binary detector sample window
+                    // downstream-limit(storage): POSIX 512-byte header probe window avoids reading full multi-megabyte binary assets during directory stat
+                    const sample = Buffer.alloc(Math.min(512, stat.size));
                     const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
                     isBinary = isBinaryBuffer(sample.subarray(0, bytesRead));
                 } finally {
@@ -237,6 +243,7 @@ export function createSkillRepository(dataRoot) {
         if (scope === 'all') {
             const all = [];
             all.push(...(await listScope({ kind: 'global' })));
+            all.push(...(await listScope({ kind: 'workbench' })));
             const presetRoot = join(skillsRoot, 'preset');
             const presetNames = await readdirIfExists(presetRoot);
             for (const name of presetNames) {
@@ -340,6 +347,7 @@ export function createSkillRepository(dataRoot) {
     }
 
     async function install({ scope, payload, conflictStrategy }) {
+        assertWritable();
         const preview = await previewInstall({ scope, payload });
         if (preview.conflict === 'same') return { action: 'already_installed', name: preview.name };
         if (preview.conflict === 'different' && conflictStrategy !== 'replace') {
@@ -351,7 +359,7 @@ export function createSkillRepository(dataRoot) {
         const stagingDir = join(
             skillsRoot,
             encodeScopePath(scope),
-            `.staging-${preview.name}-${Date.now()}`,
+            `.staging-${preview.name}-${Date.now()}-${randomBytes(4).toString('hex')}`,
         );
 
         try {
@@ -361,8 +369,7 @@ export function createSkillRepository(dataRoot) {
                 await fs.mkdir(join(abs, '..'), { recursive: true });
                 await fs.writeFile(abs, f._buffer);
             }
-            await fs.rm(targetDir, { recursive: true, force: true });
-            await fs.rename(stagingDir, targetDir);
+            await swapDirectoryInto(stagingDir, targetDir);
             return {
                 action: preview.conflict === 'different' ? 'replaced' : 'installed',
                 name: preview.name,
@@ -382,6 +389,7 @@ export function createSkillRepository(dataRoot) {
     // ──────────────────────────── delete / rename / moveScope ────────────────────────────
 
     async function deleteSkill(name, scope, { expectedInstalledHash } = {}) {
+        assertWritable();
         assertSafeSkillName(name);
         const dir = join(skillsRoot, encodeScopePath(scope), name);
         if (expectedInstalledHash) {
@@ -395,6 +403,7 @@ export function createSkillRepository(dataRoot) {
     }
 
     async function rename({ scope, fromName, toName }) {
+        assertWritable();
         assertSafeSkillName(fromName);
         assertSafeSkillName(toName);
         if (!/^[a-z0-9_-]+$/.test(toName) || toName.length > 128) {
@@ -407,19 +416,29 @@ export function createSkillRepository(dataRoot) {
         if (await statIfExists(toDir)) throw new Error(`rename collision: target ${toName} exists`);
 
         await fs.rename(fromDir, toDir);
-        const mdPath = join(toDir, SKILL_MD);
-        const md = await fs.readFile(mdPath, 'utf8');
-        // Match `name: ...` inside the leading frontmatter block (between the
-        // first `---\n` and the closing `\n---`). The non-greedy `(?:.*\n)*?`
-        // tolerates `name:` appearing on any line, including the first.
-        const replaced = md.replace(
-            /^(---\n(?:.*\n)*?)name:\s*[^\n]+/,
-            `$1name: ${toName}`,
-        );
-        await fs.writeFile(mdPath, replaced);
+        try {
+            const mdPath = join(toDir, SKILL_MD);
+            const md = await fs.readFile(mdPath, 'utf8');
+            // Match `name: ...` inside the leading frontmatter block for both LF and CRLF.
+            const replaced = md.replace(
+                /^(---\r?\n(?:.*\r?\n)*?)name:[ \t]*[^\r\n]+/,
+                `$1name: ${toName}`,
+            );
+            const parsed = parseSkillFrontmatter(replaced);
+            if (parsed.name !== toName) {
+                throw new Error(`failed to update SKILL.md frontmatter name to ${toName}`);
+            }
+            await writeFileAtomic(mdPath, replaced, 'utf8');
+        } catch (err) {
+            await fs.rename(toDir, fromDir).catch((rollbackErr) => {
+                console.error(`[skills] failed to roll back rename ${toDir} -> ${fromDir}:`, rollbackErr);
+            });
+            throw err;
+        }
     }
 
     async function moveScope({ name, fromScope, toScope }) {
+        assertWritable();
         assertSafeSkillName(name);
         const fromDir = join(skillsRoot, encodeScopePath(fromScope), name);
         const toDir = join(skillsRoot, encodeScopePath(toScope), name);
@@ -433,6 +452,7 @@ export function createSkillRepository(dataRoot) {
     // ──────────────────────────── writeFile / editFile ────────────────────────────
 
     async function writeFile({ scope, name, path: filePath, content, expectedSha256, expectAbsent = false }) {
+        assertWritable();
         assertSafeSkillName(name);
         assertSafeFilePath(filePath);
         const skillDir = join(skillsRoot, encodeScopePath(scope), name);
@@ -449,15 +469,20 @@ export function createSkillRepository(dataRoot) {
                 throw refusal(`sha256 mismatch (expected ${expectedSha256}, got ${currentHash || 'missing'})`, SKILL_REFUSAL_CODES.SHA256_MISMATCH);
             }
         }
+        if (filePath === SKILL_MD) {
+            const parsed = parseSkillFrontmatter(String(content ?? ''));
+            if (parsed.name !== name) {
+                throw new Error(`invalid SKILL.md frontmatter or name mismatch (expected ${name})`);
+            }
+        }
 
         await fs.mkdir(join(absFile, '..'), { recursive: true });
-        const stagingFile = `${absFile}.staging-${Date.now()}`;
-        await fs.writeFile(stagingFile, content);
-        await fs.rename(stagingFile, absFile);
+        await writeFileAtomic(absFile, content, 'utf8');
         return { sha256: sha256(Buffer.from(content)) };
     }
 
     async function editFile({ scope, name, path: filePath, oldString, newString, replaceAll = false }) {
+        assertWritable();
         assertSafeSkillName(name);
         assertSafeFilePath(filePath);
         if (!oldString) throw new Error('oldString must be non-empty');
@@ -474,10 +499,14 @@ export function createSkillRepository(dataRoot) {
         const next = replaceAll
             ? current.split(oldString).join(newString)
             : current.replace(oldString, newString);
+        if (filePath === SKILL_MD) {
+            const parsed = parseSkillFrontmatter(next);
+            if (parsed.name !== name) {
+                throw new Error(`invalid SKILL.md frontmatter or name mismatch (expected ${name})`);
+            }
+        }
 
-        const stagingFile = `${absFile}.staging-${Date.now()}`;
-        await fs.writeFile(stagingFile, next);
-        await fs.rename(stagingFile, absFile);
+        await writeFileAtomic(absFile, next, 'utf8');
         return {
             sha256: sha256(Buffer.from(next)),
             changesApplied: replaceAll ? occurrences : 1,
@@ -492,6 +521,7 @@ export function createSkillRepository(dataRoot) {
      * root.
      */
     async function deleteFileImpl({ scope, name, path: filePath }) {
+        assertWritable();
         assertSafeSkillName(name);
         assertSafeFilePath(filePath);
         if (filePath === SKILL_MD) {
@@ -537,6 +567,7 @@ export function createSkillRepository(dataRoot) {
      * optimistic-lock cache without an extra read round-trip.
      */
     async function renameFile({ scope, name, fromPath, toPath }) {
+        assertWritable();
         assertSafeSkillName(name);
         assertSafeFilePath(fromPath);
         assertSafeFilePath(toPath);
@@ -618,10 +649,11 @@ export function createSkillRepository(dataRoot) {
      * @param {number} [opts.contextLines=2] - lines of context above/below
      * @returns {Promise<{hits: Array<{path:string, lineStart:number, lineEnd:number, snippet:string}>}>}
      */
-    async function search({ scope, name, query, path: filePath = SKILL_MD, limit = 10, contextLines = 2 }) {
+    async function search({ scope, name, query, path: filePath = SKILL_MD, limit = null, contextLines = 2 }) {
         assertSafeSkillName(name);
         if (filePath !== SKILL_MD) assertSafeFilePath(filePath);
         if (typeof query !== 'string' || query.length === 0) throw new Error('query required');
+        const hasLimit = typeof limit === 'number' && Number.isFinite(limit) && limit > 0;
         const result = await readFile({ scope, name, path: filePath });
         const lines = result.content.split('\n');
         const hits = [];
@@ -636,7 +668,7 @@ export function createSkillRepository(dataRoot) {
                     lineEnd: end,
                     snippet: lines.slice(start, end).join('\n'),
                 });
-                if (hits.length >= limit) break;
+                if (hasLimit && hits.length >= limit) break;
             }
         }
         return { hits };
@@ -672,6 +704,7 @@ export function createSkillRepository(dataRoot) {
     // ──────────────────────────── scope-level ops ────────────────────────────
 
     async function deleteScope(scope) {
+        assertWritable();
         const scopePath = encodeScopePath(scope);
         const dir = join(skillsRoot, scopePath);
         await fs.rm(dir, { recursive: true, force: true });
@@ -688,6 +721,7 @@ export function createSkillRepository(dataRoot) {
     }
 
     async function renameScope(scope, newName) {
+        assertWritable();
         let toScope;
         if (scope.kind === 'orch-preset') {
             if (!newName || typeof newName !== 'object'
@@ -725,6 +759,7 @@ export function createSkillRepository(dataRoot) {
     }
 
     async function copyScope(fromScope, toScope) {
+        assertWritable();
         if (fromScope.kind !== toScope.kind) {
             throw new Error(`invalid copyScope: kind mismatch (from=${fromScope.kind}, to=${toScope.kind})`);
         }
@@ -765,5 +800,38 @@ export function createSkillRepository(dataRoot) {
         deleteScope,
         renameScope,
         copyScope,
+    };
+}
+
+export function resolveUserSkillScopeDir(userRoot, scope) {
+    if (typeof userRoot !== 'string' || !userRoot.trim() || !isValidScope(scope)) {
+        return null;
+    }
+    const skillsRoot = resolve(userRoot, 'skills');
+    const dir = resolve(skillsRoot, encodeScopePath(scope));
+    if (dir === skillsRoot || !isPathUnderParent(skillsRoot, dir)) {
+        return null;
+    }
+    return dir;
+}
+
+export async function inspectUserSkillScope(userRoot, scope) {
+    const dir = resolveUserSkillScopeDir(userRoot, scope);
+    if (!dir) {
+        return { dir: null, exists: false, skillsRepo: null };
+    }
+    let exists = false;
+    try {
+        await fs.access(dir);
+        exists = true;
+    } catch (e) {
+        if (e.code !== 'ENOENT') {
+            throw e;
+        }
+    }
+    return {
+        dir,
+        exists,
+        skillsRepo: createSkillRepository(userRoot),
     };
 }

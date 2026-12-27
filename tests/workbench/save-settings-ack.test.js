@@ -259,23 +259,23 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         expect(h.coord.flushDeferredForImport()).toBe(true);
         expect(h.scheduled).toHaveLength(1);
         expect(h.scheduled[0].lc).toBe(2);
-        expect(h.scheduled[0].options).toMatchObject({
+        expect(h.scheduled[0].opts).toMatchObject({
             directSave: true,
             asyncDiff: false,
             cardPresetOwner: 'alice.png',
         });
-        expect(h.scheduled[0].options.onSaved).toBe(onSaved);
+        expect(h.scheduled[0].opts.onSaved).toBe(onSaved);
 
         // not_ready / temporary_response_length retain cardPresetOwner across reschedules.
         h.setReady(false);
         await h.coord.saveSettings(0, { cardPresetOwner: 'bob.png', onSaved });
-        expect(h.scheduled[1].options.cardPresetOwner).toBe('bob.png');
+        expect(h.scheduled[1].opts.cardPresetOwner).toBe('bob.png');
         h.setReady(true);
 
         h.setTempOverridden(true);
         await h.coord.saveSettings(1, { cardPresetOwner: 'carol.png', onSaved });
         expect(h.scheduled[2].lc).toBe(2);
-        expect(h.scheduled[2].options.cardPresetOwner).toBe('carol.png');
+        expect(h.scheduled[2].opts.cardPresetOwner).toBe('carol.png');
     });
 
     test('compresses non-keepalive /api/settings/patch requests and skips compression for keepalive patches', async () => {
@@ -381,18 +381,26 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         expect(calls[2].body.extension_settings.ledger).toEqual({ value: 'baseline' });
     });
 
-    test('409 missing-parent patch falls back to full save, while 409 world_deleted/world_deletion_unknown aborts without fallback or losing snapshot', async () => {
+    test('409 patch conflicts abort without full-save overwrite: world_deleted preserves snapshot while patch_test_failed invalidates dirty baseline', async () => {
         const h = createStatefulHarness();
         const urls = [];
         const queue = [
-            async () => ({ ok: true, status: 200, statusText: 'OK' }),
-            // Missing-parent 409 (not world_deleted) -> falls back to full save
-            async () => ({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ code: 'patch_conflict' }) }),
             async () => ({ ok: true, status: 200, statusText: 'OK' }),
             // Typed world_deleted 409 -> refuses immediately without full-save retry and preserves snapshot
             async () => ({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ code: 'world_deleted', details: { name: 'owned-book' } }) }),
             // Typed world_deletion_unknown 409 -> refuses immediately without full-save retry and preserves snapshot
             async () => ({ ok: false, status: 409, statusText: 'Conflict', json: async () => ({ code: 'world_deletion_unknown', details: { name: 'owned-book' } }) }),
+            // 409 patch_test_failed -> refuses immediately without full-save overwrite and clears stale baseline
+            async () => ({
+                ok: false,
+                status: 409,
+                statusText: 'Conflict',
+                json: async () => ({
+                    code: 'patch_test_failed',
+                    error: 'Settings patch test conflict.',
+                    details: 'JSON Patch test failed at path /extension_settings/ledger/value',
+                }),
+            }),
         ];
         globalThis.fetch = jest.fn(async (url) => {
             urls.push(url);
@@ -400,12 +408,6 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         });
 
         expect((await h.coord.saveSettings(0, { directSave: true })).ok).toBe(true);
-
-        h.live.extension_settings.ledger = { value: 'fallback' };
-        const fallbackRes = await h.coord.saveSettings(0, { asyncDiff: false });
-        expect(fallbackRes.ok).toBe(true);
-        expect(urls.slice(1)).toEqual(['/api/settings/patch', '/api/settings/save']);
-
         const ackBeforeRefusal = structuredClone(h.getSnapshot());
         const pubsBeforeRefusal = h.getReadPublications();
 
@@ -413,7 +415,7 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         const deletedRes = await h.coord.saveSettings(0, { asyncDiff: false });
         expect(deletedRes).toMatchObject({ ok: false, status: 'failed' });
         expect(deletedRes.error).toContain('owned-book');
-        expect(urls).toEqual(['/api/settings/save', '/api/settings/patch', '/api/settings/save', '/api/settings/patch']);
+        expect(urls).toEqual(['/api/settings/save', '/api/settings/patch']);
         expect(h.getSnapshot()).toEqual(ackBeforeRefusal);
         expect(h.getReadPublications()).toBe(pubsBeforeRefusal + 1);
 
@@ -421,8 +423,21 @@ describe('settings-save-coordinator patch authority, deferrals, and refusal cont
         const unknownRes = await h.coord.saveSettings(0, { asyncDiff: false });
         expect(unknownRes).toMatchObject({ ok: false, status: 'failed' });
         expect(unknownRes.error).toContain('owned-book');
-        expect(urls).toHaveLength(5);
+        expect(urls).toEqual(['/api/settings/save', '/api/settings/patch', '/api/settings/patch']);
         expect(h.getSnapshot()).toEqual(ackBeforeRefusal);
+
+        const onSaved = jest.fn();
+        const notificationsBeforeConflict = h.notifications.length;
+        const eventsBeforeConflict = h.events.length;
+        h.live.extension_settings.ledger = { value: 'stale-conflict' };
+        const conflictRes = await h.coord.saveSettings(0, { asyncDiff: false, onSaved });
+        expect(conflictRes).toMatchObject({ ok: false, status: 'failed' });
+        expect(conflictRes.error).toContain('patch_test_failed');
+        expect(urls).toEqual(['/api/settings/save', '/api/settings/patch', '/api/settings/patch', '/api/settings/patch']);
+        expect(h.getSnapshot()).toBeNull();
+        expect(onSaved).not.toHaveBeenCalled();
+        expect(h.events).toHaveLength(eventsBeforeConflict);
+        expect(h.notifications).toHaveLength(notificationsBeforeConflict + 1);
     });
 
     test('mixed queued patch/direct and async/sync saves retain per-call options and allow recursive SETTINGS_UPDATED saves', async () => {

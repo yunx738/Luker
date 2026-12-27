@@ -7,6 +7,8 @@
 // native renderer (./core.js), so both surfaces behave identically. The host
 // page injects its own `helpButton` so `?` popups match the Workbench.
 
+import { resolvePublicAssetUrl } from '../../lib/asset-url.js';
+import { createVisibilityRefreshController } from '../deferred-ui-refresh.js';
 import { h } from '../util.js';
 import { button, switchControl } from '../ui.js';
 import {
@@ -27,9 +29,14 @@ import { fieldChoices, fieldGroupedPresetModel } from './sources.js';
 import {
     destroyGroupedPresetSelect,
     enhanceGroupedPresetSelect,
-    isGroupedPresetSelectActive,
     syncGroupedPresetSelect,
 } from '../grouped-preset-select.js';
+import {
+    destroyLukerSelect,
+    enhanceLukerSelect,
+    isLukerSelectActive,
+    syncLukerSelect,
+} from '../select.js';
 
 const STYLE_ID = 'luker-settings-schema-workbench-css';
 
@@ -39,7 +46,7 @@ export function ensureWorkbenchSettingsStyles(doc = globalThis.document) {
     const link = doc.createElement('link');
     link.id = STYLE_ID;
     link.rel = 'stylesheet';
-    link.href = new URL('./workbench.css', import.meta.url).href;
+    link.href = resolvePublicAssetUrl('scripts/lens-shared/settings-schema/workbench.css');
     doc.head.appendChild(link);
 }
 
@@ -275,7 +282,7 @@ export function renderWorkbenchSettings(def, host, {
             });
             paint = (s, disabled) => {
                 sel.disabled = Boolean(disabled);
-                if (isGroupedPresetSelectActive(sel)) return;
+                if (isLukerSelectActive(sel)) return;
                 const desired = String(s[field.key] ?? '');
                 syncGroupedPresetSelect(sel, desired);
             };
@@ -289,25 +296,30 @@ export function renderWorkbenchSettings(def, host, {
                     void commitField(field, sel.value, () => {
                         const fresh = readState(def);
                         paint(fresh, isDisabled(field, fresh));
-                        sel.value = String(fresh[field.key] ?? '');
                     });
                 },
             });
             ctlHost.append(sel);
             row.append(head, ctlHost);
+            enhanceLukerSelect(sel, {
+                ariaLabel: label,
+                wrapperClassName: 'lss-select',
+                translate: (text) => resolveText(text),
+            });
             let sig = '';
             paint = (s, disabled) => {
+                sel.disabled = Boolean(disabled);
+                if (isLukerSelectActive(sel)) return;
                 const choices = fieldChoices(field, s).map(o => ({ value: String(o.value), label: o.label }));
                 const nextSig = JSON.stringify(choices);
                 if (sig !== nextSig) {
                     sig = nextSig;
                     sel.replaceChildren(...choices.map(o => h('option', { value: o.value, text: o.label })));
                 }
-                if (sel.ownerDocument?.activeElement !== sel || sel.value !== String(s[field.key] ?? '')) {
-                    sel.value = String(s[field.key] ?? '');
-                }
-                sel.disabled = disabled;
+                const desired = String(s[field.key] ?? '');
+                syncLukerSelect(sel, desired);
             };
+            destroy = () => destroyLukerSelect(sel);
         } else if (field.type === 'number' || field.type === 'slider') {
             row.classList.add('lss-inline');
             const formatNum = (val) => (
@@ -495,7 +507,7 @@ export function renderWorkbenchSettings(def, host, {
         linksEl);
     host.append(root);
 
-    function refresh() {
+    function refreshNow() {
         if (destroyed) return;
         state = readState(def);
         statusEl.textContent = readStatus(def, state);
@@ -514,8 +526,23 @@ export function renderWorkbenchSettings(def, host, {
         }
     }
 
+    const visibilityRefresh = createVisibilityRefreshController({
+        getTarget: () => root,
+        onRefresh: refreshNow,
+    });
+
+    function refresh({ force = false } = {}) {
+        if (destroyed) return;
+        if (!root.isConnected) return;
+        if (force) {
+            visibilityRefresh.flush();
+        } else {
+            visibilityRefresh.schedule();
+        }
+    }
+
     const refreshIfConnected = () => {
-        if (!destroyed && root.isConnected) refresh();
+        if (!destroyed && root.isConnected) visibilityRefresh.schedule();
     };
     const unsubscribe = subscribeDef(def, () => {
         for (const h of lifecycleHandlers) h.onStoreUpdate?.();
@@ -526,13 +553,14 @@ export function renderWorkbenchSettings(def, host, {
             for (const h of lifecycleHandlers) h.onPersisted?.();
         },
     });
-    refresh();
+    refreshNow();
     return {
         el: root,
         refresh,
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            visibilityRefresh.destroy();
             unsubscribe();
             unsubscribeCatalog();
             for (const fn of cleanups) fn();

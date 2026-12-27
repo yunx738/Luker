@@ -11,9 +11,7 @@ import { dispatchLog as console } from '../logging.js';
 // Preserved from the legacy handler:
 //   • API key resolved via ctx.secrets.read(SECRET_KEYS.NOVEL); missing key
 //     emits error
-//   • Model-family URL branch:
-//       model contains 'kayra' | 'erato' → TEXT_NOVELAI
-//       otherwise                       → API_NOVELAI
+//   • Host routing: all text models use TEXT_NOVELAI (text.novelai.net)
 //   • Streaming vs non-streaming suffix:
 //       stream    → `${base}/ai/generate-stream`
 //       non-stream→ `${base}/ai/generate`
@@ -32,11 +30,12 @@ import { dispatchLog as console } from '../logging.js';
 //     the outgoing HTTP status. Runner-level status coding is out of
 //     scope here.
 
-import { SECRET_KEYS } from '../../endpoints/secrets.js';
+import { createDispatchHttpError } from '../context.js';
+import { SECRET_KEYS } from '../../secrets/manager.js';
 import { pipeResponseBodyToEmit } from '../response-stream.js';
+import { isAbortError } from '../../endpoints/backends/model-list-probe-utils.js';
 import util from 'node:util';
 
-const API_NOVELAI = 'https://api.novelai.net';
 const TEXT_NOVELAI = 'https://text.novelai.net';
 
 // ---------------------------------------------------------------------------
@@ -138,7 +137,7 @@ export async function dispatchNovelAI(ctx) {
     const apiKey = ctx.secrets.read(SECRET_KEYS.NOVEL) || '';
     if (!apiKey) {
         console.warn('NovelAI Access Token is missing.');
-        const err = new Error('NovelAI Access Token is missing');
+        const err = createDispatchHttpError('NovelAI Access Token is missing', 400);
         ctx.inspection.fail(err, 400);
         ctx.emit.error(err);
         return;
@@ -220,9 +219,8 @@ export async function dispatchNovelAI(ctx) {
     }
 
     try {
-        const model = String(body.model || '');
-        const baseURL = (model.includes('kayra') || model.includes('erato')) ? TEXT_NOVELAI : API_NOVELAI;
-        const url = body.streaming ? `${baseURL}/ai/generate-stream` : `${baseURL}/ai/generate`;
+        // All text models are served by text.novelai.net; Clio left api.novelai.net on 2026-11-20
+        const url = body.streaming ? `${TEXT_NOVELAI}/ai/generate-stream` : `${TEXT_NOVELAI}/ai/generate`;
 
         ctx.inspection.attach(url, apiKey, data);
 
@@ -309,6 +307,11 @@ export async function dispatchNovelAI(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify(respData)));
         ctx.emit.end();
     } catch (err) {
+        if (isAbortError(err) || ctx.signal?.aborted) {
+            try { ctx.inspection.abort?.(); } catch { /* inspection best-effort */ }
+            ctx.emit.error(new Error(err?.message || 'Cancelled by user'), { code: 'aborted' });
+            return;
+        }
         try { ctx.inspection.fail(err); } catch { /* inspection best-effort */ }
         ctx.emit.error(err);
     }

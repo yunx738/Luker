@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { h, clear, put } from '../../../../lens-shared/util.js';
+import { destroyLukerSelectsIn } from '../../../../lens-shared/select.js';
 import {
     button,
     formField,
@@ -203,6 +204,7 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
     }
 
     function renderHeader() {
+        destroyLukerSelectsIn(headerEl);
         clear(headerEl);
         const title = h('h3', {
             class: 'sdlens-builder-title',
@@ -216,9 +218,11 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
         });
         const sourceSelect = selectInput(buildSourceOptions(ctx), sourceValue, nextVal => {
             sourceValue = nextVal;
-        }, { ariaLabel: i18n('Source material') });
-        sourceSelect.id = sourceId;
-        sourceSelect.dataset.sdRole = 'builder-source-select';
+        }, {
+            ariaLabel: i18n('Source material'),
+            dataset: { sdRole: 'builder-source-select' },
+        });
+        sourceSelect.select.id = sourceId;
         sourceSelect.disabled = turnBusy || saveBusy || closingBusy || Boolean(savedResult);
 
         put(headerEl,
@@ -264,7 +268,7 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
                 const strip = h('div', { class: 'sdlens-ref-strip' });
                 for (const imagePath of entry.images) {
                     put(strip, h('div', { class: 'sdlens-ref-item' },
-                        h('div', { class: 'sdlens-ref-thumb' }, createManagedThumbnail(imagePath, 'Candidate reference'))));
+                        h('div', { class: 'sdlens-ref-thumb' }, createManagedThumbnail(imagePath, i18n('Candidate reference')))));
                 }
                 put(msgEl, strip);
             }
@@ -520,24 +524,34 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
         const expLlm = resolveExplorationLlm(preset, ctx);
         errorBannerMessage = '';
 
+        const localAbort = new AbortController();
+        turnBusy = true;
+        turnAbort = localAbort;
+        renderHeader();
+        renderComposer();
+        renderFooter();
+
         let sourcePolicy;
         let promptContext = null;
         let attachments = [];
         try {
             sourcePolicy = await createSourcePolicy(ctx, parseSourceSelection(sourceValue));
+            localAbort.signal.throwIfAborted();
             if (typeof ctx?.captureTaskPromptContext === 'function') {
                 promptContext = await ctx.captureTaskPromptContext({
                     scope: 'preset',
                     apiPresetName: expLlm.apiPresetName,
                     llmPresetName: expLlm.llmPresetName,
                 });
+                localAbort.signal.throwIfAborted();
             }
             if (hasPendingImages) {
                 await tracker.ready();
+                localAbort.signal.throwIfAborted();
                 attachments = await attachmentTray.commit(async (files) => {
                     const out = [];
                     for (const file of files) {
-                        const stagedPath = await tracker.upload(file);
+                        const stagedPath = await tracker.upload(file, { signal: localAbort.signal });
                         out.push({
                             path: stagedPath,
                             ...(file.name ? { name: file.name } : {}),
@@ -546,10 +560,17 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
                     }
                     return out;
                 });
+                localAbort.signal.throwIfAborted();
             }
         } catch (err) {
-            errorBannerMessage = String(err?.message || err);
-            app.toast(errorBannerMessage, { error: true });
+            if (!localAbort.signal.aborted) {
+                errorBannerMessage = String(err?.message || err);
+                app.toast(errorBannerMessage, { error: true });
+            }
+            turnBusy = false;
+            turnAbort = null;
+            renderHeader();
+            renderComposer();
             renderFooter();
             return;
         }
@@ -569,14 +590,9 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
         const assistantEntry = { role: 'assistant', text: '', tools: [], images: [] };
         transcriptEntries.push(assistantEntry);
 
-        turnBusy = true;
-        turnAbort = new AbortController();
-        renderHeader();
         renderChatMessages();
-        renderComposer();
-        renderFooter();
 
-        const runPromise = (async () => {
+        const executeTurn = async () => {
             try {
                 await tracker.ready();
                 const result = await runCharacterBuilderTurn({
@@ -589,7 +605,7 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
                     media: tracker,
                     promptContext,
                     transientSessionId: tracker.sessionId,
-                    abortSignal: turnAbort.signal,
+                    abortSignal: localAbort.signal,
                     onDraftChange: () => {
                         renderDraftPane();
                         renderFooter();
@@ -613,7 +629,7 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
                 conversationMessages = result.messages;
                 assistantEntry.text = result.finalText || i18n('Draft updated.');
             } catch (err) {
-                if (turnAbort?.signal?.aborted) {
+                if (localAbort.signal.aborted) {
                     assistantEntry.text = i18n('Builder stopped.');
                 } else {
                     const msg = String(err?.message || err);
@@ -631,7 +647,17 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
                 renderDraftPane();
                 renderFooter();
             }
-        })();
+        };
+
+        const guard = ctx?.activityGuard;
+        const runPromise = typeof guard?.run === 'function'
+            ? guard.run({
+                source: 'sd:character-builder',
+                label: i18n('AI Profile Builder'),
+                scope: 'global',
+                onCancel: () => localAbort.abort('Stopped by user'),
+            }, executeTurn)
+            : executeTurn();
 
         turnPromise = runPromise;
         await runPromise;
@@ -779,6 +805,7 @@ export async function openCharacterBuilderDialog({ app, initialProfile = null, o
     popup.dlg?.classList?.add('sdlens-builder-popup');
 
     await popup.show();
+    destroyLukerSelectsIn(root);
     attachmentTray.destroy();
     return dialogResult;
 }

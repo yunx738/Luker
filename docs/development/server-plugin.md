@@ -159,7 +159,7 @@ export const info = {
 Required initialization function. Receives:
 
 - `router`: An Express `Router` instance mounted at `/api/plugins/{id}` when at least one route or middleware is registered
-- `context`: Frozen `ServerPluginContext` (`apiVersion: 1`) exposing host metadata, lifecycle hooks, user lookup, domain services, sync-gated storage, secrets, skills, and sync locks
+- `context`: Frozen `ServerPluginContext` (`apiVersion: 1`) exposing host metadata, lifecycle hooks, user lookup, domain services, short-term trash, sync-gated storage, secrets, skills, and sync locks
 
 `context` is an optional second parameter for plugin authors; plugins declaring only `init(router)` are supported without modification.
 
@@ -274,10 +274,18 @@ export async function init(router, context) {
 | `context.users` | Sanitized user lookup (`fromRequest`, `byHandle`, `listHandles`) and `requireAdmin` |
 | `context.chats` | Chat domain service and `errors` with sync gate and backups |
 | `context.characters` | Character card and state domain service and `errors` |
-| `context.storage` | Lazy, sync-gated repositories (`worldInfo`, `groups`, `presets`, `settings`, `namedDocs`, `pluginState`, `errors`) |
-| `context.secrets` | Async, sync-gated per-user secret management (`SECRET_KEYS` and read/write helpers) |
-| `context.skills` | Per-owner sync-gated skill repository (`forOwner(owner)`) |
+| `context.trash` | Short-term recoverable trash and undo service (`stageTrashEntry`, `restoreTrashEntry`, `commitTrashEntry`, `purgeUserTrash`, `errors`) |
+| `context.worldInfo` | World Info domain service and `errors` with reference locking, atomic rename, batch undo, and settings cleanup |
+| `context.presets` | Preset domain service and `errors` with default template lookup/restore, state management, skill-scope cascade, and atomic rename/batch delete |
+| `context.themes` | Theme domain service and `errors` with built-in read-only protection, atomic rename, settings assembly, and batch undo |
+| `context.fonts` | Synced custom font library domain service and `errors` supporting local font binary uploads, sanitized online `@font-face` imports, rename, and safe ID cleanup |
+| `context.settings` | Curated settings domain service and `errors` covering read/init/save/patch/reset, response assembly, and snapshot operations |
+| `context.groups` | Group domain service and `errors` with atomic chat registration, group chat import, conversion, and undoable deletion |
+| `context.storage` | Lazy, sync-gated repositories (`worldInfo`, `groups`, `presets`, `settings`, `namedDocs`, `pluginState`, `listGlobalStateNamespaces`, `errors`) |
+| `context.secrets` | Async, sync-gated per-user secret management, strict secret resolution helpers, and `SECRET_KEYS` |
+| `context.skills` | Per-owner sync-gated skill repository factory `forOwner(owner)` (scopes: `global`, `workbench`, `preset`, `orch-preset`, `character`) and `SKILL_REFUSAL_CODES` |
 | `context.sync` | Direct access to `runGatedWrite(owner, fn, options?)` |
+| `context.ai` | Frozen server-authoritative AI VFS, Turn Ledger, 3-way revert, and browser Page Bridge RPC API |
 
 ### `context.host`, `context.plugin`, `context.config`, and `context.events`
 
@@ -312,29 +320,74 @@ Provides sanitized user owners without exposing `password` or `salt` fields:
 
 ### `context.chats` and `context.characters`
 
-Both namespaces expose the decoupled domain services directly, requiring a `PluginUserOwner` (`{ handle, directories? }`) instead of an Express `Request`. Writes default to `syncGate: true`, handle file/world-reference locks, schedule backups, and refresh caches and recent-chat indexes.
+Both namespaces expose the decoupled domain services directly, requiring a `PluginUserOwner` (`{ handle, directories? }`) instead of an Express `Request`. When `directories` is omitted, the user directories and user root are resolved automatically from `handle` so `syncGate: true` acquires `runGatedWrite` and emits dirty notifications consistently. Writes handle file/world-reference locks, schedule backups, and refresh caches and recent-chat indexes.
 
-- `context.chats`: `resolveChatTarget`, `getChat`, `getChatSummary`, `searchChats`, `getRecentChats`, `exportChat`, `getChatState`, `getChatStateBatch`, `saveChat`, `appendMessages`, `patchMessages`, `updateMetadata`, `patchMetadata`, `mergeChats`, `splitChat`, `renameChat`, `renameCharacterChats`, `deleteChat`, `importCharacterChats`, `importGroupChat`, `patchChatState`, `setChatState`, `deleteChatState`, and `errors` (`ChatIntegrityConflictError`, `ChatPatchValidationError`, `ChatPatchConflictError`, `ChatValidationError`, `classifyChatPatchError`).
-- `context.characters`: `resolveUniqueCharacterName`, `writeCharacterCard`, `getCharactersSnapshot`, `getCharacter`, `getCharacterResourceView`, `getCharacterRuntimeMeta`, `getCharacterSnapshot`, `listCharacterChats`, `getCharacterState`, `getCharacterStateBatch`, `exportCharacter`, `createCharacter`, `renameCharacter`, `patchCharacter`, `editCharacter`, `editCharacterAvatar`, `editCharacterAttribute`, `mergeCharacterAttributes`, `bulkMergeCharacterAttributes`, `deleteCharacter`, `duplicateCharacter`, `importCharacter`, `setCharacterState`, `patchCharacterState`, `deleteCharacterState`, and `errors` (`CharacterDomainError`, `CharacterValidationError`, `CharacterNotFoundError`, `CharacterInvalidResourceError`, `CharacterForbiddenError`).
+- `context.chats`: `resolveChatTarget`, `getChat`, `getChatSummary`, `searchChats`, `getRecentChats`, `exportChat`, `getChatState`, `getChatStateBatch`, `listChatStateNamespaces`, `saveChat`, `appendMessages`, `patchMessages`, `updateMetadata`, `patchMetadata`, `mergeChats`, `splitChat`, `renameChat`, `renameChatAtomic`, `renameCharacterChats`, `deleteChat`, `deleteChatAtomic`, `deleteGroupAtomic`, `listGroupChats`, `branchChatAtomic`, `convertSoloChatToGroup`, `importCharacterChats`, `importGroupChat`, `patchChatState`, `setChatState`, `deleteChatState`, and `errors` (`ChatIntegrityConflictError`, `ChatPatchValidationError`, `ChatPatchConflictError`, `ChatValidationError`, `classifyChatPatchError`).
+- `context.characters`: `resolveUniqueCharacterName`, `writeCharacterCard`, `getCharactersSnapshot`, `getCharacter`, `getCharacterResourceView`, `getCharacterRuntimeMeta`, `getCharacterSnapshot`, `listCharacterChats`, `getCharacterState`, `getCharacterStateBatch`, `listCharacterStateNamespaces`, `exportCharacter`, `createCharacter`, `renameCharacter`, `renameCharacterAtomic`, `patchCharacter`, `editCharacter`, `editCharacterAvatar`, `editCharacterAttribute`, `mergeCharacterAttributes`, `bulkMergeCharacterAttributes`, `deleteCharacter`, `deleteCharactersBatch`, `duplicateCharacter`, `batchDuplicateCharacters`, `importCharacter`, `setCharacterState`, `patchCharacterState`, `deleteCharacterState`, and `errors` (`CharacterDomainError`, `CharacterValidationError`, `CharacterNotFoundError`, `CharacterInvalidResourceError`, `CharacterForbiddenError`). `exportCharacter` accepts `cardSpec` (`'v3'` default, `'v3-compat'` for PNG only, or `'v2'`).
 
-### `context.storage`, `context.secrets`, `context.skills`, and `context.sync`
+### `context.trash`
+
+Provides short-term recoverable trash staging, restoration, and purge operations. Every method fails closed with `StorageReadOnlyError` when storage is read-only:
+
+- `stageTrashEntry(owner, spec, options?)`: Moves files under the user root into the user trash staging directory and records repository snapshots and settings rollback rules. Defaults to `syncGate: true` and signals the sync dirty listener only when `spec.fsMoves` is non-empty.
+- `restoreTrashEntry(owner, tokenId, options?)`: Checks target collisions before restoring staged files, repository records, chat states, group memberships, and settings in dependency order, then removes the staged entry. Defaults to `syncGate: true`.
+- `commitTrashEntry(owner, tokenId)`: Permanently deletes a staged trash entry directory; idempotent across repeated calls or missing tokens.
+- `purgeUserTrash(ownerOrRoot, handle?)`: Purges all staged trash entries belonging to the target user.
+- `errors`: Exposes `TrashError`, `TrashNotFoundError`, `TrashValidationError`, and `TrashConflictError`.
+
+### `context.worldInfo`, `context.presets`, `context.themes`, `context.settings`, and `context.groups`
+
+All five namespaces expose request-free domain services accepting a `PluginUserOwner` object `{ handle, directories? }`. Write operations default to `syncGate: true`, resolve the user root from `handle` when `directories` is omitted, respect read-only storage mode with `StorageReadOnlyError`, and keep HTTP and plugin behavior consistent:
+
+- `context.worldInfo`:
+  - Methods: `normalizeWorldInfoFile`, `sanitizeImportedWorldInfoFilename`, `findMatchingWorldInfoFilename`, `listWorldInfo`, `listWorldInfoWithMetadata`, `getWorldInfoListWithMetadata`, `getWorldInfo`, `getWorldInfoBatch`, `saveWorldInfo`, `patchWorldInfo`, `importWorldInfo`, `renameWorldInfo`, `deleteWorldInfo`, `deleteWorldInfoBatch`.
+  - Behavior: Normalizes legacy World Info shapes on read and acquires the sync write gate only when saving repaired data; `renameWorldInfo` coordinates character bindings, settings references, active chat metadata, and rollback; `deleteWorldInfo` and `deleteWorldInfoBatch` clean matching settings references inside the composite world mutation lock, with `deleteWorldInfoBatch` also staging trash undo and rolling back on failure. `getWorldInfoListWithMetadata` is an alias for `listWorldInfoWithMetadata`.
+  - `errors`: `WorldInfoDomainError`, `WorldInfoValidationError`, `WorldInfoNotFoundError`, `WorldInfoConflictError`, `WorldInfoBoundError`.
+- `context.presets`:
+  - Methods: `listPresets`, `getPreset`, `getPresetEnvelope`, `getPresetExtension`, `savePreset`, `patchPreset`, `renamePreset`, `deletePreset`, `deletePresetsBatch`, `getDefaultPreset`, `restoreDefaultPreset`, `getPresetState`, `setPresetState`, `patchPresetState`, `deletePresetState`, `deleteAllPresetStates`, `renamePresetStates`, `listPresetStateNamespaces`.
+  - Behavior: `deletePreset`, `renamePreset`, and `deletePresetsBatch` cascade exclusive preset skill scopes and update settings references; `patchPresetState` runs inside a single repository transaction; `restoreDefaultPreset` overwrites a default preset document in-place while preserving preset states, skill scopes, and group membership.
+  - `errors`: `PresetDomainError`, `PresetValidationError`, `PresetNotFoundError`, `PresetConflictError`.
+- `context.themes`:
+  - Methods: `getThemeDirectory`, `listThemes`, `getTheme`, `loadThemesForSettings`, `saveTheme`, `patchTheme`, `renameTheme`, `deleteTheme`, `deleteThemesBatch`.
+  - Behavior: Protects built-in themes with `ThemeReadOnlyError`, strips server-managed internal fields from user theme writes, runs legacy migration cleanly, atomically renames user themes via `renameTheme` while cascading `power_user.theme`, `power_user.theme_overrides`, and UI or character theme bindings and rejecting collisions with `ThemeConflictError`, and removes matching `power_user.theme_overrides` entries during batch deletion.
+  - `errors`: `ThemeDomainError`, `ThemeValidationError`, `ThemeNotFoundError`, `ThemeReadOnlyError`, `ThemeConflictError`.
+- `context.fonts`:
+  - Methods: `listFonts`, `uploadFont`, `importRemoteFont`, `renameFont`, `deleteFont`.
+  - Behavior: Stores per-font manifests and local binaries under `user/fonts/` synchronized via the `fonts` sync category; `uploadFont` validates `.woff2`, `.woff`, `.ttf`, and `.otf` extensions against binary magic bytes; `importRemoteFont` probes direct font URLs and fetches CSS stylesheets through `getUntrustedRequestAgent()`, keeping only whitelisted `@font-face` descriptors and discarding arbitrary selectors or private-IP URLs; `listFonts` reports corrupt manifests or missing local binaries as `valid: false` entries with actionable `error` strings without failing the listing, and `deleteFont` cleans up entries strictly by validated ID without requiring JSON parsing.
+  - `errors`: `FontDomainError`, `FontValidationError`, `FontNotFoundError`, `FontImportError`.
+- `context.settings`:
+  - Methods: `getSettings`, `loadOrInitializeSettings`, `saveSettings`, `patchSettings`, `resetSettings`, `buildSettingsResponse`, `listSettingsSnapshots`, `makeSettingsSnapshot`, `loadSettingsSnapshot`, `restoreSettingsSnapshot`.
+  - Behavior: Seeds missing settings documents under the sync write gate on `loadOrInitializeSettings` and `patchSettings`, schedules debounced backups on saves and patches, resets settings to canonical defaults across every storage engine, and manages disk-persisted snapshots. Server-lifecycle and internal HTTP helpers (`initSettingsBackups`, `flushSettingsBackups`, `getSettingsBackupFilePrefix`, `getRequestCompressionConfig`, `loadOrInitializeSettingsReadEntry`) are intentionally omitted from plugin context.
+  - `errors`: `SettingsDomainError`, `SettingsValidationError`, `SettingsNotFoundError`.
+- `context.groups`:
+  - Methods: `listGroups`, `getGroupsSnapshot`, `getGroup`, `createGroup`, `editGroup`, `deleteGroup`, `saveGroupChatAndRegister`, `convertSoloChatToGroup`, `deleteGroupAtomic`, `importGroupChat`, `listGroupChats`.
+  - Behavior: `deleteGroup` refreshes the recent-chat index when member chats are deleted; `saveGroupChatAndRegister` and `importGroupChat` with `groupId` save the group chat and register it in `group.chats` atomically inside one sync write gate with rollback on failure.
+  - `errors`: `GroupDomainError`, `GroupValidationError`, `GroupNotFoundError`.
+
+### `context.storage`, `context.secrets`, `context.skills`, `context.sync`, and `context.ai`
 
 - `context.storage`:
   - Status helpers: `isInitialized()`, `isReadOnly()`, `getMode()`.
+  - Global state enumeration: `listGlobalStateNamespaces(ownerOrHandle)` returns a sorted `Promise<string[]>` of existing global state namespaces for that user.
   - Repositories resolve lazily on method invocation and accept either a `PluginUserOwner` object or a bare `handle` string (`PluginOwnerOrHandle`). All write methods run through `runGatedWrite` when a user root directory is available:
-    - `worldInfo`: read (`get`, `getVersion`, `exists`, `captureIdentity`, `list`, `listNames`, `resolveName`), write (`save`, `delete`, `patch`)
+    - `worldInfo`: read (`get`, `read`, `getVersion`, `exists`, `captureIdentity`, `list`, `listNames`, `resolveName`), write (`save`, `delete`, `patch`)
     - `groups`: read (`get`, `list`, `listWithChatStats`), write (`save`, `delete`)
-    - `presets`: read (`get`, `read`, `exists`, `getState`, `list`, `listWithDocs`, `listStateNamespaces`), write (`save`, `delete`, `patch`, `setState`, `deleteState`, `deleteAllStates`, `renameStates`), plus `PRESET_FOLDER_BY_API_ID`
+    - `presets`: read (`get`, `read`, `exists`, `getState`, `list`, `listWithDocs`, `listStateNamespaces`, `listStateRecords`), write (`save`, `delete`, `patch`, `setState`, `patchState`, `deleteState`, `deleteAllStates`, `renameStates`), plus `PRESET_FOLDER_BY_API_ID`
     - `settings`: read (`get`, `read`, `getField`, `getFieldType`), write (`save`, `patch`)
     - `namedDocs`: read (`get`, `read`, `list`, `listWithDocs`), write (`save`, `delete`, `patch`), plus `BUCKET_TO_DIR`
     - `pluginState`: convenience facade over `namedDocs` bucket `'globalStates'` locked to namespace `plugin.${id}` (optional `subKey` maps to `plugin.${id}.${subKey}`): `get(ownerOrHandle, subKey?)`, `save(ownerOrHandle, doc, subKey?)`, `patch(ownerOrHandle, ops, subKey?)`, `delete(ownerOrHandle, subKey?)`, `listKeys(ownerOrHandle)`
     - `errors`: `ConflictError`, `NotFoundError`, `PatchTestFailedError`, `PatchMissingParentError`, `UnsupportedPatchOpError`, `UnsafePatchPathError`, `StorageReadOnlyError`, `InvalidArgumentError`, `RestoreDumpInvalidError`, `UnreadableResourceError`
 - `context.secrets`:
-  - Exposes `SECRET_KEYS` and `async` methods requiring an `owner` with `directories.root`: `read(owner, key, id?)`, `write(owner, key, value, label?)`, `delete(owner, key, id?)`, `rotate(owner, key, id)`, `rename(owner, key, id, label)`, `getState(owner)`. All write methods execute inside `runGatedWrite`. `getState` returns an all-`null` masked map when `secrets.json` does not exist yet without creating files on disk.
+  - Exposes `SECRET_KEYS`, `HOST_SECRET_PREFIX`, `getHostSecretKey(host)`, `SecretResolutionError`, strict resolution helpers `parseRequestedSecretId(request)`, `resolveSecretValue({ directories, key, secretId?, fallbackKeys?, required?, strictSecretId? })`, `resolveRequestSecret(request, key, options?)`, and Express middleware `requireRequestSecret(key, options?)`, alongside `async` storage methods requiring an `owner` with `directories.root`: `read(owner, key, id?)`, `write(owner, key, value, label?, options?)`, `delete(owner, key, id?)`, `rotate(owner, key, id)`, `rename(owner, key, id, label)`, `getState(owner)`. All write methods execute inside `runGatedWrite`. `getState` checks `secrets.json` presence asynchronously via `fs.promises.access` and returns an all-`null` masked map when absent without creating files on disk.
 - `context.skills`:
-  - `forOwner(owner)` validates `owner.directories.root` and returns a frozen repository with read methods (`list`, `get`, `previewInstall`, `readFile`, `listFiles`, `listFileStats`, `search`) and sync-gated write methods (`install`, `delete`, `rename`, `moveScope`, `writeFile`, `editFile`, `deleteFile`, `renameFile`, `deleteScope`, `renameScope`, `copyScope`) that automatically invalidate the user's skill memory index.
+  - Exposes `SKILL_REFUSAL_CODES` (`SHA256_MISMATCH`, `INSTALLED_HASH_MISMATCH`, `FILE_EXISTS`, `SKILL_EXISTS`) and `forOwner(owner)`. `forOwner(owner)` validates `owner.directories.root` and returns a frozen repository supporting all five `SkillScope` kinds (`{ kind: 'global' }`, `{ kind: 'workbench' }`, `{ kind: 'preset', name }`, `{ kind: 'orch-preset', mode, name }`, `{ kind: 'character', characterFile }`) with read methods (`list`, `inspect`, `get`, `previewInstall`, `readFile`, `listFiles`, `listFileStats`, `search`) and sync-gated write methods (`install`, `delete`, `rename`, `moveScope`, `writeFile`, `editFile`, `deleteFile`, `renameFile`, `deleteScope`, `renameScope`, `copyScope`) that automatically invalidate the user's skill memory index.
 - `context.sync`:
-  - `runGatedWrite(owner, fn, options?)` executes custom filesystem or database mutations under the per-user reader/writer sync lock and notifies the sync dirty listener unless `{ dirty: false }` is passed.
+  - `runGatedWrite(owner, fn, options?)` validates `owner.directories.root`, executes custom filesystem or database mutations under the per-user reader/writer sync lock, and notifies the sync dirty listener unless `{ dirty: false }` is passed.
+- `context.ai`:
+  - Frozen server-authoritative facade over Luker's AI virtual filesystem (`LukerVfs`), Turn Ledger, 3-way `diff3` revert engine, and WebSocket Browser Page Bridge. All methods require a `PluginUserOwner` (`{ handle, directories? }`) and honor `syncGate` and `isReadOnly()` invariants:
+    - Turn lifecycle & undo: `beginTurn(owner, { sessionId?, turnId, tabId? })`, `finalizeTurn(owner, { sessionId?, turnId })` (coalesces net `(T0, T1)` mutations, persists turn snapshots, and returns unified diffs), and `revertTurn(owner, { turnId, resourceIds?, tabId? })` (performs non-destructive 3-way merge revert and broadcasts live browser cache rehydration).
+    - Sandboxed VFS execution & file ops: `execBash(owner, { sessionId?, turnId?, tabId?, callId?, command, cwd?, signal? })` (runs sandboxed `just-bash` strictly over mounted Luker VFS paths with zero host disk or network access), `readFile(owner, { sessionId?, turnId?, tabId?, path, offset?, limit?, signal? })`, `editFile(owner, { sessionId?, turnId?, tabId?, path, old_string?, new_string?, replace_all?, edits?, signal? })`, `writeFile(owner, { sessionId?, turnId?, tabId?, path, content?, delete?, signal? })`, and `deleteSession(owner, { sessionId })` (evicts the ephemeral `/scratch` workspace for `sessionId`).
+    - Live Browser Page Bridge: `requestPageAction(owner, { sessionId?, tabId?, action, params?, signal? })` routes page RPC actions (`app_snapshot`, `app_interact`, `app_capture`, `app_evaluate`, `prompt_simulate`, `regex_test`, etc.) to a connected browser tab, and `getActivePageContext(owner, { tabId? }?)` returns the tab's active character, group, chat, and preset pointers or `null` when offline.
 
 ### TypeScript and JSDoc Declarations
 

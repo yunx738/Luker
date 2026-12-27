@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import net from 'node:net';
-import fetch from 'node-fetch';
-import { createGuardedHttpAgents, isProhibitedAddress, resolveAndValidatePublicHost } from '../net/outbound-guard.js';
-import { createRequestProxyAgent, resolveProxyForUrl } from '../request-proxy.js';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
+
+const fetch = guardAbortedFetch(rawFetch);
+import { getUntrustedRequestAgent } from '../private-request-filter.js';
 import { redactError, sanitizeUrl } from '../util/redact.js';
 
-export const MAX_PRESET_BYTES = 2 * 1024 * 1024; // cap-ok: protects Node.js V8 heap from unbounded remote downloads before JSON.parse
-export const MAX_REDIRECTS = 3; // cap-ok: bounds HTTP redirect hop expansion against upstream redirect loops
-export const MAX_JSON_DEPTH = 32; // cap-ok: guards recursive downstream preset serializers against V8 stack overflow
+// downstream-limit(transport): caps untrusted remote HTTP download buffer at 2 MiB before Node.js JSON.parse to protect V8 heap
+export const MAX_PRESET_BYTES = 2 * 1024 * 1024;
+// downstream-limit(protocol): bounds HTTP 3xx redirect hops per preset import against upstream redirect loops
+export const MAX_REDIRECTS = 3;
+// downstream-limit(hardware): bounds recursive JSON preset validation depth to prevent V8 JS call-stack overflow
+export const MAX_JSON_DEPTH = 32;
 
 const GITHUB_BLOB_HOSTS = new Set(['github.com', 'www.github.com']);
 const GITHUB_BLOB_PATH_RE = /^\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/;
@@ -60,14 +64,6 @@ function normalizeHostname(hostname) {
     return hostname.replace(/\.+$/, '').replace(/^\[|\]$/g, '');
 }
 
-function isProhibitedLocalHostname(hostname) {
-    const lower = hostname.toLowerCase();
-    return lower === 'localhost'
-        || lower.endsWith('.localhost')
-        || lower === 'ip6-localhost'
-        || lower === 'ip6-loopback';
-}
-
 function assertValidRemoteParsedUrl(parsed) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
         throw new PresetUrlImportError(400, 'unsupported_protocol', 'Only HTTP and HTTPS URLs are supported.');
@@ -75,15 +71,9 @@ function assertValidRemoteParsedUrl(parsed) {
     if (parsed.username !== '' || parsed.password !== '') {
         throw new PresetUrlImportError(400, 'url_credentials_forbidden', 'URLs containing embedded credentials are not allowed.');
     }
-    if (parsed.port !== '') {
-        throw new PresetUrlImportError(400, 'non_default_port', 'Explicit non-default ports are not allowed.');
-    }
     const bareHost = normalizeHostname(parsed.hostname);
     if (!bareHost || /\s/.test(bareHost)) {
         throw new PresetUrlImportError(400, 'invalid_url', 'Preset URL hostname is invalid.');
-    }
-    if (isProhibitedLocalHostname(bareHost) || (net.isIP(bareHost) && isProhibitedAddress(bareHost))) {
-        throw new PresetUrlImportError(400, 'ssrf_blocked', 'Outbound connection to a prohibited address is not permitted.');
     }
 }
 
@@ -397,8 +387,9 @@ function derivePresetName(resolvedUrl) {
     }
 }
 
-function collectErrorCodes(error) {
+function collectErrorInfo(error) {
     const codes = [];
+    const messages = [];
     const seen = new Set();
     let cursor = error;
     while (cursor && typeof cursor === 'object' && !seen.has(cursor)) {
@@ -409,9 +400,12 @@ function collectErrorCodes(error) {
         if (typeof cursor.errno === 'string' && cursor.errno && cursor.errno !== cursor.code) {
             codes.push(cursor.errno);
         }
+        if (typeof cursor.message === 'string' && cursor.message) {
+            messages.push(cursor.message);
+        }
         cursor = cursor.cause;
     }
-    return codes;
+    return { codes, messages };
 }
 
 function classifyTransportError(error, signal) {
@@ -422,16 +416,22 @@ function classifyTransportError(error, signal) {
         return isAbortError(error) ? error : createAbortError(signal?.reason);
     }
 
-    const codes = collectErrorCodes(error);
+    const { codes, messages } = collectErrorInfo(error);
     for (const rawCode of codes) {
         if (rawCode.toUpperCase() === 'PRIVATE_ADDRESS') {
             return new PresetUrlImportError(400, 'ssrf_blocked', 'Outbound connection to a prohibited address is not permitted.');
         }
     }
+    if (messages.some(msg => msg.includes('Blocked request to private IP address'))) {
+        return new PresetUrlImportError(400, 'ssrf_blocked', 'Outbound connection to a prohibited address is not permitted.');
+    }
     for (const rawCode of codes) {
         if (DNS_ERROR_CODES.has(rawCode.toUpperCase())) {
             return new PresetUrlImportError(502, 'dns_error', 'Failed to resolve remote host.');
         }
+    }
+    if (messages.some(msg => msg.includes('Unable to resolve host:'))) {
+        return new PresetUrlImportError(502, 'dns_error', 'Failed to resolve remote host.');
     }
     for (const rawCode of codes) {
         const upper = rawCode.toUpperCase();
@@ -450,24 +450,21 @@ function classifyTransportError(error, signal) {
 }
 
 /**
- * Fetch, validate, and parse a remote preset JSON document with SSRF guards,
+ * Fetch, validate, and parse a remote preset JSON document with global
+ * `privateAddressWhitelist` enforcement via `getUntrustedRequestAgent()`,
  * bounded redirect following, streaming byte limit, and cancellation support.
  *
  * @param {string} rawUrl
  * @param {object} [options]
  * @param {AbortSignal} [options.signal]
- * @param {(hostname: string) => Promise<Array<{ address: string, family: 4 | 6 }>>} [options.resolveAll]
- * @param {(url: string) => string | Promise<string>} [options.resolveProxy]
  * @param {typeof fetch} [options.fetchImpl]
- * @param {string | Buffer} [options.ca]
+ * @param {import('node:http').Agent} [options.agent]
  * @returns {Promise<{ name: string, sourceUrl: string, resolvedUrl: string, preset: object }>}
  */
 export async function fetchRemotePresetJson(rawUrl, {
     signal,
-    resolveAll,
-    resolveProxy = resolveProxyForUrl,
     fetchImpl = fetch,
-    ca,
+    agent,
 } = {}) {
     if (signal?.aborted) {
         throw createAbortError(signal.reason);
@@ -481,50 +478,13 @@ export async function fetchRemotePresetJson(rawUrl, {
             throw createAbortError(signal.reason);
         }
 
-        let proxyUrl = '';
-        let agents = null;
-        let abortListener = null;
-
         try {
-            // Validate public DNS resolution unconditionally on every hop (direct and proxied)
-            // before consulting or dispatching through any proxy transport.
-            await resolveAndValidatePublicHost(current.parsed.hostname, {
-                resolveAll,
-                allowPrivate: false,
-            });
-            if (signal?.aborted) {
-                throw createAbortError(signal.reason);
-            }
-
-            proxyUrl = String((await resolveProxy(current.resolvedUrl)) || '').trim();
-            if (signal?.aborted) {
-                throw createAbortError(signal.reason);
-            }
-
-            let agent;
-            if (proxyUrl) {
-                agent = createRequestProxyAgent(proxyUrl);
-            } else {
-                agents = createGuardedHttpAgents({
-                    allowPrivate: false,
-                    resolveAll,
-                    ca,
-                });
-                agent = current.parsed.protocol === 'https:' ? agents.httpsAgent : agents.httpAgent;
-                if (signal) {
-                    abortListener = () => agents?.destroy();
-                    signal.addEventListener('abort', abortListener, { once: true });
-                    if (signal.aborted) {
-                        throw createAbortError(signal.reason);
-                    }
-                }
-            }
-
+            const activeAgent = agent !== undefined ? agent : getUntrustedRequestAgent();
             const response = await fetchImpl(current.resolvedUrl, {
                 method: 'GET',
                 redirect: 'manual',
                 signal,
-                agent,
+                ...(activeAgent ? { agent: activeAgent } : {}),
                 headers: {
                     Accept: 'application/json, text/plain;q=0.9, */*;q=0.1',
                 },
@@ -576,11 +536,6 @@ export async function fetchRemotePresetJson(rawUrl, {
             };
         } catch (error) {
             throw classifyTransportError(error, signal);
-        } finally {
-            if (abortListener && signal) {
-                signal.removeEventListener('abort', abortListener);
-            }
-            agents?.destroy();
         }
     }
 }
@@ -589,10 +544,8 @@ export async function fetchRemotePresetJson(rawUrl, {
  * Create the Express route handler for `POST /api/presets/import-url`.
  *
  * @param {object} [deps]
- * @param {(hostname: string) => Promise<Array<{ address: string, family: 4 | 6 }>>} [deps.resolveAll]
- * @param {(url: string) => string | Promise<string>} [deps.resolveProxy]
  * @param {typeof fetch} [deps.fetchImpl]
- * @param {string | Buffer} [deps.ca]
+ * @param {import('node:http').Agent} [deps.agent]
  * @returns {import('express').RequestHandler}
  */
 export function createImportUrlHandler(deps = {}) {
@@ -608,10 +561,8 @@ export function createImportUrlHandler(deps = {}) {
         try {
             const result = await fetchRemotePresetJson(request.body?.url, {
                 signal: controller.signal,
-                resolveAll: deps.resolveAll,
-                resolveProxy: deps.resolveProxy,
                 fetchImpl: deps.fetchImpl,
-                ca: deps.ca,
+                agent: deps.agent,
             });
             if (controller.signal.aborted || response.writableEnded || response.destroyed) {
                 return;

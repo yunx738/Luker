@@ -65,7 +65,6 @@ module.exports = {
                 'e2e/_lib/**/*.js',
                 'frontend/**/*.e2e.js',
                 'frontend/**/*.test.js',
-                'sample.e2e.js',
             ],
             plugins: [
                 'playwright',
@@ -81,7 +80,6 @@ module.exports = {
             // of the repo formatting rules.
             files: [
                 'bookmarks/_mocks/script-exports.js',
-                'bookmarks/_mocks/group-chats-exports.js',
             ],
             rules: {
                 'indent': ['error', 2],

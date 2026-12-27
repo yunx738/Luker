@@ -43,6 +43,7 @@ import {
 } from '../../lens-shared/preset-selectors.js';
 import { BUILTIN_PRESET_IDS, resolvePluginPresetRef } from '../../lib/builtin-presets.js';
 import { isAbortSignalLike, isStrictAbortError as isAbortError, linkAbortSignals, throwIfAborted } from '../../lib/abort-utils.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from '../../lib/binding-lifecycle.js';
 
 const __ctx = Luker.getContext();
 const eventSource = __ctx.eventSource;
@@ -190,7 +191,7 @@ function ensureSettings() {
     settings.defaultVisitMaxChars = clampInteger(
         settings.defaultVisitMaxChars ?? DEFAULT_SETTINGS.defaultVisitMaxChars,
         0,
-        50000,
+        Number.MAX_SAFE_INTEGER,
         DEFAULT_SETTINGS.defaultVisitMaxChars,
     );
     settings.safeSearch = getProviderSettings(settings, 'ddg').safeSearch;
@@ -350,8 +351,9 @@ async function loadSearchToolsChatState(context, { force = false } = {}) {
         return;
     }
 
+    const loadedEntries = fromEntriesMap(await loadManagedEntries(context));
     loadedChatStateKey = chatKey;
-    latestManagedEntries = fromEntriesMap(await loadManagedEntries(context));
+    latestManagedEntries = loadedEntries;
     // Reuse of the previous run is decided in memory, so a reload always
     // starts with nothing to reuse.
     latestSearchAgentSnapshot = null;
@@ -507,9 +509,7 @@ async function visitWebPage(args = {}, { abortSignal = null } = {}) {
     const normalizedMaxChars = Number.isFinite(Number(rawMaxChars))
         ? Math.floor(Number(rawMaxChars))
         : settings.defaultVisitMaxChars;
-    const maxChars = normalizedMaxChars > 0
-        ? clampInteger(normalizedMaxChars, 1, 50000, settings.defaultVisitMaxChars)
-        : 0;
+    const maxChars = normalizedMaxChars > 0 ? normalizedMaxChars : 0;
 
     const response = await fetch('/api/search/visit', {
         method: 'POST',
@@ -523,17 +523,28 @@ async function visitWebPage(args = {}, { abortSignal = null } = {}) {
         throw new Error(`Visit request failed (${response.status}): ${text || response.statusText}`);
     }
 
+    const visitMode = String(response.headers?.get?.('X-Luker-Visit-Mode') || '').trim().toLowerCase();
+    const readerWarning = String(response.headers?.get?.('X-Luker-Visit-Reader-Warning') || '').trim();
+    const isDirectFallback = visitMode === 'direct-fallback';
+
     const html = await response.text();
     const parsed = htmlToReadableText(html);
     const fullText = normalizeMultilineText(parsed.text || fallbackStripHtml(html));
     const excerpt = maxChars > 0 ? fullText.slice(0, maxChars) : fullText;
+    const finalText = isDirectFallback
+        ? `[Note: Jina Reader extraction failed (${readerWarning || 'unknown error'}); fetched raw HTML directly instead.]\n\n${excerpt}`
+        : excerpt;
 
     return {
         url,
         title: parsed.title || '',
-        text: excerpt,
-        text_excerpt: excerpt,
+        text: finalText,
+        text_excerpt: finalText,
         source: 'visit',
+        ...(isDirectFallback ? {
+            fetch_mode: 'direct_html_fallback',
+            reader_warning: readerWarning || 'unknown error',
+        } : {}),
         total_chars: fullText.length,
         truncated: maxChars > 0 ? (fullText.length > excerpt.length) : false,
     };
@@ -684,7 +695,7 @@ function getSharedSearchToolSpecs() {
                         type: 'object',
                         properties: {
                             url: { type: 'string', description: 'HTTP/HTTPS page URL.' },
-                            max_chars: { type: 'integer', description: 'Maximum output characters (0-50000). 0 means no truncation.' },
+                            max_chars: { type: 'integer', description: 'Maximum output characters (>= 0). 0 means no truncation.' },
                         },
                         required: ['url'],
                         additionalProperties: false,
@@ -784,6 +795,10 @@ function publishSearchToolsExtensionApi() {
         searchImages,
         extractPageImages,
         getActiveProviderCapabilities,
+        getRunStore: () => {
+            initSearchRunPanel();
+            return searchRunPanel?.store || null;
+        },
     });
 }
 
@@ -1159,10 +1174,12 @@ async function ensureSharedLorebook(context, allowCreate = true) {
     };
 }
 
-async function refreshSharedLorebookVisibilityAndSelection(context, selected) {
+async function refreshSharedLorebookVisibilityAndSelection(context, selected, { refreshList = false } = {}) {
     if (typeof selected === 'boolean') {
+        const worldNames = typeof context?.getWorldInfoNames === 'function' ? context.getWorldInfoNames() : null;
+        const missingFromList = Boolean(selected && Array.isArray(worldNames) && !worldNames.includes(SHARED_LOREBOOK_NAME));
         const changed = await setGlobalWorldInfoSelection(SHARED_LOREBOOK_NAME, selected, {
-            refreshList: true,
+            refreshList: Boolean(refreshList || missingFromList),
             save: false,
         });
         if (changed) {
@@ -1227,7 +1244,7 @@ function applyManagedEntriesToLorebook(data, settings, managedEntries = []) {
     }
 }
 
-async function syncSharedLorebookForCurrentChat(context = getContext()) {
+export async function syncSharedLorebookForCurrentChat(context = getContext()) {
     const settings = getSettings();
     if (!shouldActivateSharedLorebook(settings)) {
         await refreshSharedLorebookVisibilityAndSelection(context, false);
@@ -1238,7 +1255,7 @@ async function syncSharedLorebookForCurrentChat(context = getContext()) {
     const data = lorebook.data && typeof lorebook.data === 'object' ? structuredClone(lorebook.data) : { entries: {} };
     applyManagedEntriesToLorebook(data, settings, latestManagedEntries);
     await context.saveWorldInfo(SHARED_LOREBOOK_NAME, data, true, { refreshEditor: true });
-    await refreshSharedLorebookVisibilityAndSelection(context, true);
+    await refreshSharedLorebookVisibilityAndSelection(context, true, { refreshList: lorebook.created });
     return { changed: true, bookName: SHARED_LOREBOOK_NAME };
 }
 
@@ -2192,8 +2209,10 @@ function registerSearchToolsChatChangedSync(context = getContext()) {
         void loadSearchToolsChatState(liveContext, { force: true })
             .then(() => syncSharedLorebookForCurrentChat(liveContext))
             .catch((error) => {
-                console.warn(`[${MODULE_NAME}] Failed to reload search chat state on chat change`, error);
-                return syncSharedLorebookForCurrentChat(liveContext);
+                const detail = String(error?.message || error);
+                console.error(`[${MODULE_NAME}] Failed to reload search chat state on chat change`, error);
+                toastr?.error?.(i18nFormat('Failed to load search state: ${0}', detail));
+                updateUiStatus(i18nFormat('Failed to load search state: ${0}', detail), { isError: true });
             })
             .finally(() => refreshUiStatusForCurrentChat());
     });
@@ -2224,7 +2243,6 @@ function registerSearchToolsStructuralSync(context = getContext()) {
 const {
     destroy: destroySettingsUi,
     ensureUi,
-    refreshRuntimeUi,
     refreshUiStatusForCurrentChat,
     updateUiStatus,
 } = createSearchToolsSettingsUi({
@@ -2312,57 +2330,16 @@ jQuery(() => {
     registerSearchToolsChatChangedSync(context);
     registerSearchToolsStructuralSync(context);
 
-    const presetEvents = [
-        context?.eventTypes?.PRESET_CHANGED,
-        context?.eventTypes?.PRESET_DELETED,
-        context?.eventTypes?.PRESET_RENAMED,
-        context?.eventTypes?.PRESET_GROUPS_CHANGED,
-        context?.eventTypes?.OAI_PRESET_CHANGED_AFTER,
-    ].filter(Boolean);
-    for (const eventName of presetEvents) {
-        context.eventSource.on(eventName, (event) => {
-            if (!event?.apiId || String(event.apiId) === 'openai') {
-                ensureUi();
-            }
-        });
-    }
-
-    const connectionProfileEvents = [
-        context?.eventTypes?.CONNECTION_PROFILE_LOADED,
-        context?.eventTypes?.CONNECTION_PROFILE_CREATED,
-        context?.eventTypes?.CONNECTION_PROFILE_DELETED,
-        context?.eventTypes?.CONNECTION_PROFILE_UPDATED,
-    ].filter(Boolean);
-    for (const eventName of connectionProfileEvents) {
-        context.eventSource.on(eventName, () => ensureUi());
-    }
-
-    // 监听主 API / 补全源 / 预设 / 设置变更，实时刷新函数调用与网搜冲突诊断条
-    const runtimeEvents = [
-        context?.eventTypes?.MAIN_API_CHANGED,
-        context?.eventTypes?.CHATCOMPLETION_SOURCE_CHANGED,
-        context?.eventTypes?.OAI_PRESET_CHANGED_AFTER,
-        context?.eventTypes?.SETTINGS_UPDATED,
-    ].filter(Boolean);
-    for (const eventName of runtimeEvents) {
-        context.eventSource.on(eventName, () => refreshRuntimeUi());
-    }
-
-    const searchSecretKeys = new Set(
-        SEARCH_PROVIDERS.map(provider => provider.secretKey).filter(Boolean),
-    );
-    const secretEvents = [
-        event_types.SECRET_WRITTEN,
-        event_types.SECRET_DELETED,
-        event_types.SECRET_ROTATED,
-    ].filter(Boolean);
-    for (const eventName of secretEvents) {
-        eventSource.on(eventName, (key) => {
-            if (key === SECRET_KEYS?.BRAVE_SEARCH || searchSecretKeys.has(key)) {
-                ensureUi();
-            }
-        });
-    }
+    const syncSearchBinding = (field, matcher, nextValue) => {
+        const settings = getSettings();
+        if (!syncNamedBinding(settings, field, matcher, nextValue)) return;
+        saveSettingsDebounced();
+        ensureUi();
+    };
+    subscribeBindingLifecycle(context?.eventSource, context?.eventTypes, {
+        onChatConnectionRenamed: ({ oldName, newName }) => syncSearchBinding('agentApiPresetName', oldName, newName),
+        onPresetRenamed: ({ oldName, newName }) => syncSearchBinding('agentPresetName', oldName, newName),
+    });
 });
 
 export {

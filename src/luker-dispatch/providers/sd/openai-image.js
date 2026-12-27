@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Buffer } from 'node:buffer';
-
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { createDispatchHttpError } from '../../context.js';
+import { parseRequestedSecretId, SECRET_KEYS } from '../../../secrets/manager.js';
 import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { downloadGeneratedImageBuffer } from './download-image.js';
 import {
     buildMultipartImageEditsPayload,
+    buildSdAuthHeaders,
+    handleSdDispatchError,
     normalizeImagesBaseUrl,
+    resolveSdApiUrl,
     resolveSdSecret,
     stripInternalSdDispatchFields,
 } from './sd-auth.js';
@@ -19,9 +22,13 @@ export async function dispatchSdOpenaiImage(ctx) {
     ctx.inspection.startImage(extractImageMeta('openai', body));
 
     try {
-        const key = resolveSdSecret(ctx, [SECRET_KEYS.OPENAI]);
+        const customApiUrl = resolveSdApiUrl(body);
+        const primaryKeys = parseRequestedSecretId(ctx)
+            ? [SECRET_KEYS.OPENAI, SECRET_KEYS.OPENAI_RESPONSES]
+            : [SECRET_KEYS.OPENAI];
+        const key = resolveSdSecret(ctx, primaryKeys, { allowEmpty: Boolean(customApiUrl) });
         const loadedRefs = await loadReferenceInputs(ctx.user?.directories, body.references);
-        const baseUrl = normalizeImagesBaseUrl(body.api_url, DEFAULT_OPENAI_BASE);
+        const baseUrl = normalizeImagesBaseUrl(customApiUrl, DEFAULT_OPENAI_BASE);
         const model = String(body.model || '').trim();
 
         let targetUrl;
@@ -29,12 +36,12 @@ export async function dispatchSdOpenaiImage(ctx) {
 
         if (loadedRefs.length > 0) {
             if (/dall-e-3/i.test(model)) {
-                throw new Error(`OpenAI model "${model}" does not support reference image edits. Select gpt-image-1 or gpt-image-2.`);
+                throw createDispatchHttpError(`OpenAI model "${model}" does not support reference image edits. Select gpt-image-1 or gpt-image-2.`, 400);
             }
             targetUrl = `${baseUrl}/images/edits`;
             const isDalle2 = /dall-e-2/i.test(model);
             if (isDalle2 && loadedRefs.length > 1) {
-                throw new Error(`OpenAI model "${model}" supports at most 1 reference image.`);
+                throw createDispatchHttpError(`OpenAI model "${model}" supports at most 1 reference image.`, 400);
             }
             const multipart = buildMultipartImageEditsPayload({
                 fields: {
@@ -52,7 +59,7 @@ export async function dispatchSdOpenaiImage(ctx) {
                 method: 'POST',
                 headers: {
                     ...multipart.headers,
-                    'Authorization': `Bearer ${key}`,
+                    ...buildSdAuthHeaders(ctx, key),
                 },
                 body: multipart.body,
                 signal: ctx.signal,
@@ -64,7 +71,7 @@ export async function dispatchSdOpenaiImage(ctx) {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${key}`,
+                    ...buildSdAuthHeaders(ctx, key),
                 },
                 body: JSON.stringify(cleanBody),
                 signal: ctx.signal,
@@ -89,11 +96,8 @@ export async function dispatchSdOpenaiImage(ctx) {
         const data = await result.json();
         const firstItem = data?.data?.[0];
         if (firstItem && !firstItem.b64_json && typeof firstItem.url === 'string') {
-            const imgResp = await ctx.fetch(firstItem.url, { method: 'GET', signal: ctx.signal });
-            if (!imgResp.ok) {
-                throw new Error(`Failed to fetch OpenAI generated image URL (${imgResp.status}).`);
-            }
-            firstItem.b64_json = Buffer.from(await imgResp.arrayBuffer()).toString('base64');
+            const imgBuffer = await downloadGeneratedImageBuffer(firstItem.url, targetUrl, ctx);
+            firstItem.b64_json = imgBuffer.toString('base64');
         }
 
         const b64 = String(firstItem?.b64_json || '');
@@ -105,7 +109,6 @@ export async function dispatchSdOpenaiImage(ctx) {
         ctx.emit.chunk(new TextEncoder().encode(JSON.stringify(data)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 400);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

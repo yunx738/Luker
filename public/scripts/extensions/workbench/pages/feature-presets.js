@@ -14,6 +14,7 @@ import {
     listBuiltinPresetMetas,
 } from '../../../lib/builtin-presets.js';
 import { stripOpenAIConnectionFieldsFromPreset } from '../../../lib/openai-preset-fields.js';
+import { openNativePopupDialog } from '../../../lib/popup-dialog.js';
 import {
     confirmPresetOverwrite,
     copyBuiltinPresetToLibrary,
@@ -22,8 +23,10 @@ import {
 } from '../../../lens-shared/preset-examples.js';
 import { suggestCopyName } from '../../../lens-shared/builtin-preset-viewer.js';
 
-export const MAX_LOCAL_PRESET_BYTES = 2 * 1024 * 1024; // cap-ok: matches server MAX_PRESET_BYTES limit for OOM protection before JSON.parse
-export const MAX_JSON_DEPTH = 32; // cap-ok: matches server MAX_JSON_DEPTH stack-overflow guard for recursive preset serializers
+// downstream-limit(storage): mirrors server MAX_PRESET_BYTES (2 MiB) HTTP upload limit before browser JSON.parse
+export const MAX_LOCAL_PRESET_BYTES = 2 * 1024 * 1024;
+// downstream-limit(hardware): mirrors server MAX_JSON_DEPTH (32) to guard V8 call stack against recursive serializer overflow
+export const MAX_JSON_DEPTH = 32;
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -32,7 +35,6 @@ const IMPORT_ERROR_KEYS = {
     invalid_url: 'Invalid preset URL. Please enter a valid http:// or https:// address.',
     unsupported_protocol: 'Only http:// and https:// URLs are supported.',
     url_credentials_forbidden: 'Preset URLs must not contain embedded usernames or passwords.',
-    non_default_port: 'Non-default ports are not allowed in preset URLs.',
     ssrf_blocked: 'Blocked private or local network address for security.',
     response_too_large: 'Remote preset file exceeds the 2 MiB size limit.',
     invalid_json: 'Remote response is not valid JSON.',
@@ -292,9 +294,6 @@ export async function importPresetFromUrlToLibrary(rawUrl, {
     if (parsedUrl.username !== '' || parsedUrl.password !== '') {
         throw new Error(translateImportErrorCode('url_credentials_forbidden'));
     }
-    if (parsedUrl.port !== '') {
-        throw new Error(translateImportErrorCode('non_default_port'));
-    }
     if (typeof fetchImpl !== 'function') {
         throw new Error(translateImportErrorCode('connection_failed'));
     }
@@ -359,21 +358,13 @@ function openImportFromUrlDialog({ app, importUrl, onRegisterCancel }) {
     return new Promise((resolve) => {
         let settled = false;
         let activeController = null;
-        let pointerDownInsideForm = false;
-
-        const dlg = h('dialog', {
-            class: 'wb-fp-url-dialog lw-surface',
-            dataset: { fpUrlDialog: 'true' },
-            'aria-label': i18n('Import preset from link'),
-        });
-        syncDialogTheme(dlg);
+        let dialogHandle = null;
 
         const finish = (val) => {
             if (settled) return;
             settled = true;
             onRegisterCancel?.(null);
-            try { if (dlg.open) dlg.close(); } catch { /* ignore */ }
-            dlg.remove();
+            dialogHandle?.close?.();
             resolve(val);
         };
 
@@ -382,7 +373,6 @@ function openImportFromUrlDialog({ app, importUrl, onRegisterCancel }) {
             activeController = null;
             finish({ saved: false, name: '' });
         };
-        dlg.__wbCancelImport = cancelAndClose;
         onRegisterCancel?.(cancelAndClose);
 
         const urlInput = h('input', {
@@ -464,34 +454,16 @@ function openImportFromUrlDialog({ app, importUrl, onRegisterCancel }) {
             errBox),
         h('div', { class: 'wb-fp-url-foot' }, cancelBtn, submitBtn));
 
-        dlg.addEventListener('mousedown', (e) => {
-            pointerDownInsideForm = e.target !== dlg;
+        dialogHandle = openNativePopupDialog({
+            content: form,
+            className: 'wb-fp-url-dialog lw-surface',
+            ariaLabel: i18n('Import preset from link'),
+            onDismiss: cancelAndClose,
+            initialFocus: () => urlInput,
         });
-        dlg.addEventListener('click', (e) => {
-            const startedInside = pointerDownInsideForm;
-            pointerDownInsideForm = false;
-            if (e.target === dlg && !startedInside) cancelAndClose();
-        });
-        dlg.addEventListener('cancel', (e) => {
-            e.preventDefault();
-            cancelAndClose();
-        });
-        dlg.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && !e.isComposing) {
-                e.preventDefault();
-                e.stopPropagation();
-                cancelAndClose();
-            }
-        });
-
-        put(dlg, form);
-        document.body.appendChild(dlg);
-        if (typeof dlg.showModal === 'function') {
-            try { dlg.showModal(); } catch { dlg.setAttribute('open', ''); }
-        } else {
-            dlg.setAttribute('open', '');
-        }
-        urlInput.focus();
+        dialogHandle.dlg.dataset.fpUrlDialog = 'true';
+        dialogHandle.dlg.__wbCancelImport = cancelAndClose;
+        syncDialogTheme(dialogHandle.dlg);
     });
 }
 

@@ -6,7 +6,6 @@
 import { describe, expect, jest, test } from '@jest/globals';
 import { createWorkbenchRegistry } from '../../public/scripts/extensions/workbench/registry.js';
 import { mountWorkbench } from '../../public/scripts/extensions/workbench/app.js';
-import { createHistoryPage } from '../../public/scripts/extensions/workbench/pages/history.js';
 import {
     deepStripSecrets,
     restoreObjectInPlace,
@@ -41,7 +40,6 @@ function createBackupHarness({
         enabled: true,
         executionMode: 'director',
         llmNodePresetName: 'Orch Prompt',
-        requestApiPresetName: 'Local Orch Conn',
         customTools: [{ name: 'localTool', body: 'return 1;' }],
     };
     const searchLive = {
@@ -313,7 +311,6 @@ describe('Config Snapshot Backups & Transactional In-Place Restore (config-backu
         // Local secrets, endpoints, and connection bindings preserved untouched
         expect(h.memoryLive.apiKey).toBe('sk-local-mem-secret');
         expect(h.memoryLive.extractApiPresetName).toBe('Local Mem Conn');
-        expect(h.orchLive.requestApiPresetName).toBe('Local Orch Conn');
         expect(h.searchLive.providers.searxng.baseUrl).toBe('http://127.0.0.1:8080');
         expect(h.searchLive.agentApiPresetName).toBe('Local Search Conn');
         expect(h.sdLive.auto_url).toBe('http://127.0.0.1:7860');
@@ -393,183 +390,6 @@ describe('Config Snapshot Backups & Transactional In-Place Restore (config-backu
         expect(JSON.stringify(imported.snapshot)).not.toContain('sk-injected');
         expect(JSON.stringify(imported.snapshot)).not.toContain('evil()');
         expect(imported.warnings.length).toBeGreaterThan(0);
-    });
-
-    test('5. pages/history.js renders Config snapshot backups above Change history with manual save, restore, two-click delete, and visible storage error', async () => {
-        document.body.innerHTML = '<div id="hist-host"></div>';
-        const host = document.getElementById('hist-host');
-        const h = createBackupHarness();
-        const runExclusiveWrite = jest.fn(async (fn) => ({ busy: false, value: await fn() }));
-        const toasts = [];
-        const reload = jest.fn();
-
-        const app = {
-            layer: host,
-            registry: h.registry,
-            backups: h.manager,
-            runExclusiveWrite,
-            toast: (msg, opts) => toasts.push({ msg, opts }),
-            reload,
-            uiMode: () => 'advanced',
-            iterateTargets: () => [],
-            history: {
-                list: () => [],
-                canUndo: () => false,
-                subscribe: () => () => {},
-                getStorageError: () => null,
-            },
-        };
-
-        const page = createHistoryPage(app);
-        host.appendChild(page.el);
-        page.show();
-        await new Promise(r => setTimeout(r, 30));
-
-        try {
-            // Config snapshot backups section is rendered above Change history
-            const backupsSec = host.querySelector('[data-wb-backups-section]');
-            const historyTitle = host.querySelector('.wb-hist-head');
-            expect(backupsSec).not.toBeNull();
-            expect(historyTitle).not.toBeNull();
-            expect(backupsSec.compareDocumentPosition(historyTitle) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-            // Create manual snapshot via UI
-            const noteInput = host.querySelector('[data-wb-backup-note]');
-            noteInput.value = 'Before experimenting';
-            host.querySelector('[data-wb-backup-create]').click();
-            await new Promise(r => setTimeout(r, 30));
-
-            const cards = host.querySelectorAll('[data-wb-backup-card]');
-            expect(cards).toHaveLength(1);
-            expect(cards[0].textContent).toContain('Before experimenting');
-
-            // Mutate setting, then click Restore -> verify runExclusiveWrite & restored state
-            h.memoryLive.enabled = false;
-            const snapId = cards[0].dataset.wbBackupCard;
-            host.querySelector(`[data-wb-backup-restore="${snapId}"]`).click();
-            await new Promise(r => setTimeout(r, 30));
-            // Confirm dialog appears — click confirm button
-            const confirmBtn = document.querySelector('.lw-dialog .is-primary');
-            expect(confirmBtn).not.toBeNull();
-            confirmBtn.click();
-            await new Promise(r => setTimeout(r, 40));
-            expect(runExclusiveWrite).toHaveBeenCalled();
-            expect(h.memoryLive.enabled).toBe(true);
-
-            // Two-click delete confirmation
-            const delBtn = host.querySelector(`[data-wb-backup-delete="${snapId}"]`);
-            delBtn.click(); // first click arms confirmation
-            await new Promise(r => setTimeout(r, 15));
-            expect((await h.manager.list()).some(s => s.id === snapId)).toBe(true);
-            host.querySelector(`[data-wb-backup-delete="${snapId}"]`).click(); // second click deletes
-            await new Promise(r => setTimeout(r, 30));
-            expect((await h.manager.list()).some(s => s.id === snapId)).toBe(false);
-
-            // Storage read error renders visible error banner without crashing
-            h.stateCtrl.failNextRead = { reason: 'STATE_DOWN', hint: 'global state unreachable' };
-            page.show();
-            await new Promise(r => setTimeout(r, 30));
-            expect(host.querySelector('[data-wb-backups-error]')?.textContent).toContain('global state unreachable');
-        } finally {
-            page.destroy();
-            document.body.innerHTML = '';
-        }
-    });
-
-    test('6. mountWorkbench auto-backups before Simple scenario bundle apply, surfaces warning toast on storage failure, and opens Preset Packs modal from page entries', async () => {
-        document.body.innerHTML = '';
-        const h = createBackupHarness();
-        const prevLuker = globalThis.Luker;
-        globalThis.Luker = { getContext: () => h.ctx };
-
-        // Register a simple-tier-capable memory module so Simple Home bundle apply mutates state
-        const memDef = h.registry.getSettingsDef('memory-graph');
-        memDef.quickTiers = {
-            label: 'Memory Graph',
-            tiers: [
-                { id: 'off', label: 'Off' },
-                { id: 'balanced', label: 'Balanced' },
-            ],
-            detect: () => (h.memoryLive.enabled ? 'balanced' : 'off'),
-            apply: (_s, tierId) => { h.memoryLive.enabled = tierId !== 'off'; },
-            capture: () => ({ enabled: h.memoryLive.enabled }),
-            restore: (_s, snap) => { h.memoryLive.enabled = Boolean(snap.enabled); },
-        };
-        h.memoryLive.enabled = false;
-        h.ctx.extensionSettings.workbench.uiMode = 'simple';
-
-        const fakeSource = {
-            getContext: () => h.ctx,
-            readSettings: () => h.ctx.extensionSettings.workbench,
-            writeSettings: (next) => { h.ctx.extensionSettings.workbench = next; },
-            readSnapshot: async () => ({ chat: null, preset: null, card: null, world: null, budget: null, providers: {} }),
-            subscribe: () => () => {},
-            historyStorage: () => null,
-            listQuickFeatures: () => [],
-            describeModules: () => ({}),
-            readSimpleControls: () => ({ functionCalling: false, auxiliaryProfile: '', auxiliaryPreset: '' }),
-            setFunctionCalling: () => true,
-            hasEnabledRunPanelProducer: () => false,
-            moduleAlerts: () => [],
-        };
-
-        const wb = mountWorkbench({
-            registry: h.registry,
-            source: fakeSource,
-            container: document.body,
-        });
-        try {
-            await wb.open({ page: 'simple' });
-            await new Promise(r => setTimeout(r, 30));
-
-            // Pressing Escape while getGlobalState is STILL pending closes the modal immediately without collapsing Workbench,
-            // and rapid double-open never stacks duplicate modals
-            let releasePendingState;
-            const origGetState = h.ctx.getGlobalState;
-            h.ctx.getGlobalState = async (ns) => {
-                if (ns === 'workbench_preset_packs') {
-                    await new Promise((resolve) => { releasePendingState = resolve; });
-                }
-                return origGetState(ns);
-            };
-            const openBtn = document.querySelector('[data-wb-open-preset-packs]');
-            expect(openBtn).not.toBeNull();
-            openBtn.click();
-            openBtn.click();
-            expect(document.querySelectorAll('[data-wb-preset-pack-modal]')).toHaveLength(1);
-            const modalEl = document.querySelector('[data-wb-preset-pack-modal]');
-            const focusTarget = modalEl.querySelector('button');
-            focusTarget?.focus();
-            focusTarget?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-            expect(document.querySelector('[data-wb-preset-pack-modal]')).toBeNull();
-            expect(wb.isCollapsed()).toBe(false);
-            releasePendingState?.();
-            await new Promise(r => setTimeout(r, 20));
-            expect(document.querySelector('[data-wb-preset-pack-modal]')).toBeNull();
-            h.ctx.getGlobalState = origGetState;
-
-            // Clicking a scenario bundle automatically creates an auto-bundle snapshot before applying
-            const applyBtn = document.querySelector('[data-apply-bundle="long-story-memory"]');
-            expect(applyBtn).not.toBeNull();
-            applyBtn.click();
-            await new Promise(r => setTimeout(r, 50));
-
-            const snaps = await wb.backups.list();
-            expect(snaps.some(s => s.trigger === 'auto-bundle')).toBe(true);
-
-            // If backup storage fails on another bundle apply, a visible warning toast is shown
-            h.stateCtrl.failNextWrite = { reason: 'DISK_FULL', hint: 'backup disk full' };
-            h.memoryLive.enabled = true;
-            const applyBtn2 = document.querySelector('[data-apply-bundle="pure-chat"]');
-            expect(applyBtn2).not.toBeNull();
-            applyBtn2.click();
-            await new Promise(r => setTimeout(r, 50));
-            expect(document.querySelector('.wb-toast')).not.toBeNull();
-        } finally {
-            wb.close();
-            globalThis.Luker = prevLuker;
-            document.body.innerHTML = '';
-        }
     });
 
     test('7. backup snapshots capture and restore workbench.uiMode, notify uiMode listeners / live shell, and roll back atomically on failure', async () => {
@@ -668,5 +488,150 @@ describe('Config Snapshot Backups & Transactional In-Place Restore (config-backu
             globalThis.Luker = prevLuker;
             document.body.innerHTML = '';
         }
+    });
+
+    test('8. exports, bundles, remaps, restores, clears, rolls back, and migrates legacy card/CEA presets into active workbench.aiTargetPresets', async () => {
+        const h = createBackupHarness();
+        h.presetStore.set('Target Ask Preset', { temperature: 0.1, prompts: [{ identifier: 'ta', content: 'target-ask' }] });
+        h.presetStore.set('Target Studio Preset', { temperature: 0.2, prompts: [{ identifier: 'ts', content: 'target-studio' }] });
+        h.ctx.extensionSettings.workbench.ai = {
+            default: { connection: 'Local Default Conn', preset: 'WB Preset' },
+            ask: { connection: 'Local Ask Conn', preset: 'Target Ask Preset' },
+            'card-app-studio': { connection: 'Local Studio Conn', preset: 'Target Studio Preset' },
+            // Retired slots must not be exported
+            memory: { connection: 'Retired Mem Conn', preset: 'Retired Mem Preset' },
+            orch: { connection: 'Retired Orch Conn', preset: 'Retired Orch Preset' },
+        };
+
+        const built = await buildBackupPayload(h.ctx, { includeFeaturePresets: true, registry: h.registry });
+        expect(built.payload.workbench.aiTargetPresets).toEqual({
+            ask: 'Target Ask Preset',
+            'card-app-studio': 'Target Studio Preset',
+        });
+        expect(built.payload.featurePresets['Target Ask Preset']).toBeDefined();
+        expect(built.payload.featurePresets['Target Studio Preset']).toBeDefined();
+        expect(built.payload.featurePresets['Retired Mem Preset']).toBeUndefined();
+
+        // Older v1 backup without workbench.aiTargetPresets leaves existing target presets intact
+        await applyBackupPayload(h.ctx, {
+            version: 1,
+            workbench: { uiMode: 'advanced' },
+            extensions: {},
+        }, { registry: h.registry });
+        expect(h.ctx.extensionSettings.workbench.ai.ask.preset).toBe('Target Ask Preset');
+        expect(h.ctx.extensionSettings.workbench.ai['card-app-studio'].preset).toBe('Target Studio Preset');
+
+        // Restoring into a conflicting preset environment remaps installed preset names,
+        // preserves local connection bindings, and clears target presets absent from the snapshot
+        h.presetStore.set('Target Ask Preset', { temperature: 0.99, prompts: [{ identifier: 'conflict', content: 'different' }] });
+        h.ctx.extensionSettings.workbench.ai.ask.connection = 'My New Ask Conn';
+        h.ctx.extensionSettings.workbench.ai.sd = { connection: 'My SD Conn', preset: 'Extra SD Preset' };
+
+        const restoreRes = await applyBackupPayload(h.ctx, built.payload, { registry: h.registry });
+        expect(restoreRes.ok).toBe(true);
+        const remappedAsk = h.ctx.extensionSettings.workbench.ai.ask.preset;
+        expect(remappedAsk).not.toBe('Target Ask Preset');
+        expect(h.presetStore.has(remappedAsk)).toBe(true);
+        expect(h.ctx.extensionSettings.workbench.ai.ask.connection).toBe('My New Ask Conn');
+        expect(h.ctx.extensionSettings.workbench.ai['card-app-studio'].preset).toBe('Target Studio Preset');
+        expect(h.ctx.extensionSettings.workbench.ai['card-app-studio'].connection).toBe('Local Studio Conn');
+        expect(h.ctx.extensionSettings.workbench.ai.sd).toEqual({ connection: 'My SD Conn', preset: '' });
+
+        // Legacy backup migration: retired keys are dropped; aiTargetPresets.card takes precedence over legacy CEA extension
+        const legacyCardValidated = validateBackupEnvelope({
+            format: BACKUP_FILE_FORMAT,
+            schemaVersion: BACKUP_SCHEMA_VERSION,
+            payload: {
+                version: 1,
+                workbench: {
+                    aiTargetPresets: {
+                        card: 'LegacyCardPreset',
+                        memory: 'RetiredMemPreset',
+                        orch: 'RetiredOrchPreset',
+                        preset: 'RetiredPresetSlot',
+                        world: 'RetiredWorldSlot',
+                        sd: 'RetiredSdSlot',
+                    },
+                },
+                extensions: {
+                    'character-editor-assistant': {
+                        character_editor_assistant: { requestLlmPresetName: 'OlderCeaPreset' },
+                    },
+                },
+            },
+        }, { registry: h.registry });
+        expect(legacyCardValidated.ok).toBe(true);
+        expect(legacyCardValidated.snapshot.payload.workbench.aiTargetPresets).toEqual({
+            'card-app-studio': 'LegacyCardPreset',
+        });
+
+        // Legacy backup with only extensions.character_editor_assistant migrates requestLlmPresetName to card-app-studio
+        const legacyCeaOnlyValidated = validateBackupEnvelope({
+            format: BACKUP_FILE_FORMAT,
+            schemaVersion: BACKUP_SCHEMA_VERSION,
+            payload: {
+                version: 1,
+                workbench: { uiMode: 'advanced' },
+                extensions: {
+                    character_editor_assistant: { requestLlmPresetName: 'LegacyCeaOnlyPreset' },
+                },
+            },
+        }, { registry: h.registry });
+        expect(legacyCeaOnlyValidated.ok).toBe(true);
+        expect(legacyCeaOnlyValidated.snapshot.payload.workbench.aiTargetPresets).toEqual({
+            'card-app-studio': 'LegacyCeaOnlyPreset',
+        });
+
+        // Explicitly empty aiTargetPresets clears existing target presets while preserving connections
+        const emptyTargetSnap = await buildBackupPayload({
+            ...h.ctx,
+            extensionSettings: {
+                ...h.ctx.extensionSettings,
+                workbench: {
+                    uiMode: 'advanced',
+                    ai: { default: { connection: 'Conn', preset: '' } },
+                },
+            },
+        }, { includeFeaturePresets: false, registry: h.registry });
+        expect(emptyTargetSnap.payload.workbench.aiTargetPresets).toEqual({});
+        await applyBackupPayload(h.ctx, emptyTargetSnap.payload, { registry: h.registry });
+        expect(h.ctx.extensionSettings.workbench.ai.ask).toEqual({ connection: 'My New Ask Conn', preset: '' });
+        expect(h.ctx.extensionSettings.workbench.ai['card-app-studio']).toEqual({ connection: 'Local Studio Conn', preset: '' });
+
+        // Rollback on failure restores previous target presets, deletes newly created target entries,
+        // and preserves connections
+        const failing = createBackupHarness({ failSecondExtensionImport: false });
+        failing.ctx.extensionSettings.workbench.ai = {
+            default: { connection: 'DefaultConn', preset: 'WB Preset' },
+            ask: { connection: 'KeepAskConn', preset: 'OldAsk' },
+            'card-app-studio': { connection: 'KeepStudioConn' },
+        };
+        failing.ctx.saveSettings = jest.fn(async () => ({ ok: false, status: 'failed', error: 'disk error' }));
+
+        await expect(applyBackupPayload(failing.ctx, {
+            version: 1,
+            workbench: {
+                aiTargetPresets: {
+                    ask: 'NewAskPreset',
+                    'card-app-studio': 'NewStudioPreset',
+                },
+            },
+            extensions: {},
+        }, { registry: failing.registry })).rejects.toThrow(/disk error|Failed to save/i);
+
+        expect(failing.ctx.extensionSettings.workbench.ai.ask).toEqual({ connection: 'KeepAskConn', preset: 'OldAsk' });
+        expect(failing.ctx.extensionSettings.workbench.ai['card-app-studio']).toEqual({ connection: 'KeepStudioConn' });
+        expect(Object.hasOwn(failing.ctx.extensionSettings.workbench.ai['card-app-studio'], 'preset')).toBe(false);
+
+        // When extensionSettings.workbench did not exist before restore, failure removes created workbench/ai/target
+        const emptyWb = createBackupHarness();
+        delete emptyWb.ctx.extensionSettings.workbench;
+        emptyWb.ctx.saveSettings = jest.fn(async () => ({ ok: false, status: 'failed', error: 'disk error' }));
+        await expect(applyBackupPayload(emptyWb.ctx, {
+            version: 1,
+            workbench: { aiTargetPresets: { 'card-app-studio': 'NewStudioPreset' } },
+            extensions: {},
+        }, { registry: emptyWb.registry })).rejects.toThrow(/disk error|Failed to save/i);
+        expect(Object.hasOwn(emptyWb.ctx.extensionSettings, 'workbench')).toBe(false);
     });
 });

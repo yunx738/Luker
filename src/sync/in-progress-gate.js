@@ -30,33 +30,27 @@
  * Process-local: Luker is a single-process server.
  */
 import path from 'node:path';
-import fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
-
-import { SYNC_CATEGORIES } from './categories.js';
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 /**
- * @typedef {{ pattern: RegExp, categories: readonly string[], dirty: boolean, wholesale: boolean }} GatedRoute
+ * @typedef {{ pattern: RegExp, categories: readonly string[], dirty: boolean }} GatedRoute
  */
 
 /**
  * Express matches `/api/x/save/` to a `/save` route, so every pattern also
- * accepts one trailing slash. `wholesale` marks routes that rewrite the
- * whole user root (restore, reset, data cleanup) rather than one category.
+ * accepts one trailing slash.
  *
  * @param {RegExp} pattern
  * @param {string[]} categories
- * @param {{ dirty?: boolean, wholesale?: boolean }} [options]
+ * @param {{ dirty?: boolean }} [options]
  * @returns {GatedRoute}
  */
-function route(pattern, categories, { dirty = true, wholesale = false } = {}) {
+function route(pattern, categories, { dirty = true } = {}) {
     const withSlash = new RegExp(pattern.source.replace(/\$$/, '\\/?$'), pattern.flags);
-    return Object.freeze({ pattern: withSlash, categories: Object.freeze([...categories]), dirty, wholesale });
+    return Object.freeze({ pattern: withSlash, categories: Object.freeze([...categories]), dirty });
 }
-
-const ALL_CATEGORY_IDS = SYNC_CATEGORIES.map(category => category.id);
 
 const PRESET_CATEGORY_IDS = ['openai-presets', 'novelai-presets', 'koboldai-presets', 'textgen-presets', 'instruct', 'context', 'sysprompt', 'reasoning'];
 
@@ -68,45 +62,59 @@ const PRESET_CATEGORY_IDS = ['openai-presets', 'novelai-presets', 'koboldai-pres
  * @type {readonly GatedRoute[]}
  */
 export const GATED_ROUTES = Object.freeze([
-    route(/^\/api\/chats\/rename-character$/i, ['chats', 'characters']),
-    route(/^\/api\/chats\/(save|append|patch|merge|split|meta|meta\/patch|state\/patch|state\/delete|rename|delete|import|group\/save|group\/append|group\/patch|group\/merge|group\/split|group\/meta|group\/meta\/patch|group\/import|group\/delete)$/i, ['chats']),
+    route(/^\/api\/trash\/restore$/i, ['characters', 'chats', 'worlds', 'card-apps', 'skills', ...PRESET_CATEGORY_IDS, 'themes', 'quickreplies', 'user-images', 'settings']),
+    route(/^\/api\/chats\/(rename-character|rename-atomic)$/i, ['chats', 'characters']),
+    route(/^\/api\/chats\/delete-atomic$/i, ['chats', 'characters', 'user-images', 'worlds', 'settings']),
+    route(/^\/api\/chats\/group\/delete-atomic$/i, ['chats', 'user-images', 'worlds', 'settings']),
+    route(/^\/api\/chats\/convert-to-group$/i, ['chats', 'settings']),
+    route(/^\/api\/chats\/(save|append|patch|merge|split|branch|meta|meta\/patch|state\/patch|state\/delete|rename|delete|import|group\/save|group\/append|group\/patch|group\/merge|group\/split|group\/meta|group\/meta\/patch|group\/import|group\/delete)$/i, ['chats']),
+    route(/^\/api\/groups\/delete-atomic$/i, ['chats', 'settings']),
     route(/^\/api\/groups\/(create|edit|delete)$/i, ['chats']),
-    route(/^\/api\/settings\/(save|patch|make-snapshot|restore-snapshot|load-snapshot)$/i, ['settings']),
+    route(/^\/api\/settings\/load-snapshot$/i, ['settings'], { dirty: false }),
+    route(/^\/api\/settings\/(save|patch|make-snapshot|restore-snapshot)$/i, ['settings']),
     route(/^\/api\/state\/(set|patch|delete)$/i, ['global-states']),
     route(/^\/api\/users\/me\/settings\/save$/i, ['settings']),
     route(/^\/api\/users\/reset-settings$/i, ['settings']),
-    route(/^\/api\/users\/(reset-step2|restore-backup|restore-backup\/uploads\/[^/]+\/finalize|import\/data-zip|lan-migration\/import)$/i, ALL_CATEGORY_IDS, { wholesale: true }),
-    route(/^\/api\/presets\/(save|patch|delete|restore|state\/patch|state\/delete|state\/delete-all|state\/rename)$/i, PRESET_CATEGORY_IDS),
-    route(/^\/api\/sysprompt\/(save|delete)$/i, ['sysprompt']),
-    route(/^\/api\/instruct\/(save|delete)$/i, ['instruct']),
-    route(/^\/api\/context\/(save|delete)$/i, ['context']),
-    route(/^\/api\/reasoning\/(save|delete)$/i, ['reasoning']),
+    route(/^\/api\/presets\/(rename|delete-batch)$/i, [...PRESET_CATEGORY_IDS, 'skills', 'settings']),
+    route(/^\/api\/presets\/import-url$/i, PRESET_CATEGORY_IDS, { dirty: false }),
+    route(/^\/api\/presets\/delete$/i, [...PRESET_CATEGORY_IDS, 'skills']),
+    route(/^\/api\/presets\/restore$/i, PRESET_CATEGORY_IDS, { dirty: false }),
+    route(/^\/api\/presets\/(save|patch|restore-default|state\/patch|state\/delete|state\/delete-all|state\/rename)$/i, PRESET_CATEGORY_IDS),
+    route(/^\/api\/themes\/(rename|delete-batch)$/i, ['themes', 'settings']),
     route(/^\/api\/themes\/(save|patch|delete)$/i, ['themes']),
-    route(/^\/api\/quick-replies\/(save|delete)$/i, ['quickreplies']),
+    route(/^\/api\/fonts\/(upload|import-url|rename|delete)$/i, ['fonts']),
+    route(/^\/api\/quick-replies\/(rename|delete)$/i, ['quickreplies', 'settings']),
+    route(/^\/api\/quick-replies\/save$/i, ['quickreplies']),
     route(/^\/api\/moving-ui\/save$/i, ['movingUI']),
+    route(/^\/api\/worldinfo\/rename$/i, ['worlds', 'characters', 'chats', 'settings']),
+    route(/^\/api\/worldinfo\/delete-batch$/i, ['worlds', 'settings']),
     route(/^\/api\/worldinfo\/(edit|patch|delete|import)$/i, ['worlds']),
-    route(/^\/api\/characters\/(create|rename|edit|patch|edit-avatar|edit-attribute|merge-attributes|delete|import|duplicate|state\/set|state\/patch|state\/delete)$/i, ['characters', 'chats']),
+    route(/^\/api\/characters\/delete-batch$/i, ['characters', 'chats', 'card-apps', 'skills', 'worlds', 'user-images', 'settings']),
+    route(/^\/api\/characters\/rename-atomic$/i, ['characters', 'chats', 'card-apps', 'skills', 'settings']),
+    route(/^\/api\/characters\/(create|rename|edit|patch|edit-avatar|edit-attribute|merge-attributes|delete|import|duplicate|batch-favorite|batch-duplicate|state\/set|state\/patch|state\/delete)$/i, ['characters', 'chats']),
     route(/^\/api\/sprites\/(delete|upload-zip|upload)$/i, ['characters']),
     route(/^\/api\/card-app\/[^/]+\/.+$/i, ['card-apps']),
     route(/^\/api\/skills\/(pack-for-embed|extract-embed\/preview)$/i, ['skills'], { dirty: false }),
     route(/^\/api\/skills\/(?!import-from-url(\/|$))[^/]+(\/[^/]+)?(\/(file|file\/rename|file\/write|file\/edit|rename|move-scope))?$/i, ['skills']),
-    route(/^\/api\/backgrounds\/(rename|delete|upload)$/i, ['backgrounds', 'image-metadata']),
+    route(/^\/api\/backgrounds\/(rename|delete|upload|copy)$/i, ['backgrounds', 'image-metadata']),
     route(/^\/api\/backgrounds\/all$/i, ['image-metadata'], { dirty: false }),
     route(/^\/api\/assets\/delete$/i, ['assets']),
     route(/^\/api\/assets\/get$/i, ['assets'], { dirty: false }),
-    route(/^\/api\/avatars\/(upload|delete)$/i, ['avatars']),
-    route(/^\/api\/files\/(upload|delete)$/i, ['user-files']),
-    route(/^\/api\/images\/(upload|delete)$/i, ['user-images', 'chats']),
+    route(/^\/api\/avatars\/(upload|delete|copy)$/i, ['avatars']),
+    route(/^\/api\/files\/(upload|upload-attachment|copy|delete|delete-batch)$/i, ['user-files']),
+    route(/^\/api\/images\/(upload|delete|copy|delete-batch)$/i, ['user-images', 'chats']),
     route(/^\/api\/media\/delete$/i, ['user-images', 'characters', 'chats']),
+    route(/^\/api\/sd\/character-sources\/.+$/i, ['user-images']),
     route(/^\/api\/sd\/comfy\/(save-workflow|delete-workflow|rename-workflow)$/i, ['comfy-workflows']),
     route(/^\/api\/image-metadata\/(folders\/(create|set-thumbnails|update|delete|assign|unassign)|cleanup)$/i, ['image-metadata']),
     route(/^\/api\/image-metadata(\/|\/all|\/folders\/get)?$/i, ['image-metadata'], { dirty: false }),
-    route(/^\/api\/vector\/(delete|purge|purge-all)$/i, ['vectors']),
+    route(/^\/api\/vector\/(insert|delete|purge|purge-all)$/i, ['vectors']),
+    route(/^\/api\/backups\/chat\/(delete|prune)$/i, ['chats'], { dirty: false }),
+    route(/^\/api\/users\/backups\/prune$/i, ['chats'], { dirty: false }),
     route(/^\/api\/secrets\/(write|delete|rotate|rename)$/i, ['secrets']),
     route(/^\/api\/secrets\/(read|view|find|settings)$/i, ['secrets'], { dirty: false }),
-    route(/^\/api\/extensions\/(switch|move|delete)$/i, ['extensions']),
-    route(/^\/api\/stats\/recreate$/i, ['stats']),
-    route(/^\/api\/data-maid\/delete$/i, ALL_CATEGORY_IDS, { wholesale: true }),
+    route(/^\/api\/extensions\/(branches|switch|move|delete)$/i, ['extensions']),
+    route(/^\/api\/stats\/(recreate|update)$/i, ['stats']),
 ]);
 
 /** @typedef {{ readers: number, writerHeld: boolean, readerWaiters: Array<() => void>, writerWaiters: Array<() => void> }} Gate */
@@ -125,8 +133,6 @@ const GATES = new Map();
 const readerScope = new AsyncLocalStorage();
 /** @type {AsyncLocalStorage<Map<string, SlotToken>>} */
 const writerScope = new AsyncLocalStorage();
-/** Request attribution is independent of gate slots, including ungated handlers. */
-const requestScope = new AsyncLocalStorage();
 /** @type {((info: { handle: string|null, userRoot: string }) => unknown) | null} */
 let dirtyListener = null;
 
@@ -260,16 +266,6 @@ function logDirtyListenerError(error) {
 }
 
 function notifyDirty(info) {
-    // The opt-in test trace records notifications without replacing the listener.
-    const traceFile = process.env.LUKER_TEST_DIRTY_TRACE;
-    if (traceFile) {
-        const attribution = requestScope.getStore();
-        try {
-            fs.appendFileSync(traceFile, `${JSON.stringify({ ...info, at: Date.now(), method: attribution?.method ?? null, path: attribution?.path ?? null })}\n`);
-        } catch (error) {
-            console.error('[sync] dirty trace failed', error);
-        }
-    }
     if (!dirtyListener) return;
     try {
         const result = dirtyListener(info);
@@ -326,6 +322,30 @@ export async function runGatedWrite({ userRoot, handle = null }, fn, { dirty = t
 }
 
 /**
+ * Run a wholesale per-user mutation (backup restore, LAN migration import,
+ * account reset, bulk data cleanup) under the target user's exclusive writer
+ * lock so no concurrent gated request or sync cycle overlaps it, then mark the
+ * target user dirty on success once the lock is released.
+ *
+ * @template T
+ * @param {{ userRoot: string, handle?: string|null }} owner
+ * @param {() => Promise<T>} fn
+ * @param {{ dirty?: boolean }} [options]
+ * @returns {Promise<T>}
+ */
+export async function runWholesaleWrite({ userRoot, handle = null }, fn, { dirty = true } = {}) {
+    const key = gateKey(userRoot);
+    let succeeded = false;
+    try {
+        const result = await withWriterLock(userRoot, fn);
+        succeeded = true;
+        return result;
+    } finally {
+        if (succeeded && dirty) notifyDirty({ handle, userRoot: key });
+    }
+}
+
+/**
  * @param {string} userRoot
  * @returns {{ readers: number, writerHeld: boolean, waitingReaders: number, waitingWriters: number }}
  */
@@ -362,44 +382,41 @@ export function isGatedPath(requestPath) {
 export function syncWriteGateMiddleware() {
     return function syncWriteGate(request, response, next) {
         const method = String(request.method || '').toUpperCase();
+        if (!WRITE_METHODS.has(method)) return next();
         const requestPath = typeof request.path === 'string'
             ? request.path
             : String(request.originalUrl || '').split('?')[0];
-        const attribution = { method, path: requestPath };
-        return requestScope.run(attribution, () => {
-            if (!WRITE_METHODS.has(method)) return next();
-            const gatedRoute = matchGatedRoute(requestPath);
-            if (!gatedRoute) return next();
-            const userRoot = request?.user?.directories?.root;
-            if (!userRoot) return next();
-            const handle = request.user?.profile?.handle ?? null;
-            const key = gateKey(userRoot);
+        const gatedRoute = matchGatedRoute(requestPath);
+        if (!gatedRoute) return next();
+        const userRoot = request?.user?.directories?.root;
+        if (!userRoot) return next();
+        const handle = request.user?.profile?.handle ?? null;
+        const key = gateKey(userRoot);
 
-            let abandoned = false;
-            const onEarlyClose = () => { abandoned = true; };
-            response.once('close', onEarlyClose);
+        let abandoned = false;
+        const onEarlyClose = () => { abandoned = true; };
+        response.once('close', onEarlyClose);
 
-            acquireReader(userRoot).then((release) => {
-                response.off('close', onEarlyClose);
-                if (abandoned) {
-                    release();
-                    return;
+        acquireReader(userRoot).then((release) => {
+            response.off('close', onEarlyClose);
+            if (abandoned) {
+                release();
+                return;
+            }
+            const token = { held: true };
+            let settled = false;
+            const settle = (finished) => {
+                if (settled) return;
+                settled = true;
+                token.held = false;
+                release();
+                if (finished && gatedRoute.dirty && response.statusCode >= 200 && response.statusCode < 300) {
+                    notifyDirty({ handle, userRoot: key });
                 }
-                const token = { held: true };
-                let settled = false;
-                const settle = (finished) => {
-                    if (settled) return;
-                    settled = true;
-                    token.held = false;
-                    release();
-                    if (finished && gatedRoute.dirty && response.statusCode >= 200 && response.statusCode < 300) {
-                        requestScope.run(attribution, () => notifyDirty({ handle, userRoot: key }));
-                    }
-                };
-                response.once('finish', () => settle(true));
-                response.once('close', () => settle(response.writableFinished));
-                readerScope.run(extendScope(readerScope, key, token), next);
-            });
+            };
+            response.once('finish', () => settle(true));
+            response.once('close', () => settle(response.writableFinished));
+            readerScope.run(extendScope(readerScope, key, token), next);
         });
     };
 }

@@ -313,4 +313,90 @@ describe('dispatchCohere', () => {
         expect(payload.error.code).toBe('cohere_penalties_mutually_exclusive');
         expect(payload.error.non_retryable).toBe(true);
     });
+
+    test('hoists toolResult image parts out of tool messages into a following user image_url message', async () => {
+        const ctx = fakeCtx({
+            body: {
+                model: 'command-a-vision-07-2025',
+                tools: [{ type: 'function', function: { name: 'capture', parameters: { type: 'object' } } }],
+                messages: [
+                    { role: 'user', content: 'take a screenshot' },
+                    {
+                        role: 'assistant',
+                        content: 'Capturing screen.',
+                        tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'capture', arguments: '{}' } }],
+                    },
+                    {
+                        role: 'tool',
+                        tool_call_id: 'tc_1',
+                        content: [
+                            { type: 'text', text: 'captured ok' },
+                            { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+                        ],
+                    },
+                ],
+            },
+        });
+        await dispatchCohere(ctx);
+
+        expect(ctx.fetch).toHaveBeenCalledTimes(1);
+        const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(sent.messages).toEqual([
+            { role: 'user', content: 'take a screenshot' },
+            {
+                role: 'assistant',
+                content: 'Capturing screen.',
+                tool_calls: [{ id: 'tc_1', type: 'function', function: { name: 'capture', arguments: '{}' } }],
+            },
+            { role: 'tool', tool_call_id: 'tc_1', content: 'captured ok' },
+            {
+                role: 'user',
+                content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } }],
+            },
+        ]);
+    });
+
+    test('isCustomEndpoint preserves extension fields, reasoning_details, and tool_calls[].extra_content while stripping internal replay fields', async () => {
+        const ctx = fakeCtx({
+            body: {
+                base_url: 'https://cohere-proxy.example/v2',
+                messages: [
+                    { role: 'user', content: 'hi', cache_control: { type: 'ephemeral' } },
+                    {
+                        role: 'assistant',
+                        content: 'Calling fn.',
+                        tool_plan: 'plan',
+                        reasoning_content: 'cohere-cot',
+                        reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }],
+                        x_custom: 'keep-cohere',
+                        signature: 'strip-sig',
+                        responses_output_items: [{ type: 'message' }],
+                        tool_calls: [{
+                            id: 'tc_c1',
+                            index: 0,
+                            type: 'function',
+                            function: { name: 'fn', arguments: '{}' },
+                            signature: 'strip-tc-sig',
+                            extra_content: { google: { thought_signature: 'g-sig' } },
+                        }],
+                    },
+                    { role: 'tool', tool_call_id: 'tc_c1', content: 'done' },
+                ],
+            },
+        });
+        await dispatchCohere(ctx);
+
+        const sent = JSON.parse(ctx.fetch.mock.calls[0][1].body);
+        expect(sent.messages[0].cache_control).toEqual({ type: 'ephemeral' });
+        const assistant = sent.messages[1];
+        expect(assistant.tool_plan).toBe('plan');
+        expect(assistant.reasoning_content).toBe('cohere-cot');
+        expect(assistant.reasoning_details).toEqual([{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }]);
+        expect(assistant.x_custom).toBe('keep-cohere');
+        expect(assistant.signature).toBeUndefined();
+        expect(assistant.responses_output_items).toBeUndefined();
+        expect(assistant.tool_calls[0].signature).toBeUndefined();
+        expect(assistant.tool_calls[0].index).toBe(0);
+        expect(assistant.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
+    });
 });

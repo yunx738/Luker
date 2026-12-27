@@ -4,7 +4,10 @@ import express from 'express';
 
 import {
     assembleResourceFields,
+    getCachedResourceAccount,
+    getResourceResetEpoch,
     invalidateResourceReads,
+    loadResourceBootstrap,
     readResourceJson,
     readResourceText,
     resetResourceReads,
@@ -363,7 +366,7 @@ test('starts a fresh read when the last subscriber aborts in the same turn', asy
     }
 });
 
-test('keeps a replacement read shared after the aborted request settles', async () => {
+test('shares a single replacement read across invalidated and new callers', async () => {
     let requests = 0;
     let firstStarted;
     let replacementStarted;
@@ -386,17 +389,17 @@ test('keeps a replacement read shared after the aborted request settles', async 
     const { server, baseURL } = await listen(app);
     const url = `${baseURL}/shared`;
     try {
-        const cancelled = readResourceText(url);
+        const initial = readResourceText(url);
         await firstRequest;
 
         invalidateResourceReads([url]);
         const replacement = readResourceText(url);
-        await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
         await replacementRequest;
         const subscriber = readResourceText(url);
         release();
 
-        await expect(Promise.all([replacement, subscriber])).resolves.toEqual([
+        await expect(Promise.all([initial, replacement, subscriber])).resolves.toEqual([
+            expect.objectContaining({ text: '"replacement"' }),
             expect.objectContaining({ text: '"replacement"' }),
             expect.objectContaining({ text: '"replacement"' }),
         ]);
@@ -409,24 +412,28 @@ test('keeps a replacement read shared after the aborted request settles', async 
     }
 });
 
-test('invalidates an in-flight read', async () => {
+test('transparently retries an invalidated in-flight read without returning stale data', async () => {
     let requests = 0;
-    let started;
-    const requestStarted = new Promise((resolve) => { started = resolve; });
+    let firstStarted;
+    const requestStarted = new Promise((resolve) => { firstStarted = resolve; });
     const app = express();
     app.get('/slow', async (request, response) => {
         requests += 1;
-        started();
-        await new Promise((resolve) => {
-            const timer = setTimeout(resolve, 100);
-            response.once('close', () => {
-                clearTimeout(timer);
-                resolve();
+        if (requests === 1) {
+            firstStarted();
+            await new Promise((resolve) => {
+                const timer = setTimeout(resolve, 100);
+                response.once('close', () => {
+                    clearTimeout(timer);
+                    resolve();
+                });
             });
-        });
-        if (!response.writableEnded && !response.destroyed) {
-            response.type('application/json').send('"late"');
+            if (!response.writableEnded && !response.destroyed) {
+                response.type('application/json').send('"stale"');
+            }
+            return;
         }
+        response.type('application/json').send('"fresh"');
     });
 
     const { server, baseURL } = await listen(app);
@@ -436,9 +443,61 @@ test('invalidates an in-flight read', async () => {
         await requestStarted;
         invalidateResourceReads([url]);
 
-        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
-        expect(requests).toBe(1);
+        await expect(pending).resolves.toMatchObject({ text: '"fresh"' });
+        expect(requests).toBe(2);
     } finally {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+});
+
+test('aborts assembleResourceFields when an in-flight field or its directory is invalidated instead of assembling a mixed snapshot', async () => {
+    let fieldBRequests = 0;
+    let markFieldBStarted;
+    const fieldBStarted = new Promise((resolve) => { markFieldBStarted = resolve; });
+    let releaseFirstFieldB;
+    const firstFieldBGate = new Promise((resolve) => { releaseFirstFieldB = resolve; });
+
+    const app = express();
+    app.get('/directory', (_request, response) => {
+        response.json({
+            containers: [{ path: '', keys: ['a', 'b'] }],
+            fields: [
+                { path: '/a', etag: 'W/"a-v1"' },
+                { path: '/b', etag: 'W/"b-same"' },
+            ],
+        });
+    });
+    app.get('/a', (_request, response) => {
+        response.set('ETag', 'W/"a-v1"').json('stale-a');
+    });
+    app.get('/b', async (_request, response) => {
+        fieldBRequests += 1;
+        if (fieldBRequests === 1) {
+            markFieldBStarted();
+            await firstFieldBGate;
+            if (response.writableEnded || response.destroyed) return;
+        }
+        response.set('ETag', 'W/"b-same"').json('same-b');
+    });
+
+    const { server, baseURL } = await listen(app);
+    try {
+        const pending = assembleResourceFields({
+            directoryUrl: `${baseURL}/directory`,
+            fieldUrl: fieldPath => `${baseURL}${fieldPath}`,
+        });
+        await fieldBStarted;
+        invalidateResourceReads([`${baseURL}/directory`, `${baseURL}/a`, `${baseURL}/b`]);
+        releaseFirstFieldB();
+
+        await expect(pending).rejects.toMatchObject({
+            name: 'AbortError',
+            resourceInvalidated: true,
+        });
+        expect(fieldBRequests).toBe(1);
+    } finally {
+        releaseFirstFieldB();
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
     }
@@ -458,5 +517,80 @@ test('reports an invalid JSON body as a resource error', async () => {
     } finally {
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
+    }
+});
+
+test('resetResourceReads increments resetEpoch and rejects late responses even after generations clear', async () => {
+    const epochBefore = getResourceResetEpoch();
+    const origFetch = globalThis.fetch;
+    let resolveResponse;
+    const responseGate = new Promise((resolve) => { resolveResponse = resolve; });
+
+    globalThis.fetch = async () => {
+        await responseGate;
+        // Simulate a fetch that ignored abort and still resolved with stale body
+        return {
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ etag: 'W/"stale"', 'content-type': 'application/json' }),
+            text: async () => '"stale"',
+        };
+    };
+
+    try {
+        const pending = readResourceText('/api/test/reset-epoch');
+        resetResourceReads();
+        expect(getResourceResetEpoch()).toBe(epochBefore + 1);
+        resolveResponse();
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+        globalThis.fetch = origFetch;
+    }
+});
+
+test('resetResourceReads aborts in-flight loadResourceBootstrap and fences stale account responses', async () => {
+    const origFetch = globalThis.fetch;
+    resetResourceReads();
+
+    const signals = [];
+    const resolvers = [];
+    globalThis.fetch = (_url, init = {}) => {
+        signals.push(init.signal);
+        return new Promise((resolve, reject) => {
+            resolvers.push({ resolve, reject });
+        });
+    };
+
+    try {
+        const staleBootstrap = loadResourceBootstrap();
+        expect(signals).toHaveLength(1);
+        expect(signals[0]?.aborted).toBe(false);
+
+        resetResourceReads();
+        expect(signals[0]?.aborted).toBe(true);
+
+        const freshBootstrap = loadResourceBootstrap();
+        expect(signals).toHaveLength(2);
+
+        // Even if the stale fetch ignores abort and resolves with the old account, it must not poison cachedResourceAccount.
+        resolvers[0].resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ account: 'stale-account' }),
+        });
+        await expect(staleBootstrap).rejects.toMatchObject({ name: 'AbortError' });
+        expect(getCachedResourceAccount()).toBeNull();
+
+        resolvers[1].resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ account: 'fresh-account' }),
+        });
+        await expect(freshBootstrap).resolves.toEqual({ account: 'fresh-account' });
+        expect(getCachedResourceAccount()).toBe('fresh-account');
+    } finally {
+        globalThis.fetch = origFetch;
+        resetResourceReads();
     }
 });

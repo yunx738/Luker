@@ -24,6 +24,7 @@ export const settingsToUpdate = {
     group_models: ['#cc_group_models', 'group_models', true, true],
     sort_models: ['#cc_sort_models', 'sort_models', false, true],
     openai_model: ['#openai_model_id', 'openai_model', false, true],
+    openai_token_limit_parameter: ['#openai_token_limit_parameter', 'openai_token_limit_parameter', false, true],
     claude_model: ['#claude_model_id', 'claude_model', false, true],
     openrouter_model: ['#model_openrouter_select', 'openrouter_model', false, true],
     openrouter_use_fallback: ['#openrouter_use_fallback', 'openrouter_use_fallback', true, true],
@@ -53,8 +54,8 @@ export const settingsToUpdate = {
     pollinations_endpoint: ['#pollinations_endpoint', 'pollinations_endpoint', false, true],
     moonshot_model: ['#moonshot_model_id', 'moonshot_model', false, true],
     fireworks_model: ['#model_fireworks_select', 'fireworks_model', false, true],
-    cometapi_model: ['#model_cometapi_select', 'cometapi_model', false, true],
     custom_model: ['#custom_model_id', 'custom_model', false, true],
+    openai_responses_model: ['#model_responses_select', 'openai_responses_model', false, true],
     custom_url: ['#custom_api_url_text', 'custom_url', false, true],
     responses_url: ['#responses_url_text', 'responses_url', false, true],
     custom_include_body: ['#custom_include_body', 'custom_include_body', false, true],
@@ -140,6 +141,8 @@ export function isOpenAIConnectionPresetField(presetKey) {
     return Boolean(settingsToUpdate?.[presetKey]?.[3]);
 }
 
+const NON_PRESET_SECRET_FIELDS = new Set(['secret_id', 'secret-id', 'secretId']);
+
 /**
  * Remove connection/model fields from a chat-completion preset object.
  * @param {object} preset
@@ -148,7 +151,7 @@ export function isOpenAIConnectionPresetField(presetKey) {
 export function stripOpenAIConnectionFieldsFromPreset(preset) {
     const source = preset && typeof preset === 'object' ? structuredClone(preset) : {};
     for (const key of Object.keys(source)) {
-        if (isOpenAIConnectionPresetField(key)) {
+        if (isOpenAIConnectionPresetField(key) || NON_PRESET_SECRET_FIELDS.has(key)) {
             delete source[key];
         }
     }

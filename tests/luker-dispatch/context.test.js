@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import http from 'node:http';
 import { createDispatchContext } from '../../src/luker-dispatch/context.js';
 
 // Reset in-memory inspector state between tests. request-inspector keeps a
@@ -311,5 +313,136 @@ describe('createDispatchContext', () => {
             expect(modes).toEqual([false, true]);
             expect(findEntry(request).stream).toBe(true);
         });
+    });
+
+    test('ctx.fetch with pre-aborted signal and POST string body rejects cleanly without uncaughtException', () => {
+        const contextUrl = new URL('../../src/luker-dispatch/context.js', import.meta.url).href;
+        const configUtilUrl = new URL('../../src/util/config.js', import.meta.url).href;
+        const defaultConfigPath = new URL('../../default/config.yaml', import.meta.url).pathname;
+        const code = `
+            let uncaught = null;
+            process.on('uncaughtException', (err) => {
+                uncaught = err?.name + ': ' + err?.message;
+            });
+            const { setConfigFilePath, reloadConfigCache } = await import(${JSON.stringify(configUtilUrl)});
+            setConfigFilePath(${JSON.stringify(defaultConfigPath)});
+            reloadConfigCache();
+            const { createDispatchContext } = await import(${JSON.stringify(contextUrl)});
+            const ac = new AbortController();
+            ac.abort();
+            const ctx = createDispatchContext({
+                request: { body: {}, user: { profile: { handle: 'u' }, directories: {} }, headers: {} },
+                abortController: ac,
+                onEmit: () => {},
+            });
+            let rejected = null;
+            try {
+                await ctx.fetch('http://127.0.0.1:1/', {
+                    method: 'POST',
+                    body: JSON.stringify({ hello: 'world' }),
+                    headers: { 'Content-Type': 'application/json' },
+                    signal: ctx.signal,
+                });
+            } catch (err) {
+                rejected = { name: err?.name, message: err?.message };
+            }
+            await new Promise(r => setTimeout(r, 50));
+            console.log(JSON.stringify({ uncaught, rejected }));
+        `;
+        const out = execFileSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8' });
+        const parsed = JSON.parse(out.trim().split('\n').pop());
+        expect(parsed.uncaught).toBeNull();
+        expect(parsed.rejected?.name).toBe('AbortError');
+    });
+
+    test('createDispatchHttpError, attachDispatchHttpStatus, and emit.error options propagate HTTP status', async () => {
+        const {
+            createDispatchContext,
+            createDispatchHttpError,
+            attachDispatchHttpStatus,
+        } = await import('../../src/luker-dispatch/context.js');
+
+        const created = createDispatchHttpError('missing key', 400, 'missing_key');
+        expect(created).toBeInstanceOf(Error);
+        expect(created.status).toBe(400);
+        expect(created.code).toBe('missing_key');
+
+        const raw = new Error('bad url');
+        const tagged = attachDispatchHttpStatus(raw, 400);
+        expect(tagged).toBe(raw);
+        expect(tagged.status).toBe(400);
+
+        const existing403 = Object.assign(new Error('forbidden'), { status: 403 });
+        expect(attachDispatchHttpStatus(existing403, 400).status).toBe(403);
+
+        const emitted = [];
+        const ctx = createDispatchContext({
+            request: { body: {}, user: { profile: { handle: 'u' }, directories: {} }, headers: {} },
+            abortController: new AbortController(),
+            onEmit: (ev) => emitted.push(ev),
+        });
+        ctx.emit.error(new Error('preflight invalid'), { status: 400, code: 'invalid_config' });
+        expect(emitted).toEqual([{
+            kind: 'error',
+            data: { message: 'preflight invalid', status: 400, code: 'invalid_config' },
+        }]);
+    });
+
+    test('routes ctx.fetch through the profile network proxy', async () => {
+        const proxyHits = [];
+        const targetServer = http.createServer((_req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end('proxied-ok');
+        });
+        const proxyServer = http.createServer((req, res) => {
+            proxyHits.push(String(req.url));
+            const destination = new URL(String(req.url));
+            const upstream = http.request({
+                hostname: destination.hostname,
+                port: destination.port,
+                path: `${destination.pathname}${destination.search}`,
+                method: req.method,
+                headers: req.headers,
+            }, upstreamResponse => {
+                res.writeHead(upstreamResponse.statusCode, upstreamResponse.headers);
+                upstreamResponse.pipe(res);
+            });
+            upstream.on('error', () => {
+                res.writeHead(502);
+                res.end();
+            });
+            req.pipe(upstream);
+        });
+        const listen = (s) => new Promise((resolve, reject) => {
+            s.once('error', reject);
+            s.listen(0, '127.0.0.1', () => { s.off('error', reject); resolve(s.address().port); });
+        });
+        const close = (s) => new Promise(resolve => s.close(resolve));
+
+        const targetPort = await listen(targetServer);
+        const proxyPort = await listen(proxyServer);
+        const targetUrl = `http://127.0.0.1:${targetPort}/v1/models`;
+        const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
+        try {
+            const abortController = new AbortController();
+            const ctx = createDispatchContext({
+                request: {
+                    body: { model: 'test-model', network_proxy: proxyUrl },
+                    user: { profile: { handle: 'proxy-context-test' }, directories: {} },
+                    headers: {},
+                },
+                task: { id: 'proxy-context-job', owner: 'proxy-context-test', abortController },
+                abortController,
+                onEmit: () => {},
+            });
+            const response = await ctx.fetch(targetUrl);
+            expect(await response.text()).toBe('proxied-ok');
+            expect(proxyHits).toHaveLength(1);
+            expect(proxyHits[0]).toContain(targetUrl);
+        } finally {
+            await close(proxyServer);
+            await close(targetServer);
+        }
     });
 });

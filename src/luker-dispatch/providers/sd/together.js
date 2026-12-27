@@ -24,8 +24,11 @@ import { dispatchLog as console } from '../../logging.js';
 //     the follow-up image fetch — the legacy handler ignored aborts on
 //     both (Task 7 spec: fix long-standing zero-abort gap).
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { createDispatchHttpError } from '../../context.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { downloadGeneratedImageBuffer } from './download-image.js';
+import { handleSdDispatchError } from './sd-auth.js';
 
 const IMAGES_URL = 'https://api.together.xyz/v1/images/generations';
 
@@ -40,7 +43,7 @@ export async function dispatchSdTogether(ctx) {
     const key = ctx.secrets.read(SECRET_KEYS.TOGETHERAI);
     if (!key) {
         console.warn('TogetherAI key not found.');
-        const err = new Error('TogetherAI key not found');
+        const err = createDispatchHttpError('TogetherAI key not found', 400);
         ctx.inspection.failImage(err, 400);
         ctx.emit.error(err);
         return;
@@ -103,9 +106,8 @@ export async function dispatchSdTogether(ctx) {
             if (!choice?.url) {
                 throw new Error('TogetherAI response missing b64_json and url');
             }
-            const imgResp = await ctx.fetch(choice.url, { signal: ctx.signal });
-            const buffer = await imgResp.arrayBuffer();
-            b64_json = Buffer.from(buffer).toString('base64');
+            const buffer = await downloadGeneratedImageBuffer(choice.url, IMAGES_URL, ctx);
+            b64_json = buffer.toString('base64');
         }
 
         ctx.inspection.completeImage({ format: 'jpg', data: b64_json });
@@ -114,8 +116,6 @@ export async function dispatchSdTogether(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify(payload)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error(error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

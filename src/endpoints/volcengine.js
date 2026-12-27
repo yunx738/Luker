@@ -1,7 +1,12 @@
 import fetch from 'node-fetch';
 import { Router } from 'express';
 
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { resolveRequestSecret, SecretResolutionError, SECRET_KEYS } from './secrets.js';
+import { isHttpsUrlOnDomain } from '../util.js';
+
+const VOLCENGINE_DEFAULT_ENDPOINT = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
+/** Domains that host the Volcengine speech API. */
+const VOLCENGINE_DOMAINS = ['bytedance.com', 'volces.com'];
 
 export const router = Router();
 
@@ -11,11 +16,17 @@ router.post('/generate-voice', async (req, res) => {
         let provider_endpoint = req.body.provider_endpoint;
         if (!provider_endpoint) {
             console.warn('Volcengine endpoint not set, use default endpoint instead');
-            provider_endpoint = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
+            provider_endpoint = VOLCENGINE_DEFAULT_ENDPOINT;
         }
 
-        const appId = readSecret(req.user.directories, SECRET_KEYS.VOLCENGINE_APP_ID);
-        const accessKey = readSecret(req.user.directories, SECRET_KEYS.VOLCENGINE_ACCESS_KEY);
+        if (!isHttpsUrlOnDomain(provider_endpoint, VOLCENGINE_DOMAINS)) {
+            console.warn('Volcengine endpoint must be an HTTPS URL on a Volcengine domain:', VOLCENGINE_DOMAINS.join(', '));
+            return res.status(400).send('Volcengine endpoint must be an HTTPS URL on a Volcengine domain');
+        }
+
+        const rawAppSecretId = Object.hasOwn(req.body || {}, 'app_secret_id') ? req.body.app_secret_id : '';
+        const appId = resolveRequestSecret(req, SECRET_KEYS.VOLCENGINE_APP_ID, { secretId: rawAppSecretId });
+        const accessKey = resolveRequestSecret(req, SECRET_KEYS.VOLCENGINE_ACCESS_KEY);
 
         if (!appId || !accessKey) {
             console.warn('Volcengine generate-voice request missing required parameters appId or accessKey');
@@ -130,6 +141,9 @@ router.post('/generate-voice', async (req, res) => {
         res.set('Content-Type', 'audio/mpeg');
         res.status(200).send(finalAudioData);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return res.status(error.status).json({ error: error.message });
+        }
         console.error('Volcengine generate-voice fetch failed', error);
         res.status(500).send(`TTS Generation Failed: ${error}`);
     }

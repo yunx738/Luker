@@ -35,6 +35,41 @@ const SNAP_MS = 480;
 const CLICK_SUPPRESS_MS = 400;
 const SHEET_DISMISS_DY = 110;
 const EASE_OUT_SPRING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+/** @type {WeakMap<Element, Set<Element>>} */
+const openWorkbenchWindows = new WeakMap();
+
+function syncWorkbenchWindowOpenClass(docBody, winEl, isOpen) {
+    if (!docBody?.classList) return;
+    let set = openWorkbenchWindows.get(docBody);
+    if (set) {
+        for (const el of set) {
+            if (!el.isConnected && el !== winEl) set.delete(el);
+        }
+    }
+    if (isOpen) {
+        if (!set) {
+            set = new Set();
+            openWorkbenchWindows.set(docBody, set);
+        }
+        set.add(winEl);
+        if (!docBody.classList.contains('wb-win-open')) {
+            docBody.classList.add('wb-win-open');
+        }
+    } else if (set) {
+        set.delete(winEl);
+        if (set.size === 0) {
+            openWorkbenchWindows.delete(docBody);
+            docBody.classList.remove('wb-win-open');
+        }
+    }
+}
+
+function setClass(el, cls, active) {
+    const next = Boolean(active);
+    if (el.classList.contains(cls) !== next) {
+        el.classList.toggle(cls, next);
+    }
+}
 
 function isEditableTarget(target) {
     if (!target || typeof target !== 'object') return false;
@@ -54,6 +89,7 @@ export function createWindow({
     defaultSize = null,
     startCollapsed = false,
     pillVisible = () => true,
+    hasActiveOverlay = () => false,
     uiMode = () => 'simple',
     onUiModeChange = null,
     onExpand = null,
@@ -140,9 +176,18 @@ export function createWindow({
 
     function syncUiMode(mode = typeof uiMode === 'function' ? uiMode() : 'simple') {
         const isAdv = mode === 'advanced';
-        simpleBtn.setAttribute('aria-pressed', String(!isAdv));
-        advancedBtn.setAttribute('aria-pressed', String(isAdv));
-        layer.dataset.uiMode = isAdv ? 'advanced' : 'simple';
+        const nextSimple = String(!isAdv);
+        const nextAdv = String(isAdv);
+        const nextMode = isAdv ? 'advanced' : 'simple';
+        if (simpleBtn.getAttribute('aria-pressed') !== nextSimple) {
+            simpleBtn.setAttribute('aria-pressed', nextSimple);
+        }
+        if (advancedBtn.getAttribute('aria-pressed') !== nextAdv) {
+            advancedBtn.setAttribute('aria-pressed', nextAdv);
+        }
+        if (layer.dataset.uiMode !== nextMode) {
+            layer.dataset.uiMode = nextMode;
+        }
     }
 
     const themeBtn = iconButton('sun', i18n('Toggle light/dark'), () => { onThemeToggle(); paintTheme(); }, { renderIcon: icon });
@@ -215,11 +260,11 @@ export function createWindow({
         const narrowMain = !compact && b.width < NARROW_MAIN_MAX_W;
         const drawerSide = !compact && b.width < DRAWER_SIDE_MAX_W;
         const short = b.height <= SHORT_WIN_MAX_H;
-        layer.classList.toggle('is-compact', compact);
-        layer.classList.toggle('is-sheet', compact);
-        layer.classList.toggle('is-narrow-main', narrowMain);
-        layer.classList.toggle('is-drawer-side', drawerSide);
-        layer.classList.toggle('is-short', short);
+        setClass(layer, 'is-compact', compact);
+        setClass(layer, 'is-sheet', compact);
+        setClass(layer, 'is-narrow-main', narrowMain);
+        setClass(layer, 'is-drawer-side', drawerSide);
+        setClass(layer, 'is-short', short);
         const key = `${compact ? 1 : 0}:${narrowMain ? 1 : 0}:${drawerSide ? 1 : 0}:${short ? 1 : 0}`;
         if (key !== lastLayoutKey) {
             lastLayoutKey = key;
@@ -242,7 +287,7 @@ export function createWindow({
 
     function wakePill() {
         clearIdleTimer();
-        pill.classList.remove('is-idle');
+        setClass(pill, 'is-idle', false);
     }
 
     function scheduleIdleHide() {
@@ -298,26 +343,42 @@ export function createWindow({
         }
     }
 
+    function syncBodyOpenState() {
+        syncWorkbenchWindowOpenClass(
+            layer.ownerDocument?.body || globalThis.document?.body,
+            win,
+            !destroyed && layer.isConnected && !win.hidden,
+        );
+    }
+
     function apply({ keepVisibleForExit = false } = {}) {
         if (destroyed) return;
+        const nextCollapsedAttr = collapsed ? 'true' : 'false';
+        if (layer.dataset.collapsed !== nextCollapsedAttr) {
+            layer.dataset.collapsed = nextCollapsedAttr;
+        }
         const prevCompact = compact;
         compact = isCompactWidth(vw);
         if (prevCompact !== compact) {
             cancelActiveGestures();
         }
         if (!keepVisibleForExit) {
-            win.hidden = collapsed;
-            scrim.hidden = collapsed || !compact;
+            const nextWinHidden = Boolean(collapsed);
+            const nextScrimHidden = Boolean(collapsed || !compact);
+            if (win.hidden !== nextWinHidden) win.hidden = nextWinHidden;
+            if (scrim.hidden !== nextScrimHidden) scrim.hidden = nextScrimHidden;
         }
+        syncBodyOpenState();
         const pillWasHidden = pill.hidden;
-        pill.hidden = !collapsed || !pillVisible();
+        const nextPillHidden = Boolean(!collapsed || !pillVisible());
+        if (pill.hidden !== nextPillHidden) pill.hidden = nextPillHidden;
         if (pill.hidden) {
             wakePill();
         } else if (pillWasHidden || (!idleTimer && !pill.classList.contains('is-idle'))) {
             scheduleIdleHide();
         }
         if (!win.hidden) {
-            win.classList.toggle('is-max', maximised);
+            setClass(win, 'is-max', maximised);
             if (renderedMaximised !== maximised) {
                 renderedMaximised = maximised;
                 clear(maxBtn);
@@ -335,8 +396,8 @@ export function createWindow({
             if (win.style.height !== nextHeight) win.style.height = nextHeight;
             syncLayoutClasses(b);
         } else {
-            layer.classList.toggle('is-compact', compact);
-            layer.classList.toggle('is-sheet', compact);
+            setClass(layer, 'is-compact', compact);
+            setClass(layer, 'is-sheet', compact);
         }
         if (!pill.hidden) {
             placePill({ measure: pillWasHidden });
@@ -814,7 +875,7 @@ export function createWindow({
         cancelCornerResize?.();
     }
 
-    const isSurfaceActive = () => !collapsed || pillVisible() || Boolean(winAnim);
+    const isSurfaceActive = () => !collapsed || pillVisible() || Boolean(winAnim) || Boolean(hasActiveOverlay());
 
     const onViewportChange = () => {
         if (destroyed) return;
@@ -954,6 +1015,7 @@ export function createWindow({
                 if (mySeq === animSeq && collapsed) {
                     win.hidden = true;
                     scrim.hidden = true;
+                    syncBodyOpenState();
                     winAnim = null;
                     scrimAnim = null;
                     fit.refresh();
@@ -998,40 +1060,44 @@ export function createWindow({
         pill,
         setTitle(text) {
             const next = String(text || title);
-            titleEl.textContent = next;
-            win.setAttribute('aria-label', next);
+            if (titleEl.textContent !== next) titleEl.textContent = next;
+            if (win.getAttribute('aria-label') !== next) win.setAttribute('aria-label', next);
         },
         setChrome(mode) {
-            layer.classList.toggle('is-focused', mode === 'focused');
+            setClass(layer, 'is-focused', mode === 'focused');
         },
         setSimpleShell(active) {
-            layer.classList.toggle('is-simple-shell', Boolean(active));
+            setClass(layer, 'is-simple-shell', active);
         },
         setReturnTo(info) {
             if (info && typeof info.onReturn === 'function') {
                 returnHandler = info.onReturn;
-                backLabel.textContent = String(info.label || i18n('Back'));
-                backBtn.title = backLabel.textContent;
-                backBtn.hidden = false;
+                const nextLabel = String(info.label || i18n('Back'));
+                if (backLabel.textContent !== nextLabel) backLabel.textContent = nextLabel;
+                if (backBtn.title !== nextLabel) backBtn.title = nextLabel;
+                if (backBtn.hidden) backBtn.hidden = false;
             } else {
                 returnHandler = null;
-                backBtn.hidden = true;
+                if (!backBtn.hidden) backBtn.hidden = true;
             }
         },
         setFocusedActions(nodes) {
-            clear(focusedSlot);
             const list = Array.isArray(nodes) ? nodes.filter(Boolean) : [];
             if (list.length) {
+                clear(focusedSlot);
                 put(focusedSlot, list);
-                focusedSlot.hidden = false;
+                if (focusedSlot.hidden) focusedSlot.hidden = false;
             } else {
-                focusedSlot.hidden = true;
+                if (focusedSlot.firstChild) clear(focusedSlot);
+                if (!focusedSlot.hidden) focusedSlot.hidden = true;
             }
         },
         setUiMode: syncUiMode,
         setContext(text) {
-            ctx.textContent = text || '';
-            ctx.hidden = !text;
+            const nextText = text || '';
+            const nextHidden = !text;
+            if (ctx.textContent !== nextText) ctx.textContent = nextText;
+            if (ctx.hidden !== nextHidden) ctx.hidden = nextHidden;
         },
         /** Pill content when collapsed (nodes). */
         setPill(...nodes) {
@@ -1071,10 +1137,9 @@ export function createWindow({
             } catch { /* ignore */ }
             apply();
         },
-        refresh() {
-            syncViewportSize();
+        refresh({ immediate = false } = {}) {
             apply();
-            fit.refresh();
+            fit.refresh(immediate ? { immediate: true } : undefined);
         },
         collapse,
         expand,
@@ -1086,6 +1151,7 @@ export function createWindow({
         destroy() {
             if (destroyed) return;
             destroyed = true;
+            syncBodyOpenState();
             cancelActiveGestures();
             cancelAnimations();
             clearIdleTimer();

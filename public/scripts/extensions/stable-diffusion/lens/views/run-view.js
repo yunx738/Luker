@@ -47,7 +47,7 @@ export function createRunView(app) {
     function diagnoseRun(run) {
         const ctx = app.getContext();
         const draft = buildSdDiagnoseDraft(run.runKey, ctx);
-        void getWorkbenchApi(ctx)?.open?.({ page: 'ai', ws: 'sd', draft });
+        void getWorkbenchApi(ctx)?.open?.({ page: 'ask', ws: 'sd', draft });
     }
 
     function statusBadgeKind(status) {
@@ -109,13 +109,16 @@ export function createRunView(app) {
         });
         exportBtn.dataset.sdRole = 'export-run';
 
-        const diagBtn = button(i18n('Diagnose with AI'), () => diagnoseRun(activeRun), {
-            small: true,
-            primary: activeRun.status === 'error' || activeRun.status === 'failed',
-            iconName: 'target',
-            renderIcon: icon,
-        });
-        diagBtn.dataset.sdRole = 'diagnose-run';
+        const hasWorkbench = Boolean(getWorkbenchApi(app.getContext())?.open);
+        const diagBtn = hasWorkbench
+            ? button(i18n('Diagnose with AI'), () => diagnoseRun(activeRun), {
+                small: true,
+                primary: activeRun.status === 'error' || activeRun.status === 'failed',
+                iconName: 'target',
+                renderIcon: icon,
+            })
+            : null;
+        if (diagBtn) diagBtn.dataset.sdRole = 'diagnose-run';
 
         const detailPane = h('div', { class: 'sdlens-runs-detail' },
             h('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
@@ -138,7 +141,7 @@ export function createRunView(app) {
                     sec.meta?.imageUrl
                         ? h('img', {
                             src: sec.meta.imageUrl,
-                            alt: sec.title || 'Generated image',
+                            alt: sec.title || i18n('Generated image'),
                             loading: 'lazy',
                             decoding: 'async',
                             style: { maxWidth: '280px', borderRadius: 'var(--lw-r-sm)', border: '1px solid var(--lw-border)' },

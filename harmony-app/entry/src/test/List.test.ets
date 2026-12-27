@@ -8,6 +8,8 @@ import httpAuthTest from './HttpAuth.test';
 import webRecoveryStateTest from './WebRecoveryState.test';
 import safeAreaPolicyTest from './SafeAreaPolicy.test';
 import litePolicyTest from './LitePolicy.test';
+import mediaPermissionPolicyTest from './MediaPermissionPolicy.test';
+import nativeHealthStoreTest from './NativeHealthStore.test';
 
 export default function testsuite(): void {
   crashSummaryTest();
@@ -20,4 +22,6 @@ export default function testsuite(): void {
   webRecoveryStateTest();
   safeAreaPolicyTest();
   litePolicyTest();
+  mediaPermissionPolicyTest();
+  nativeHealthStoreTest();
 }

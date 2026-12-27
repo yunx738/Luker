@@ -167,6 +167,7 @@ export function createSettingsDebouncedScheduler({
         return pending;
     };
 
+    schedule.pending = schedule.isPending;
     return schedule;
 }
 

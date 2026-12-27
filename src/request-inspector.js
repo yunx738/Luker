@@ -379,6 +379,14 @@ export function describeNetworkProxy(request) {
     return { scope: 'direct', url: '' };
 }
 
+function readExplicitRequestSource(request) {
+    const raw = typeof request?.get === 'function'
+        ? request.get('x-luker-request-source')
+        : request?.headers?.['x-luker-request-source'];
+    if (typeof raw !== 'string') return '';
+    return raw.trim();
+}
+
 /**
  * Start tracking a generation request. Call at the top of /generate.
  * Attaches `request.__inspectorId` for later completion.
@@ -391,6 +399,7 @@ export function startInspection(request) {
 
     const body = request.body || {};
     const messages = Array.isArray(body.messages) ? body.messages : [];
+    const explicitSource = readExplicitRequestSource(request);
 
     const entry = {
         id: randomUUID(),
@@ -402,6 +411,7 @@ export function startInspection(request) {
         // fetch) without accepting an arbitrary job id from the client.
         generationJobId: String(request?.lukerGenerationJob?.id || ''),
         source: String(body.chat_completion_source || body.api_type || 'unknown'),
+        explicitSource,
         model: String(body.model || ''),
         stream: Boolean(body.stream),
         endpoint: '',
@@ -419,6 +429,7 @@ export function startInspection(request) {
                     if (typeof part === 'string') return s + part.length;
                     if (part?.text) return s + String(part.text).length;
                     if (part?.type === 'image_url' || part?.type === 'image') return s + 100;
+                    if (part?.type === 'file' || part?.type === 'input_file' || part?.type === 'document') return s + 100;
                     return s;
                 }, 0);
             }
@@ -1283,6 +1294,7 @@ export function startImageInspection(request, meta) {
         timestamp: Date.now(),
         generationJobId: String(request?.lukerGenerationJob?.id || ''),
         source: String(meta.source || 'unknown'),
+        explicitSource: readExplicitRequestSource(request),
         prompt: String(meta.prompt || ''),
         negativePrompt: String(meta.negativePrompt || ''),
         model: String(meta.model || ''),
@@ -1494,6 +1506,7 @@ export function startEmbeddingInspection(request, meta) {
         timestamp: Date.now(),
         generationJobId: '',
         source: String(meta.source || 'unknown'),
+        explicitSource: readExplicitRequestSource(request),
         operation: meta.operation === 'rerank' ? 'rerank' : 'embed',
         routeKind: String(meta.routeKind || ''),
         model: String(meta.model || ''),
@@ -1588,7 +1601,7 @@ function stringIncludesLower(value, queryLower) {
 
 function entryMatchesQuery(entry, queryLower) {
     if (!queryLower) return true;
-    const header = [entry.source, entry.model, entry.error].filter(Boolean).join(' ');
+    const header = [entry.source, entry.explicitSource, entry.model, entry.error].filter(Boolean).join(' ');
     if (header.toLowerCase().includes(queryLower)) return true;
 
     if (entry.type === 'image') {
@@ -1616,6 +1629,8 @@ function entryMatchesQuery(entry, queryLower) {
                 for (const p of c) {
                     const partText = typeof p === 'string' ? p : p?.text;
                     if (stringIncludesLower(partText, queryLower)) return true;
+                    const fileLabel = p?.file?.filename || p?.filename || p?.title;
+                    if (stringIncludesLower(fileLabel, queryLower)) return true;
                 }
             }
         }
@@ -1629,6 +1644,7 @@ function buildSummary(e) {
         type: e.type || 'chat',
         timestamp: e.timestamp,
         source: e.source,
+        ...(e.explicitSource ? { explicitSource: e.explicitSource } : {}),
         model: e.model,
         durationMs: e.durationMs,
         status: e.status,

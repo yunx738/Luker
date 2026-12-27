@@ -3,29 +3,15 @@
  */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { describe, test, expect, beforeAll, beforeEach, afterEach, jest } from '@jest/globals';
+import { describe, test, expect, beforeEach, afterEach } from '@jest/globals';
 import { renderTemplateParts } from '../../public/scripts/lens-shared/behavior-summary.js';
 import { BUILTIN_PRESET_REFS, CURRENT_PRESET_SENTINEL } from '../../public/scripts/lib/builtin-presets.js';
 import { registerLensSharedLocaleData } from '../../public/scripts/lens-shared/locale-data.js';
-import { registerWorkbenchLocaleData } from '../../public/scripts/extensions/workbench/locale-data.js';
-import { createSettingsPage } from '../../public/scripts/extensions/workbench/pages/settings.js';
+import { ZH_CN as WB_ZH_CN, ZH_TW as WB_ZH_TW } from '../../public/scripts/extensions/workbench/i18n.js';
 import {
     buildWorkbenchAiSummary,
     buildWorkbenchQaSummary,
 } from '../../public/scripts/extensions/workbench/model/behavior-summary-models.js';
-
-const ROOT = fileURLToPath(new URL('../..', import.meta.url));
-const CORE_LOCALES = {
-    'zh-cn': JSON.parse(fs.readFileSync(path.join(ROOT, 'public/locales/zh-cn.json'), 'utf8')),
-    'zh-tw': JSON.parse(fs.readFileSync(path.join(ROOT, 'public/locales/zh-tw.json'), 'utf8')),
-};
-
-function flushMicrotasks() {
-    return new Promise(resolve => setTimeout(resolve, 0));
-}
 
 function renderModel(model) {
     expect(model).toBeTruthy();
@@ -89,16 +75,12 @@ function tokenFieldKeys(model) {
 }
 
 function installLocale(locale) {
-    const tables = {
-        'zh-cn': { ...CORE_LOCALES['zh-cn'] },
-        'zh-tw': { ...CORE_LOCALES['zh-tw'] },
-    };
+    const tables = { 'zh-cn': {}, 'zh-tw': {} };
     registerLensSharedLocaleData((loc, data) => {
         tables[loc] = { ...(tables[loc] || {}), ...data };
     });
-    registerWorkbenchLocaleData((loc, data) => {
-        tables[loc] = { ...(tables[loc] || {}), ...data };
-    });
+    tables['zh-cn'] = { ...(tables['zh-cn'] || {}), ...WB_ZH_CN };
+    tables['zh-tw'] = { ...(tables['zh-tw'] || {}), ...WB_ZH_TW };
     globalThis.Luker = {
         getContext: () => ({
             getCurrentLocale: () => locale,
@@ -127,15 +109,6 @@ function installLocale(locale) {
     };
 }
 
-beforeAll(() => {
-    if (!globalThis.requestAnimationFrame) {
-        globalThis.requestAnimationFrame = (cb) => setTimeout(cb, 0);
-    }
-    if (!Element.prototype.scrollIntoView) {
-        Element.prototype.scrollIntoView = () => {};
-    }
-});
-
 beforeEach(() => {
     document.body.innerHTML = '';
     installLocale('en');
@@ -146,11 +119,10 @@ afterEach(() => {
 });
 
 describe('buildWorkbenchAiSummary', () => {
-    test('distinguishes reviewChanges modes, explicit vs fallback selections, and override counts structurally', () => {
+    test('distinguishes explicit vs fallback selections and override counts structurally', () => {
         const previewModel = buildWorkbenchAiSummary({
             sharedConnection: 'OpenAI Main',
             sharedPreset: 'plugin-only',
-            reviewChanges: true,
             targetOverrideCount: 0,
         });
         expect(previewModel.tone).toBe('active');
@@ -162,13 +134,11 @@ describe('buildWorkbenchAiSummary', () => {
             'sharedConnection',
             'sharedPreset',
             'targetOverrides',
-            'reviewChanges',
         ]));
 
         const directModel = buildWorkbenchAiSummary({
             sharedConnection: '',
             sharedPreset: '',
-            reviewChanges: false,
             targetOverrideCount: 2,
         });
         expect(directModel.tone).toBe('active');
@@ -177,7 +147,6 @@ describe('buildWorkbenchAiSummary', () => {
         expect(directRendered.fullText).toContain('Default (Built-in plugin-only)');
         expect(directRendered.fullText).not.toContain('OpenAI Main');
         expect(directRendered.fullText).not.toBe(previewRendered.fullText);
-        expect(findTokenByField(directModel, 'reviewChanges')?.text).not.toBe(findTokenByField(previewModel, 'reviewChanges')?.text);
     });
 
     test('displays Default (Built-in plugin-only) when empty and Follow active main preset for luker:current-preset without missing warnings', () => {
@@ -247,6 +216,15 @@ describe('buildWorkbenchAiSummary', () => {
         });
         const enText = renderModel(enModel).fullText;
 
+        const m2En = buildWorkbenchAiSummary({
+            sharedConnection: '',
+            sharedPreset: CURRENT_PRESET_SENTINEL,
+            userPresets: [],
+            reviewChanges: true,
+            targetOverrideCount: 0,
+        });
+        const enSentinelText = renderModel(m2En).fullText;
+
         for (const loc of ['zh-cn', 'zh-tw']) {
             installLocale(loc);
             const m0 = buildWorkbenchAiSummary({
@@ -270,7 +248,7 @@ describe('buildWorkbenchAiSummary', () => {
             const r1 = renderModel(m1);
             expect(r1.fullText).toContain('1');
             expect(r1.fullText).toContain('plugin-only');
-            expect(r1.fullText).not.toContain('(missing)');
+            expect(m1.warnings).toEqual([]);
             expect(r1.fullText).not.toBe(r0.fullText);
 
             const m2 = buildWorkbenchAiSummary({
@@ -281,247 +259,45 @@ describe('buildWorkbenchAiSummary', () => {
                 targetOverrideCount: 0,
             });
             const r2 = renderModel(m2);
-            expect(r2.fullText).not.toContain('Follow active main preset');
-            expect(r2.fullText).not.toContain('（缺失）');
+            expect(m2.tone).toBe('active');
+            expect(m2.warnings).toEqual([]);
+            expect(r2.fullText).not.toBe(enSentinelText);
         }
     });
 });
 
 describe('buildWorkbenchQaSummary', () => {
-    const ALL_SOURCES = ['Request inspector', 'Frontend logs', 'Server logs', 'Current content', 'Installed extensions'];
+    test('renders active summary for built-in default and custom system prompt override', () => {
+        const defaultModel = buildWorkbenchQaSummary({ hasCustomPrompt: false });
+        expect(defaultModel.tone).toBe('active');
+        expect(defaultModel.warnings || []).toEqual([]);
+        expect(defaultModel.dormantFields || []).toEqual([]);
+        const renderedDefault = renderModel(defaultModel);
+        expect(renderedDefault.fullText).toContain('built-in default prompt');
+        expect(tokenFieldKeys(defaultModel)).toEqual(new Set(['qaSystemPrompt']));
+        expect(findTokenByField(defaultModel, 'qaSystemPrompt')?.tone).toBe('off');
 
-    test('renders active summary when sources are enabled and redact is true', () => {
-        const model = buildWorkbenchQaSummary({
-            enabledSources: ['Request inspector', 'Current content'],
-            allSources: ALL_SOURCES,
-            floors: 2,
-            previewBeforeSend: false,
-            redact: true,
-        });
-        expect(model.tone).toBe('active');
-        expect(model.warnings || []).toEqual([]);
-        expect(model.dormantFields || []).toEqual([]);
-        const rendered = renderModel(model);
-        expect(rendered.fullText).toContain('Request inspector, Current content');
-        expect(rendered.fullText).toContain('2');
-        expect(tokenFieldKeys(model)).toEqual(new Set([
-            'qaSources',
-            'qaFloors',
-            'qaRedact',
-            'qaPreviewBeforeSend',
-        ]));
-
-        const allFloorsModel = buildWorkbenchQaSummary({
-            enabledSources: ALL_SOURCES,
-            allSources: ALL_SOURCES,
-            floors: 'all',
-            previewBeforeSend: true,
-            redact: true,
-        });
-        const allRendered = renderModel(allFloorsModel);
-        expect(allRendered.fullText).not.toBe(rendered.fullText);
-        expect(findTokenByField(allFloorsModel, 'qaFloors')?.text).not.toBe(findTokenByField(model, 'qaFloors')?.text);
-        expect(findTokenByField(allFloorsModel, 'qaPreviewBeforeSend')?.text).not.toBe(findTokenByField(model, 'qaPreviewBeforeSend')?.text);
-    });
-
-    test('warns with severity warn when redact === false', () => {
-        const model = buildWorkbenchQaSummary({
-            enabledSources: ALL_SOURCES,
-            allSources: ALL_SOURCES,
-            floors: 0,
-            previewBeforeSend: false,
-            redact: false,
-        });
-        expect(model.tone).toBe('warn');
-        expect(model.warnings).toHaveLength(1);
-        expect(model.warnings[0].severity).toBe('warn');
-        const rendered = renderModel(model);
-        expect(rendered.warningTexts[0].text.length).toBeGreaterThan(0);
-        expect(tokenFieldKeys(model).has('qaRedact')).toBe(true);
-    });
-
-    test('warns with severity warn and marks qaFloors dormant when enabledSources is empty', () => {
-        const model = buildWorkbenchQaSummary({
-            enabledSources: [],
-            allSources: ALL_SOURCES,
-            floors: 5,
-            previewBeforeSend: true,
-            redact: true,
-        });
-        expect(model.tone).toBe('warn');
-        expect(model.dormantFields || []).toContain('qaFloors');
-        expect(model.warnings).toHaveLength(1);
-        expect(model.warnings[0].severity).toBe('warn');
-        const rendered = renderModel(model);
-        expect(rendered.warningTexts[0].text.length).toBeGreaterThan(0);
-        expect(tokenFieldKeys(model).has('qaSources')).toBe(true);
-    });
-
-    test('emits both warnings when redact === false and enabledSources is empty', () => {
-        const model = buildWorkbenchQaSummary({
-            enabledSources: [],
-            allSources: ALL_SOURCES,
-            floors: 2,
-            previewBeforeSend: false,
-            redact: false,
-        });
-        expect(model.tone).toBe('warn');
-        expect(model.warnings).toHaveLength(2);
-        expect(model.warnings.every(w => w.severity === 'warn')).toBe(true);
-        renderModel(model);
+        const customModel = buildWorkbenchQaSummary({ hasCustomPrompt: true });
+        expect(customModel.tone).toBe('active');
+        expect(customModel.warnings || []).toEqual([]);
+        const renderedCustom = renderModel(customModel);
+        expect(renderedCustom.fullText).toContain('custom system prompt override');
+        expect(findTokenByField(customModel, 'qaSystemPrompt')?.tone).toBe('active');
     });
 
     test('renders cleanly in zh-cn and zh-tw', () => {
-        const enActive = renderModel(buildWorkbenchQaSummary({
-            enabledSources: ['请求检查器', '当前内容'],
-            allSources: ALL_SOURCES,
-            floors: 2,
-            previewBeforeSend: true,
-            redact: true,
-        })).fullText;
+        const enActive = renderModel(buildWorkbenchQaSummary({ hasCustomPrompt: false })).fullText;
 
         for (const loc of ['zh-cn', 'zh-tw']) {
             installLocale(loc);
-            const active = buildWorkbenchQaSummary({
-                enabledSources: ['请求检查器', '当前内容'],
-                allSources: ALL_SOURCES,
-                floors: 2,
-                previewBeforeSend: true,
-                redact: true,
-            });
+            const active = buildWorkbenchQaSummary({ hasCustomPrompt: false });
             const rActive = renderModel(active);
-            expect(rActive.fullText).toContain('请求检查器');
-            expect(rActive.fullText).toContain('当前内容');
             expect(rActive.fullText).not.toBe(enActive);
+            expect(rActive.fullText.length).toBeGreaterThan(10);
 
-            const warned = buildWorkbenchQaSummary({
-                enabledSources: [],
-                allSources: ALL_SOURCES,
-                floors: 'all',
-                previewBeforeSend: false,
-                redact: false,
-            });
-            const rWarned = renderModel(warned);
-            expect(rWarned.warningTexts).toHaveLength(2);
-            expect(rWarned.warningTexts.every(w => w.text.length > 0)).toBe(true);
+            const custom = buildWorkbenchQaSummary({ hasCustomPrompt: true });
+            const rCustom = renderModel(custom);
+            expect(rCustom.fullText).not.toBe(rActive.fullText);
         }
-    });
-});
-
-describe('workbench settings page behavioral summary wiring', () => {
-    function makeApp(initialSettings) {
-        let settings = JSON.parse(JSON.stringify(initialSettings));
-        const app = {
-            settings: () => settings,
-            saveSettings: jest.fn((next) => { settings = next; }),
-            toast: jest.fn(),
-            iterateTargets: () => [
-                { id: 'memory', label: 'Memory graph config', tone: 'memory' },
-                { id: 'preset', label: 'Preset', tone: 'preset' },
-            ],
-            suggestRuleProviders: () => [],
-            source: {
-                listAiChoices: jest.fn(async () => ({
-                    connections: ['ConnA', 'ConnB'],
-                    presets: ['PresetA'],
-                    native: {},
-                    errors: {},
-                })),
-                promptInfo: jest.fn(async () => ({ from: 'Built-in', custom: false, text: 'prompt' })),
-            },
-        };
-        return { app, getSettings: () => settings };
-    }
-
-    test('mounts AI and Q&A summary cards, removes redundant static AI intro, and updates live on control changes', async () => {
-        const { app, getSettings } = makeApp({
-            ai: { default: { connection: '', preset: '' } },
-            reviewChanges: true,
-            ask: {
-                sources: { inspector: true, frontLogs: true, serverLogs: true, content: true, plugins: true },
-                floors: 2,
-                previewBeforeSend: false,
-                redact: true,
-            },
-            rules: {},
-            dismissed: {},
-        });
-
-        const page = createSettingsPage(app);
-        document.body.appendChild(page.el);
-        page.show();
-        await flushMicrotasks();
-
-        const aiCard = page.el.querySelector('[data-bsum-id="wb-ai-settings"]');
-        const qaCard = page.el.querySelector('[data-bsum-id="wb-qa-settings"]');
-        expect(aiCard).toBeTruthy();
-        expect(qaCard).toBeTruthy();
-
-        const initialAiText = aiCard.textContent;
-        expect(initialAiText).toContain('Default (Built-in plugin-only)');
-
-        const presetSelect = page.el.querySelector('[data-field-key="sharedPreset"] select');
-        expect(presetSelect).toBeTruthy();
-        presetSelect.value = CURRENT_PRESET_SENTINEL;
-        presetSelect.dispatchEvent(new Event('change'));
-        expect(aiCard.textContent).toContain('Follow active main preset');
-        expect(aiCard.textContent).not.toContain('(missing)');
-
-        // Changing shared connection select updates AI summary live
-        const connSelect = page.el.querySelector('[data-field-key="sharedConnection"] select');
-        expect(connSelect).toBeTruthy();
-        connSelect.value = 'ConnA';
-        connSelect.dispatchEvent(new Event('change'));
-        expect(aiCard.textContent).toContain('ConnA');
-
-        // Toggling reviewChanges checkbox updates AI summary live without losing focus
-        const reviewCheck = page.el.querySelector('[data-field-key="reviewChanges"]');
-        expect(reviewCheck).toBeTruthy();
-        const beforeReviewToggle = aiCard.textContent;
-        reviewCheck.focus();
-        reviewCheck.click();
-        expect(document.activeElement).toBe(reviewCheck);
-        expect(aiCard.textContent).not.toBe(beforeReviewToggle);
-        expect(getSettings().reviewChanges).toBe(false);
-
-        // Clicking targetOverrides token opens the targets <details> block
-        const targetsDetails = page.el.querySelector('details[data-field-key="targetOverrides"]');
-        expect(targetsDetails.open).toBe(false);
-        const overrideTok = aiCard.querySelector('button[data-bsum-fields="targetOverrides"]');
-        overrideTok.click();
-        expect(targetsDetails.open).toBe(true);
-
-        // Changing a per-target override updates targetOverrideCount in AI summary
-        const targetSelect = targetsDetails.querySelector('tbody select');
-        const beforeOverrideText = aiCard.textContent;
-        targetSelect.value = 'ConnB';
-        targetSelect.dispatchEvent(new Event('change'));
-        expect(aiCard.textContent).not.toBe(beforeOverrideText);
-        expect(aiCard.textContent).toContain('1');
-
-        // Toggling redact off triggers warning inside Q&A summary card
-        const redactCheck = page.el.querySelector('[data-field-key="qaRedact"]');
-        expect(redactCheck).toBeTruthy();
-        redactCheck.click();
-        expect(qaCard.classList.contains('is-warn')).toBe(true);
-        expect(qaCard.querySelector('.luker-bsum-warnings').hidden).toBe(false);
-        expect(qaCard.querySelectorAll('.luker-bsum-warn')).toHaveLength(1);
-
-        // Turning off all 5 Q&A sources triggers no-source warning and marks qaFloors dormant
-        const sourceChecks = Array.from(page.el.querySelectorAll('[data-field-key="qaSources"] [role="checkbox"]'));
-        expect(sourceChecks).toHaveLength(5);
-        for (const cb of sourceChecks) cb.click();
-        expect(qaCard.querySelectorAll('.luker-bsum-warn')).toHaveLength(2);
-        expect(page.el.querySelector('[data-field-key="qaFloors"]').classList.contains('luker-bsum-field-dormant')).toBe(true);
-
-        // Changing floors select updates Q&A summary live
-        const floorsSelect = page.el.querySelector('[data-field-key="qaFloors"] select');
-        const beforeFloorsText = qaCard.textContent;
-        floorsSelect.value = 'all';
-        floorsSelect.dispatchEvent(new Event('change'));
-        expect(qaCard.textContent).not.toBe(beforeFloorsText);
-
-        page.destroy();
-        page.el.remove();
     });
 });

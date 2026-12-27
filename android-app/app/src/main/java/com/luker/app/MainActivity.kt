@@ -80,6 +80,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONArray
@@ -163,14 +164,23 @@ class MainActivity : AppCompatActivity() {
     private var lastAppliedImeOverlapBottom: Int = -1
     @Volatile
     private var backgroundKeepAliveEnabled: Boolean = false
+    @Volatile
+    private var generationActive: Boolean = false
+    @Volatile
+    private var localGenerationServiceElevated: Boolean = false
+    @Volatile
+    private var activityForeground: Boolean = false
+    @Volatile
+    private var pendingReloadAfterBackgroundRendererExit: Boolean = false
+    private val memoryPressureListener: (JSONObject) -> Unit = { detail ->
+        dispatchNativeHealthEvent(detail)
+    }
+    private val diagnosticsExportInFlight = AtomicBoolean(false)
     private val forceWebViewVisibleRunnable = Runnable {
-        if (!backgroundKeepAliveEnabled || isFinishing || isDestroyed) return@Runnable
-        if (!this::webView.isInitialized) return@Runnable
-        try {
-            webView.dispatchWindowVisibilityChanged(View.VISIBLE)
-        } catch (t: Throwable) {
-            Log.w(tag, "Failed to force WebView VISIBLE for background keep-alive", t)
-        }
+        applyForcedWebViewVisible()
+    }
+    private val forceWebViewVisibleRetryRunnable = Runnable {
+        applyForcedWebViewVisible()
     }
     private val bootstrapSequence = AtomicInteger(0)
     private val recentHttpAuthAttempts = mutableMapOf<Pair<String, String>, LukerHttpAuthStore.Credentials>()
@@ -263,7 +273,7 @@ class MainActivity : AppCompatActivity() {
             Log.w(tag, "Notification permission denied. Foreground runtime notification may be hidden.")
             LukerEndpointStatusNotification.clear(applicationContext)
         } else {
-            LukerEndpointStatusNotification.sync(applicationContext)
+            syncEndpointStatusNotification()
         }
     }
     private val saveFileLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -482,7 +492,18 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
 
-                val requiredRuntimePermissions = requestedResources
+                val allowedResources = LukerMediaPermissionPolicy.filterAllowedMediaResources(
+                    requestOrigin = request.origin?.toString(),
+                    activeEndpointOrigin = resolveAppOrigin(),
+                    requestedResources = requestedResources,
+                    topLevelUrl = webView.url ?: "",
+                )
+                if (allowedResources.isEmpty()) {
+                    request.deny()
+                    return
+                }
+
+                val requiredRuntimePermissions = allowedResources
                     .flatMap { resource ->
                         when (resource) {
                             PermissionRequest.RESOURCE_AUDIO_CAPTURE -> listOf(Manifest.permission.RECORD_AUDIO)
@@ -492,22 +513,17 @@ class MainActivity : AppCompatActivity() {
                     }
                     .distinct()
 
-                if (requiredRuntimePermissions.isEmpty()) {
-                    request.grant(requestedResources)
-                    return
-                }
-
                 val allGranted = requiredRuntimePermissions.all { permission ->
                     ContextCompat.checkSelfPermission(this@MainActivity, permission) == PackageManager.PERMISSION_GRANTED
                 }
                 if (allGranted) {
-                    request.grant(requestedResources)
+                    request.grant(allowedResources.toTypedArray())
                     return
                 }
 
                 pendingWebPermissionRequest?.deny()
                 pendingWebPermissionRequest = request
-                pendingWebPermissionResources = requestedResources
+                pendingWebPermissionResources = allowedResources.toTypedArray()
                 webPermissionLauncher.launch(requiredRuntimePermissions.toTypedArray())
             }
 
@@ -578,7 +594,17 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                val previousOrigin = LukerExternalLinkPolicy.originOf(currentWebViewUrl)
+                val nextOrigin = LukerExternalLinkPolicy.originOf(url)
+                if (previousOrigin.isNotEmpty() && previousOrigin != nextOrigin) {
+                    closePopupWindow()
+                    pendingPopupWebView?.let { discardPopupWebView(it) }
+                }
                 currentWebViewUrl = url
+                if (generationActive) {
+                    generationActive = false
+                    syncKeepAliveService()
+                }
                 if (!LukerEndpointConfig.load(applicationContext).needsEndpointSetup) {
                     LukerCdpCollector.updateAllowedOrigin(resolveCurrentCaptureOrigin())
                 }
@@ -660,12 +686,35 @@ class MainActivity : AppCompatActivity() {
                     null
                 }
                 val url = runCatching { view?.url }.getOrNull()
-                Log.w(tag, "WebView render process gone (didCrash=$crashed, url=$url)")
+                val foregroundAtExit = activityForeground
+                val memorySnapshot = LukerDiagnosticsExporter.collectMemorySnapshot(applicationContext)
+                val memoryAtExit = memorySnapshot.toSummaryText()
+                val compactMemoryAtExit = memorySnapshot.toCompactLine()
+                val processMemoryJson = memorySnapshot.toProcessMemoryJson()
+                val systemMemoryJson = memorySnapshot.toSystemMemoryJson()
+                val cdpSeries = LukerCdpCollector.recentMetricsSeriesJson()
+                val recoveryDecision = LukerNativeHealthStore.shared.recordRendererExit(
+                    didCrash = crashed,
+                    foreground = foregroundAtExit,
+                    rendererPriorityAtExit = rendererPriority,
+                    memorySummary = compactMemoryAtExit,
+                    cdpSeriesJson = cdpSeries,
+                    processMemory = processMemoryJson,
+                    systemMemory = systemMemoryJson,
+                )
+                Log.w(tag, "WebView render process gone (didCrash=$crashed, priority=$rendererPriority, foreground=$foregroundAtExit, recovery=$recoveryDecision, url=$url)")
+                if (generationActive) {
+                    generationActive = false
+                    syncKeepAliveService()
+                }
                 runCatching {
                     (view?.parent as? ViewGroup)?.removeView(view)
                     view?.destroy()
                 }
-                LukerDebugTrail.append("native", "renderProcessGone didCrash=$crashed url=$url")
+                LukerDebugTrail.append(
+                    "native",
+                    "renderProcessGone didCrash=$crashed priority=${rendererPriority ?: -1} foreground=$foregroundAtExit recovery=$recoveryDecision url=$url $compactMemoryAtExit",
+                )
                 startCaptureThread("luker-webview-crash") {
                     val savedTrace = LukerCdpCapture.finalizeTrace()
                     if (savedTrace != null) {
@@ -676,6 +725,8 @@ class MainActivity : AppCompatActivity() {
                         webViewUrl = url,
                         didCrash = crashed,
                         rendererPriorityAtExit = rendererPriority,
+                        foregroundAtExit = foregroundAtExit,
+                        memorySnapshotAtExit = memoryAtExit,
                     )
                     val cdpSnapshot = LukerCdpCollector.harvestForCrash(applicationContext)
                     // Go through the shared enrichment helper instead of
@@ -690,7 +741,17 @@ class MainActivity : AppCompatActivity() {
                         if (isFinishing || isDestroyed) {
                             return@post
                         }
-                        showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                        if (recoveryDecision == LukerNativeHealthStore.RecoveryDecision.AUTO_RELOAD) {
+                            if (!foregroundAtExit && !crashed && !activityForeground) {
+                                pendingReloadAfterBackgroundRendererExit = true
+                                LukerDebugTrail.append("native", "renderProcessGone deferred-reload reason=background-reclaim")
+                            } else {
+                                pendingReloadAfterBackgroundRendererExit = false
+                                recreate()
+                            }
+                        } else {
+                            showWebViewCrashDialog(enriched.report, enriched.reportFile)
+                        }
                     }
                 }
                 return true
@@ -716,7 +777,7 @@ class MainActivity : AppCompatActivity() {
             if (isFinishing || isDestroyed) {
                 return@post
             }
-            val fullReportFile = writeFullReportFile(crash.report) ?: crash.reportFile
+            val fullReportFile = resolveReportFile(crash.report, crash.reportFile)
             showReportDialog(
                 titleRes = R.string.crash_report_dialog_title,
                 introRes = R.string.crash_report_dialog_intro,
@@ -1154,35 +1215,43 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setGenerationActive(active: Boolean) {
+            runOnUiThread {
+                applyGenerationActive(active)
+            }
+        }
+
+        @JavascriptInterface
         fun setDebugRecordingEnabled(enabled: Boolean): Boolean {
-            val wasEnabled = LukerAndroidDebugConfig.isEnabled(applicationContext)
             LukerAndroidDebugConfig.setEnabled(applicationContext, enabled)
             LukerLogcatTail.setEnabled(applicationContext, enabled)
             LukerDebugTrail.append("native", "debug-recording $enabled")
 
-            // Chromium's WebView debugging switch is process-global and
-            // unreversible — once armed we can't tear it down for this
-            // process. So we honor the user's *intent*: on enable, arm
-            // right now so the CDP collector is running for any future
-            // renderer; on disable, we can only stop the logcat tail
-            // and let the debug switch stay hot until the next cold
-            // start (LukerApplication.initDebugRecording reads the pref
-            // again then).
-            //
-            // Returns true iff the caller needs to prompt the user to
-            // restart the app for the change to fully take effect against
-            // the currently loaded WebView. That is: the enable path,
-            // because the current renderer was created before the
-            // devtools server was up and Chromium will not retrofit
-            // attach it. Toggling off never has a "restart to take
-            // effect" story that helps the user, so we return false.
-            return if (enabled && !wasEnabled) {
-                val app = application as? LukerApplication
-                app?.armWebViewCdp()
-                true
+            val targetMode = if (enabled) {
+                LukerCdpCollector.Mode.FULL_RECORDING
             } else {
-                false
+                LukerCdpCollector.Mode.METRICS_ONLY
             }
+            if (!LukerCdpCollector.started) {
+                return if (enabled) {
+                    (application as? LukerApplication)?.armWebViewCdp(targetMode)
+                    true
+                } else {
+                    false
+                }
+            }
+            val hotSwitched = LukerCdpCollector.setMode(targetMode)
+            return !hotSwitched
+        }
+
+        @JavascriptInterface
+        fun getNativeHealthSnapshot(): String {
+            return LukerNativeHealthStore.shared.buildHealthSnapshotJson(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun consumePendingRendererExit(): String? {
+            return LukerNativeHealthStore.shared.consumePendingRendererExitJson()
         }
 
         // Frontend reads this on load to reflect the *native-side* truth
@@ -1208,9 +1277,7 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun exportDiagnosticsBundle() {
-            runOnUiThread {
-                exportAndShareDiagnosticsBundle(R.string.debug_export_share_subject)
-            }
+            exportAndShareDiagnosticsBundle(R.string.debug_export_share_subject)
         }
 
         /**
@@ -1359,6 +1426,16 @@ class MainActivity : AppCompatActivity() {
      * UI thread, so the call is posted there; the page may have navigated away
      * in the meantime, hence the `window.LukerDebugCapture &&` guard.
      */
+    private fun dispatchNativeHealthEvent(detail: JSONObject) {
+        if (!this::webView.isInitialized || isDestroyed) return
+        val script = "window.dispatchEvent(new CustomEvent('luker:native-health', { detail: $detail }));"
+        webView.post {
+            if (!isDestroyed && !isFinishing && this::webView.isInitialized) {
+                webView.evaluateJavascript(script, null)
+            }
+        }
+    }
+
     private fun notifyDebugCapture(fn: String, kind: String? = null, message: String? = null) {
         if (!this::webView.isInitialized || isDestroyed) return
         val args = when {
@@ -1377,36 +1454,166 @@ class MainActivity : AppCompatActivity() {
     private var lastAppliedStatusBarColor: Int? = null
     private var lastAppliedNavigationBarColor: Int? = null
 
+    private fun isGenerationKeepAliveHeld(): Boolean {
+        return backgroundKeepAliveEnabled && generationActive
+    }
+
     private fun applyBackgroundKeepAlive(enabled: Boolean) {
-        if (backgroundKeepAliveEnabled == enabled) {
-            syncRemoteKeepAliveService()
+        val changed = backgroundKeepAliveEnabled != enabled
+        backgroundKeepAliveEnabled = enabled
+        if (!enabled) {
+            generationActive = false
+            cancelForceWebViewVisibleCallbacks()
+            setWebBackgroundState(false)
+        }
+        if (changed) {
+            LukerDebugTrail.append("native", "keepalive enabled=$enabled")
+        }
+        syncWebViewRendererPriority()
+        syncKeepAliveService()
+    }
+
+    private fun applyGenerationActive(active: Boolean) {
+        if (generationActive == active) {
             return
         }
-        backgroundKeepAliveEnabled = enabled
-        syncRemoteKeepAliveService()
-        if (!this::webView.isInitialized) return
-        if (!enabled) {
-            webView.removeCallbacks(forceWebViewVisibleRunnable)
+        generationActive = active
+        LukerDebugTrail.append(
+            "native",
+            "keepalive generationActive=$active enabled=$backgroundKeepAliveEnabled",
+        )
+        syncKeepAliveService()
+        if (!activityForeground && isGenerationKeepAliveHeld()) {
+            scheduleForceWebViewVisible()
         }
     }
 
-    private fun syncRemoteKeepAliveService() {
-        val selection = LukerEndpointConfig.load(applicationContext)
+    private fun isRemoteKeepAliveActive(
+        selection: LukerEndpointConfig.Selection = LukerEndpointConfig.load(applicationContext),
+    ): Boolean {
+        return !selection.usesDefaultLocalRuntime &&
+            selection.hasConfiguredEndpoint &&
+            backgroundKeepAliveEnabled
+    }
+
+    private fun syncEndpointStatusNotification(
+        selection: LukerEndpointConfig.Selection = LukerEndpointConfig.load(applicationContext),
+    ) {
+        LukerEndpointStatusNotification.sync(
+            applicationContext,
+            selection = selection,
+            suppressed = isRemoteKeepAliveActive(selection),
+        )
+    }
+
+    private fun syncKeepAliveService(
+        selection: LukerEndpointConfig.Selection = LukerEndpointConfig.load(applicationContext),
+    ) {
+        val holdGeneration = isGenerationKeepAliveHeld()
         if (selection.usesDefaultLocalRuntime) {
+            LukerEndpointStatusNotification.clear(applicationContext)
+            if (holdGeneration) {
+                localGenerationServiceElevated = true
+                LukerRuntimeForegroundService.start(
+                    applicationContext,
+                    remoteMode = false,
+                    generationActive = true,
+                )
+            } else if (localGenerationServiceElevated) {
+                localGenerationServiceElevated = false
+                LukerRuntimeForegroundService.start(
+                    applicationContext,
+                    remoteMode = false,
+                    generationActive = false,
+                )
+            }
             return
         }
-        if (selection.hasConfiguredEndpoint && backgroundKeepAliveEnabled) {
-            LukerRuntimeForegroundService.start(applicationContext, remoteMode = true)
+        localGenerationServiceElevated = false
+        if (isRemoteKeepAliveActive(selection)) {
+            LukerEndpointStatusNotification.clear(applicationContext)
+            LukerRuntimeForegroundService.start(
+                applicationContext,
+                remoteMode = true,
+                generationActive = holdGeneration,
+            )
         } else {
             LukerRuntimeForegroundService.stop(applicationContext)
+            LukerEndpointStatusNotification.sync(applicationContext, selection)
         }
+    }
+
+    private fun syncWebViewRendererPriority() {
+        if (!this::webView.isInitialized) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val waivedWhenNotVisible = !backgroundKeepAliveEnabled
+            runCatching {
+                webView.setRendererPriorityPolicy(
+                    WebView.RENDERER_PRIORITY_IMPORTANT,
+                    waivedWhenNotVisible,
+                )
+            }.onFailure { t ->
+                Log.w(tag, "Failed to update WebView renderer priority policy", t)
+            }
+        }
+    }
+
+    private fun applyForcedWebViewVisible() {
+        if (!backgroundKeepAliveEnabled || activityForeground || isFinishing || isDestroyed) return
+        if (!this::webView.isInitialized) return
+        try {
+            webView.dispatchWindowVisibilityChanged(View.VISIBLE)
+        } catch (t: Throwable) {
+            Log.w(tag, "Failed to force WebView VISIBLE for background keep-alive", t)
+        }
+    }
+
+    private fun cancelForceWebViewVisibleCallbacks() {
+        if (!this::webView.isInitialized) return
+        webView.removeCallbacks(forceWebViewVisibleRunnable)
+        webView.removeCallbacks(forceWebViewVisibleRetryRunnable)
     }
 
     private fun scheduleForceWebViewVisible() {
         if (!backgroundKeepAliveEnabled) return
         if (!this::webView.isInitialized) return
-        webView.removeCallbacks(forceWebViewVisibleRunnable)
-        webView.postDelayed(forceWebViewVisibleRunnable, 1000L)
+        cancelForceWebViewVisibleCallbacks()
+        // Dispatch early before OS freezer grace windows elapse, then re-assert
+        // after ViewRootImpl finishes asynchronous window-hide traversal.
+        webView.postDelayed(forceWebViewVisibleRunnable, 300L)
+        webView.postDelayed(forceWebViewVisibleRetryRunnable, 1000L)
+    }
+
+    private fun setWebBackgroundState(inBackground: Boolean) {
+        if (!this::webView.isInitialized || isDestroyed) return
+        val flag = if (inBackground) "true" else "false"
+        val script = """
+            (function() {
+                try {
+                    var styleId = 'luker-android-background-style';
+                    if ($flag && !document.getElementById(styleId)) {
+                        var parent = document.head || document.documentElement;
+                        if (parent) {
+                            var style = document.createElement('style');
+                            style.id = styleId;
+                            style.textContent =
+                                'html.luker-android-background *, html.luker-android-background *::before, html.luker-android-background *::after {' +
+                                ' animation-play-state: paused !important; transition-duration: 0s !important; }' +
+                                ' html.luker-android-background * { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }';
+                            parent.appendChild(style);
+                        }
+                    }
+                    if (document.documentElement) {
+                        document.documentElement.classList.toggle('luker-android-background', $flag);
+                    }
+                } catch (_) {}
+            })();
+        """.trimIndent()
+        webView.post {
+            if (!isDestroyed && this::webView.isInitialized) {
+                webView.evaluateJavascript(script, null)
+            }
+        }
     }
 
     private fun applySystemBarsColor(statusBarColor: Int?, navigationBarColor: Int?) {
@@ -1624,13 +1831,39 @@ class MainActivity : AppCompatActivity() {
         streamSaveQueue.pump()
     }
 
+    override fun onResume() {
+        super.onResume()
+        activityForeground = true
+        cancelForceWebViewVisibleCallbacks()
+        setWebBackgroundState(false)
+        if (pendingReloadAfterBackgroundRendererExit) {
+            pendingReloadAfterBackgroundRendererExit = false
+            LukerDebugTrail.append("native", "lifecycle onResume reload-after-background-renderer-exit")
+            recreate()
+            return
+        }
+        LukerCdpCollector.setForeground(true)
+        (application as? LukerApplication)?.setMemoryPressureListener(memoryPressureListener)
+        LukerDebugTrail.append("native", "lifecycle onResume")
+    }
+
     override fun onPause() {
         super.onPause()
+        activityForeground = false
+        LukerCdpCollector.setForeground(false)
+        (application as? LukerApplication)?.clearMemoryPressureListener(memoryPressureListener)
+        LukerDebugTrail.append("native", "lifecycle onPause")
         scheduleForceWebViewVisible()
     }
 
     override fun onStop() {
         super.onStop()
+        LukerCdpCollector.setForeground(false)
+        (application as? LukerApplication)?.clearMemoryPressureListener(memoryPressureListener)
+        LukerDebugTrail.append("native", "lifecycle onStop")
+        if (backgroundKeepAliveEnabled) {
+            setWebBackgroundState(true)
+        }
         scheduleForceWebViewVisible()
     }
 
@@ -1872,14 +2105,7 @@ class MainActivity : AppCompatActivity() {
                         }
                       }
                     } else if (m.type === 'attributes' && m.target && m.target.tagName === 'IFRAME') {
-                      const iframe = m.target;
-                      try {
-                        const childWin = iframe.contentWindow;
-                        if (childWin) {
-                          try { delete childWin.__lukerAndroidDownloadBridgeApplied; } catch (_) {}
-                        }
-                      } catch (_) {}
-                      tryApplyToIframe(iframe);
+                      tryApplyToIframe(m.target);
                     }
                   }
                 });
@@ -2681,10 +2907,15 @@ class MainActivity : AppCompatActivity() {
         popup.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
+            allowFileAccess = false
+            allowContentAccess = false
             mediaPlaybackRequiresUserGesture = false
-            setSupportMultipleWindows(true)
+            setSupportMultipleWindows(false)
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
         }
         popup.webViewClient = object : WebViewClient() {
             private var awaitingFirstNavigation = decideFirstNavigation
@@ -2917,6 +3148,8 @@ class MainActivity : AppCompatActivity() {
         if (isFinishing || isDestroyed) {
             return
         }
+        closePopupWindow()
+        pendingPopupWebView?.let { discardPopupWebView(it) }
         endpointFailureDialog?.dismiss()
         endpointFailureDialog = null
         endpointFailureDialogUrl = null
@@ -2925,7 +3158,6 @@ class MainActivity : AppCompatActivity() {
         val selection = LukerEndpointConfig.load(applicationContext)
         val bootstrapToken = bootstrapSequence.incrementAndGet()
         runtimeFailureDialogShown = false
-        LukerEndpointStatusNotification.sync(applicationContext, selection)
 
         if (selection.needsEndpointSetup) {
             if (this::dataLocationCoordinator.isInitialized) {
@@ -2934,8 +3166,12 @@ class MainActivity : AppCompatActivity() {
             }
             currentWebViewUrl = null
             backgroundKeepAliveEnabled = false
-            webView.removeCallbacks(forceWebViewVisibleRunnable)
+            generationActive = false
+            localGenerationServiceElevated = false
+            cancelForceWebViewVisibleCallbacks()
+            syncWebViewRendererPriority()
             LukerRuntimeForegroundService.stop(applicationContext)
+            LukerEndpointStatusNotification.clear(applicationContext)
             LukerCdpCollector.updateAllowedOrigin("")
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             webView.stopLoading()
@@ -2961,12 +3197,14 @@ class MainActivity : AppCompatActivity() {
                 dataLocationCoordinator.hideAllOverlays()
             }
             val baseUrl = selection.resolveBaseUrlOrNull() ?: return
-            syncRemoteKeepAliveService()
+            syncKeepAliveService(selection)
             loadingText.text = getString(R.string.loading_custom_endpoint, baseUrl)
             webView.stopLoading()
             webView.loadUrl(baseUrl)
             return
         }
+
+        LukerEndpointStatusNotification.clear(applicationContext)
 
         if (BuildConfig.IS_LITE) {
             if (this::dataLocationCoordinator.isInitialized) {
@@ -3231,6 +3469,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 LukerEndpointConfig.saveCustom(applicationContext, normalizedEndpoint)
                 backgroundKeepAliveEnabled = false
+                generationActive = false
+                localGenerationServiceElevated = false
+                syncWebViewRendererPriority()
                 Toast.makeText(
                     this,
                     getString(R.string.endpoint_saved, normalizedEndpoint),
@@ -3244,14 +3485,23 @@ class MainActivity : AppCompatActivity() {
                 if (selection.isLite) {
                     LukerEndpointConfig.clear(applicationContext)
                     backgroundKeepAliveEnabled = false
+                    generationActive = false
+                    localGenerationServiceElevated = false
+                    syncWebViewRendererPriority()
                     Toast.makeText(
                         this,
                         getString(R.string.endpoint_lite_cleared),
                         Toast.LENGTH_SHORT,
                     ).show()
                 } else {
-                    applyBackgroundKeepAlive(false)
                     LukerEndpointConfig.resetToDefault(applicationContext)
+                    backgroundKeepAliveEnabled = false
+                    generationActive = false
+                    localGenerationServiceElevated = false
+                    cancelForceWebViewVisibleCallbacks()
+                    syncWebViewRendererPriority()
+                    LukerRuntimeForegroundService.stop(applicationContext)
+                    LukerEndpointStatusNotification.clear(applicationContext)
                     Toast.makeText(
                         this,
                         getString(R.string.endpoint_reset_default_done),
@@ -3393,7 +3643,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showRuntimeFailureDialog(report: String, reportFile: File?) {
-        val fullReportFile = writeFullReportFile(report) ?: reportFile
+        val fullReportFile = resolveReportFile(report, reportFile)
         showReportDialog(
             titleRes = R.string.runtime_error_dialog_title,
             introRes = R.string.runtime_error_dialog_intro,
@@ -3404,7 +3654,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWebViewCrashDialog(report: String, reportFile: File?) {
-        val fullReportFile = writeFullReportFile(report) ?: reportFile
+        val fullReportFile = resolveReportFile(report, reportFile)
         showReportDialog(
             titleRes = R.string.webview_crash_dialog_title,
             introRes = R.string.webview_crash_dialog_intro,
@@ -3439,38 +3689,76 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle(titleRes)
             .setMessage(message)
-            .setPositiveButton(R.string.diagnostics_export_bundle) { _, _ ->
-                exportAndShareDiagnosticsBundle(shareSubjectRes)
-            }
+            .setPositiveButton(R.string.diagnostics_export_bundle, null)
             .setNegativeButton(R.string.crash_dialog_close, null)
             .setOnDismissListener { onDismiss?.invoke() }
             .setCancelable(false)
-            .show()
+            .create()
+        dialog.setOnShowListener {
+            val exportButton = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            exportButton?.setOnClickListener {
+                exportButton.isEnabled = false
+                exportAndShareDiagnosticsBundle(shareSubjectRes) { exported ->
+                    if (exported) {
+                        if (dialog.isShowing) {
+                            dialog.dismiss()
+                        }
+                    } else if (dialog.isShowing) {
+                        exportButton.isEnabled = true
+                    }
+                }
+            }
+        }
+        dialog.show()
     }
 
-    private fun exportAndShareDiagnosticsBundle(shareSubjectRes: Int) {
-        runCatching {
-            val export = LukerDiagnosticsExporter.exportTo(applicationContext)
-            val intent = Intent(export.intent).apply {
-                putExtra(Intent.EXTRA_SUBJECT, getString(shareSubjectRes))
-            }
-            startActivity(Intent.createChooser(intent, getString(R.string.diagnostics_export_bundle)))
-            Toast.makeText(
-                this,
-                getString(R.string.diagnostics_export_saved, export.zip.absolutePath),
-                Toast.LENGTH_LONG,
-            ).show()
-        }.onFailure { t ->
-            Log.w(tag, "Failed to export diagnostics bundle", t)
-            Toast.makeText(
-                this,
-                getString(R.string.diagnostics_export_failed, t.message ?: t.javaClass.simpleName),
-                Toast.LENGTH_LONG,
-            ).show()
+    private fun exportAndShareDiagnosticsBundle(
+        shareSubjectRes: Int,
+        onCompleted: ((Boolean) -> Unit)? = null,
+    ) {
+        if (!diagnosticsExportInFlight.compareAndSet(false, true)) {
+            return
         }
+        val appContext = applicationContext
+        startCaptureThread("luker-diagnostics-export") {
+            val outcome = runCatching { LukerDiagnosticsExporter.exportTo(appContext) }
+            diagnosticsExportInFlight.set(false)
+            runOnUiThread {
+                if (isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                outcome.onSuccess { export ->
+                    val intent = Intent(export.intent).apply {
+                        putExtra(Intent.EXTRA_SUBJECT, getString(shareSubjectRes))
+                    }
+                    startActivity(Intent.createChooser(intent, getString(R.string.diagnostics_export_bundle)))
+                    Toast.makeText(
+                        this,
+                        getString(R.string.diagnostics_export_saved, export.zip.absolutePath),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    onCompleted?.invoke(true)
+                }.onFailure { t ->
+                    Log.w(tag, "Failed to export diagnostics bundle", t)
+                    Toast.makeText(
+                        this,
+                        getString(R.string.diagnostics_export_failed, t.message ?: t.javaClass.simpleName),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    onCompleted?.invoke(false)
+                }
+            }
+        }
+    }
+
+    private fun resolveReportFile(enriched: String, existingFile: File?): File? {
+        if (existingFile != null && existingFile.isFile) {
+            return existingFile
+        }
+        return writeFullReportFile(enriched)
     }
 
     private fun writeFullReportFile(enriched: String): File? {
@@ -3495,12 +3783,23 @@ class MainActivity : AppCompatActivity() {
             dataLocationCoordinator.dismissDialogs(tearingDown = true)
         }
         LukerCdpCapture.setOnTraceStateChanged(null)
-        if (this::webView.isInitialized) {
-            webView.removeCallbacks(forceWebViewVisibleRunnable)
-        }
+        (application as? LukerApplication)?.clearMemoryPressureListener(memoryPressureListener)
+        cancelForceWebViewVisibleCallbacks()
         backgroundKeepAliveEnabled = false
-        if (isFinishing && !LukerEndpointConfig.load(applicationContext).usesDefaultLocalRuntime) {
-            LukerRuntimeForegroundService.stop(applicationContext)
+        generationActive = false
+        val wasLocalElevated = localGenerationServiceElevated
+        localGenerationServiceElevated = false
+        if (isFinishing) {
+            if (!LukerEndpointConfig.load(applicationContext).usesDefaultLocalRuntime) {
+                LukerRuntimeForegroundService.stop(applicationContext)
+                LukerEndpointStatusNotification.clear(applicationContext)
+            } else if (wasLocalElevated) {
+                LukerRuntimeForegroundService.start(
+                    applicationContext,
+                    remoteMode = false,
+                    generationActive = false,
+                )
+            }
         }
         endpointDialog?.dismiss()
         endpointDialog = null

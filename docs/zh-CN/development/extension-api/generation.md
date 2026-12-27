@@ -4,7 +4,7 @@
 
 ## 发送 LLM 请求
 
-推荐使用 `context.generateTask` —— 一次调用同时处理 profile 解析、世界书激活、prompt 组装、分发与响应归一化。Luker 内置的 search-tools、completion-preset-assistant、character-editor-assistant、记忆图、orchestrator 均通过它发起 LLM 请求。第三方插件也应该用这个 API，而不是自己拼装 `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve`。
+推荐使用 `context.generateTask` —— 一次调用同时处理 profile 解析、世界书激活、prompt 组装、分发与响应归一化。Luker 内置的 workbench、card-app、search-tools、记忆图、orchestrator 均通过它发起 LLM 请求。第三方插件也应该用这个 API，而不是自己拼装 `sendOpenAIRequest` + `buildPresetAwarePromptMessages` + `connectionProfiles.resolve`。
 
 ::: info 为什么要统一成一个 API
 手动拼装意味着每个插件均得自行实现 profile 解析、世界书激活、家族分发（openai vs kobold/novel/textgen）、响应解析。`generateTask` 把这些均收敛到一处，无论底层 API 家族是哪种，均返回归一化的结果结构。
@@ -62,7 +62,7 @@ context.generateTask({
 }>
 ```
 
-`assistantText` 在 `generateTask` resolve 之前会经过正则处理：带 `pluginLanes: ['reply']` 的规则会在归一化之后就改写返回的文本。详见[正则规则作用范围](/zh-CN/features/regex-scope)。
+`assistantText` 在 `generateTask` resolve 之前会经过正则处理：带 `pluginLanes: ['reply']` 的规则会在归一化之后就改写返回的文本。详见[正则规则作用范围](/zh-CN/extensions/regex/scope)。
 
 ### `worldInfoSource` 模式
 
@@ -79,7 +79,7 @@ context.generateTask({
 
 ### 宏替换
 
-`substituteMacros` 默认为 `true`，`generateTask` 会在拼装前对每条 task 消息的字符串 `content` 跑一遍 `substituteParams`。这样插件请求里也能解析跟主聊天路径一致的 <span v-pre>`{{...}}`</span> 宏 —— 包括 Luker 内置宏（<span v-pre>`{{user}}`</span>、<span v-pre>`{{char}}`</span>、<span v-pre>`{{persona}}`</span>、<span v-pre>`{{datetime}}`</span>、<span v-pre>`{{random:a,b}}`</span> 等）和经由同一引擎注册的扩展宏（例如 MagVarUpdate 的 <span v-pre>`{{getvar::}}`</span> 系列）。
+`substituteMacros` 默认为 `true`，`generateTask` 会在拼装前对每条 task 消息的字符串 `content` 跑一遍 `substituteParams`。这样插件请求里也能解析跟主聊天路径一致的 <span v-pre>`{{...}}`</span> 宏 —— 包括 Luker 内置宏（<span v-pre>`{{user}}`</span>、<span v-pre>`{{char}}`</span>、<span v-pre>`{{persona}}`</span>、<span v-pre>`{{datetime}}`</span>、<span v-pre>`{{random:a,b}}`</span>、<span v-pre>`{{getvar::}}`</span> 等）以及通过 `MacroRegistry.registerMacro` 注册的扩展宏。
 
 带副作用的宏（<span v-pre>`{{setvar::}}`</span>、<span v-pre>`{{addvar::}}`</span>、<span v-pre>`{{incvar::}}`</span>、<span v-pre>`{{decvar::}}`</span>、<span v-pre>`{{deletevar::}}`</span>）会通过 `skipSideEffects: true` 直接剥除，否则插件每次请求均会重新触发这些写入并污染 `chat_metadata.variables`。
 
@@ -332,7 +332,7 @@ context.resolveTaskAi(options?: {
 }
 ```
 
-- **`role: 'auxiliary'`（默认）** —— 适用于后台辅助任务（记忆图抽取、联网搜索、AI 迭代等）：
+- **`role: 'auxiliary'`（默认）** —— 适用于后台辅助任务（记忆图抽取、联网搜索、工作台 AI 问问等）：
   - 连接按「单任务覆写 `ownConnection` → 插件默认 `pluginConnection` → 回退项 `fallbackConnection` → 全局后台辅助模型（`connectionManager.auxiliaryProfile`）→ 当前主对话连接（`''`，`connectionSource: 'main'`）」依次解析。
   - 预设按「单任务覆写 `ownPreset` → 插件默认 `pluginPreset` → 回退项 `fallbackPreset` → 全局后台预设覆写（`connectionManager.auxiliaryPreset`）→ 官方内置干净预设（`defaultBuiltin` 或 `plugin-only`）」依次解析，避免后台任务留空时误用主对话 RP 预设。
 - **`role: 'main'`** —— 适用于主笔或导演任务：
@@ -452,9 +452,9 @@ const calls = result.toolCalls.filter(c => allowedNames.has(c.name));
 
 ### 注意事项
 
-- `generateTask` 内部固定使用 `requestScope: 'extension_internal'`，你不再需要传这个字段。
+- `generateTask` 内部固定使用 `requestScope: 'extension_internal'`，调用方无需传入该字段。
 - 传了 `tools` 就隐含 `replaceTools: true`，没有单独的开关。
-- 推荐 API 不再暴露 `apiSettingsOverride` 路径。如果确实需要原始 override（高级用法），可以走 `connectionProfiles.resolve` 加底层 dispatcher，见 [底层参考](#底层参考)。
+- 需要原始覆盖参数时使用 `connectionProfiles.resolve` 配合底层 dispatcher，见 [底层参考](#底层参考)。
 
 ## 工具注册
 
@@ -499,12 +499,35 @@ context.unregisterFunctionTool('my_plugin_tool');
 |------|------|
 | `context.registerFunctionTool(tool)` | 将工具注册到全局注册表 |
 | `context.unregisterFunctionTool(name)` | 从全局注册表移除工具 |
+| `context.toolResult(parts)` | 构造携带文本与图片内容块的工具结果 |
 | `context.isToolCallingSupported()` | 检查当前 API/模型是否支持工具调用 |
 | `context.canPerformToolCalls(type)` | 检查指定请求类型是否可以执行工具调用 |
 
 ::: warning 全局工具 vs 单次请求工具
 `registerFunctionTool` 将工具添加到**全局注册表**——它们在主聊天中可供模型调用。`generateTask` 的 `tools` 参数仅为**该次请求**提供工具，不影响全局注册表。
 :::
+
+### 工具结果中的图片
+
+工具的 `action` 可以通过 `context.toolResult` 返回文本与图片：
+
+```js
+action: async (args) => {
+    const dataUrl = await captureScreenshot(args);
+    const [header, data] = dataUrl.split(',');
+    const mimeType = header.slice(5, header.indexOf(';'));
+    return context.toolResult([
+        { type: 'text', text: '已截取屏幕。' },
+        { type: 'image', data, mimeType },
+    ]);
+},
+```
+
+文本块使用 `{ type: 'text', text }`，图片块使用 `{ type: 'image', data, mimeType }`。`data` 为 base64 编码，`mimeType` 为 `image/*` 类型，两者均为必需。
+
+返回字符串或其他 JSON 值时保持原有行为。仅在模型需要接收图片内容时使用 `toolResult`。
+
+供应商适配器会将内容块转换为各自的请求格式：Claude 与 Gemini 在工具结果内携带图片，OpenAI Responses 在工具输出中携带图片，OpenAI Chat Completions 兼容供应商会将图片放入紧随工具结果的用户消息，纯文本工具调用也会将图片附带在同一条用户消息中。同一工具在这些供应商上无需编写额外代码。
 
 ## 底层参考
 

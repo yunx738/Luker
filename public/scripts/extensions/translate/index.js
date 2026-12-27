@@ -21,6 +21,7 @@ import { SlashCommandParser } from '../../slash-commands/SlashCommandParser.js';
 import { splitRecursive } from '../../utils.js';
 import { t } from '../../i18n.js';
 import { mountBehaviorSummary } from '../../lens-shared/behavior-summary.js';
+import { syncLukerSelect } from '../../lens-shared/select.js';
 import { buildTranslateSummaryModel } from './behavior-summary-model.js';
 import { autoModeOptions, createTranslateController } from './translate-controller.js';
 
@@ -254,9 +255,13 @@ function loadSettings() {
         }
     }
 
-    $(`#translation_provider option[value="${extension_settings.translate.provider}"]`).attr('selected', 'true');
-    $(`#translation_target_language option[value="${extension_settings.translate.target_language}"]`).attr('selected', 'true');
-    $(`#translation_auto_mode option[value="${extension_settings.translate.auto_mode}"]`).attr('selected', 'true');
+    $('#translation_provider').val(extension_settings.translate.provider);
+    $('#translation_target_language').val(extension_settings.translate.target_language);
+    $('#translation_auto_mode').val(extension_settings.translate.auto_mode);
+    for (const sel of ['#translation_provider', '#translation_target_language', '#translation_auto_mode']) {
+        const el = document.querySelector(sel);
+        if (el) syncLukerSelect(el);
+    }
     $('#deepl_api_endpoint').val(extension_settings.translate.deepl_endpoint).toggle(extension_settings.translate.provider === 'deepl');
     showKeysButton();
     refreshTranslateBehaviorSummary();
@@ -270,14 +275,16 @@ async function onTranslateInputMessageClick() {
     }
 
     if (!textarea.value) {
-        toastr.warning('Enter a message first');
+        toastr.warning(t`Enter a message first`);
         return;
     }
 
-    const toast = toastr.info('Input Message is translating', 'Please wait...');
+    const toast = toastr.info(t`Input Message is translating`, 'Please wait...');
     const translatedText = await translate(textarea.value, extension_settings.translate.internal_language);
-    textarea.value = translatedText;
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    if (typeof translatedText === 'string') {
+        textarea.value = translatedText;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     toastr.clear(toast);
 }
 
@@ -304,7 +311,7 @@ async function onTranslateChatClick() {
         await context.saveChat();
     } catch (error) {
         console.log(error);
-        toastr.error('Failed to translate chat');
+        toastr.error(t`Failed to translate chat`);
     } finally {
         translateChatExecuting = false;
     }

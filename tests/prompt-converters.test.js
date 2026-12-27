@@ -101,6 +101,11 @@ describe('convertTextCompletionPrompt', () => {
 
 
 describe('calculateClaudeBudgetTokens', () => {
+    test('missing effort returns null for both model kinds', () => {
+        expect(mod.calculateClaudeBudgetTokens(8192, undefined, true, true)).toBeNull();
+        expect(mod.calculateClaudeBudgetTokens(8192, undefined, true, false)).toBeNull();
+    });
+
     describe('adaptive model (Opus 4.6+)', () => {
         test('auto returns null', () => {
             expect(mod.calculateClaudeBudgetTokens(8192, 'auto', true, true)).toBeNull();
@@ -180,6 +185,37 @@ describe('calculateGoogleBudgetTokens', () => {
         expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gpt-4')).toBeNull();
     });
 
+    test('Gemini 4 Carbon and Argon use low, medium, and high thinking levels (no xhigh)', () => {
+        for (const model of ['gemini-4-carbon', 'gemini-4-argon']) {
+            expect(mod.calculateGoogleBudgetTokens(8192, 'auto', model)).toBeNull();
+            expect(mod.calculateGoogleBudgetTokens(8192, 'min', model)).toBe('low');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'low', model)).toBe('low');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'medium', model)).toBe('medium');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'high', model)).toBe('high');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'max', model)).toBe('high');
+        }
+    });
+
+    test('Gemini 4 Hydrogen and Neon support xhigh for max effort', () => {
+        for (const model of ['gemini-4-hydrogen', 'gemini-4-neon']) {
+            expect(mod.calculateGoogleBudgetTokens(8192, 'auto', model)).toBeNull();
+            expect(mod.calculateGoogleBudgetTokens(8192, 'min', model)).toBe('low');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'low', model)).toBe('low');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'medium', model)).toBe('medium');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'high', model)).toBe('high');
+            expect(mod.calculateGoogleBudgetTokens(8192, 'max', model)).toBe('xhigh');
+        }
+    });
+
+    test('Gemini Helium supports minimal through xhigh thinking levels', () => {
+        expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-helium')).toBeNull();
+        expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-helium')).toBe('minimal');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'low', 'gemini-helium')).toBe('low');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gemini-helium')).toBe('medium');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'high', 'gemini-helium')).toBe('high');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-helium')).toBe('xhigh');
+    });
+
     describe('gemini-3 flash', () => {
         test('auto returns null', () => expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-3.5-flash')).toBeNull());
 
@@ -199,6 +235,13 @@ describe('calculateGoogleBudgetTokens', () => {
         expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-3.7-flash')).toBe('low');
         expect(mod.calculateGoogleBudgetTokens(8192, 'medium', 'gemini-3.7-flash')).toBe('medium');
         expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-3.7-flash')).toBe('high');
+    });
+
+    test('Gemini 3.8 Flash uses Gemini 3 thinking levels without minimal', () => {
+        expect(mod.calculateGoogleBudgetTokens(8192, 'auto', 'gemini-3.8-flash')).toBeNull();
+        expect(mod.calculateGoogleBudgetTokens(8192, 'min', 'gemini-3.8-flash')).toBe('low');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'low', 'gemini-3.8-flash')).toBe('low');
+        expect(mod.calculateGoogleBudgetTokens(8192, 'max', 'gemini-3.8-flash')).toBe('high');
     });
 
     test('Gemini 3.6 Flash uses Gemini 3 thinking levels', () => {
@@ -447,16 +490,39 @@ describe('embedOpenRouterMedia', () => {
         });
     });
 
-    test('defaults to mp3 for unknown audio mime types', () => {
-        const messages = [{
+    test('maps all 7 supported audio MIME formats and throws on unknown MIME types', () => {
+        const cases = [
+            ['audio/mpeg', 'mp3'],
+            ['audio/wav', 'wav'],
+            ['audio/ogg', 'ogg'],
+            ['audio/flac', 'flac'],
+            ['audio/aac', 'aac'],
+            ['audio/mp4', 'm4a'],
+            ['audio/aiff', 'aiff'],
+        ];
+        for (const [mime, expectedFormat] of cases) {
+            const messages = [{
+                role: 'user',
+                content: [{
+                    type: 'audio_url',
+                    audio_url: { url: `data:${mime};base64,BBBB` },
+                }],
+            }];
+            mod.embedOpenRouterMedia(messages);
+            expect(messages[0].content[0]).toEqual({
+                type: 'input_audio',
+                input_audio: { format: expectedFormat, data: 'BBBB' },
+            });
+        }
+
+        const unsupported = [{
             role: 'user',
             content: [{
                 type: 'audio_url',
-                audio_url: { url: 'data:audio/ogg;base64,BBBB' },
+                audio_url: { url: 'data:audio/amr;base64,CCCC' },
             }],
         }];
-        mod.embedOpenRouterMedia(messages);
-        expect(messages[0].content[0].input_audio.format).toBe('mp3');
+        expect(() => mod.embedOpenRouterMedia(unsupported)).toThrow(/Unsupported inline audio MIME type: audio\/amr/);
     });
 
     test('skips non-data-URL audio', () => {
@@ -1015,6 +1081,295 @@ describe('addOpenRouterSignatures', () => {
         expect(messages[0].reasoning_details).toHaveLength(1);
         expect(messages[0].reasoning_details[0].data).toBe('legacysig');
         expect(messages[0].signature).toBeUndefined();
+    });
+
+    test('detects OpenAI GPT/o-series and xAI Grok formats case-insensitively', () => {
+        const cases = [
+            ['Google/Gemini-2.5-Pro', 'google-gemini-v1'],
+            ['Anthropic/Claude-Sonnet-4', 'anthropic-claude-v1'],
+            ['OpenAI/GPT-5', 'openai-responses-v1'],
+            ['openai/o3-mini', 'openai-responses-v1'],
+            ['X-AI/Grok-4', 'xai-responses-v1'],
+        ];
+        for (const [model, expectedFormat] of cases) {
+            const messages = [{ role: 'assistant', content: 'hi', signature: 'sig123' }];
+            mod.addOpenRouterSignatures(messages, model);
+            expect(messages[0].reasoning_details[0].format).toBe(expectedFormat);
+        }
+    });
+});
+
+describe('serializeOutboundMessagesForSource', () => {
+    const richAssistantMessage = {
+        role: 'assistant',
+        content: 'hello',
+        name: 'Alice',
+        refusal: null,
+        reasoning: 'internal-cot',
+        reasoning_content: 'provider-cot',
+        signature: 'sig-1',
+        reasoning_signature: 'legacy-sig-1',
+        reasoning_duration: 1200,
+        reasoning_type: 'model',
+        reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd-1', data: 'enc' }],
+        reasoning_blocks: [{ type: 'thinking', thinking: 't', signature: 's' }],
+        native_parts: [{ text: 'hello' }],
+        native_content_blocks: [{ type: 'text', text: 'hello' }],
+        responses_output_items: [{ type: 'message', id: 'm1' }],
+        invocations: [{ id: 'inv-1' }],
+        tool_invocations: [{ id: 'tinv-1' }],
+        standalone_tool_turn: true,
+        tool_origin_name: 'Alice',
+        sourceFloorIndex: 3,
+        applyPluginRegex: false,
+        substituteMacros: false,
+        _round: 2,
+        prefix: true,
+        partial: true,
+        tool_plan: 'plan-step',
+        tool_calls: [{
+            id: 'tc1',
+            index: 0,
+            type: 'function',
+            function: { name: 'lookup', arguments: '{}' },
+            signature: 'tc-sig',
+            thoughtSignature: 'tc-thought-sig',
+            extra_content: { google: { thought_signature: 'g-sig' } },
+            x_tool_ext: 'tool-meta',
+        }],
+    };
+
+    const ALL_INTERNAL_MESSAGE_KEYS = [
+        'signature',
+        'reasoning_signature',
+        'reasoning_duration',
+        'reasoning_type',
+        'reasoning_blocks',
+        'native_parts',
+        'native_content_blocks',
+        'responses_output_items',
+        'invocations',
+        'tool_invocations',
+        'standalone_tool_turn',
+        'tool_origin_name',
+        'sourceFloorIndex',
+        'applyPluginRegex',
+        'substituteMacros',
+        '_round',
+    ];
+
+    test('strips all internal replay and unsupported reasoning/prefill fields on standard OpenAI chat channels while keeping tool_calls index and extension fields', () => {
+        const msgWithExtensions = {
+            ...richAssistantMessage,
+            audio: { id: 'audio_123' },
+            x_custom_field: 'ext-ok',
+        };
+        for (const source of ['openai', 'azure_openai', 'xai', 'groq', 'perplexity', 'ai21']) {
+            const [out] = mod.serializeOutboundMessagesForSource([msgWithExtensions], source);
+            for (const internalKey of ALL_INTERNAL_MESSAGE_KEYS) {
+                expect(out[internalKey]).toBeUndefined();
+            }
+            expect(out.reasoning).toBeUndefined();
+            expect(out.reasoning_content).toBeUndefined();
+            expect(out.reasoning_details).toBeUndefined();
+            expect(out.prefix).toBeUndefined();
+            expect(out.partial).toBeUndefined();
+            expect(out.tool_plan).toBeUndefined();
+            expect(out.audio).toEqual({ id: 'audio_123' });
+            expect(out.x_custom_field).toBe('ext-ok');
+            expect(out.tool_calls[0]).toEqual({
+                id: 'tc1',
+                index: 0,
+                type: 'function',
+                function: { name: 'lookup', arguments: '{}' },
+                x_tool_ext: 'tool-meta',
+            });
+        }
+    });
+
+    test('retains reasoning_content and channel-specific control flags on declared official channels and allows cache_control on nanogpt', () => {
+        const [ds] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'deepseek');
+        expect(ds.reasoning_content).toBe('provider-cot');
+        expect(ds.prefix).toBe(true);
+        expect(ds.partial).toBeUndefined();
+        expect(ds.tool_plan).toBeUndefined();
+        expect(ds.reasoning).toBeUndefined();
+        expect(ds.signature).toBeUndefined();
+        expect(ds.reasoning_details).toBeUndefined();
+
+        const [ms] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'moonshot');
+        expect(ms.reasoning_content).toBe('provider-cot');
+        expect(ms.partial).toBe(true);
+        expect(ms.prefix).toBeUndefined();
+        expect(ms.tool_plan).toBeUndefined();
+        expect(ms.reasoning).toBeUndefined();
+
+        const [mistral] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'mistralai');
+        expect(mistral.prefix).toBe(true);
+        expect(mistral.partial).toBeUndefined();
+        expect(mistral.reasoning).toBeUndefined();
+        expect(mistral.reasoning_content).toBeUndefined();
+        expect(mistral.reasoning_details).toBeUndefined();
+
+        const [cohere] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'cohere');
+        expect(cohere.tool_plan).toBe('plan-step');
+        expect(cohere.refusal).toBeUndefined();
+        expect(cohere.prefix).toBeUndefined();
+        expect(cohere.partial).toBeUndefined();
+        expect(cohere.reasoning).toBeUndefined();
+        expect(cohere.reasoning_content).toBeUndefined();
+        expect(cohere.reasoning_details).toBeUndefined();
+
+        for (const source of ['zai', 'minimax', 'siliconflow', 'chutes', 'fireworks', 'electronhub', 'nanogpt', 'aimlapi', 'workers_ai', 'pollinations']) {
+            const [out] = mod.serializeOutboundMessagesForSource([
+                { ...richAssistantMessage, cache_control: { type: 'ephemeral' } },
+            ], source);
+            expect(out.reasoning_content).toBe('provider-cot');
+            expect(out.cache_control).toEqual({ type: 'ephemeral' });
+            expect(out.prefix).toBeUndefined();
+            expect(out.partial).toBeUndefined();
+            expect(out.tool_plan).toBeUndefined();
+            expect(out.reasoning).toBeUndefined();
+            expect(out.signature).toBeUndefined();
+            expect(out.reasoning_details).toBeUndefined();
+        }
+    });
+
+    test('custom source and isCustomEndpoint preserve unknown extension fields, cache_control, reasoning_details, reasoning/reasoning_content, prefix/partial, and tool_calls index/extra_content while stripping internal replay fields', () => {
+        const customInput = {
+            ...richAssistantMessage,
+            cache_control: { type: 'ephemeral', ttl: '5m' },
+            audio: { id: 'aud_99' },
+            x_gateway_tag: 'custom-v1',
+        };
+
+        const [fromCustom] = mod.serializeOutboundMessagesForSource([customInput], 'custom');
+        for (const internalKey of ALL_INTERNAL_MESSAGE_KEYS) {
+            expect(fromCustom[internalKey]).toBeUndefined();
+        }
+        expect(fromCustom.cache_control).toEqual({ type: 'ephemeral', ttl: '5m' });
+        expect(fromCustom.audio).toEqual({ id: 'aud_99' });
+        expect(fromCustom.x_gateway_tag).toBe('custom-v1');
+        expect(fromCustom.reasoning).toBe('internal-cot');
+        expect(fromCustom.reasoning_content).toBe('provider-cot');
+        expect(fromCustom.reasoning_details).toEqual(richAssistantMessage.reasoning_details);
+        expect(fromCustom.prefix).toBe(true);
+        expect(fromCustom.partial).toBe(true);
+        expect(fromCustom.tool_calls[0]).toEqual({
+            id: 'tc1',
+            index: 0,
+            type: 'function',
+            function: { name: 'lookup', arguments: '{}' },
+            extra_content: { google: { thought_signature: 'g-sig' } },
+            x_tool_ext: 'tool-meta',
+        });
+
+        for (const source of ['openai', 'xai', 'mistralai', 'ai21', 'cohere', 'groq', 'deepseek', 'minimax']) {
+            const [proxied] = mod.serializeOutboundMessagesForSource([customInput], source, {
+                isCustomEndpoint: true,
+            });
+            for (const internalKey of ALL_INTERNAL_MESSAGE_KEYS) {
+                expect(proxied[internalKey]).toBeUndefined();
+            }
+            expect(proxied.cache_control).toEqual({ type: 'ephemeral', ttl: '5m' });
+            expect(proxied.audio).toEqual({ id: 'aud_99' });
+            expect(proxied.x_gateway_tag).toBe('custom-v1');
+            expect(proxied.reasoning).toBe('internal-cot');
+            expect(proxied.reasoning_content).toBe('provider-cot');
+            expect(proxied.reasoning_details).toEqual(richAssistantMessage.reasoning_details);
+            expect(proxied.tool_calls[0].signature).toBeUndefined();
+            expect(proxied.tool_calls[0].thoughtSignature).toBeUndefined();
+            expect(proxied.tool_calls[0].index).toBe(0);
+            expect(proxied.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
+            expect(proxied.tool_calls[0].x_tool_ext).toBe('tool-meta');
+        }
+    });
+
+    test('preserves tool_calls[].extra_content and reasoning_content on openai custom endpoints when enabled via legacy granular options', () => {
+        const [official] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'openai');
+        expect(official.reasoning_content).toBeUndefined();
+        expect(official.tool_calls[0].extra_content).toBeUndefined();
+
+        const [proxied] = mod.serializeOutboundMessagesForSource([richAssistantMessage], 'openai', {
+            preserveToolCallExtraContent: true,
+            preserveReasoningContent: true,
+        });
+        expect(proxied.reasoning_content).toBe('provider-cot');
+        expect(proxied.reasoning).toBeUndefined();
+        expect(proxied.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
+        expect(proxied.tool_calls[0].index).toBe(0);
+        expect(proxied.tool_calls[0].signature).toBeUndefined();
+        expect(proxied.tool_calls[0].thoughtSignature).toBeUndefined();
+    });
+
+    test('retains reasoning_details, reasoning, and cache_control on openrouter while stripping signature and native envelopes', () => {
+        const [or] = mod.serializeOutboundMessagesForSource([
+            { ...richAssistantMessage, cache_control: { type: 'ephemeral' } },
+        ], 'openrouter');
+        expect(or.reasoning_details).toEqual(richAssistantMessage.reasoning_details);
+        expect(or.reasoning).toBe('internal-cot');
+        expect(or.cache_control).toEqual({ type: 'ephemeral' });
+        expect(or.signature).toBeUndefined();
+        expect(or.reasoning_content).toBeUndefined();
+        expect(or.reasoning_blocks).toBeUndefined();
+        expect(or.native_parts).toBeUndefined();
+        expect(or.native_content_blocks).toBeUndefined();
+        expect(or.responses_output_items).toBeUndefined();
+        expect(or.tool_calls[0].signature).toBeUndefined();
+        expect(or.tool_calls[0].thoughtSignature).toBeUndefined();
+        expect(or.tool_calls[0].index).toBe(0);
+        expect(or.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'g-sig' } });
+    });
+
+    test('convertXAIMessages, convertMistralMessages, convertAI21Messages, and convertCohereMessages forward isCustomEndpoint while stripping internal replay fields', () => {
+        const names = makeNames('Char', 'User');
+        const makeSample = () => ([
+            { role: 'user', content: 'Hello' },
+            {
+                role: 'assistant',
+                name: 'Char',
+                content: 'Reply',
+                reasoning_content: 'proxy-cot',
+                reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }],
+                cache_control: { type: 'ephemeral' },
+                x_custom: 'keep-ext',
+                signature: 'strip-sig',
+                native_parts: [{ text: 'Reply' }],
+                native_content_blocks: [{ type: 'text', text: 'Reply' }],
+                responses_output_items: [{ type: 'message' }],
+                reasoning_blocks: [{ type: 'thinking', thinking: 'hmm' }],
+                tool_calls: [{
+                    id: 'call_1',
+                    index: 0,
+                    type: 'function',
+                    function: { name: 'lookup', arguments: '{}' },
+                    signature: 'strip-tc-sig',
+                    extra_content: { google: { thought_signature: 'keep-g-sig' } },
+                    x_tc_custom: 'keep-tc',
+                }],
+            },
+        ]);
+
+        const xaiCustom = mod.convertXAIMessages(makeSample(), names, { isCustomEndpoint: true })[1];
+        const mistralCustom = mod.convertMistralMessages(makeSample(), names, { isCustomEndpoint: true })[1];
+        const ai21Custom = mod.convertAI21Messages(makeSample(), names, { isCustomEndpoint: true })[1];
+        const cohereCustom = mod.convertCohereMessages(makeSample(), names, { isCustomEndpoint: true }).chatHistory[1];
+
+        for (const msg of [xaiCustom, mistralCustom, ai21Custom, cohereCustom]) {
+            expect(msg.reasoning_content).toBe('proxy-cot');
+            expect(msg.reasoning_details).toEqual([{ type: 'reasoning.encrypted', id: 'rd1', data: 'enc' }]);
+            expect(msg.cache_control).toEqual({ type: 'ephemeral' });
+            expect(msg.x_custom).toBe('keep-ext');
+            expect(msg.signature).toBeUndefined();
+            expect(msg.native_parts).toBeUndefined();
+            expect(msg.native_content_blocks).toBeUndefined();
+            expect(msg.responses_output_items).toBeUndefined();
+            expect(msg.reasoning_blocks).toBeUndefined();
+            expect(msg.tool_calls[0].signature).toBeUndefined();
+            expect(msg.tool_calls[0].index).toBe(0);
+            expect(msg.tool_calls[0].extra_content).toEqual({ google: { thought_signature: 'keep-g-sig' } });
+            expect(msg.tool_calls[0].x_tc_custom).toBe('keep-tc');
+        }
     });
 });
 
@@ -1685,7 +2040,7 @@ describe('convertGooglePrompt', () => {
         expect(result.contents[0].parts[0].text).toBe('A\n\nB');
     });
 
-    for (const model of ['gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-4-argon']) {
+    for (const model of ['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen', 'gemini-4-argon', 'gemini-helium', 'gemini-3.8-flash', 'gemini-3.7-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']) {
         test(`converts a trailing prefill to a user turn on ${model}`, () => {
             const messages = [
                 { role: 'user', content: 'Hi' },
@@ -1696,6 +2051,39 @@ describe('convertGooglePrompt', () => {
             expect(result.contents[1].parts[0].text).toBe('Prefill');
         });
     }
+
+    test('attaches a Gemini 4 reply signature only to its last text part', () => {
+        const messages = [
+            { role: 'user', content: 'Hi' },
+            { role: 'assistant', signature: 'reply-signature', content: [
+                { type: 'text', text: 'First part' },
+                { type: 'text', text: 'Last part' },
+            ] },
+            { role: 'user', content: 'Go on' },
+        ];
+        const { contents } = mod.convertGooglePrompt(messages, 'gemini-4-carbon', false, names);
+        expect(contents[1]).toEqual({ role: 'model', parts: [
+            { text: 'First part' },
+            { text: 'Last part', thoughtSignature: 'reply-signature' },
+        ] });
+    });
+
+    test('injects skip_thought_signature_validator on Gemini 4 unsigned functionCall parts while preserving signed ones', () => {
+        const messages = [
+            { role: 'user', content: 'Load context' },
+            { role: 'assistant', tool_calls: [
+                { id: 'tc1', function: { name: 'load_ctx', arguments: '{"chapter":1}' } },
+                { id: 'tc2', signature: 'real-sig', function: { name: 'load_meta', arguments: '{}' } },
+            ] },
+            { role: 'tool', tool_call_id: 'tc1', content: 'Context text' },
+            { role: 'tool', tool_call_id: 'tc2', content: 'Meta text' },
+        ];
+        const { contents } = mod.convertGooglePrompt(messages, 'gemini-4-carbon', false, names);
+        expect(contents[1].parts).toEqual([
+            { functionCall: { id: 'tc1', name: 'load_ctx', args: { chapter: 1 } }, thoughtSignature: 'skip_thought_signature_validator' },
+            { functionCall: { id: 'tc2', name: 'load_meta', args: {} }, thoughtSignature: 'real-sig' },
+        ]);
+    });
 
     test('keeps non-trailing model turns on models without prefill support', () => {
         const messages = [
@@ -2012,17 +2400,36 @@ describe('convertMistralMessages', () => {
         expect(result[2].role).toBe('user');
     });
 
-    test('merges user message after tool into previous user message', () => {
+    test('bridges user or system message after tool with an assistant turn instead of merging backward or leaving tool->user', () => {
         const messages = [
             { role: 'user', content: 'search cats' },
-            { role: 'assistant', content: 'calling', tool_calls: [{ id: 'tc1', function: { name: 'f' } }] },
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'f' } }] },
             { role: 'tool', content: 'result', tool_call_id: 'tc1' },
             { role: 'user', content: 'thanks' },
         ];
         const result = mod.convertMistralMessages(messages, names);
-        // The 'thanks' user message should be merged into the first user message
-        expect(result[0].content).toContain('search cats');
-        expect(result[0].content).toContain('thanks');
+        expect(result.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+        expect(result[0].content).toBe('search cats');
+        expect(result[2].content).toBe('result');
+        expect(result[4].content).toBe('thanks');
+
+        // Without any preceding user message, tool -> user still gets bridged cleanly.
+        const noPriorUser = mod.convertMistralMessages([
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc2', function: { name: 'f' } }] },
+            { role: 'tool', content: 'result-2', tool_call_id: 'tc2' },
+            { role: 'user', content: 'follow-up' },
+        ], names);
+        expect(noPriorUser.map(m => m.role)).toEqual(['assistant', 'tool', 'assistant', 'user']);
+        expect(noPriorUser[3].content).toBe('follow-up');
+
+        // System message following a tool message is converted to user and bridged.
+        const sysAfterTool = mod.convertMistralMessages([
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc3', function: { name: 'f' } }] },
+            { role: 'tool', content: 'result-3', tool_call_id: 'tc3' },
+            { role: 'system', content: 'depth note' },
+        ], names);
+        expect(sysAfterTool.map(m => m.role)).toEqual(['assistant', 'tool', 'assistant', 'user']);
+        expect(sysAfterTool[3].content).toBe('depth note');
     });
 });
 
@@ -2339,7 +2746,7 @@ describe('multimodal content preservation in prompt converters', () => {
         expect(result.chatHistory[1].name).toBeUndefined();
     });
 
-    test('convertMistralMessages handles named multimodal messages and post-tool user merging safely', () => {
+    test('convertMistralMessages handles named multimodal messages and preserves post-tool media ordering via assistant bridge', () => {
         const names = makeNames('Char', 'User');
         const result = mod.convertMistralMessages([
             {
@@ -2364,10 +2771,101 @@ describe('multimodal content preservation in prompt converters', () => {
             },
         ], names);
 
-        expect(result[0].role).toBe('user');
-        expect(Array.isArray(result[0].content)).toBe(true);
-        expect(result[0].content.filter(p => p.type === 'image_url')).toHaveLength(2);
+        expect(result.map(m => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant', 'user']);
+        expect(result[0].content.filter(p => p.type === 'image_url')).toHaveLength(1);
+        expect(result[4].content).toEqual([
+            { type: 'text', text: 'User:' },
+            sampleImagePart,
+        ]);
         expect(JSON.stringify(result)).not.toContain('[object Object]');
+    });
+
+    test('convertClaudeMessages and convertGooglePrompt preserve native replay blocks when assistant carries message.name (COMPLETION names mode)', () => {
+        const names = makeNames('Alice', 'User');
+
+        // 1. Claude standalone tool turn + pause_turn with message.name
+        const pausedBlocks = [
+            { type: 'thinking', thinking: 'Searching...', signature: 'sig-pause' },
+            { type: 'text', text: 'Let me check.' },
+            { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: { query: 'news' } },
+            { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', url: 'https://example.com' }] },
+        ];
+        const standaloneToolBlocks = [
+            { type: 'thinking', thinking: 'Call lookup', signature: 'sig-tool' },
+            { type: 'tool_use', id: 'toolu_1', name: 'lookup', input: { q: 'a' } },
+        ];
+        const groupTextBlocks = [
+            { type: 'thinking', thinking: 'Reply as Alice', signature: 'sig-reply' },
+            { type: 'text', text: 'Good morning!' },
+        ];
+        const claudeRes = mod.convertClaudeMessages([
+            { role: 'user', content: 'hi' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: '',
+                native_content_blocks: standaloneToolBlocks,
+                tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }],
+            },
+            { role: 'tool', tool_call_id: 'toolu_1', content: 'ok' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: 'Good morning!',
+                native_content_blocks: groupTextBlocks,
+            },
+            { role: 'user', content: 'search news' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: 'Let me check.',
+                native_content_blocks: pausedBlocks,
+            },
+        ], '', false, true, names);
+
+        expect(claudeRes.messages[1].content).toEqual(standaloneToolBlocks);
+        expect(claudeRes.messages[3].content).toEqual([
+            { type: 'thinking', thinking: 'Reply as Alice', signature: 'sig-reply' },
+            { type: 'text', text: 'Alice: Good morning!' },
+        ]);
+        expect(claudeRes.messages[5].content).toEqual(pausedBlocks);
+
+        // 2. Gemini standalone tool turn + named model reply with native_parts
+        const geminiToolParts = [
+            { thought: true, text: 'Planning call', thoughtSignature: 'g-sig-1' },
+            { functionCall: { id: 'gem_1', name: 'lookup', args: { q: 'a' } }, thoughtSignature: 'g-sig-2' },
+        ];
+        const geminiReplyParts = [
+            { thought: true, text: 'Thinking reply', thoughtSignature: 'g-sig-3' },
+            { text: 'Good morning!', thoughtSignature: 'g-sig-4' },
+        ];
+        const googleRes = mod.convertGooglePrompt([
+            { role: 'user', content: 'hi' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: '',
+                native_parts: geminiToolParts,
+                tool_calls: [{ id: 'gem_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }],
+            },
+            { role: 'tool', tool_call_id: 'gem_1', content: '{"ok":true}' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: 'Good morning!',
+                native_parts: geminiReplyParts,
+            },
+            { role: 'user', content: 'next' },
+        ], 'gemini-3-pro', false, names);
+
+        expect(googleRes.contents[1].parts).toEqual(geminiToolParts);
+        expect(googleRes.contents[2].parts).toEqual([
+            { functionResponse: { id: 'gem_1', name: 'lookup', response: { name: 'lookup', content: '{"ok":true}' } } },
+        ]);
+        expect(googleRes.contents[3].parts).toEqual([
+            { thought: true, text: 'Thinking reply', thoughtSignature: 'g-sig-3' },
+            { text: 'Alice: Good morning!', thoughtSignature: 'g-sig-4' },
+        ]);
     });
 
     test('convertXAIMessages handles named assistant multimodal messages without throwing or dropping images', () => {
@@ -2395,5 +2893,559 @@ describe('multimodal content preservation in prompt converters', () => {
         ]);
         expect(result[0].name).toBeUndefined();
         expect(result[1].name).toBeUndefined();
+    });
+
+    test('mergeMessages merges consecutive assistant turns with plain reasoning while preserving tool_calls and encrypted signature boundaries', () => {
+        const names = makeNames('Char', 'User');
+        const withTools = mod.mergeMessages([
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: 'Let me check.' },
+            { role: 'assistant', content: 'Running lookup', tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'lookup', arguments: '{}' } }] },
+            { role: 'tool', tool_call_id: 'tc1', content: 'result' },
+        ], names, { tools: true });
+
+        expect(withTools.some(m => Array.isArray(m.tool_calls) && m.tool_calls[0].id === 'tc1')).toBe(true);
+        expect(withTools.filter(m => m.role === 'assistant')).toHaveLength(2);
+
+        const withSignature = mod.mergeMessages([
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: 'Part 1', reasoning: 'thought 1', signature: 'sig-1' },
+            { role: 'assistant', content: 'Part 2', reasoning: 'thought 2' },
+        ], names, { tools: true });
+
+        expect(withSignature).toHaveLength(3);
+        expect(withSignature[1].signature).toBe('sig-1');
+
+        for (const mode of [mod.PROMPT_PROCESSING_TYPE.STRICT, mod.PROMPT_PROCESSING_TYPE.MERGE]) {
+            const merged = mod.postProcessPrompt(mod.stripNonChatReplayFields([
+                { role: 'user', content: 'hi' },
+                {
+                    role: 'assistant',
+                    content: 'Part 1',
+                    reasoning: 'thought 1',
+                    signature: 'sig-to-strip',
+                    reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd-1', data: 'enc' }],
+                },
+                {
+                    role: 'assistant',
+                    content: 'Part 2',
+                    reasoning: 'thought 2',
+                    reasoning_content: 'rc 2',
+                },
+            ]), mode, names);
+
+            const assistants = merged.filter(m => m.role === 'assistant');
+            expect(assistants).toHaveLength(1);
+            expect(assistants[0].content).toBe('Part 1\n\nPart 2');
+            expect(assistants[0].reasoning).toBe('thought 1\n\nthought 2');
+            expect(assistants[0].reasoning_content).toBe('rc 2');
+            expect(assistants[0].signature).toBeUndefined();
+            expect(assistants[0].reasoning_details).toBeUndefined();
+        }
+    });
+
+    test('mergeMessages invalidates stale native_* envelopes when non-single mode prepends speaker name prefix', () => {
+        const names = makeNames('Alice', 'User');
+        const result = mod.mergeMessages([
+            { role: 'user', content: 'hi' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: 'Hello there',
+                reasoning_blocks: [{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }],
+                native_content_blocks: [{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }, { type: 'text', text: 'Hello there' }],
+                native_parts: [{ text: 'Hello there', thoughtSignature: 'g-sig' }],
+                responses_output_items: [{ type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: 'Hello there' }] }],
+            },
+        ], names, { tools: true });
+
+        expect(result[1].content).toBe('Alice: Hello there');
+        expect(result[1].name).toBeUndefined();
+        expect(result[1].native_content_blocks).toBeUndefined();
+        expect(result[1].native_parts).toBeUndefined();
+        expect(result[1].responses_output_items).toBeUndefined();
+        expect(result[1].reasoning_blocks).toEqual([{ type: 'thinking', thinking: 'plan', signature: 'sig-1' }]);
+    });
+
+    test('convertClaudeMessages handles multimodal leading and mid-chat example system messages without throwing', () => {
+        const names = makeNames('Alice', 'User');
+        const imgUrl = 'data:image/png;base64,AAAA';
+        const result = mod.convertClaudeMessages([
+            {
+                role: 'system',
+                name: 'example_user',
+                content: [{ type: 'text', text: 'Look at this' }, { type: 'image_url', image_url: { url: imgUrl } }],
+            },
+            { role: 'assistant', content: 'Got it.' },
+            {
+                role: 'system',
+                name: 'example_assistant',
+                content: [{ type: 'text', text: 'Nice picture' }, { type: 'image_url', image_url: { url: imgUrl } }],
+            },
+        ], '', true, false, names);
+
+        expect(result.systemPrompt).toEqual([]);
+        expect(result.messages[0].role).toBe('user');
+        expect(result.messages[0].content).toEqual([
+            { type: 'text', text: 'User: Look at this' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        ]);
+        expect(result.messages[1].role).toBe('assistant');
+        const midSys = result.messages[2];
+        expect(midSys.role).toBe('user');
+        expect(midSys.content[0]).toEqual({ type: 'text', text: 'Alice: Nice picture' });
+        expect(midSys.content[1].type).toBe('image');
+    });
+
+    test('convertGooglePrompt handles multimodal leading system messages without throwing or stringifying parts', () => {
+        const names = makeNames('Alice', 'User');
+        const imgUrl = 'data:image/png;base64,BBBB';
+        const result = mod.convertGooglePrompt([
+            { role: 'system', content: 'System rules' },
+            {
+                role: 'system',
+                name: 'example_user',
+                content: [{ type: 'text', text: 'Inspect this' }, { type: 'image_url', image_url: { url: imgUrl } }],
+            },
+            { role: 'user', content: 'Go' },
+        ], 'gemini-2.5-pro', true, names);
+
+        expect(result.system_instruction.parts).toEqual([{ text: 'System rules' }]);
+        expect(result.contents[0].role).toBe('user');
+        expect(result.contents[0].parts).toEqual(expect.arrayContaining([
+            { text: 'User: Inspect this' },
+            { inlineData: { mimeType: 'image/png', data: 'BBBB' } },
+        ]));
+    });
+
+    test('convertCohereMessages preserves non-empty tool_calls content and does not skip subsequent messages when absorbing primer', () => {
+        const names = makeNames('Bot', 'User');
+        const absorbed = mod.convertCohereMessages([
+            { role: 'assistant', content: 'Checking now...' },
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'search', arguments: '{}' } }] },
+            { role: 'assistant', name: 'NPC', content: 'Following message must not be skipped' },
+        ], names);
+
+        expect(absorbed.chatHistory).toHaveLength(2);
+        expect(absorbed.chatHistory[0].content).toBe('Checking now...');
+        expect(absorbed.chatHistory[1].content).toBe('NPC: Following message must not be skipped');
+        expect(absorbed.chatHistory[1].name).toBeUndefined();
+
+        const withOwnContent = mod.convertCohereMessages([
+            { role: 'user', content: 'Find it' },
+            { role: 'assistant', content: 'Let me run search.', tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'search', arguments: '{}' } }] },
+        ], names);
+        expect(withOwnContent.chatHistory[1].content).toBe('Let me run search.');
+    });
+
+    test('convertAI21Messages handles multimodal system, named, and merged messages without throwing or producing [object Object]', () => {
+        const names = makeNames('Bot', 'User');
+        const img = { type: 'image_url', image_url: { url: 'data:image/png;base64,DDDD' } };
+        const result = mod.convertAI21Messages([
+            { role: 'system', name: 'example_user', content: [{ type: 'text', text: 'Example' }] },
+            { role: 'user', name: 'Player', content: [{ type: 'text', text: 'First' }, img] },
+            { role: 'user', content: 'Second' },
+        ], names);
+
+        expect(result[0]).toEqual({ role: 'system', content: 'User: Example' });
+        expect(result[1].role).toBe('user');
+        expect(result[1].name).toBeUndefined();
+        expect(Array.isArray(result[1].content)).toBe(true);
+        expect(JSON.stringify(result[1].content)).not.toContain('[object Object]');
+        expect(result[1].content).toEqual([
+            { type: 'text', text: 'Player: First' },
+            img,
+            { type: 'text', text: 'Second' },
+        ]);
+    });
+
+    test('convertClaudeMessages preserves image parts inside tool_result and expands them when tools are disabled', () => {
+        const names = makeNames('Bot', 'User');
+        const makeMessages = () => [
+            { role: 'user', content: 'screenshot' },
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'capture', arguments: '{}' } }] },
+            {
+                role: 'tool',
+                tool_call_id: 'tc1',
+                content: [
+                    { type: 'text', text: 'captured' },
+                    { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+                ],
+            },
+        ];
+
+        const withTools = mod.convertClaudeMessages(makeMessages(), '', false, true, names);
+        const toolResult = withTools.messages
+            .filter(m => m.role === 'user')
+            .flatMap(m => m.content)
+            .find(c => c.type === 'tool_result');
+        expect(toolResult.content).toEqual([
+            { type: 'text', text: 'captured' },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        ]);
+
+        const withoutTools = mod.convertClaudeMessages(makeMessages(), '', false, false, names);
+        const flatUserBlocks = withoutTools.messages
+            .filter(m => m.role === 'user')
+            .flatMap(m => m.content);
+        expect(flatUserBlocks).toContainEqual({ type: 'text', text: 'captured' });
+        expect(flatUserBlocks).toContainEqual({
+            type: 'image',
+            source: { type: 'base64', media_type: 'image/png', data: 'AAAA' },
+        });
+    });
+
+    test('convertGooglePrompt carries tool result images on FunctionResponse.parts while preserving genuine tool call ids', () => {
+        const names = makeNames('Bot', 'User');
+        const result = mod.convertGooglePrompt([
+            { role: 'user', content: 'screenshot' },
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc_genuine_1', function: { name: 'capture', arguments: '{}' } }] },
+            {
+                role: 'tool',
+                tool_call_id: 'tc_genuine_1',
+                content: [
+                    { type: 'text', text: 'captured' },
+                    { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+                ],
+            },
+        ], 'gemini-2.5-pro', false, names);
+
+        const funcResp = result.contents
+            .flatMap(c => c.parts)
+            .find(p => p.functionResponse)
+            ?.functionResponse;
+        expect(funcResp).toEqual({
+            id: 'tc_genuine_1',
+            name: 'capture',
+            response: { name: 'capture', content: 'captured' },
+            parts: [{ inlineData: { mimeType: 'image/png', data: 'AAAA' } }],
+        });
+    });
+
+    test('mergeMessages keeps typed tool content when tools stay enabled and flattens canonical image parts when tools are dropped', () => {
+        const names = makeNames('Bot', 'User');
+        const content = [
+            { type: 'text', text: 'captured' },
+            { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+        ];
+
+        const kept = mod.mergeMessages([
+            { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', function: { name: 'capture' } }] },
+            { role: 'tool', tool_call_id: 'tc1', name: 'capture', content: structuredClone(content) },
+        ], names, { tools: true });
+        const toolMessage = kept.find(m => m.role === 'tool');
+        expect(toolMessage.content).toEqual(content);
+        expect(toolMessage.name).toBeUndefined();
+
+        const dropped = mod.mergeMessages([
+            { role: 'tool', tool_call_id: 'tc1', content: structuredClone(content) },
+        ], names, { tools: false });
+        expect(dropped[0].role).toBe('user');
+        expect(dropped[0].content).toEqual([
+            { type: 'text', text: 'captured' },
+            { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+        ]);
+    });
+
+    test('convertTextCompletionPrompt extracts text parts from multimodal content arrays instead of emitting [object Object]', () => {
+        const prompt = mod.convertTextCompletionPrompt([
+            {
+                role: 'tool',
+                content: [
+                    { type: 'text', text: 'captured' },
+                    { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+                ],
+            },
+        ]);
+        expect(prompt).toContain('tool: captured');
+        expect(prompt).not.toContain('[object Object]');
+    });
+});
+
+describe('convertClaudeMessages protocol invariants', () => {
+    const names = makeNames('Alice', 'Bob');
+
+    test('never merges a thinking assistant turn behind a prior non-thinking assistant turn', () => {
+        const result = mod.convertClaudeMessages([
+            { role: 'user', content: 'hi' },
+            { role: 'assistant', content: 'first reply' },
+            {
+                role: 'assistant',
+                content: 'second reply',
+                reasoning_blocks: [{ type: 'thinking', thinking: 'deep thought', signature: 'sig-1' }],
+            },
+            { role: 'user', content: 'next' },
+        ], '', false, true, names);
+
+        const thinkingAssistant = result.messages.find(
+            m => m.role === 'assistant' && m.content.some(b => b.type === 'thinking'),
+        );
+        expect(thinkingAssistant).toBeDefined();
+        expect(thinkingAssistant.content[0]).toEqual({
+            type: 'thinking',
+            thinking: 'deep thought',
+            signature: 'sig-1',
+        });
+        for (let i = 1; i < result.messages.length; i++) {
+            expect(result.messages[i].role).not.toBe(result.messages[i - 1].role);
+        }
+    });
+
+    test('preserves thinking-first invariant across empty intermediate user compaction', () => {
+        const result = mod.convertClaudeMessages([
+            { role: 'user', content: 'start' },
+            { role: 'assistant', content: 'first reply' },
+            { role: 'user', content: '   ' },
+            {
+                role: 'assistant',
+                content: 'second reply',
+                reasoning_blocks: [{ type: 'redacted_thinking', data: 'opaque-sig-blob' }],
+            },
+        ], '', false, true, names);
+
+        const redactedAssistant = result.messages.find(
+            m => m.role === 'assistant' && m.content.some(b => b.type === 'redacted_thinking'),
+        );
+        expect(redactedAssistant).toBeDefined();
+        expect(redactedAssistant.content[0]).toEqual({
+            type: 'redacted_thinking',
+            data: 'opaque-sig-blob',
+        });
+        for (let i = 1; i < result.messages.length; i++) {
+            expect(result.messages[i].role).not.toBe(result.messages[i - 1].role);
+        }
+    });
+
+    test('does not duplicate speaker name prefix on assistant messages with tool_calls', () => {
+        const result = mod.convertClaudeMessages([
+            { role: 'user', content: 'check weather' },
+            {
+                role: 'assistant',
+                name: 'Alice',
+                content: 'Let me check.',
+                tool_calls: [{
+                    id: 'call_1',
+                    type: 'function',
+                    function: { name: 'get_weather', arguments: '{"city":"Paris"}' },
+                }],
+            },
+            { role: 'tool', tool_call_id: 'call_1', content: 'Sunny' },
+        ], '', false, true, names);
+
+        const assistantMsg = result.messages.find(m => m.role === 'assistant');
+        expect(assistantMsg.content[0]).toEqual({ type: 'text', text: 'Alice: Let me check.' });
+        expect(assistantMsg.content[1]).toEqual({
+            type: 'tool_use',
+            id: 'call_1',
+            name: 'get_weather',
+            input: { city: 'Paris' },
+        });
+    });
+
+    test('normalizes empty, whitespace, and non-object tool_calls arguments to empty object', () => {
+        const result = mod.convertClaudeMessages([
+            { role: 'user', content: 'run tools' },
+            {
+                role: 'assistant',
+                content: '',
+                tool_calls: [
+                    { id: 'tc_empty', type: 'function', function: { name: 'noop', arguments: '' } },
+                    { id: 'tc_ws', type: 'function', function: { name: 'noop_ws', arguments: '   ' } },
+                    { id: 'tc_arr', type: 'function', function: { name: 'noop_arr', arguments: '[1,2]' } },
+                    { id: 'tc_null', type: 'function', function: { name: 'noop_null', arguments: 'null' } },
+                ],
+            },
+            { role: 'tool', tool_call_id: 'tc_empty', content: 'ok' },
+        ], '', false, true, names);
+
+        const assistantMsg = result.messages.find(m => m.role === 'assistant');
+        expect(assistantMsg.content.map(b => b.input)).toEqual([{}, {}, {}, {}]);
+    });
+
+    test('converts HTTP(S) URLs, data URIs, and string image_url values in both regular messages and tool_result', () => {
+        const result = mod.convertClaudeMessages([
+            {
+                role: 'user',
+                content: [
+                    { type: 'image_url', image_url: { url: 'https://example.com/a.png' } },
+                    { type: 'image_url', image_url: 'http://example.com/b.jpg' },
+                    { type: 'image_url', image_url: 'data:image/png;base64,AAAA' },
+                ],
+            },
+            {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'tc_img', type: 'function', function: { name: 'fetch_img', arguments: '{}' } }],
+            },
+            {
+                role: 'tool',
+                tool_call_id: 'tc_img',
+                content: [
+                    { type: 'image_url', image_url: { url: 'https://example.com/tool.webp' } },
+                    { type: 'image_url', image_url: 'data:image/jpeg;base64,BBBB' },
+                ],
+            },
+        ], '', false, true, names);
+
+        expect(result.messages[0].content).toEqual([
+            { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } },
+            { type: 'image', source: { type: 'url', url: 'http://example.com/b.jpg' } },
+            { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        ]);
+
+        const toolResultMsg = result.messages.find(m => m.role === 'user' && m.content.some(b => b.type === 'tool_result'));
+        expect(toolResultMsg.content[0].content).toEqual([
+            { type: 'image', source: { type: 'url', url: 'https://example.com/tool.webp' } },
+            { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'BBBB' } },
+        ]);
+    });
+
+    test('embedOpenRouterMedia accepts Express and browser audio MIME variants including audio/x-aac', () => {
+        const cases = [
+            ['audio/x-aac', 'aac'],
+            ['audio/aacp', 'aac'],
+            ['audio/vnd.wave', 'wav'],
+            ['audio/x-pn-wav', 'wav'],
+            ['audio/x-mpeg', 'mp3'],
+            ['audio/x-mp3', 'mp3'],
+            ['audio/mpeg3', 'mp3'],
+            ['audio/x-mpeg-3', 'mp3'],
+        ];
+
+        for (const [mime, expectedFormat] of cases) {
+            const messages = [{
+                role: 'user',
+                content: [{ type: 'audio_url', audio_url: { url: `data:${mime};base64,QUFB` } }],
+            }];
+            mod.embedOpenRouterMedia(messages, { audio: true, video: false });
+            expect(messages[0].content[0]).toEqual({
+                type: 'input_audio',
+                input_audio: { format: expectedFormat, data: 'QUFB' },
+            });
+        }
+    });
+
+    test('stripUnusedReplayFieldsForSource retains only channel-consumed replay sidecars before mergeMessages', () => {
+        const names = makeNames('Char', 'User');
+        const fullTurn = (content, reasoning) => ({
+            role: 'assistant',
+            content,
+            reasoning,
+            reasoning_content: `rc:${reasoning}`,
+            signature: 'sig-hist',
+            reasoning_blocks: [{ type: 'thinking', thinking: reasoning, signature: 'c-sig' }],
+            reasoning_details: [{ type: 'reasoning.encrypted', id: 'rd-1', data: 'enc' }],
+            native_content_blocks: [{ type: 'text', text: content }],
+            native_parts: [{ text: content, thoughtSignature: 'g-sig' }],
+            responses_output_items: [{ type: 'message', id: 'm1', role: 'assistant', content: [{ type: 'output_text', text: content }] }],
+        });
+
+        const [claudeTurn] = mod.stripUnusedReplayFieldsForSource([fullTurn('A', 't1')], 'claude');
+        expect(claudeTurn.native_content_blocks).toBeDefined();
+        expect(claudeTurn.reasoning_blocks).toBeDefined();
+        expect(claudeTurn.signature).toBeUndefined();
+        expect(claudeTurn.reasoning_details).toBeUndefined();
+        expect(claudeTurn.native_parts).toBeUndefined();
+        expect(claudeTurn.responses_output_items).toBeUndefined();
+
+        for (const googleSource of ['makersuite', 'vertexai']) {
+            const [googleTurn] = mod.stripUnusedReplayFieldsForSource([fullTurn('A', 't1')], googleSource);
+            expect(googleTurn.native_parts).toBeDefined();
+            expect(googleTurn.signature).toBe('sig-hist');
+            expect(googleTurn.native_content_blocks).toBeUndefined();
+            expect(googleTurn.reasoning_blocks).toBeUndefined();
+            expect(googleTurn.reasoning_details).toBeUndefined();
+            expect(googleTurn.responses_output_items).toBeUndefined();
+        }
+
+        const [responsesTurn] = mod.stripUnusedReplayFieldsForSource([fullTurn('A', 't1')], 'openai_responses');
+        expect(responsesTurn.responses_output_items).toBeDefined();
+        expect(responsesTurn.signature).toBeUndefined();
+        expect(responsesTurn.native_parts).toBeUndefined();
+        expect(responsesTurn.native_content_blocks).toBeUndefined();
+        expect(responsesTurn.reasoning_blocks).toBeUndefined();
+        expect(responsesTurn.reasoning_details).toBeUndefined();
+
+        const [orSupported] = mod.stripUnusedReplayFieldsForSource([fullTurn('A', 't1')], 'openrouter', {
+            model: 'anthropic/claude-sonnet-4',
+        });
+        expect(orSupported.reasoning_details).toBeDefined();
+        expect(orSupported.signature).toBe('sig-hist');
+        expect(orSupported.native_parts).toBeUndefined();
+        expect(orSupported.native_content_blocks).toBeUndefined();
+        expect(orSupported.reasoning_blocks).toBeUndefined();
+        expect(orSupported.responses_output_items).toBeUndefined();
+
+        const [orUnsupported] = mod.stripUnusedReplayFieldsForSource([fullTurn('A', 't1')], 'openrouter', {
+            model: 'deepseek/deepseek-r1',
+        });
+        expect(orUnsupported.reasoning_details).toBeDefined();
+        expect(orUnsupported.signature).toBeUndefined();
+
+        for (const source of ['openai', 'groq', 'xai', 'azure_openai', 'custom']) {
+            for (const mode of [mod.PROMPT_PROCESSING_TYPE.MERGE, mod.PROMPT_PROCESSING_TYPE.STRICT]) {
+                const stripped = mod.stripUnusedReplayFieldsForSource([
+                    { role: 'user', content: 'Hello' },
+                    fullTurn('First part', 'thought-1'),
+                    fullTurn('Second part', 'thought-2'),
+                ], source);
+                const merged = mod.postProcessPrompt(stripped, mode, names);
+                const assistants = merged.filter((m) => m.role === 'assistant');
+                expect(assistants).toHaveLength(1);
+                expect(assistants[0].content).toBe('First part\n\nSecond part');
+                expect(assistants[0].reasoning).toBe('thought-1\n\nthought-2');
+                expect(assistants[0].reasoning_content).toBe('rc:thought-1\n\nrc:thought-2');
+                expect(assistants[0].signature).toBeUndefined();
+            }
+        }
+    });
+
+    test('convertClaudeMessages places tool_result blocks ahead of mid-turn injected user/system text blocks', () => {
+        const result = mod.convertClaudeMessages([
+            { role: 'user', content: 'Check the weather' },
+            {
+                role: 'assistant',
+                content: '',
+                tool_calls: [{ id: 'toolu_1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"Tokyo"}' } }],
+            },
+            { role: 'system', content: '[Depth note injected before tool output]' },
+            { role: 'tool', tool_call_id: 'toolu_1', content: 'Sunny 22C' },
+        ], '', false, true, mod.getPromptNames({ body: {} }));
+
+        expect(result.messages).toHaveLength(3);
+        expect(result.messages[2].role).toBe('user');
+        expect(result.messages[2].content.map(b => b.type)).toEqual(['tool_result', 'text']);
+        expect(result.messages[2].content[0]).toMatchObject({
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: 'Sunny 22C',
+        });
+        expect(result.messages[2].content[1]).toEqual({
+            type: 'text',
+            text: '[Depth note injected before tool output]',
+        });
+    });
+
+    test('postProcessPrompt squashes consecutive same-role messages even when one turn has empty text content', () => {
+        const mergedTrailingEmpty = mod.postProcessPrompt([
+            { role: 'user', content: 'Hi' },
+            { role: 'assistant', content: 'Visible reply', reasoning: 'step 1' },
+            { role: 'assistant', content: '', reasoning: 'step 2' },
+            { role: 'user', content: 'Follow up' },
+        ], mod.PROMPT_PROCESSING_TYPE.STRICT, mod.getPromptNames({ body: {} }));
+
+        expect(mergedTrailingEmpty.map(m => m.role)).toEqual(['user', 'assistant', 'user']);
+        expect(mergedTrailingEmpty[1].content).toBe('Visible reply');
+        expect(mergedTrailingEmpty[1].reasoning).toBe('step 1\n\nstep 2');
+
+        const mergedLeadingEmpty = mod.postProcessPrompt([
+            { role: 'user', content: 'Hi' },
+            { role: 'assistant', content: '', reasoning: 'step 1' },
+            { role: 'assistant', content: 'Visible reply', reasoning: 'step 2' },
+        ], mod.PROMPT_PROCESSING_TYPE.MERGE, mod.getPromptNames({ body: {} }));
+
+        expect(mergedLeadingEmpty.map(m => m.role)).toEqual(['user', 'assistant']);
+        expect(mergedLeadingEmpty[1].content).toBe('Visible reply');
+        expect(mergedLeadingEmpty[1].reasoning).toBe('step 1\n\nstep 2');
     });
 });

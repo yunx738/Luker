@@ -1,75 +1,18 @@
 import { CONNECT_API_MAP } from '../../../script.js';
 import { extension_settings } from '../../extensions.js';
-import { chat_completion_sources, proxies } from '../../openai.js';
-import { resolveChatProfileKnobs } from './profile-normalization.js';
-
-let _chatModelSettingBySource;
-function getChatModelSettingBySource() {
-    if (!_chatModelSettingBySource) {
-        _chatModelSettingBySource = {
-            [chat_completion_sources.OPENAI]: 'openai_model',
-            [chat_completion_sources.CLAUDE]: 'claude_model',
-            [chat_completion_sources.OPENROUTER]: 'openrouter_model',
-            [chat_completion_sources.AI21]: 'ai21_model',
-            [chat_completion_sources.MAKERSUITE]: 'google_model',
-            [chat_completion_sources.VERTEXAI]: 'vertexai_model',
-            [chat_completion_sources.MISTRALAI]: 'mistralai_model',
-            [chat_completion_sources.CUSTOM]: 'custom_model',
-            [chat_completion_sources.COHERE]: 'cohere_model',
-            [chat_completion_sources.PERPLEXITY]: 'perplexity_model',
-            [chat_completion_sources.GROQ]: 'groq_model',
-            [chat_completion_sources.ELECTRONHUB]: 'electronhub_model',
-            [chat_completion_sources.CHUTES]: 'chutes_model',
-            [chat_completion_sources.NANOGPT]: 'nanogpt_model',
-            [chat_completion_sources.DEEPSEEK]: 'deepseek_model',
-            [chat_completion_sources.AIMLAPI]: 'aimlapi_model',
-            [chat_completion_sources.XAI]: 'xai_model',
-            [chat_completion_sources.POLLINATIONS]: 'pollinations_model',
-            [chat_completion_sources.MOONSHOT]: 'moonshot_model',
-            [chat_completion_sources.FIREWORKS]: 'fireworks_model',
-            [chat_completion_sources.COMETAPI]: 'cometapi_model',
-            [chat_completion_sources.AZURE_OPENAI]: 'azure_openai_model',
-            [chat_completion_sources.ZAI]: 'zai_model',
-            [chat_completion_sources.SILICONFLOW]: 'siliconflow_model',
-            [chat_completion_sources.OPENAI_RESPONSES]: 'openai_responses_model',
-        };
-    }
-    return _chatModelSettingBySource;
-}
-
-let _apiAliasToChatSource;
-function getApiAliasToChatSource() {
-    if (!_apiAliasToChatSource) {
-        _apiAliasToChatSource = {
-            openai: chat_completion_sources.OPENAI,
-            claude: chat_completion_sources.CLAUDE,
-            openrouter: chat_completion_sources.OPENROUTER,
-            ai21: chat_completion_sources.AI21,
-            makersuite: chat_completion_sources.MAKERSUITE,
-            vertexai: chat_completion_sources.VERTEXAI,
-            mistralai: chat_completion_sources.MISTRALAI,
-            custom: chat_completion_sources.CUSTOM,
-            cohere: chat_completion_sources.COHERE,
-            perplexity: chat_completion_sources.PERPLEXITY,
-            groq: chat_completion_sources.GROQ,
-            electronhub: chat_completion_sources.ELECTRONHUB,
-            chutes: chat_completion_sources.CHUTES,
-            nanogpt: chat_completion_sources.NANOGPT,
-            deepseek: chat_completion_sources.DEEPSEEK,
-            aimlapi: chat_completion_sources.AIMLAPI,
-            xai: chat_completion_sources.XAI,
-            pollinations: chat_completion_sources.POLLINATIONS,
-            moonshot: chat_completion_sources.MOONSHOT,
-            fireworks: chat_completion_sources.FIREWORKS,
-            cometapi: chat_completion_sources.COMETAPI,
-            azure_openai: chat_completion_sources.AZURE_OPENAI,
-            zai: chat_completion_sources.ZAI,
-            siliconflow: chat_completion_sources.SILICONFLOW,
-            openai_responses: chat_completion_sources.OPENAI_RESPONSES,
-        };
-    }
-    return _apiAliasToChatSource;
-}
+import { proxies } from '../../openai.js';
+import { getProfileCustomConnection } from '../../custom-providers.js';
+import {
+    CHAT_SOURCE_MODEL_FIELDS,
+    resolveApiUrlSettingsOverrides,
+    resolveChatSourceFromAlias,
+    resolveProviderConnectionSettingsOverrides,
+} from '../../lib/connection-field-registry.js';
+import {
+    resolveChatProfileKnobs,
+    resolveLegacyProxyEntry,
+    resolveProfileAdditionalParameters,
+} from './profile-normalization.js';
 
 export function getChatCompletionConnectionProfiles() {
     const profiles = extension_settings?.connectionManager?.profiles;
@@ -93,23 +36,10 @@ export function getChatCompletionConnectionProfileByName(name = '') {
 }
 
 export function resolveChatSourceFromApiAlias(value, fallbackSource = '') {
-    const normalized = String(value || '').trim().toLowerCase();
-    if (!normalized) {
-        return String(fallbackSource || '').trim();
-    }
-
-    const aliasMap = getApiAliasToChatSource();
-    if (aliasMap[normalized]) {
-        return aliasMap[normalized];
-    }
-
-    const mapEntry = Object.entries(CONNECT_API_MAP || {})
-        .find(([alias]) => String(alias || '').toLowerCase() === normalized)?.[1];
-    if (mapEntry?.selected === 'openai' && mapEntry?.source) {
-        return String(mapEntry.source);
-    }
-
-    return String(fallbackSource || '').trim();
+    return resolveChatSourceFromAlias(value, {
+        connectApiMap: CONNECT_API_MAP,
+        fallbackSource,
+    });
 }
 
 function resolveRequestApiFromProfile(defaultApi, profile) {
@@ -146,24 +76,18 @@ function buildApiSettingsOverrideFromProfile(profile, fallbackSource = '') {
     }
 
     const resolvedSource = String(source || fallbackSource || '').trim();
-    const modelField = getChatModelSettingBySource()[resolvedSource];
+    const modelField = CHAT_SOURCE_MODEL_FIELDS[resolvedSource];
     const modelValue = String(profile.model || '').trim();
     if (modelField && modelValue) {
         overrides[modelField] = modelValue;
     }
 
-    const apiUrlValue = String(profile['api-url'] || '').trim();
-    if (apiUrlValue) {
-        if (resolvedSource === chat_completion_sources.CUSTOM) {
-            overrides.custom_url = apiUrlValue;
-        } else if (resolvedSource === chat_completion_sources.VERTEXAI) {
-            overrides.vertexai_region = apiUrlValue;
-        } else if (resolvedSource === chat_completion_sources.ZAI) {
-            overrides.zai_endpoint = apiUrlValue;
-        } else if (resolvedSource === chat_completion_sources.OPENAI_RESPONSES) {
-            overrides.responses_url = apiUrlValue;
-        }
-    }
+    // Reset all provider api-url and provider-specific connection fields to their
+    // canonical defaults before applying the target profile's explicit values so
+    // an official profile (e.g. openai_responses without api-url) never inherits
+    // a stale relay URL or foreign provider credential field from active oai_settings.
+    Object.assign(overrides, resolveApiUrlSettingsOverrides(resolvedSource, profile['api-url']));
+    Object.assign(overrides, resolveProviderConnectionSettingsOverrides(profile, resolvedSource));
 
     // Always overwrite per-profile connection and behavior fields with explicit
     // values (falling back to canonical defaults from CC_PROFILE_DEFAULTS) so
@@ -192,21 +116,45 @@ function buildApiSettingsOverrideFromProfile(profile, fallbackSource = '') {
     overrides.custom_include_headers = knobs.customIncludeHeaders;
 
     const secretId = String(profile['secret-id'] || '').trim();
-    if (secretId) {
-        overrides.secret_id = secretId;
+    overrides.secret_id = secretId || '';
+
+    const legacyProxy = resolveLegacyProxyEntry(profile, proxies);
+    overrides.reverse_proxy = legacyProxy.url;
+    overrides.proxy_password = legacyProxy.password;
+
+    let hasCustomSnapshotSecret = false;
+    let customSnapshotUrl = '';
+    if (resolvedSource === 'custom') {
+        const customConnection = getProfileCustomConnection(profile);
+        if (customConnection === null) {
+            overrides.custom_connection = null;
+        } else if (customConnection) {
+            overrides.custom_connection = customConnection;
+            Object.assign(overrides, customConnection.settings);
+            hasCustomSnapshotSecret = Boolean(String(customConnection.credential?.id || '').trim());
+            customSnapshotUrl = String(customConnection.settings?.custom_url || '').trim();
+        } else {
+            overrides.custom_connection_legacy_profile = structuredClone(profile);
+        }
+    } else {
+        overrides.custom_provider_state = null;
+        if (resolvedSource) {
+            overrides.additional_parameters = {
+                [resolvedSource]: resolveProfileAdditionalParameters(profile),
+            };
+        }
     }
 
-    const proxyName = String(profile.proxy || '').trim();
-    const proxyPreset = proxyName && Array.isArray(proxies)
-        ? proxies.find(item => String(item?.name || '') === proxyName)
-        : null;
-    if (proxyPreset) {
-        overrides.reverse_proxy = String(proxyPreset.url || '');
-        overrides.proxy_password = String(proxyPreset.password || '');
-    } else {
-        overrides.reverse_proxy = String(profile['proxy-url'] || '');
-        overrides.proxy_password = String(profile['proxy-password'] || '');
-    }
+    const hasCustomHttpUrl = Boolean(
+        String(profile['base-url'] || '').trim()
+        || /^https?:\/\//i.test(String(profile['api-url'] || '').trim())
+        || /^https?:\/\//i.test(customSnapshotUrl),
+    );
+    overrides.strict_secret_id = Boolean(
+        profile['strict-secret-id'] === true
+        || profile['strict-secret-id'] === 'true'
+        || (!secretId && !legacyProxy.url && !hasCustomSnapshotSecret && hasCustomHttpUrl),
+    );
 
     return Object.keys(overrides).length > 0 ? overrides : null;
 }
@@ -216,12 +164,29 @@ export function resolveChatCompletionRequestProfile({
     defaultSource = '',
     defaultApi = 'openai',
 } = {}) {
-    const profile = getChatCompletionConnectionProfileByName(profileName);
+    const trimmedName = String(profileName || '').trim();
+    const profile = getChatCompletionConnectionProfileByName(trimmedName);
+    let notFoundReason = null;
+    let matchedMode = '';
+    if (trimmedName && !profile) {
+        const allProfiles = extension_settings?.connectionManager?.profiles;
+        const nonCcMatch = Array.isArray(allProfiles)
+            ? allProfiles.find(p => p && typeof p === 'object' && String(p.name || '').trim() === trimmedName)
+            : null;
+        if (nonCcMatch) {
+            notFoundReason = 'unsupported_mode';
+            matchedMode = String(nonCcMatch.mode || '').trim() || 'unknown';
+        } else {
+            notFoundReason = 'not_found';
+        }
+    }
     const requestApi = resolveRequestApiFromProfile(String(defaultApi || 'openai').trim() || 'openai', profile);
     const apiSettingsOverride = buildApiSettingsOverrideFromProfile(profile, defaultSource);
     return {
         profile,
         requestApi,
         apiSettingsOverride,
+        notFoundReason,
+        matchedMode,
     };
 }

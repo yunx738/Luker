@@ -1,10 +1,15 @@
 import fs from 'node:fs';
 import express from 'express';
-import fetch from 'node-fetch';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../../util/node-fetch.js';
+
+const fetch = guardAbortedFetch(rawFetch);
 
 import { setAdditionalHeaders, setAdditionalHeadersByType } from '../../additional-headers.js';
+import { parseRequestedSecretId, SecretResolutionError } from '../secrets.js';
 import { TEXTGEN_TYPES } from '../../constants.js';
 import { runLukerDispatch } from '../../luker-dispatch/runner.js';
+import { createTextDispatchPipeline } from '../../luker-dispatch/text-pipeline.js';
 import { dispatchKobold } from '../../luker-dispatch/providers/kobold.js';
 import {
     attachInspectionEndpoint,
@@ -27,11 +32,12 @@ export const router = express.Router();
 router.post('/generate', (req, res) => runLukerDispatch(req, res, {
     endpoint: 'kobold',
     select: () => dispatchKobold,
+    pipeline: createTextDispatchPipeline({ endpoint: 'kobold' }),
 }));
 
 router.post('/status', async function (request, response) {
     if (!request.body) return response.sendStatus(400);
-    let api_server = request.body.api_server;
+    let api_server = String(request.body.api_server || '');
     if (api_server.indexOf('localhost') != -1) {
         api_server = api_server.replace('localhost', '127.0.0.1');
     }
@@ -40,7 +46,14 @@ router.post('/status', async function (request, response) {
         headers: { 'Content-Type': 'application/json' },
     };
 
-    setAdditionalHeaders(request, args, api_server);
+    try {
+        setAdditionalHeaders(request, args, api_server);
+    } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
+        throw error;
+    }
 
     const result = {};
 
@@ -49,19 +62,19 @@ router.post('/status', async function (request, response) {
         // We catch errors both from the response not having a successful HTTP status and from JSON parsing failing
 
         // Kobold United API version
-        fetch(`${api_server}/v1/info/version`).then(response => {
+        fetch(`${api_server}/v1/info/version`, { headers: args.headers }).then(response => {
             if (!response.ok) throw new Error(`Kobold API error: ${response.status, response.statusText}`);
             return response.json();
         }).catch(() => ({ result: '0.0.0' })),
 
         // KoboldCpp version
-        fetch(`${api_server}/extra/version`).then(response => {
+        fetch(`${api_server}/extra/version`, { headers: args.headers }).then(response => {
             if (!response.ok) throw new Error(`Kobold API error: ${response.status, response.statusText}`);
             return response.json();
         }).catch(() => ({ version: '0.0' })),
 
         // Current model
-        fetch(`${api_server}/v1/model`).then(response => {
+        fetch(`${api_server}/v1/model`, { headers: args.headers }).then(response => {
             if (!response.ok) throw new Error(`Kobold API error: ${response.status, response.statusText}`);
             return response.json();
         }).catch(() => null),
@@ -75,6 +88,21 @@ router.post('/status', async function (request, response) {
 
     response.send(result);
 });
+
+function readUploadedAudioBase64(filePath) {
+    return fs.readFileSync(filePath).toString('base64');
+}
+
+function unlinkIfExists(filePath) {
+    if (!filePath) return;
+    try {
+        fs.unlinkSync(filePath);
+    } catch (error) {
+        if (error?.code !== 'ENOENT') {
+            console.warn('Failed to remove uploaded audio file:', filePath, error);
+        }
+    }
+}
 
 router.post('/transcribe-audio', async function (request, response) {
     try {
@@ -92,11 +120,11 @@ router.post('/transcribe-audio', async function (request, response) {
 
         console.debug('Transcribing audio with KoboldCpp', server);
 
-        const fileBase64 = fs.readFileSync(request.file.path).toString('base64');
-        fs.unlinkSync(request.file.path);
-
         const headers = {};
-        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.KOBOLDCPP, server, request.user.directories);
+        const strictSecretId = request.body?.strict_secret_id === true || request.body?.strict_secret_id === 'true';
+        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.KOBOLDCPP, server, request.user.directories, parseRequestedSecretId(request), strictSecretId);
+
+        const fileBase64 = readUploadedAudioBase64(request.file.path);
 
         const url = new URL(server);
         url.pathname = '/api/extra/transcribe';
@@ -122,8 +150,13 @@ router.post('/transcribe-audio', async function (request, response) {
         console.debug('KoboldCpp transcription response', data);
         return response.json(data);
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            return response.status(error.status).json({ error: error.message });
+        }
         console.error('KoboldCpp transcription failed', error);
         response.status(500).send('Internal server error');
+    } finally {
+        unlinkIfExists(request.file?.path);
     }
 });
 
@@ -139,7 +172,8 @@ router.post('/embed', async function (request, response) {
         }
 
         const headers = {};
-        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.KOBOLDCPP, server, request.user.directories);
+        const strictSecretId = request.body?.strict_secret_id === true || request.body?.strict_secret_id === 'true';
+        setAdditionalHeadersByType(headers, TEXTGEN_TYPES.KOBOLDCPP, server, request.user.directories, parseRequestedSecretId(request), strictSecretId);
 
         const embeddingsUrl = new URL(server);
         embeddingsUrl.pathname = '/api/extra/embeddings';
@@ -174,6 +208,10 @@ router.post('/embed', async function (request, response) {
         });
         return response.json({ model, embeddings });
     } catch (error) {
+        if (error instanceof SecretResolutionError) {
+            failEmbeddingInspection(request, error.message, error.status);
+            return response.status(error.status).json({ error: error.message });
+        }
         if (getInspectionAbortSignal(request)?.aborted) {
             return response.status(499).json({ error: 'aborted' });
         }

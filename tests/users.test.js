@@ -1,5 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from '@jest/globals';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from '@jest/globals';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { ensureRun, trackScope } from './harness/jest-run.js';
 import { currentScopeForResources } from './harness/storage-scope.js';
 
@@ -7,15 +10,20 @@ import cookieSession from 'cookie-session';
 import express from 'express';
 import storage from 'node-persist';
 
+import * as constants from '../src/constants.js';
 import {
+    cleanUploads,
     getCookieSecret,
     getCookieSessionName,
+    getMigrationBackupDirectory,
     getPasswordHash,
     getPasswordSalt,
     initUserStorage,
     resolveUserFromBasicAuth,
+    toAvatarKey,
     toKey,
 } from '../src/users.js';
+import { createUserAccountReaders } from '../src/users/storage.js';
 
 let testDataRoot;
 const PREV_DATA_ROOT = globalThis.DATA_ROOT;
@@ -243,5 +251,107 @@ describe('getCookieSessionName', () => {
             expect(whoamiRes.status).toBe(200);
             expect(await whoamiRes.json()).toEqual({ handle: null });
         });
+    });
+});
+
+describe('getUserAvatar with DB-backed SettingsRepo', () => {
+    test('reads default persona avatar from SettingsRepo in SQLite mode without settings.json on disk', async () => {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const { initStorage, getStorageEngine, getSettingsRepo } = await import('../src/storage/index.js');
+        const { getUserAvatar, getUserDirectories, evictUserDirectoriesCache } = await import('../src/users/directories.js');
+
+        const prevDataRoot = globalThis.DATA_ROOT;
+        const dataRoot = (await currentScopeForResources().directory('luker-avatar-sqlite')).path;
+        globalThis.DATA_ROOT = dataRoot;
+        const handle = 'sqlite-avatar-user';
+        evictUserDirectoriesCache?.(handle);
+        const dirs = getUserDirectories(handle);
+        fs.mkdirSync(dirs.avatars, { recursive: true });
+        const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        fs.writeFileSync(path.join(dirs.avatars, 'hero.png'), pngBytes);
+
+        await initStorage({ mode: 'sqlite', directoriesByHandle: getUserDirectories });
+        try {
+            await getSettingsRepo().save(handle, {
+                power_user: { default_persona: 'hero.png' },
+            });
+            expect(fs.existsSync(path.join(dirs.root, 'settings.json'))).toBe(false);
+            const avatarDataUrl = await getUserAvatar(handle);
+            expect(avatarDataUrl).toBe(`data:image/png;base64,${pngBytes.toString('base64')}`);
+        } finally {
+            await getStorageEngine().close();
+            globalThis.DATA_ROOT = prevDataRoot;
+            await initStorage({ mode: 'fs', directoriesByHandle: getUserDirectories });
+        }
+    });
+});
+
+describe('createUserAccountReaders prefix filtering', () => {
+    beforeEach(async () => {
+        await storage.clear();
+    });
+
+    test('getAllUsers and getAllEnabledUsers ignore avatar:* blobs and system settings keys', async () => {
+        const alice = await seedUser({ handle: 'alice', password: 'pw1', enabled: true, admin: true });
+        const bob = await seedUser({ handle: 'bob', password: 'pw2', enabled: false, admin: false });
+        await storage.setItem(toAvatarKey('alice'), 'data:image/png;base64,' + 'A'.repeat(4096));
+        await storage.setItem('luker:update-settings:v1', { ring: 'stable', enabled: true });
+
+        const readers = createUserAccountReaders({ enableAccounts: true });
+        const allUsers = await readers.getAllUsers();
+        const enabledUsers = await readers.getAllEnabledUsers();
+
+        expect(allUsers.map(u => u.handle).sort()).toEqual(['alice', 'bob']);
+        expect(allUsers).toEqual(expect.arrayContaining([alice, bob]));
+        expect(allUsers).toHaveLength(2);
+        expect(enabledUsers.map(u => u.handle)).toEqual(['alice']);
+    });
+});
+
+describe('getMigrationBackupDirectory', () => {
+    const initialBackupsDirectory = constants.PUBLIC_DIRECTORIES.backups;
+
+    afterEach(() => {
+        constants.setBackupsDirectory(initialBackupsDirectory);
+    });
+
+    test('defaults to the relative backups directory under the server directory', () => {
+        expect(getMigrationBackupDirectory(new Date('2026-10-19')))
+            .toBe(path.join('backups/', '_migration', '2026-10-19'));
+    });
+
+    test('keeps an absolute backups directory absolute instead of prefixing the cwd', () => {
+        constants.setBackupsDirectory('/abs/backups');
+        const backupDirectory = getMigrationBackupDirectory(new Date('2026-10-19'));
+        expect(backupDirectory).toBe(path.join('/abs/backups', '_migration', '2026-10-19'));
+        expect(backupDirectory.startsWith(process.cwd())).toBe(false);
+    });
+});
+
+describe('cleanUploads', () => {
+    let dataRoot;
+    let previousDataRoot;
+
+    beforeEach(() => {
+        previousDataRoot = globalThis.DATA_ROOT;
+        dataRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-uploads-'));
+        globalThis.DATA_ROOT = dataRoot;
+    });
+
+    afterEach(() => {
+        globalThis.DATA_ROOT = previousDataRoot;
+        fs.rmSync(dataRoot, { recursive: true, force: true });
+    });
+
+    test('removes flat upload files and restore session directories', () => {
+        const uploads = path.join(dataRoot, '_uploads');
+        fs.mkdirSync(path.join(uploads, 'restore-sessions', 'a'.repeat(32), 'chunks'), { recursive: true });
+        fs.writeFileSync(path.join(uploads, 'flat.tmp'), 'x');
+        fs.writeFileSync(path.join(uploads, 'restore-sessions', 'a'.repeat(32), 'chunks', '0.chunk'), 'y');
+
+        cleanUploads();
+
+        expect(fs.readdirSync(uploads)).toEqual([]);
     });
 });

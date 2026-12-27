@@ -13,6 +13,7 @@
  */
 
 import { describe, test, expect, beforeEach, jest } from '@jest/globals';
+import { createTestResolveTaskAi } from '../_mock-task-ai.js';
 
 jest.unstable_mockModule('../../public/script.js', () => ({
     saveSettingsDebounced: jest.fn(),
@@ -63,9 +64,9 @@ const {
     alignAttribution,
     buildRoster,
     ensureNpcVoiceMapEntries,
+    getTtsConnectionOptions,
     getTtsPresetOptions,
     parseAndCacheAttribution,
-    resetFloorStateInstanceForTesting,
 } = await import('../../public/scripts/extensions/tts/npc-attribution.js');
 const { extension_settings } = await import('../../public/scripts/extensions.js');
 const { saveSettingsDebounced } = await import('../../public/script.js');
@@ -89,7 +90,7 @@ function makeFakeFloorState() {
 
 function makeContext({ chat, providerName = 'Stub', generateTask = null } = {}) {
     const fs = makeFakeFloorState();
-    return {
+    const ctx = {
         chat,
         createFloorState: async () => fs,
         _fs: fs,
@@ -100,12 +101,13 @@ function makeContext({ chat, providerName = 'Stub', generateTask = null } = {}) 
         characters: [{ name: 'Seraphina' }, { name: 'Marta' }],
         groups: [],
     };
+    ctx.resolveTaskAi = createTestResolveTaskAi(() => ({ ...ctx, extensionSettings: extension_settings }));
+    return ctx;
 }
 
 beforeEach(() => {
     extension_settings.tts = { npcAttributionEnabled: true, npcAttributionRetryMax: 2, npcAttributionApiPresetName: '', npcAttributionPresetName: '', currentProvider: 'Stub' };
     extension_settings.tts.Stub = { voiceMap: { Seraphina: 'StubVoice' } };
-    resetFloorStateInstanceForTesting();
     jest.clearAllMocks();
 });
 
@@ -126,6 +128,36 @@ describe('npc-attribution', () => {
             { qIndex: 0, speaker: 'Marta' },
             { qIndex: 1, speaker: null },
             { qIndex: 2, speaker: null },
+        ]);
+    });
+
+    test('alignAttribution distinguishes sequential duplicate quotes by speaker', () => {
+        const toolSegments = [
+            { quote_text: 'Yes.', speaker: 'Alice' },
+            { quote_text: 'Yes.', speaker: 'Bob' },
+        ];
+        const quoteWindow = [
+            { qIndex: 0, content: 'Yes.' },
+            { qIndex: 1, content: 'Yes.' },
+        ];
+        expect(alignAttribution(toolSegments, quoteWindow)).toEqual([
+            { qIndex: 0, speaker: 'Alice' },
+            { qIndex: 1, speaker: 'Bob' },
+        ]);
+    });
+
+    test('alignAttribution wraps around to unconsumed earlier tool segments for fuzzy substring fallback', () => {
+        const toolSegments = [
+            { quote_text: 'Hello there', speaker: 'Guard' },
+            { quote_text: 'Wait!', speaker: 'Merchant' },
+        ];
+        const quoteWindow = [
+            { qIndex: 0, content: 'Wait!' },
+            { qIndex: 1, content: 'Hello there, traveler!' },
+        ];
+        expect(alignAttribution(toolSegments, quoteWindow)).toEqual([
+            { qIndex: 0, speaker: 'Merchant' },
+            { qIndex: 1, speaker: 'Guard' },
         ]);
     });
 
@@ -329,5 +361,50 @@ describe('npc-attribution', () => {
         const currentSelected = getTtsPresetOptions(ctx, 'luker:current-preset');
         expect(currentSelected).toContain('<option value="luker:current-preset" selected>Follow active main preset</option>');
         expect(currentSelected).not.toContain('(missing)');
+    });
+
+    test('parseAndCacheAttribution resolves empty connection and preset through context.resolveTaskAi without reading connection-manager', async () => {
+        extension_settings.tts.npcAttributionApiPresetName = '';
+        extension_settings.tts.npcAttributionPresetName = '';
+        const resolveTaskAi = jest.fn(() => ({
+            apiPresetName: 'AuxFast',
+            llmPresetName: 'AuxPreset',
+            connectionSource: 'global',
+            presetSource: 'global',
+        }));
+        const getExtensionApi = jest.fn(() => ({
+            getState: () => ({ auxiliaryProfile: 'ShouldNotRead', auxiliaryPreset: 'ShouldNotRead' }),
+        }));
+        const generateTask = jest.fn(async () => ({
+            assistantText: '',
+            toolCalls: [{ id: 'attr_aux', name: 'report_dialogue_attribution', args: { segments: [{ quote_text: 'line one', speaker: 'Marta' }] } }],
+        }));
+        const context = {
+            ...makeContext({
+                chat: [{ name: 'Seraphina', mes: '"line one"', swipe_id: 0 }],
+                generateTask,
+            }),
+            resolveTaskAi,
+            getExtensionApi,
+        };
+
+        await parseAndCacheAttribution(context, 0, { force: true });
+
+        expect(resolveTaskAi).toHaveBeenCalledWith({
+            role: 'auxiliary',
+            ownConnection: '',
+            ownPreset: '',
+        });
+        expect(getExtensionApi).not.toHaveBeenCalled();
+        expect(generateTask.mock.calls.at(-1)[0]).toMatchObject({
+            apiPresetName: 'AuxFast',
+            llmPresetName: 'AuxPreset',
+        });
+    });
+
+    test('getTtsConnectionOptions uses Follow Background Helper API for empty value', () => {
+        const html = getTtsConnectionOptions('');
+        expect(html).toContain('Follow Background Helper API');
+        expect(html).not.toContain('(Current API config)');
     });
 });

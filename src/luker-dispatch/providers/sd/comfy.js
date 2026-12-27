@@ -26,9 +26,11 @@ import FormData from 'form-data';
 import mime from 'mime-types';
 import urlJoin from 'url-join';
 import WebSocketLib from 'ws';
-import { delay, getBasicAuthHeader, tryParse } from '../../../util.js';
+import { getBasicAuthHeader, tryParse } from '../../../util.js';
 import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
+import { abortableDelay } from '../../../endpoints/backends/model-list-probe-utils.js';
+import { handleSdDispatchError } from './sd-auth.js';
 import path from 'node:path';
 
 export async function uploadComfyReferences({ directories, baseUrl, auth, references, fetchFn, signal }) {
@@ -92,7 +94,7 @@ const WS_OPEN_TIMEOUT_MS = 5000;
 /**
  * Wait for prompt completion using execution events or history polling.
  */
-async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFetch, WebSocketCtor = WebSocketLib) {
+async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFetch, WebSocketCtor = WebSocketLib, authHeader = '') {
     const parsedBase = new URL(baseUrl);
     const wsProtocol = parsedBase.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${wsProtocol}//${parsedBase.host}/ws?clientId=${clientId}`;
@@ -165,7 +167,7 @@ async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFe
 
             if (attempt < WS_MAX_RETRIES) {
                 console.debug(`[ComfyUI] WebSocket dropped (${wsError.message}), retrying in ${WS_RETRY_DELAY_MS}ms (${attempt + 1}/${WS_MAX_RETRIES})...`);
-                await delay(WS_RETRY_DELAY_MS);
+                await abortableDelay(WS_RETRY_DELAY_MS, signal);
             } else {
                 console.debug(`[ComfyUI] WebSocket failed after ${WS_MAX_RETRIES + 1} attempts, falling back to polling`);
             }
@@ -180,7 +182,10 @@ async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFe
         let lastError = null;
         for (let retry = 0; retry < POLL_RETRY_MAX; retry++) {
             try {
-                const result = await ctxFetch(historyUrl, { signal });
+                const result = await ctxFetch(historyUrl, {
+                    signal,
+                    ...(authHeader ? { headers: { 'Authorization': authHeader } } : {}),
+                });
                 if (!result.ok) throw new Error(`HTTP ${result.status}`);
                 /** @type {any} */
                 const history = await result.json();
@@ -190,13 +195,13 @@ async function waitForComfyCompletion(baseUrl, promptId, clientId, signal, ctxFe
             } catch (err) {
                 lastError = err;
                 if (err.name === 'AbortError' || signal?.aborted) throw err;
-                if (retry < POLL_RETRY_MAX - 1) await delay(500);
+                if (retry < POLL_RETRY_MAX - 1) await abortableDelay(500, signal);
             }
         }
         if (lastError && lastError.name !== 'AbortError') {
             console.warn(`[ComfyUI] Poll attempt failed: ${lastError.message}, will retry...`);
         }
-        await delay(POLL_INTERVAL_MS);
+        await abortableDelay(POLL_INTERVAL_MS, signal);
     }
     throw new Error('Aborted');
 }
@@ -210,47 +215,45 @@ export async function dispatchSdComfy(ctx) {
     ctx.inspection.startImage(extractImageMeta('comfyui', body));
 
     let settled = false;
-    let disposeCloseHandler = null;
+    let onAbort = null;
 
     try {
         const clientId = crypto.randomUUID();
         const baseUrl = body.url;
+        const authHeader = body.auth ? getBasicAuthHeader(body.auth) : '';
 
         const promptUrl = new URL(urlJoin(baseUrl, '/prompt'));
         const promptBody = JSON.parse(body.prompt);
         promptBody.client_id = clientId;
-        ctx.inspection.attach(promptUrl, '');
+        ctx.inspection.attach(promptUrl, body.auth || '');
 
-        // ComfyUI is the one dispatch whose upstream state lives on a
-        // remote server we cannot resume — a GPU job keeps running until
-        // it either completes or receives /interrupt. If the client
-        // disconnects (tab close, cancel), the runner's default
-        // "generation-job survives disconnect" behaviour would leak the
-        // remote GPU cycle until natural completion. Opt in via
-        // ctx.onRequestClose to fire /interrupt + abort the local
-        // controller so waitForComfyCompletion exits its WS/poll loop.
-        //
-        // Registered BEFORE the /prompt POST so a very fast disconnect
-        // still triggers /interrupt once we know the baseUrl. promptId is
-        // not required by /interrupt (it interrupts the currently running
-        // prompt for whichever workflow the server is executing).
-        if (typeof ctx.onRequestClose === 'function') {
-            disposeCloseHandler = ctx.onRequestClose(() => {
-                if (settled) return;
+        // Wire explicit abort signal -> POST /interrupt + inspection abort
+        // BEFORE submitting /prompt so early cancellation still interrupts the
+        // remote GPU job once baseUrl is known.
+        onAbort = () => {
+            if (!settled) {
                 try {
                     const interruptUrl = new URL(urlJoin(baseUrl, '/interrupt'));
                     ctx.fetch(interruptUrl, {
                         method: 'POST',
-                        headers: { 'Authorization': getBasicAuthHeader(body.auth) },
+                        ...(authHeader ? { headers: { 'Authorization': authHeader } } : {}),
                     }).catch(() => {});
                 } catch { /* ignore */ }
-                try { ctx.abort?.(); } catch { /* ignore */ }
-            });
+                try { ctx.inspection.abort(); } catch { /* ignore */ }
+            }
+        };
+        if (ctx.signal.aborted) {
+            onAbort();
+        } else {
+            ctx.signal.addEventListener('abort', onAbort, { once: true });
         }
 
         const promptResult = await ctx.fetch(promptUrl, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+                'Content-Type': 'application/json',
+                ...(authHeader ? { 'Authorization': authHeader } : {}),
+            },
             body: JSON.stringify(promptBody),
             signal: ctx.signal,
         });
@@ -286,30 +289,14 @@ export async function dispatchSdComfy(ctx) {
         const promptData = await promptResult.json();
         const promptId = promptData.prompt_id;
 
-        // Wire abort → POST /interrupt + inspection abort.
-        const onAbort = () => {
-            if (!settled) {
-                try {
-                    const interruptUrl = new URL(urlJoin(baseUrl, '/interrupt'));
-                    ctx.fetch(interruptUrl, {
-                        method: 'POST',
-                        headers: { 'Authorization': getBasicAuthHeader(body.auth) },
-                    }).catch(() => {});
-                } catch { /* ignore */ }
-                try { ctx.inspection.abort(); } catch { /* ignore */ }
-            }
-        };
-        if (ctx.signal.aborted) {
-            onAbort();
-        } else {
-            ctx.signal.addEventListener('abort', onAbort, { once: true });
-        }
-
-        await waitForComfyCompletion(baseUrl, promptId, clientId, ctx.signal, ctx.fetch, ctx.WebSocket);
+        await waitForComfyCompletion(baseUrl, promptId, clientId, ctx.signal, ctx.fetch, ctx.WebSocket, authHeader);
         settled = true;
 
         const historyUrl = new URL(urlJoin(baseUrl, `/history/${promptId}`));
-        const historyResult = await ctx.fetch(historyUrl, { signal: ctx.signal });
+        const historyResult = await ctx.fetch(historyUrl, {
+            signal: ctx.signal,
+            ...(authHeader ? { headers: { 'Authorization': authHeader } } : {}),
+        });
         if (!historyResult.ok) {
             throw new Error('ComfyUI returned an error fetching history.');
         }
@@ -337,8 +324,13 @@ export async function dispatchSdComfy(ctx) {
             throw new Error('ComfyUI did not return any recognizable outputs.');
         }
         const imgUrl = new URL(urlJoin(baseUrl, '/view'));
-        imgUrl.search = `?filename=${imgInfo.filename}&subfolder=${imgInfo.subfolder}&type=${imgInfo.type}`;
-        const imgResponse = await ctx.fetch(imgUrl, { signal: ctx.signal });
+        imgUrl.searchParams.set('filename', String(imgInfo.filename ?? ''));
+        imgUrl.searchParams.set('subfolder', String(imgInfo.subfolder ?? ''));
+        imgUrl.searchParams.set('type', String(imgInfo.type ?? ''));
+        const imgResponse = await ctx.fetch(imgUrl, {
+            signal: ctx.signal,
+            ...(authHeader ? { headers: { 'Authorization': authHeader } } : {}),
+        });
         if (!imgResponse.ok) {
             throw new Error('ComfyUI returned an error.');
         }
@@ -352,14 +344,10 @@ export async function dispatchSdComfy(ctx) {
         ctx.emit.chunk(encoder.encode(JSON.stringify(payload)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 500);
-        console.error('ComfyUI error:', error);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error, 'ComfyUI error');
     } finally {
-        // Drop the close hook once the dispatch has settled — a normal
-        // response tail routinely fires request 'close' just after we
-        // emit end/error, and we don't want to POST /interrupt on a
-        // successfully completed prompt.
-        try { disposeCloseHandler?.(); } catch { /* ignore */ }
+        if (onAbort) {
+            ctx.signal?.removeEventListener?.('abort', onAbort);
+        }
     }
 }

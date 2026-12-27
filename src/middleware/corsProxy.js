@@ -1,6 +1,26 @@
 import fetch from 'node-fetch';
 import { forwardFetchResponse } from '../util.js';
 
+function isCircularProxyTarget(targetUrl, req) {
+    try {
+        const parsedTarget = new URL(targetUrl);
+        const serverUrl = new URL(`${req.protocol}://${req.get('host')}`);
+        const normalizeHost = (host) => {
+            const lower = host.toLowerCase().replace(/^\[|\]$/g, '');
+            if (lower === 'localhost' || lower === '127.0.0.1' || lower === '::1') {
+                return 'loopback';
+            }
+            return lower;
+        };
+        const targetPort = parsedTarget.port || (parsedTarget.protocol === 'https:' ? '443' : '80');
+        const serverPort = serverUrl.port || (serverUrl.protocol === 'https:' ? '443' : '80');
+        return normalizeHost(parsedTarget.hostname) === normalizeHost(serverUrl.hostname)
+            && targetPort === serverPort;
+    } catch {
+        return true;
+    }
+}
+
 /**
  * Middleware to proxy requests to a different domain
  * @param {import('express').Request} req Express request object
@@ -10,8 +30,7 @@ export default async function corsProxyMiddleware(req, res) {
     const url = req.params.url; // get the url from the request path
 
     // Disallow circular requests
-    const serverUrl = req.protocol + '://' + req.get('host');
-    if (url.startsWith(serverUrl)) {
+    if (isCircularProxyTarget(url, req)) {
         return res.status(400).send('Circular requests are not allowed');
     }
 
@@ -47,6 +66,7 @@ export default async function corsProxyMiddleware(req, res) {
         if (!res.headersSent) {
             return res.sendStatus(500);
         }
+        res.locals.__idempotencyPoisoned = true;
         return res.end();
     }
 }

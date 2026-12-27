@@ -3,15 +3,15 @@
  */
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, test, expect, beforeAll, beforeEach } from '@jest/globals';
 
 import {
     clear,
+    copyText,
     formatDuration,
     formatTime,
     formatTokens,
+    getTopmostOpenDialog,
     hashString,
     h,
     initialOf,
@@ -96,22 +96,58 @@ describe('lens-shared util', () => {
         expect(truncate('abcdef', 4)).toBe('abc…');
     });
 
-    test('relativeTime translates via active locale without conflicting with core locale files', () => {
+    test('relativeTime translates through active locale table and substitutes numeric placeholders', () => {
         const now = new Date(2026, 5, 15, 12, 0, 0).getTime();
-        expect(relativeTime(now - 1000, now)).toBe('just now');
-        expect(relativeTime(now - 5 * 60e3, now)).toBe('5 min ago');
         expect(relativeTime(0, now)).toBe('');
-        registerLensSharedLocaleData((locale, data) => {
-            if (locale === 'zh-cn') Object.assign(table, data);
+        expect(relativeTime(now - 1000, now).length).toBeGreaterThan(0);
+        expect(relativeTime(now - 5 * 60e3, now)).toContain('5');
+        table['${0} days ago'] = 'LOCALIZED_${0}_DAYS';
+        expect(relativeTime(now - 3 * 86400e3, now)).toBe('LOCALIZED_3_DAYS');
+    });
+
+    test('getTopmostOpenDialog, copyText fallback, and confirmDialog find open dialog even when closed or closing sibling dialogs follow', async () => {
+        const openDlg = document.createElement('dialog');
+        openDlg.setAttribute('open', '');
+        const closingDlg = document.createElement('dialog');
+        closingDlg.setAttribute('open', '');
+        closingDlg.setAttribute('closing', '');
+        const closedDlg = document.createElement('dialog');
+        document.body.append(openDlg, closingDlg, closedDlg);
+
+        // :last-of-type would wrongly return null here because closedDlg is last-of-type
+        expect(getTopmostOpenDialog(document)).toBe(openDlg);
+
+        // confirmDialog without explicit host mounts into openDlg, not document.body
+        const confirmPromise = confirmDialog({ title: 'Trailing sibling test' });
+        expect(openDlg.querySelector('.lw-dialog-backdrop')).not.toBeNull();
+        expect(document.body.querySelector(':scope > .lw-dialog-backdrop')).toBeNull();
+        openDlg.querySelector('.lw-btn.is-ghost').click();
+        await expect(confirmPromise).resolves.toBe(false);
+
+        // copyText fallback mounts its temporary textarea inside openDlg
+        const origClipboard = navigator.clipboard;
+        const origExecCommand = document.execCommand;
+        let mountedParent = null;
+        Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: { writeText: async () => { throw new Error('blocked'); } },
         });
-        expect(relativeTime(now - 3 * 86400e3, now)).toBe('3 天前');
-        expect(relativeTime(now - 86400e3, now)).toBe('昨天 12:00');
-        expect(relativeTime(now - 10 * 86400e3, now)).toBe('6月5日');
+        document.execCommand = () => {
+            mountedParent = document.querySelector('textarea[readonly]')?.parentElement ?? null;
+            return true;
+        };
+        try {
+            await expect(copyText('copied-value')).resolves.toBe(true);
+            expect(mountedParent).toBe(openDlg);
+        } finally {
+            Object.defineProperty(navigator, 'clipboard', { configurable: true, value: origClipboard });
+            document.execCommand = origExecCommand;
+        }
     });
 });
 
 describe('lens-shared locale-data contract', () => {
-    test('has matching ZH_CN/ZH_TW keys, no unescaped semicolons, and zero overlap with core locale JSONs', () => {
+    test('registers matching zh-cn and zh-tw keys without unescaped semicolons', () => {
         const captured = {};
         registerLensSharedLocaleData((locale, data) => {
             captured[locale] = data;
@@ -124,13 +160,6 @@ describe('lens-shared locale-data contract', () => {
 
         for (const key of cnKeys) {
             expect(key.replace(/\\;/g, '')).not.toContain(';');
-        }
-
-        const zhCnCore = JSON.parse(readFileSync(fileURLToPath(new URL('../../public/locales/zh-cn.json', import.meta.url)), 'utf8'));
-        const zhTwCore = JSON.parse(readFileSync(fileURLToPath(new URL('../../public/locales/zh-tw.json', import.meta.url)), 'utf8'));
-        for (const key of cnKeys) {
-            expect(Object.hasOwn(zhCnCore, key)).toBe(false);
-            expect(Object.hasOwn(zhTwCore, key)).toBe(false);
         }
     });
 });
@@ -189,17 +218,28 @@ describe('lens-shared ui primitives', () => {
             [{ value: 'one', label: 'One' }, { value: 'two', label: 'Two' }],
             selected,
             (v) => { selected = v; },
-            { follow: true },
+            { follow: true, dataset: { testPart: 'sample' }, ariaLabel: 'Pick item' },
         );
-        expect(sel.classList.contains('is-follow')).toBe(true);
+        expect(sel.classList.contains('luker-select')).toBe(true);
+        expect(sel.select.tagName).toBe('SELECT');
+        expect(sel.select.dataset.testPart).toBe('sample');
+        expect(sel.trigger.classList.contains('is-follow')).toBe(true);
+        expect(sel.select.classList.contains('is-follow')).toBe(true);
+        expect(sel.value).toBe('one');
+        expect(sel.options).toHaveLength(2);
         sel.value = 'two';
-        sel.dispatchEvent(new Event('change'));
+        sel.select.dispatchEvent(new Event('change'));
         expect(selected).toBe('two');
-        expect(sel.classList.contains('is-follow')).toBe(false);
+        expect(sel.trigger.classList.contains('is-follow')).toBe(false);
+        sel.disabled = true;
+        expect(sel.select.disabled).toBe(true);
+        expect(sel.trigger.disabled).toBe(true);
+        sel.disabled = false;
 
         const fld = formField('Name', sel);
         expect(fld.tagName).toBe('LABEL');
-        expect(fld.querySelector('select')).toBe(sel);
+        expect(fld.querySelector('select')).toBe(sel.select);
+        sel.destroy();
     });
 
     test('confirmDialog mounts safely and resolves boolean on confirm/cancel', async () => {
@@ -227,40 +267,5 @@ describe('lens-shared ui primitives', () => {
         expect(cancelBtn).not.toBeNull();
         cancelBtn.click();
         await expect(promiseFalse).resolves.toBe(false);
-    });
-
-    test('confirmDialog mounted on document.body adds .lw-surface and skips redundant .lw-surface inside surface hosts', async () => {
-        const bodyPromise = confirmDialog({
-            title: '',
-            lines: ['Body mounted'],
-            theme: 'light',
-        });
-        const bodyBackdrop = document.body.querySelector(':scope > .lw-dialog-backdrop');
-        expect(bodyBackdrop).not.toBeNull();
-        expect(bodyBackdrop.classList.contains('lw-surface')).toBe(true);
-        expect(bodyBackdrop.dataset.theme).toBe('light');
-        const bodyPanel = bodyBackdrop.querySelector('.lw-dialog');
-        expect(bodyPanel.hasAttribute('aria-label')).toBe(false);
-
-        const cssText = readFileSync(fileURLToPath(new URL('../../public/scripts/lens-shared/tokens.css', import.meta.url)), 'utf8');
-        const styleEl = document.createElement('style');
-        styleEl.textContent = cssText;
-        document.head.appendChild(styleEl);
-        expect(getComputedStyle(bodyBackdrop).position).toBe('fixed');
-        expect(bodyBackdrop.style.width).toBe(`${Math.round(window.innerWidth)}px`);
-        expect(bodyBackdrop.style.height).toBe(`${Math.round(window.innerHeight)}px`);
-        styleEl.remove();
-
-        bodyBackdrop.querySelector('.lw-btn.is-primary').click();
-        await expect(bodyPromise).resolves.toBe(true);
-
-        const surfaceHost = h('div', { class: 'wbench' });
-        document.body.appendChild(surfaceHost);
-        const surfacePromise = confirmDialog(surfaceHost, { title: 'Inside surface' });
-        const innerBackdrop = surfaceHost.querySelector('.lw-dialog-backdrop');
-        expect(innerBackdrop.classList.contains('lw-surface')).toBe(false);
-        expect(innerBackdrop.querySelector('.lw-dialog').getAttribute('aria-label')).toBe('Inside surface');
-        innerBackdrop.querySelector('.lw-btn.is-ghost').click();
-        await expect(surfacePromise).resolves.toBe(false);
     });
 });

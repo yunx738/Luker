@@ -3,23 +3,39 @@ import crypto from 'node:crypto';
 import storage from 'node-persist';
 import bodyParser from 'body-parser';
 import express from 'express';
+import fetch from 'node-fetch';
 import { RateLimiterMemory, RateLimiterRes } from 'rate-limiter-flexible';
 import { getIpAddress, retryAfter } from '../express-common.js';
 import { color, Cache, getConfigValue } from '../util.js';
 import { getAdminSettings } from '../admin-settings.js';
 import { checkForNewContent, CONTENT_TYPES } from './content-manager.js';
-import { KEY_PREFIX, getUserAvatar, toKey, toAvatarKey, getPasswordHash, getPasswordSalt, getAccountVersion, getAllUserHandles, getUserDirectories, ensurePublicDirectoriesExist, createBackupArchive } from '../users.js';
+import { KEY_PREFIX, getUserAvatar, toKey, toAvatarKey, getPasswordHash, getPasswordSalt, getAccountVersion, endAllUserSessions, setSessionUser, getAllUserHandles, getUserDirectories, ensurePublicDirectoriesExist, createBackupArchive } from '../users.js';
 import { consumeLanMigrationOffer } from '../lan-migration.js';
 import { managedLanListener } from '../lan-listener.js';
 import { getInitialSeenVersionFields } from '../whats-new.js';
+import { assertWritable } from '../storage/read-only-mode.js';
+import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { defaultAiService } from '../ai/service.js';
 
-const DISCREET_LOGIN = getConfigValue('enableDiscreetLogin', false, 'boolean');
+function isDiscreetLoginEnabled() {
+    return getConfigValue('enableDiscreetLogin', false, 'boolean');
+}
 const PREFER_REAL_IP_HEADER = getConfigValue('rateLimiting.preferRealIpHeader', false, 'boolean');
 const LOGIN_POINTS = getConfigValue('rateLimiting.accountsLoginMaxAttempts', 5, 'number');
 const RECOVER_POINTS = getConfigValue('rateLimiting.accountsRecoverMaxAttempts', 5, 'number');
 const REGISTER_POINTS = getConfigValue('rateLimiting.accountsRegisterMaxAttempts', 3, 'number');
 const MFA_CACHE = new Cache(5 * 60 * 1000);
 const OAUTH_STATE_CACHE = new Cache(10 * 60 * 1000);
+
+/**
+ * Drops any pending password recovery code cached for `handle`.
+ * @param {string} handle
+ */
+export function evictMfaCacheForHandle(handle) {
+    if (typeof handle === 'string' && handle.length > 0) {
+        MFA_CACHE.remove(handle);
+    }
+}
 
 const generateRecoveryCode = () => Array.from({ length: 6 }, () => crypto.randomInt(0, 10)).join('');
 
@@ -151,6 +167,7 @@ async function fetchAvatarAsDataUrl(url) {
 }
 
 export async function createUserFromOAuth(provider, profile, adminSettings) {
+    assertWritable();
     const handles = await getAllUserHandles();
     const seed = provider === 'github'
         ? (profile?.login || profile?.name || profile?.email || 'github-user')
@@ -392,8 +409,9 @@ router.post('/registration/info', parseAccountBody, async (_request, response) =
     }
 });
 
-router.post('/register', parseAccountBody, async (request, response) => {
+router.post('/register', parseAccountBody, async (request, response, next) => {
     try {
+        assertWritable();
         const settings = await getAdminSettings();
         if (!settings?.accountRegistration?.enabled) {
             return response.status(403).json({ error: 'Account registration is disabled.' });
@@ -448,11 +466,13 @@ router.post('/register', parseAccountBody, async (request, response) => {
         await checkForNewContent([directories], [CONTENT_TYPES.SETTINGS]);
 
         await registerLimiter.delete(ip);
-        request.session.handle = newUser.handle;
-        request.session.version = getAccountVersion(newUser);
+        setSessionUser(request.session, newUser);
         console.info('Registration successful:', newUser.handle, 'from', ip, 'at', new Date().toLocaleString());
         return response.json({ handle: newUser.handle });
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         if (error instanceof RateLimiterRes) {
             console.warn('Registration failed: Rate limited from', getIpAddress(request, PREFER_REAL_IP_HEADER));
             return retryAfter(response, error).status(429).send({ error: 'Too many attempts. Try again later.' });
@@ -653,10 +673,12 @@ router.get('/oauth/callback/:provider', async (request, response) => {
             await storage.setItem(toKey(user.handle), user);
         }
 
-        request.session.handle = user.handle;
-        request.session.version = getAccountVersion(user);
+        setSessionUser(request.session, user);
         return response.redirect('/');
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return response.status(503).json({ error: 'storage_read_only', message: error.message });
+        }
         console.error('OAuth callback failed:', error);
         return redirectToLoginWithError(response, 'oauth_callback_failed');
     }
@@ -664,7 +686,7 @@ router.get('/oauth/callback/:provider', async (request, response) => {
 
 router.post('/list', parseAccountBody, async (_request, response) => {
     try {
-        if (DISCREET_LOGIN) {
+        if (isDiscreetLoginEnabled()) {
             return response.sendStatus(204);
         }
 
@@ -741,9 +763,9 @@ router.post('/login', parseAccountBody, async (request, response) => {
             return response.sendStatus(500);
         }
 
-        await loginLimiter.delete(ip);
-        request.session.handle = user.handle;
-        request.session.version = getAccountVersion(user);
+        // A successful login does not count as an attempt. Earlier failed attempts from this address still do.
+        await loginLimiter.reward(ip, 1);
+        setSessionUser(request.session, user);
         console.info('Login successful:', user.handle, 'from', ip, 'at', new Date().toLocaleString());
         return response.json({ handle: user.handle });
     } catch (error) {
@@ -784,7 +806,11 @@ router.post('/recover-step1', parseAccountBody, async (request, response) => {
         console.log();
         console.log(color.blue(`${user.name}, your password recovery code is: `) + color.magenta(mfaCode));
         console.log();
-        MFA_CACHE.set(user.handle, mfaCode);
+        MFA_CACHE.set(user.handle, {
+            code: mfaCode,
+            attemptsLeft: RECOVER_POINTS > 0 ? RECOVER_POINTS : Infinity,
+            userCreated: user.created,
+        });
         return response.sendStatus(204);
     } catch (error) {
         if (error instanceof RateLimiterRes) {
@@ -823,9 +849,21 @@ router.post('/recover-step2', parseAccountBody, async (request, response) => {
             return response.status(403).json({ error: 'User is disabled' });
         }
 
-        const mfaCode = MFA_CACHE.get(user.handle);
+        /** @type {{code: string, attemptsLeft: number, userCreated?: number}|undefined} */
+        const recovery = MFA_CACHE.get(user.handle);
 
-        if (request.body.code !== mfaCode) {
+        if (recovery && recovery.userCreated !== user.created) {
+            MFA_CACHE.remove(user.handle);
+            console.warn('Recover step 2 failed: Stale recovery code for recreated handle', user.handle);
+            return response.status(403).json({ error: 'Incorrect code' });
+        }
+
+        if (!recovery || request.body.code !== recovery.code) {
+            // A code is good for a limited number of attempts, wherever they come from. After that a new one has to be requested.
+            if (recovery && --recovery.attemptsLeft <= 0) {
+                MFA_CACHE.remove(user.handle);
+                console.warn('Recover step 2 failed: Too many incorrect codes for', user.handle, '- the recovery code was discarded');
+            }
             await recoverLimiter.consume(ip);
             console.warn('Recover step 2 failed: Incorrect code');
             return response.status(403).json({ error: 'Incorrect code' });
@@ -835,12 +873,14 @@ router.post('/recover-step2', parseAccountBody, async (request, response) => {
             const salt = getPasswordSalt();
             user.password = getPasswordHash(request.body.newPassword, salt);
             user.salt = salt;
-            await storage.setItem(toKey(user.handle), user);
         } else {
             user.password = '';
             user.salt = '';
-            await storage.setItem(toKey(user.handle), user);
         }
+
+        endAllUserSessions(user);
+        defaultAiService.evictUser(user.handle);
+        await storage.setItem(toKey(user.handle), user);
 
         if (request.session && request.session.handle === user.handle) {
             request.session.version = getAccountVersion(user);

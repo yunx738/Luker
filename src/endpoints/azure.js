@@ -1,18 +1,30 @@
 import fetch from 'node-fetch';
 import { Router } from 'express';
 
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { requireRequestSecret, SECRET_KEYS } from './secrets.js';
+import { isValidHostLabel } from '../util.js';
+import { buildValidatedSubdomainUrl } from '../util/base-url.js';
 
 export const router = Router();
+router.use(requireRequestSecret(SECRET_KEYS.AZURE_TTS, { missingStatus: 403 }));
+
+/**
+ * Escapes a string for use in XML text or attribute values.
+ * @param {string} value Value to escape
+ * @returns {string} Escaped value
+ */
+function escapeXml(value) {
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
 
 router.post('/list', async (req, res) => {
     try {
-        const key = readSecret(req.user.directories, SECRET_KEYS.AZURE_TTS);
-
-        if (!key) {
-            console.warn('Azure TTS API Key not set');
-            return res.sendStatus(403);
-        }
+        const key = req.resolvedSecret;
 
         const region = req.body.region;
 
@@ -21,7 +33,17 @@ router.post('/list', async (req, res) => {
             return res.sendStatus(400);
         }
 
-        const url = `https://${region}.tts.speech.microsoft.com/cognitiveservices/voices/list`;
+        if (!isValidHostLabel(region)) {
+            console.warn('Azure TTS region is not valid');
+            return res.sendStatus(400);
+        }
+
+        const url = buildValidatedSubdomainUrl({
+            subdomain: region,
+            suffix: '.tts.speech.microsoft.com',
+            path: '/cognitiveservices/voices/list',
+            fieldName: 'Azure region',
+        });
 
         const response = await fetch(url, {
             method: 'GET',
@@ -38,6 +60,9 @@ router.post('/list', async (req, res) => {
         const voices = await response.json();
         return res.json(voices);
     } catch (error) {
+        if (error?.status === 400) {
+            return res.status(400).json({ error: error.message });
+        }
         console.error('Azure Request failed', error);
         return res.sendStatus(500);
     }
@@ -45,12 +70,7 @@ router.post('/list', async (req, res) => {
 
 router.post('/generate', async (req, res) => {
     try {
-        const key = readSecret(req.user.directories, SECRET_KEYS.AZURE_TTS);
-
-        if (!key) {
-            console.warn('Azure TTS API Key not set');
-            return res.sendStatus(403);
-        }
+        const key = req.resolvedSecret;
 
         const { text, voice, region } = req.body;
         if (!text || !voice || !region) {
@@ -58,10 +78,21 @@ router.post('/generate', async (req, res) => {
             return res.sendStatus(400);
         }
 
-        const url = `https://${region}.tts.speech.microsoft.com/cognitiveservices/v1`;
-        const lang = String(voice).split('-').slice(0, 2).join('-');
-        const escapedText = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-        const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${lang}'><voice xml:lang='${lang}' name='${voice}'>${escapedText}</voice></speak>`;
+        if (!isValidHostLabel(region)) {
+            console.warn('Azure TTS region is not valid');
+            return res.sendStatus(400);
+        }
+
+        const url = buildValidatedSubdomainUrl({
+            subdomain: region,
+            suffix: '.tts.speech.microsoft.com',
+            path: '/cognitiveservices/v1',
+            fieldName: 'Azure region',
+        });
+        const lang = escapeXml(String(voice).split('-').slice(0, 2).join('-'));
+        const escapedVoice = escapeXml(voice);
+        const escapedText = escapeXml(text);
+        const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${lang}'><voice xml:lang='${lang}' name='${escapedVoice}'>${escapedText}</voice></speak>`;
 
         const response = await fetch(url, {
             method: 'POST',
@@ -82,6 +113,9 @@ router.post('/generate', async (req, res) => {
         res.set('Content-Type', 'audio/ogg');
         return res.send(audio);
     } catch (error) {
+        if (error?.status === 400) {
+            return res.status(400).json({ error: error.message });
+        }
         console.error('Azure Request failed', error);
         return res.sendStatus(500);
     }

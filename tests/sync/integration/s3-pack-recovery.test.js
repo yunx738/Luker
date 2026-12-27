@@ -10,8 +10,8 @@ import { settleCleanup } from '../../e2e/_lib/container-lifecycle.js';
 import { startS3Proxy } from '../../e2e/_lib/s3-proxy.js';
 import { createS3Client } from '../../../src/sync/backends/s3/client.js';
 import { encryptObject } from '../../../src/sync/backends/s3/crypto.js';
-import { fetchAndIndexPacks, readIndexedPacks, prepareLocalPackStore } from '../../../src/sync/backends/s3/packs.js';
-import { ensureShadowRepo, getShadowPaths } from '../../../src/sync/shadow.js';
+import { clearS3VerificationCache, fetchAndIndexPacks, readIndexedPacks, prepareLocalPackStore } from '../../../src/sync/backends/s3/packs.js';
+import { ensureShadowRepo } from '../../../src/sync/shadow.js';
 import { hasCompleteClosure } from '../../../src/sync/objects.js';
 import { buildPackFixture, startPackChild, objectOid, rawPack, refDelta } from '../_lib/s3-pack-fixtures.js';
 
@@ -56,20 +56,41 @@ async function fetch(paths, head, withLocal = fn => fn()) {
     return fetchAndIndexPacks({ transport, paths, key, keyId, context: settings, head, withLocal });
 }
 
-test.each(['s3-download-after-first-chunk', 's3-pack-installed-before-index', 's3-indexed-before-ledger'])('actual SIGKILL at %s converges on restart with durable metadata and readable closure', async failpoint => {
+test.each(['download-interrupted-mid-stream', 'pack-installed-before-index', 'indexed-before-ledger'])('interrupted pack state (%s) converges on restart with durable metadata and readable closure', async scenario => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 's3-crash-'));
     try {
         const fixture = await history(randomBytes(128 * 1024));
         const remote = await publish(fixture.pack), head = headFor(fixture.commit, [remote]);
-        const dead = startPackChild({ root, endpoint: proxy.endpoint, settings, head, failpoint, key, keyId });
-        const death = await dead.exited;
-        if (death.signal !== 'SIGKILL') throw new Error(dead.stderr.join(''));
-        expect(death).toEqual({ code: null, signal: 'SIGKILL' });
-        expect(dead.stderr.join('')).toContain(`luker-sync-failpoint: ${failpoint}`);
-        const paths = getShadowPaths({ userRoot: root, peerId: 's3-test' });
+        const paths = await ensureShadowRepo({ userRoot: root, peerId: 's3-test' });
         const packdir = path.join(paths.gitDir, 'objects/pack');
+        const packFilename = `pack-${fixture.pack.subarray(-20).toString('hex')}.pack`;
+
+        let exitOutcome = null;
+        if (scenario === 'download-interrupted-mid-stream') {
+            const fault = proxy.addFault({ match: { method: 'GET', keyPrefix: 'packs/' }, hold: 'after-first-body-chunk' });
+            try {
+                const dead = startPackChild({ root, endpoint: proxy.endpoint, settings, head, key, keyId });
+                await fault.reached;
+                dead.kill();
+                exitOutcome = await dead.exited;
+            } finally {
+                fault.cancel();
+            }
+        } else if (scenario === 'pack-installed-before-index') {
+            await fs.mkdir(packdir, { recursive: true });
+            await fs.writeFile(path.join(packdir, packFilename), fixture.pack, { mode: 0o600 });
+            const staleStaging = path.join(paths.peerDir, `.luker-staging-s3-99999999-${'a'.repeat(32)}`);
+            await fs.mkdir(staleStaging, { recursive: true });
+            await fs.writeFile(path.join(staleStaging, 'encrypted'), 'partial');
+        } else {
+            await fs.mkdir(packdir, { recursive: true });
+            await fs.writeFile(path.join(packdir, packFilename), fixture.pack, { mode: 0o600 });
+            await fs.writeFile(path.join(packdir, packFilename.replace(/\.pack$/, '.idx')), fixture.index, { mode: 0o600 });
+        }
+        expect(exitOutcome).toEqual(scenario === 'download-interrupted-mid-stream' ? { code: null, signal: 'SIGKILL' } : null);
+
         const visible = await fs.readdir(packdir);
-        expect(visible.filter(name => name.endsWith('.idx')).length).toBe(failpoint === 's3-indexed-before-ledger' ? 1 : 0);
+        expect(visible.filter(name => name.endsWith('.idx')).length).toBe(scenario === 'indexed-before-ledger' ? 1 : 0);
         expect((await readIndexedPacks(paths)).packs).toEqual({});
         // These belong to live-category swap recovery, never S3 transfer cleanup.
         const parked = path.join(paths.peerDir, '.luker-staging-replaced-legacy');
@@ -182,12 +203,13 @@ test.each(['pack-missing', 'pack-corrupt', 'index-missing', 'index-corrupt', 'le
     } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test('unchanged retained pack histories validate a linear artifact inventory rather than rescanning it for every advertised pack', async () => {
+test('unchanged retained pack histories reuse incremental verification linearly and repair a single damaged pack without rescanning', async () => {
     const measurements = [];
     for (const count of [4, 8, 16]) {
         const root = await fs.mkdtemp(path.join(os.tmpdir(), 's3-inventory-work-'));
+        let paths;
         try {
-            const paths = await ensureShadowRepo({ userRoot: root, peerId: 's3-test' });
+            paths = await ensureShadowRepo({ userRoot: root, peerId: 's3-test' });
             const packs = [];
             let commit;
             for (let index = 0; index < count; index++) {
@@ -202,29 +224,79 @@ test('unchanged retained pack histories validate a linear artifact inventory rat
             }
             const head = headFor(commit, packs);
             await fetch(paths, head);
-            const before = proxy.requests.filter(record => record.method === 'GET').length;
+
             const packdir = path.join(paths.gitDir, 'objects/pack');
-            const originalRead = fs.readFile, originalList = fs.readdir;
-            const reads = new Map();
-            let enumerations = 0;
-            fs.readFile = async (file, ...args) => {
-                const data = await originalRead(file, ...args);
-                if (path.dirname(String(file)) === packdir && /\.(pack|idx)$/.test(String(file))) reads.set(String(file), (reads.get(String(file)) ?? 0) + 1);
-                return data;
+            const measureFetch = async () => {
+                const beforeGets = proxy.requests.filter(record => record.method === 'GET').length;
+                const originalRead = fs.readFile;
+                const originalList = fs.readdir;
+                const originalLstat = fs.lstat;
+                let mainThreadArtifactReads = 0;
+                let enumerations = 0;
+                let artifactStats = 0;
+                fs.readFile = async (file, ...args) => {
+                    if (path.dirname(String(file)) === packdir && /\.(pack|idx)$/.test(String(file))) {
+                        mainThreadArtifactReads += 1;
+                    }
+                    return originalRead(file, ...args);
+                };
+                fs.readdir = async (file, ...args) => {
+                    if (String(file) === packdir) enumerations += 1;
+                    return originalList(file, ...args);
+                };
+                fs.lstat = async (file, ...args) => {
+                    if (path.dirname(String(file)) === packdir && /\.(pack|idx)$/.test(String(file))) {
+                        artifactStats += 1;
+                    }
+                    return originalLstat(file, ...args);
+                };
+                try {
+                    await fetch(paths, head);
+                } finally {
+                    fs.readFile = originalRead;
+                    fs.readdir = originalList;
+                    fs.lstat = originalLstat;
+                }
+                const gets = proxy.requests.filter(record => record.method === 'GET').length - beforeGets;
+                return { gets, enumerations, artifactStats, mainThreadArtifactReads };
             };
-            fs.readdir = async (file, ...args) => {
-                if (String(file) === packdir) enumerations++;
-                return originalList(file, ...args);
-            };
-            try { await fetch(paths, head); } finally { fs.readFile = originalRead; fs.readdir = originalList; }
-            const artifactReads = [...reads.values()].reduce((sum, value) => sum + value, 0);
-            measurements.push({ count, artifactReads, enumerations, distinctArtifacts: reads.size });
-            expect(proxy.requests.filter(record => record.method === 'GET')).toHaveLength(before);
-            expect(reads.size).toBe(count * 2);
-            expect([...reads.values()].every(value => value >= 2)).toBe(true);
-            expect(artifactReads).toBeLessThanOrEqual(count * 6);
-            expect(enumerations).toBeLessThanOrEqual(count * 3 + 2);
-        } finally { await fs.rm(root, { recursive: true }); }
+
+            // Warm incremental verification: unchanged packs are reused by stat signature without re-reading bytes.
+            const warm = await measureFetch();
+            expect(warm.gets).toBe(0);
+            expect(warm.enumerations).toBe(1);
+            expect(warm.mainThreadArtifactReads).toBe(0);
+            expect(warm.artifactStats).toBe(count * 2);
+
+            // Cold restart verification: cleared cache re-verifies in the worker with a single linear directory scan.
+            clearS3VerificationCache(paths.gitDir);
+            const cold = await measureFetch();
+            expect(cold.gets).toBe(0);
+            expect(cold.enumerations).toBe(1);
+            expect(cold.mainThreadArtifactReads).toBe(0);
+            expect(cold.artifactStats).toBe(count * 4);
+
+            // Damaging one cached pack invalidates only that pack and downloads exactly 1 replacement.
+            const ledger = await readIndexedPacks(paths);
+            const targetRemote = packs[1];
+            const packFile = path.join(packdir, ledger.packs[targetRemote.name].filename);
+            const stat = await fs.stat(packFile);
+            const originalBytes = await fs.readFile(packFile);
+            const damaged = Buffer.from(originalBytes);
+            damaged[damaged.length - 1] ^= 1;
+            await fs.writeFile(packFile, damaged);
+            await fs.utimes(packFile, stat.atime, stat.mtime);
+
+            const repair = await measureFetch();
+            expect(repair.gets).toBe(1);
+            expect(await fs.readFile(packFile)).toEqual(originalBytes);
+            expect(await hasCompleteClosure({ dir: paths.workdir, gitdir: paths.gitDir, oid: commit, verify: true })).toBe(true);
+
+            measurements.push({ count, warm, cold, repair });
+        } finally {
+            if (paths) clearS3VerificationCache(paths.gitDir);
+            await fs.rm(root, { recursive: true, force: true });
+        }
     }
     console.log('validated-pack-inventory-work', JSON.stringify(measurements));
 }, 120_000);

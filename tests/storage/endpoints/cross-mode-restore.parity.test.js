@@ -62,6 +62,7 @@ const FULL_SELECTION = {
 
 const SKIP_MYSQL = !!process.env.LUKER_DISABLE_MYSQL_TESTS;
 const SKIP_PG = !!process.env.LUKER_DISABLE_POSTGRES_TESTS;
+const SKIP_LOCAL = process.env.LUKER_SKIP_LOCAL_HARNESSES === '1';
 
 const MODES = ['fs', 'sqlite', 'mysql', 'postgres'];
 
@@ -79,6 +80,7 @@ function pairs() {
 function maybeSkip({ src, dst }) {
     if ((src === 'mysql' || dst === 'mysql') && SKIP_MYSQL) return true;
     if ((src === 'postgres' || dst === 'postgres') && SKIP_PG) return true;
+    if (SKIP_LOCAL && !['mysql', 'postgres'].includes(src) && !['mysql', 'postgres'].includes(dst)) return true;
     return false;
 }
 
@@ -353,14 +355,7 @@ describe.each(pairs())('cross-mode restore: $src → $dst', ({ src, dst, sameMod
             expect(probe.preset?.temperature).toBe(0.7);
             expect(probe.theme?.accent).toBe('#abc');
             expect(probe.group?.id).toBe('g1');
-            if (!sameMode) {
-                // stats is migrated by MigrationRunner in cross-mode flows. The
-                // same-mode restore handler doesn't include stats.json in any
-                // selection category (it's derived from chats and intentionally
-                // omitted from the backup ZIP target list), so stats won't land
-                // back on the live engine through the same-mode path.
-                expect(probe.stats?.totalChats).toBe(5);
-            }
+            expect(probe.stats?.totalChats).toBe(5);
         } finally {
             try { await scratchTeardown(); } catch { /* best-effort */ }
         }

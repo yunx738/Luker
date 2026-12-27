@@ -6,9 +6,16 @@ import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 
 import { applyPatch as applyJsonPatch } from '../../public/scripts/util/fast-json-patch.js';
+import {
+    EPOCH_SECONDS_LOWER_BOUND,
+    EPOCH_SECONDS_UPPER_BOUND,
+    normalizeChatTimestampMs,
+} from '../storage/engines/chat-record.js';
 import { ConflictError } from '../storage/errors.js';
 import { formatBytes, tryParse } from '../util.js';
 import { ChatValidationError } from './errors.js';
+
+export { EPOCH_SECONDS_LOWER_BOUND, EPOCH_SECONDS_UPPER_BOUND, normalizeChatTimestampMs };
 
 const MONTH_NAMES = [
     'January',
@@ -118,6 +125,21 @@ export function getPreviewMessage(lastMessage) {
 }
 
 /**
+ * Cuts out the part of a message around the first search term found in it.
+ * @param {string} message - The message text
+ * @param {string[]} fragments - The lowercase search terms
+ * @returns {string} The excerpt
+ */
+export function getMatchPreview(message, fragments) {
+    const strlen = 400;
+    const lowered = message.toLowerCase();
+    const positions = fragments.map(fragment => lowered.indexOf(fragment)).filter(index => index >= 0);
+    const start = Math.max(0, Math.min(...positions, message.length) - strlen / 4);
+    const end = start + strlen;
+    return (start > 0 ? '...' : '') + message.substring(start, end) + (end < message.length ? '...' : '');
+}
+
+/**
  * Parses a chat timestamp (Date, unix ms, ISO, meridiem, or humanized format)
  * into epoch milliseconds for sorting.
  * @param {unknown} timestamp
@@ -125,24 +147,29 @@ export function getPreviewMessage(lastMessage) {
  * @returns {number}
  */
 export function normalizeRecentChatSortTime(timestamp, fallback = 0) {
+    const normalizedFallback = normalizeChatTimestampMs(fallback);
     if (!timestamp) {
-        return fallback;
+        return normalizedFallback;
     }
 
     if (timestamp instanceof Date) {
-        return Number.isFinite(timestamp.getTime()) ? timestamp.getTime() : fallback;
+        return Number.isFinite(timestamp.getTime())
+            ? normalizeChatTimestampMs(timestamp.getTime())
+            : normalizedFallback;
     }
 
     if (typeof timestamp === 'number' || /^\d+$/.test(String(timestamp))) {
         const unixTime = Number(timestamp);
-        return Number.isFinite(unixTime) && !Number.isNaN(unixTime) && unixTime >= 0 ? unixTime : fallback;
+        return Number.isFinite(unixTime) && !Number.isNaN(unixTime) && unixTime >= 0
+            ? normalizeChatTimestampMs(unixTime)
+            : normalizedFallback;
     }
 
     const normalizedTimestamp = String(timestamp).trim();
     const isoPattern = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
     if (isoPattern.test(normalizedTimestamp)) {
         const parsedIsoTime = new Date(normalizedTimestamp).getTime();
-        return Number.isFinite(parsedIsoTime) ? parsedIsoTime : fallback;
+        return Number.isFinite(parsedIsoTime) ? normalizeChatTimestampMs(parsedIsoTime) : normalizedFallback;
     }
 
     const meridiemMatch = normalizedTimestamp.match(/(\w+)\s(\d{1,2}),\s(\d{4})\s(\d{1,2}):(\d{1,2})(am|pm)/i);
@@ -154,7 +181,7 @@ export function normalizeRecentChatSortTime(timestamp, fallback = 0) {
             const isoTimestamp = `${year}-${monthNum.toString().padStart(2, '0')}-${day.padStart(2, '0')}T${hour24.toString().padStart(2, '0')}:${minute.padStart(2, '0')}:00`;
             const parsedMeridiemTime = new Date(isoTimestamp).getTime();
             if (Number.isFinite(parsedMeridiemTime)) {
-                return parsedMeridiemTime;
+                return normalizeChatTimestampMs(parsedMeridiemTime);
             }
         }
     }
@@ -170,12 +197,12 @@ export function normalizeRecentChatSortTime(timestamp, fallback = 0) {
         const isoTimestamp = `${year.padStart(4, '0')}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T${hour.padStart(2, '0')}:${minute.padStart(2, '0')}:${second.padStart(2, '0')}${fractional}Z`;
         const parsedHumanizedTime = new Date(isoTimestamp).getTime();
         if (Number.isFinite(parsedHumanizedTime)) {
-            return parsedHumanizedTime;
+            return normalizeChatTimestampMs(parsedHumanizedTime);
         }
     }
 
     const parsedTime = new Date(normalizedTimestamp).getTime();
-    return Number.isFinite(parsedTime) ? parsedTime : fallback;
+    return Number.isFinite(parsedTime) ? normalizeChatTimestampMs(parsedTime) : normalizedFallback;
 }
 
 /**
@@ -404,7 +431,12 @@ export function normalizeChatStateNamespace(namespace) {
     if (!raw) {
         return '';
     }
-    return raw.replace(/[^a-z0-9._-]/g, '_').slice(0, 96);
+    const normalized = raw.replace(/[^a-z0-9._-]/g, '_');
+    // downstream-limit(storage): SQL chat_states.namespace VARCHAR(128) column and POSIX 255-byte filename budget
+    if (normalized.length > 96) {
+        throw new ChatValidationError('invalid_namespace_length', 400);
+    }
+    return normalized;
 }
 
 /**
@@ -536,11 +568,16 @@ export function buildSplitSegments(source, splitPoints, targetNames, nowIso, sou
     return out;
 }
 
+// downstream-limit(storage): POSIX NAME_MAX (255 bytes) minus `.jsonl` suffix (6 bytes) and atomic temp suffix (11 bytes)
+const MAX_CHAT_NAME_BYTES = 238;
+
 /**
  * Finds the first available chat name by probing `desiredName`, then
- * `desiredName (2)` .. `desiredName (99)`. In group mode, binds `{ isGroup: true, groupId: candidate }`
- * per candidate probe so each lookup inspects the candidate's storage key.
- * @param {object} repo ChatRepo instance with `.get()`.
+ * `desiredName (2)`, `desiredName (3)`, ... until an unused slot is found or
+ * the candidate exceeds the filesystem filename byte budget. In group mode,
+ * binds `{ isGroup: true, groupId: candidate }` per candidate probe so each
+ * lookup inspects the candidate's storage key.
+ * @param {object} repo ChatRepo instance with `.exists()` and `.listStateNamespaces()`.
  * @param {string} handle User handle.
  * @param {string} charDir Character directory (empty string for group chats).
  * @param {string} desiredName Base name without `.jsonl`.
@@ -550,15 +587,23 @@ export function buildSplitSegments(source, splitPoints, targetNames, nowIso, sou
 export async function resolveAvailableTargetName(repo, handle, charDir, desiredName, options = {}) {
     const isGroup = Boolean(options?.isGroup);
     const base = String(desiredName);
-    for (let attempt = 1; attempt <= 99; attempt++) {
+    for (let attempt = 1; ; attempt++) {
         const candidate = attempt === 1 ? base : `${base} (${attempt})`;
+        if (Buffer.byteLength(candidate, 'utf8') > MAX_CHAT_NAME_BYTES) {
+            throw new ConflictError('target_name_exhausted');
+        }
         const repoOptions = isGroup ? { isGroup: true, groupId: candidate } : {};
-        const existing = await repo.get(handle, charDir, candidate, repoOptions);
-        if (!existing) {
+        const exists = await repo.exists(handle, charDir, candidate, repoOptions);
+        if (exists) {
+            continue;
+        }
+        const stateNamespaces = typeof repo.listStateNamespaces === 'function'
+            ? await repo.listStateNamespaces(handle, charDir, candidate, repoOptions)
+            : [];
+        if (!Array.isArray(stateNamespaces) || stateNamespaces.length === 0) {
             return candidate;
         }
     }
-    throw new ConflictError('target_name_exhausted');
 }
 
 /**
@@ -567,11 +612,13 @@ export async function resolveAvailableTargetName(repo, handle, charDir, desiredN
  * @property {string} [file_name] - The name of the chat file (with extension)
  * @property {string} [file_size] - The size of the chat file in a human-readable format
  * @property {number} [chat_items] - The number of chat items in the file
+ * @property {boolean} [is_empty] - Whether the file has no messages, at most the header with the chat details
  * @property {string} [mes] - The last message in the chat
  * @property {number|string} [last_mes] - The timestamp of the last message
  * @property {number} [sort_time] - Normalized numeric timestamp used for sorting
  * @property {object} [chat_metadata] - Additional chat metadata
  * @property {boolean} [match] - Whether the chat matches the search criteria
+ * @property {string} [match_message] - The message that completed the match, if a matcher found one
  */
 
 /**
@@ -611,6 +658,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         file_name: parsedPath.base,
         file_size: formatBytes(stats.size),
         chat_items: 0,
+        is_empty: true,
         mes: '[The chat is empty]',
         last_mes: stats.mtimeMs,
         sort_time: stats.mtimeMs,
@@ -662,6 +710,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                     matchBuffer.push(jsonData.mes || '');
                     if (matcher(matchBuffer)) {
                         hasAnyMatch = true;
+                        chatData.match_message = String(jsonData.mes || '');
                         matchBuffer = [];
                     }
                 }
@@ -674,7 +723,9 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 const jsonData = tryParse(lastLine);
                 if (jsonData && (jsonData.name || jsonData.character_name || jsonData.chat_metadata)) {
                     chatData.chat_items = (itemCounter - 1);
-                    chatData.mes = jsonData.mes || '[The message is empty]';
+                    // A single line is the header, unless it is a message from a file without one
+                    chatData.is_empty = itemCounter === 1 && jsonData.mes === undefined;
+                    chatData.mes = chatData.is_empty ? chatData.mes : (jsonData.mes || '[The message is empty]');
                     chatData.last_mes = jsonData.send_date || new Date(Math.round(stats.mtimeMs)).toISOString();
                     chatData.sort_time = normalizeRecentChatSortTime(chatData.last_mes, stats.mtimeMs);
                     chatData.match = hasMatcher ? hasAnyMatch : true;
@@ -683,6 +734,7 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
                 } else {
                     console.warn('Found an invalid or corrupted last line in a chat file:', pathToFile);
                     chatData.chat_items = Math.max(itemCounter - 2, 0);
+                    chatData.is_empty = false;
                     chatData.mes = '[The message is empty]';
                     chatData.match = hasMatcher ? hasAnyMatch : true;
                     resolve(chatData);

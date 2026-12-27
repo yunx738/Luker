@@ -6,12 +6,19 @@ import { dispatchLog as console } from '../../logging.js';
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { stripNonChatReplayFields } from '../../../prompt-converters.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import {
+    embedOpenRouterMedia,
+    renameAssistantReasoningToReasoningContent,
+    serializeOutboundMessagesForSource,
+} from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
 import { normalizeReasoningToken } from './reasoning-params.js';
-import { handleProviderDispatchError, relayUpstreamResponse } from './upstream-relay.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
+import { handleProviderDispatchError, relayUpstreamResponse, resolveProxyCapableEndpoint } from './upstream-relay.js';
 import { normalizeChatRequest } from '../../../../public/scripts/lib/provider-capabilities.js';
 
 const API_CHUTES = 'https://llm.chutes.ai/v1';
@@ -27,17 +34,21 @@ const API_CHUTES = 'https://llm.chutes.ai/v1';
 export async function dispatchChutes(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
-    const apiKey = ctx.secrets.read(SECRET_KEYS.CHUTES) || '';
-
-    if (!apiKey) {
-        console.warn('Chutes key is missing.');
-        const err = new Error('Chutes key is missing');
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
-        return;
-    }
 
     try {
+        const endpoint = resolveProxyCapableEndpoint('chutes', body, API_CHUTES, SECRET_KEYS.CHUTES, ctx);
+        const apiUrl = endpoint.url;
+        const apiKey = endpoint.apiKey;
+        const isCustomEndpoint = endpoint.mode !== 'official';
+
+        if (!isCustomEndpoint && !apiKey && !shouldSuppressSavedSecretForCustomHeaders(body)) {
+            console.warn('Chutes key is missing.');
+            const err = createDispatchHttpError('Chutes key is missing', 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+
         const bodyParams = {};
 
         if (Array.isArray(body.tools) && body.tools.length > 0) {
@@ -67,8 +78,16 @@ export async function dispatchChutes(ctx) {
             bodyParams.enable_thinking = chutesToken !== 'off';
         }
 
+        const hoistedMessages = hoistToolMediaToUserMessages(body.messages);
+        embedOpenRouterMedia(hoistedMessages, { audio: true, video: true });
+        renameAssistantReasoningToReasoningContent(hoistedMessages);
+
         const requestBody = {
-            'messages': stripNonChatReplayFields(body.messages),
+            'messages': serializeOutboundMessagesForSource(hoistedMessages, 'chutes', {
+                isCustomEndpoint,
+                preserveToolCallExtraContent: isCustomEndpoint,
+                preserveReasoningContent: isCustomEndpoint,
+            }),
             'model': body.model,
             'temperature': body.temperature,
             'max_tokens': body.max_tokens,
@@ -85,10 +104,10 @@ export async function dispatchChutes(ctx) {
             ...bodyParams,
         };
 
-        const fetchUrl = API_CHUTES + '/chat/completions';
+        const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat/completions' : apiUrl + '/chat/completions';
         const headers = {
             'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + apiKey,
+            ...(apiKey ? { 'Authorization': 'Bearer ' + apiKey } : {}),
         };
         normalizeChatRequest(requestBody, { source: 'chutes', model: body.model, reasoningActive: bodyParams.enable_thinking });
         applyAdditionalParameters(requestBody, headers, body);

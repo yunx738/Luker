@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
+import { createDispatchHttpError } from '../../context.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
 import { loadReferenceInputs } from '../../../media-input-loader.js';
 import { extractImageMeta } from '../../../request-inspector.js';
 import {
+    buildSdAuthHeaders,
     extractImageFromChatCompletionResponse,
     formatReferenceCaption,
+    handleSdDispatchError,
     normalizeChatCompletionsUrl,
+    resolveSdApiUrl,
     resolveSdSecret,
 } from './sd-auth.js';
 
@@ -15,11 +19,15 @@ export async function dispatchSdChatImage(ctx) {
     ctx.inspection.startImage(extractImageMeta('chat_image', body));
 
     try {
-        const url = normalizeChatCompletionsUrl(body.api_url || 'https://api.openai.com/v1');
-        const key = resolveSdSecret(ctx, [SECRET_KEYS.CUSTOM], { includeAllChatKeys: true });
+        const customApiUrl = resolveSdApiUrl(body);
+        const url = normalizeChatCompletionsUrl(customApiUrl || 'https://api.openai.com/v1');
+        const key = resolveSdSecret(ctx, [SECRET_KEYS.CUSTOM], {
+            allowEmpty: Boolean(customApiUrl),
+            includeAllChatKeys: true,
+        });
         const model = String(body.model || '').trim();
         if (!model) {
-            throw new Error('Chat image model is empty.');
+            throw createDispatchHttpError('Chat image model is empty.', 400);
         }
 
         const loadedRefs = await loadReferenceInputs(ctx.user?.directories, body.references);
@@ -55,7 +63,7 @@ export async function dispatchSdChatImage(ctx) {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${key}`,
+                ...buildSdAuthHeaders(ctx, key),
             },
             body: JSON.stringify(requestBody),
             signal: ctx.signal,
@@ -72,12 +80,11 @@ export async function dispatchSdChatImage(ctx) {
         }
 
         const data = await result.json();
-        const extracted = await extractImageFromChatCompletionResponse(data, ctx.fetch, ctx.signal);
+        const extracted = await extractImageFromChatCompletionResponse(data, url, ctx);
         ctx.inspection.completeImage({ format: extracted.format, data: extracted.image });
         ctx.emit.chunk(new TextEncoder().encode(JSON.stringify(extracted)));
         ctx.emit.end();
     } catch (error) {
-        ctx.inspection.failImage(error, 400);
-        ctx.emit.error(error);
+        handleSdDispatchError(ctx, error);
     }
 }

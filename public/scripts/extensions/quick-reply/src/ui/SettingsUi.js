@@ -1,14 +1,45 @@
+import {
+    flushPendingSettingsSave,
+    getRequestHeaders,
+    reconcileServerSettingsDelta,
+} from '../../../../../script.js';
+import { t } from '../../../../i18n.js';
+import { commitTrashToken, restoreTrashToken } from '../../../../lib/trash-client.js';
 import { Popup } from '../../../../popup.js';
-import { getSortableDelay } from '../../../../utils.js';
+import { invalidateResourceReadsByPrefix } from '../../../../resource-read.js';
+import { showUndoToast } from '../../../../undo-toast.js';
+import { resolvePublicAssetUrl } from '../../../../util/asset-url.js';
+import { escapeHtml, getSortableDelay } from '../../../../utils.js';
 import { log, warn } from '../../index.js';
 import { QuickReply } from '../QuickReply.js';
 import { QuickReplySet } from '../QuickReplySet.js';
+import { QuickReplySetLink } from '../QuickReplySetLink.js';
 import { QuickReplySettings } from '../QuickReplySettings.js';
 import { mountBehaviorSummary } from '../../../../lens-shared/behavior-summary.js';
+import { syncLukerSelect } from '../../../../lens-shared/select.js';
 import {
     buildQuickReplyGlobalSummary,
     buildQuickReplySetSummary,
 } from '../behavior-summary-models.js';
+
+function extractDeltaOperations(settingsDelta) {
+    if (Array.isArray(settingsDelta)) {
+        return settingsDelta;
+    }
+    if (Array.isArray(settingsDelta?.operations)) {
+        return settingsDelta.operations;
+    }
+    return [];
+}
+
+function collectAllQrConfigs(settings) {
+    return Array.from(new Set([
+        settings?.config,
+        settings?.chatConfig,
+        settings?.charConfig,
+        ...Object.values(settings?.characterConfigs ?? {}),
+    ].filter(Boolean)));
+}
 
 function translateSummary(text, key = null) {
     const fn = globalThis.Luker?.getContext?.()?.translate ?? globalThis.__i18n?.translate;
@@ -81,6 +112,20 @@ export class SettingsUi {
     globalSummaryHandle = null;
     setSummaryHandle = null;
     settingsUnsubscribe = null;
+    #suppressColorChangeDepth = 0;
+    #awaitingInitialPickerConnect = false;
+    #hasUserColorInteraction = false;
+
+    setColorPickerValue(value) {
+        if (!this.color) return;
+        this.#suppressColorChangeDepth += 1;
+        try {
+            // @ts-ignore
+            this.color.color = value ?? 'transparent';
+        } finally {
+            this.#suppressColorChangeDepth -= 1;
+        }
+    }
 
 
     constructor(/**@type {QuickReplySettings}*/settings) {
@@ -106,7 +151,7 @@ export class SettingsUi {
     }
     async render() {
         if (!this.dom) {
-            const response = await fetch('/scripts/extensions/quick-reply/html/settings.html', { cache: 'no-store' });
+            const response = await fetch(resolvePublicAssetUrl('scripts/extensions/quick-reply/html/settings.html'));
             if (response.ok) {
                 this.template = document.createRange().createContextualFragment(await response.text()).querySelector('#qr--settings');
                 // @ts-ignore
@@ -247,30 +292,40 @@ export class SettingsUi {
             qrs.save();
             this.refreshBehaviorSummaries();
         });
-        let initialColorChange = true;
         this.color = this.dom.querySelector('#qr--color');
-        // @ts-ignore
-        this.color.color = this.currentQrSet?.color ?? 'transparent';
+        this.#awaitingInitialPickerConnect = !this.dom.closest('body');
+        this.#hasUserColorInteraction = false;
+        const markUserColorInteraction = () => {
+            this.#hasUserColorInteraction = true;
+            this.#awaitingInitialPickerConnect = false;
+        };
+        this.color.addEventListener('pointerdown', markUserColorInteraction);
+        this.color.addEventListener('mousedown', markUserColorInteraction);
+        this.color.addEventListener('keydown', markUserColorInteraction);
+        this.color.addEventListener('click', markUserColorInteraction);
+        this.setColorPickerValue(this.currentQrSet?.color ?? 'transparent');
         this.color.addEventListener('change', (evt) => {
+            if (this.#suppressColorChangeDepth > 0) return;
             if (!this.dom.closest('body')) return;
             const qrs = this.currentQrSet;
-            if (initialColorChange) {
-                initialColorChange = false;
-                // @ts-ignore
-                this.color.color = qrs.color;
+            if (!qrs) return;
+            if (this.#awaitingInitialPickerConnect && !this.#hasUserColorInteraction) {
+                this.#awaitingInitialPickerConnect = false;
+                this.setColorPickerValue(qrs.color ?? 'transparent');
                 return;
             }
             // @ts-ignore
-            qrs.color = evt.detail.rgb;
+            const nextColor = evt?.detail?.rgb;
+            if (typeof nextColor !== 'string' || nextColor === qrs.color) return;
+            qrs.color = nextColor;
             qrs.save();
             this.currentQrSet.updateColor();
             this.refreshBehaviorSummaries();
         });
-        // @ts-ignore
-        this.dom.querySelector('#qr--colorClear').addEventListener('click', (evt) => {
+        this.dom.querySelector('#qr--colorClear').addEventListener('click', () => {
             const qrs = this.currentQrSet;
-            // @ts-ignore
-            this.color.color = 'transparent';
+            this.setColorPickerValue('transparent');
+            qrs.color = 'transparent';
             qrs.save();
             this.currentQrSet.updateColor();
             this.refreshBehaviorSummaries();
@@ -290,8 +345,7 @@ export class SettingsUi {
         this.disableSend.checked = this.currentQrSet.disableSend;
         this.placeBeforeInput.checked = this.currentQrSet.placeBeforeInput;
         this.injectInput.checked = this.currentQrSet.injectInput;
-        // @ts-ignore
-        this.color.color = this.currentQrSet.color ?? 'transparent';
+        this.setColorPickerValue(this.currentQrSet.color ?? 'transparent');
         this.onlyBorderColor.checked = this.currentQrSet.onlyBorderColor;
         this.qrList.innerHTML = '';
         const qrsDom = this.currentQrSet.renderSettings();
@@ -484,80 +538,256 @@ export class SettingsUi {
     }
 
     async deleteQrSet() {
-        const confirmed = await Popup.show.confirm('Delete Quick Reply Set', `Are you sure you want to delete the Quick Reply Set "${this.currentQrSet.name}"?<br>This cannot be undone.`);
+        if (!this.currentQrSet || !this.currentQrSet.name) {
+            return;
+        }
+        const confirmed = await Popup.show.confirm(t`Delete Quick Reply Set`, t`Are you sure you want to delete the Quick Reply Set "${escapeHtml(this.currentQrSet.name)}"?`);
         if (confirmed) {
-            await this.doDeleteQrSet(this.currentQrSet);
-            this.rerender();
-        }
-    }
-    async doDeleteQrSet(qrs) {
-        await qrs.delete();
-        //TODO (HACK) should just bubble up from QuickReplySet.delete() but that would require proper or at least more comples onDelete listeners
-        for (let i = this.settings.config.setList.length - 1; i >= 0; i--) {
-            if (this.settings.config.setList[i].set == qrs) {
-                this.settings.config.setList.splice(i, 1);
-            }
-        }
-        if (this.settings.chatConfig) {
-            for (let i = this.settings.chatConfig.setList.length - 1; i >= 0; i--) {
-                if (this.settings.chatConfig.setList[i].set == qrs) {
-                    this.settings.chatConfig.setList.splice(i, 1);
+            try {
+                const deleted = await this.doDeleteQrSet(this.currentQrSet, { undoable: true });
+                if (deleted) {
+                    this.rerender();
+                }
+            } catch (error) {
+                if (!error?.notified && typeof toastr !== 'undefined') {
+                    toastr.error(String(error?.message || error));
                 }
             }
         }
-        if (this.settings.charConfig) {
-            for (let i = this.settings.charConfig.setList.length - 1; i >= 0; i--) {
-                if (this.settings.charConfig.setList[i].set == qrs) {
-                    this.settings.charConfig.setList.splice(i, 1);
+    }
+    async doDeleteQrSet(qrs, { undoable = true } = {}) {
+        if (!qrs) {
+            return null;
+        }
+        const deletedName = qrs.name;
+        const originalListIndex = QuickReplySet.list.indexOf(qrs);
+        const wasSelectedInEditor = Boolean(
+            (this.currentSet && this.currentSet.value === deletedName) || this.currentQrSet === qrs,
+        );
+        const allConfigs = collectAllQrConfigs(this.settings);
+        /** @type {Array<{ config: import('../QuickReplyConfig.js').QuickReplyConfig, entries: Array<{ index: number, isVisible: boolean }> }>} */
+        const bindingSnapshots = [];
+        for (const cfg of allConfigs) {
+            if (!Array.isArray(cfg.setList)) {
+                continue;
+            }
+            const entries = [];
+            for (let i = 0; i < cfg.setList.length; i++) {
+                const link = cfg.setList[i];
+                if (link?.set === qrs || (Boolean(deletedName) && link?.set?.name === deletedName)) {
+                    entries.push({
+                        index: i,
+                        isVisible: link.isVisible !== false,
+                    });
+                }
+            }
+            if (entries.length > 0) {
+                bindingSnapshots.push({ config: cfg, entries });
+            }
+        }
+
+        let effectiveUndoable = undoable;
+        let deleteResult;
+        try {
+            deleteResult = await qrs.delete({ undoable: effectiveUndoable });
+        } catch (error) {
+            if (effectiveUndoable && error?.code === 'invalid_resource') {
+                const confirmedPermanent = await Popup.show.confirm(
+                    t`Permanently delete unreadable files?`,
+                    t`This Quick Reply Set contains unreadable data and cannot be moved to trash. Permanently delete it? This cannot be undone.`,
+                );
+                if (!confirmedPermanent) {
+                    return null;
+                }
+                effectiveUndoable = false;
+                deleteResult = await qrs.delete({ undoable: false });
+            } else {
+                throw error;
+            }
+        }
+
+        for (const cfg of allConfigs) {
+            if (!Array.isArray(cfg.setList)) {
+                continue;
+            }
+            for (let i = cfg.setList.length - 1; i >= 0; i--) {
+                const link = cfg.setList[i];
+                if (link?.set === qrs || (Boolean(deletedName) && link?.set?.name === deletedName)) {
+                    cfg.setList.splice(i, 1);
                 }
             }
         }
         this.settings.save();
+
+        if (effectiveUndoable && deleteResult?.trashToken) {
+            const trashToken = deleteResult.trashToken;
+            showUndoToast({
+                message: deletedName ? t`Deleted ${deletedName}` : t`Deleted`,
+                onUndo: async () => {
+                    try {
+                        await flushPendingSettingsSave?.();
+                        const restoreResult = await restoreTrashToken(trashToken, { getRequestHeaders });
+                        const ops = extractDeltaOperations(restoreResult?.settingsDelta);
+                        if (ops.length > 0 && typeof reconcileServerSettingsDelta === 'function') {
+                            reconcileServerSettingsDelta(ops);
+                        }
+                        invalidateResourceReadsByPrefix('/api/quick-replies');
+
+                        qrs.isDeleted = false;
+                        if (!QuickReplySet.get(qrs.name)) {
+                            if (originalListIndex >= 0) {
+                                const insertAt = Math.max(0, Math.min(originalListIndex, QuickReplySet.list.length));
+                                QuickReplySet.list.splice(insertAt, 0, qrs);
+                            } else {
+                                const sortedIdx = QuickReplySet.list.findIndex(
+                                    it => it.name.toLowerCase().localeCompare(qrs.name.toLowerCase()) > 0,
+                                );
+                                if (sortedIdx > -1) {
+                                    QuickReplySet.list.splice(sortedIdx, 0, qrs);
+                                } else {
+                                    QuickReplySet.list.push(qrs);
+                                }
+                            }
+                        }
+
+                        for (const { config, entries } of bindingSnapshots) {
+                            if (!Array.isArray(config.setList)) {
+                                continue;
+                            }
+                            const sortedEntries = [...entries].sort((a, b) => a.index - b.index);
+                            for (const entry of sortedEntries) {
+                                if (config.setList.some(item => item?.set === qrs || item?.set?.name === qrs.name)) {
+                                    continue;
+                                }
+                                const restoredLink = new QuickReplySetLink();
+                                restoredLink.set = qrs;
+                                restoredLink.isVisible = entry.isVisible;
+                                config.hookQuickReplyLink(restoredLink);
+                                const restoreIdx = Math.max(0, Math.min(entry.index, config.setList.length));
+                                config.setList.splice(restoreIdx, 0, restoredLink);
+                            }
+                        }
+                        this.settings.save();
+
+                        if (this.currentSet) {
+                            const hasOption = Array.from(this.currentSet.options).some(opt => opt.value === qrs.name);
+                            if (!hasOption) {
+                                const opt = document.createElement('option');
+                                opt.value = qrs.name;
+                                opt.textContent = qrs.name;
+                                const nextOpt = Array.from(this.currentSet.options).find(
+                                    existing => existing.value.toLowerCase().localeCompare(qrs.name.toLowerCase()) > 0,
+                                );
+                                if (nextOpt) {
+                                    nextOpt.insertAdjacentElement('beforebegin', opt);
+                                } else {
+                                    this.currentSet.append(opt);
+                                }
+                            }
+                            if (wasSelectedInEditor) {
+                                this.currentSet.value = qrs.name;
+                            }
+                            syncLukerSelect(this.currentSet);
+                            if (wasSelectedInEditor && this.dom) {
+                                this.onQrSetChange();
+                            }
+                        }
+                        if (this.dom && this.template) {
+                            this.prepareGlobalSetList();
+                            this.prepareChatSetList();
+                            this.prepareCharacterSetList();
+                        }
+                    } catch (error) {
+                        console.error('Failed to restore deleted Quick Reply Set:', error);
+                        if (typeof toastr !== 'undefined') {
+                            if (error?.status === 409 || error?.code === 'restore_collision') {
+                                const conflictName = String(error?.conflicts?.[0]?.target || error?.conflicts?.[0]?.name || '');
+                                toastr.error(
+                                    conflictName
+                                        ? t`Cannot undo deletion because ${conflictName} already exists.`
+                                        : t`Cannot undo deletion because a target with the same name already exists.`,
+                                );
+                            } else if (error?.status === 404 || error?.code === 'trash_not_found') {
+                                toastr.error(t`Undo window expired or deleted data is no longer available.`);
+                            } else if (error?.status === 503 || error?.code === 'storage_read_only') {
+                                toastr.error(t`Storage is currently read-only.`);
+                            } else {
+                                toastr.error(String(error?.message || t`Undo failed`));
+                            }
+                        }
+                    }
+                },
+                onCommit: async () => {
+                    try {
+                        await commitTrashToken(trashToken, { getRequestHeaders });
+                    } catch (error) {
+                        console.error('Failed to commit deleted Quick Reply Set trash token:', error);
+                        if (typeof toastr !== 'undefined') {
+                            if (error?.status === 503 || error?.code === 'storage_read_only') {
+                                toastr.error(t`Storage is currently read-only.`);
+                            } else {
+                                toastr.error(String(error?.message || error));
+                            }
+                        }
+                    }
+                },
+            });
+        }
+
+        return deleteResult;
     }
 
     async renameQrSet() {
+        if (!this.currentQrSet || !this.currentQrSet.name) {
+            return;
+        }
         const newName = await Popup.show.input('Rename Quick Reply Set', 'Enter a new name:', this.currentQrSet.name);
         if (newName && newName.length > 0) {
+            if (newName === this.currentQrSet.name) {
+                return;
+            }
             const existingSet = QuickReplySet.get(newName);
-            if (existingSet) {
+            if (existingSet && existingSet !== this.currentQrSet) {
                 toastr.error(`A Quick Reply Set named "${newName}" already exists.`);
                 return;
             }
             const oldName = this.currentQrSet.name;
-            this.currentQrSet.name = newName;
-            await this.currentQrSet.save();
+            let renameResult;
+            try {
+                renameResult = await this.currentQrSet.rename(newName);
+            } catch (error) {
+                if (!error?.notified && typeof toastr !== 'undefined') {
+                    toastr.error(String(error?.message || error));
+                }
+                return;
+            }
+            const resolvedNewName = renameResult?.newName || newName;
 
-            // Update it in both set lists
-            this.settings.config.setList.forEach(set => {
-                if (set.set.name === oldName) {
-                    set.set.name = newName;
-                }
-            });
-            this.settings.chatConfig?.setList.forEach(set => {
-                if (set.set.name === oldName) {
-                    set.set.name = newName;
-                }
-            });
-            this.settings.charConfig?.setList.forEach(set => {
-                if (set.set.name === oldName) {
-                    set.set.name = newName;
-                }
-            });
+            for (const cfg of collectAllQrConfigs(this.settings)) {
+                cfg.setList?.forEach(link => {
+                    if (link?.set?.name === oldName) {
+                        link.set.name = resolvedNewName;
+                    }
+                });
+            }
             this.settings.save();
 
-            // Update the option in the current selected QR dropdown. All others will be refreshed via the prepare calls below.
-            /** @type {HTMLOptionElement} */
-            const option = this.currentSet.querySelector(`#qr--set option[value="${oldName}"]`);
-            option.value = newName;
-            option.textContent = newName;
+            const option = Array.from(this.currentSet?.options ?? []).find(opt => opt.value === oldName);
+            if (option) {
+                option.value = resolvedNewName;
+                option.textContent = resolvedNewName;
+            }
 
-            this.currentSet.value = newName;
+            if (this.currentSet) {
+                this.currentSet.value = resolvedNewName;
+                syncLukerSelect(this.currentSet);
+            }
             this.onQrSetChange();
             this.prepareGlobalSetList();
             this.prepareChatSetList();
             this.prepareCharacterSetList();
 
-            console.info(`Quick Reply Set renamed from ""${oldName}" to "${newName}".`);
+            console.info(`Quick Reply Set renamed from "${oldName}" to "${resolvedNewName}".`);
         }
     }
 
@@ -566,16 +796,17 @@ export class SettingsUi {
         if (name && name.length > 0) {
             const oldQrs = QuickReplySet.get(name);
             if (oldQrs) {
-                const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${name}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
+                const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${escapeHtml(name)}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
                 if (replace) {
                     const idx = QuickReplySet.list.indexOf(oldQrs);
-                    await this.doDeleteQrSet(oldQrs);
+                    await this.doDeleteQrSet(oldQrs, { undoable: false });
                     const qrs = new QuickReplySet();
                     qrs.name = name;
                     qrs.addQuickReply();
                     QuickReplySet.list.splice(idx, 0, qrs);
                     this.rerender();
                     this.currentSet.value = name;
+                    syncLukerSelect(this.currentSet);
                     this.onQrSetChange();
                     this.prepareGlobalSetList();
                     this.prepareChatSetList();
@@ -601,6 +832,7 @@ export class SettingsUi {
                     }
                 }
                 this.currentSet.value = name;
+                syncLukerSelect(this.currentSet);
                 this.onQrSetChange();
                 this.prepareGlobalSetList();
                 this.prepareChatSetList();
@@ -629,14 +861,15 @@ export class SettingsUi {
                 qrs.init();
                 const oldQrs = QuickReplySet.get(props.name);
                 if (oldQrs) {
-                    const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${props.name}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
+                    const replace = await Popup.show.confirm('Replace existing Quick Reply set', `A Quick Reply Set named "${escapeHtml(props.name)}" already exists.<br>Do you want to overwrite the existing Quick Reply Set?<br>The existing set will be deleted. This cannot be undone.`);
                     if (replace) {
                         const idx = QuickReplySet.list.indexOf(oldQrs);
-                        await this.doDeleteQrSet(oldQrs);
+                        await this.doDeleteQrSet(oldQrs, { undoable: false });
                         QuickReplySet.list.splice(idx, 0, qrs);
                         await qrs.save();
                         this.rerender();
                         this.currentSet.value = qrs.name;
+                        syncLukerSelect(this.currentSet);
                         this.onQrSetChange();
                         this.prepareGlobalSetList();
                         this.prepareChatSetList();
@@ -660,6 +893,7 @@ export class SettingsUi {
                         }
                     }
                     this.currentSet.value = qrs.name;
+                    syncLukerSelect(this.currentSet);
                     this.onQrSetChange();
                     this.prepareGlobalSetList();
                     this.prepareChatSetList();
@@ -695,6 +929,7 @@ export class SettingsUi {
             newQrSet.name = newName;
             newQrSet.qrList = this.currentQrSet.qrList.map(qr => QuickReply.from(qr.toJSON()));
             newQrSet.init();
+            await newQrSet.save();
             const idx = QuickReplySet.list.findIndex(it => it.name.toLowerCase().localeCompare(newName.toLowerCase()) == 1);
             if (idx > -1) {
                 QuickReplySet.list.splice(idx, 0, newQrSet);
@@ -711,6 +946,7 @@ export class SettingsUi {
                 }
             }
             this.currentSet.value = newName;
+            syncLukerSelect(this.currentSet);
             this.onQrSetChange();
             this.prepareGlobalSetList();
             this.prepareChatSetList();
@@ -720,6 +956,7 @@ export class SettingsUi {
 
     selectQrSet(qrs) {
         this.currentSet.value = qrs.name;
+        syncLukerSelect(this.currentSet);
         this.onQrSetChange();
     }
 }

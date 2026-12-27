@@ -1,3 +1,5 @@
+import net from 'node:net';
+
 import { buildLanBaseUrlCandidates } from '../../../util.js';
 import { guardedLanFetch } from '../../net-guard.js';
 import { syncError } from '../../errors.js';
@@ -39,7 +41,8 @@ export const LAN_PROTOCOL = 2;
 
 const CALLBACK_SCHEMES = ['http', 'https'];
 const TCP_PORT_MIN = 1;
-const TCP_PORT_MAX = 65535; // cap-ok: the TCP port number range
+// downstream-limit(protocol): RFC 9293 TCP 16-bit unsigned port field ceiling is 65535
+const TCP_PORT_MAX = 65535;
 
 /**
  * @typedef {{ scheme: string, port: number, baseUrls: string[] }} SyncCallback
@@ -89,6 +92,46 @@ export function pickCallbackBaseUrl({ callback, remoteAddress }) {
         if (url && url.hostname === remoteHost) return url.origin;
     }
     return parseHttpUrl(`${scheme}://${remoteHost}:${port}`)?.origin ?? null;
+}
+
+/**
+ * Whether an authenticated non-pairing offer may update a stored `peerBaseUrl`
+ * to `pickedBaseUrl` derived from the offer's socket address and callback.
+ *
+ * - An unset stored URL is always populated (initial pairing or legacy migration).
+ * - A stored IP-literal root URL may follow the peer to a new IP when scheme
+ *   and effective port match (DHCP lease renewal or LAN interface switch).
+ * - A stored hostname/domain URL, subpath URL, or URL with a different scheme
+ *   or port (reverse proxy, TLS terminator, port-mapped container) is preserved
+ *   so an unverified raw socket address cannot clobber or downgrade it.
+ *
+ * @param {string | null | undefined} currentBaseUrl
+ * @param {string | null | undefined} pickedBaseUrl
+ * @returns {boolean}
+ */
+export function shouldRefreshLanPeerBaseUrl(currentBaseUrl, pickedBaseUrl) {
+    if (!pickedBaseUrl) return false;
+    const current = String(currentBaseUrl ?? '').trim();
+    if (!current) return true;
+    if (current === pickedBaseUrl) return false;
+    const currentUrl = parseHttpUrl(current);
+    const pickedUrl = parseHttpUrl(pickedBaseUrl);
+    if (!currentUrl || !pickedUrl) return false;
+    if (currentUrl.pathname !== '/' || currentUrl.search || currentUrl.hash) return false;
+    if (currentUrl.protocol !== pickedUrl.protocol) return false;
+    if (effectivePort(currentUrl) !== effectivePort(pickedUrl)) return false;
+    const currentHost = stripBrackets(currentUrl.hostname);
+    const pickedHost = stripBrackets(pickedUrl.hostname);
+    if (!net.isIP(currentHost) || !net.isIP(pickedHost)) return false;
+    return currentHost !== pickedHost;
+}
+
+function effectivePort(url) {
+    return url.port || (url.protocol === 'https:' ? '443' : '80');
+}
+
+function stripBrackets(hostname) {
+    return hostname.startsWith('[') && hostname.endsWith(']') ? hostname.slice(1, -1) : hostname;
 }
 
 function isTcpPort(port) {

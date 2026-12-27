@@ -6,10 +6,9 @@
  * tools. Owns the parsing, normalization, range/limit logic, and content
  * search used by `lorebook-reads.js` and `lorebook-writes.js`.
  *
- * Originated in `character-editor-assistant/main.js`. Lifted here so any
- * iter popup (orchestrator, memory-graph schema, CEA editor, CPA — present
- * or future) can run lorebook tools without `getExtensionApi('character-
- * editor-assistant')` and without re-implementing the parse/match logic.
+ * Shared lorebook helpers lifted here so studios and tool modules can
+ * run lorebook operations consistently without re-implementing parsing or
+ * matching logic.
  */
 
 import { STATE_ERROR_REASONS } from '../../lib/state-errors.js';
@@ -33,15 +32,12 @@ export class LorebookError extends Error {
         super(`[lorebook] ${reason}: ${hint}`);
         this.name = 'LorebookError';
         this.reason = reason;
-        this.hint = String(hint || '').slice(0, 120);
+        this.hint = String(hint || '');
         // Optional machine-readable discriminator for callers that map a
         // helper failure onto their own error contract.
         if (code) this.code = String(code);
     }
 }
-
-// Algorithmic half-window around a query substring match for excerpt rendering.
-const MATCH_EXCERPT_RADIUS = 70;
 
 const SEARCH_MODE = Object.freeze({
     ANY: 'any',
@@ -214,53 +210,48 @@ function summarizeListEntry(entry, uid) {
 }
 
 function buildContentExcerpt(text, query) {
-    const rawText = String(text ?? '');
-    const rawQuery = String(query ?? '').trim();
+    const rawText = normalizeLineEndings(text ?? '');
+    const rawQuery = normalizeLineEndings(query ?? '').trim();
     if (!rawText || !rawQuery) return null;
-    const haystack = rawText.toLocaleLowerCase();
     const needle = rawQuery.toLocaleLowerCase();
-    const index = haystack.indexOf(needle);
-    if (index < 0) return null;
-    const start = Math.max(0, index - MATCH_EXCERPT_RADIUS);
-    const end = Math.min(rawText.length, index + rawQuery.length + MATCH_EXCERPT_RADIUS);
-    let excerpt = rawText.slice(start, end).replace(/\s+/g, ' ').trim();
-    if (!excerpt) return null;
-    if (start > 0) excerpt = `…${excerpt}`;
-    if (end < rawText.length) excerpt = `${excerpt}…`;
-    return excerpt;
+    if (!rawText.toLocaleLowerCase().includes(needle)) return null;
+    if (!needle.includes('\n')) {
+        const matchingLines = rawText
+            .split('\n')
+            .filter(line => line.toLocaleLowerCase().includes(needle));
+        if (matchingLines.length > 0) {
+            return matchingLines.join('\n');
+        }
+    }
+    return rawText;
 }
 
 function buildEntryMatch(entry, query, searchMode) {
     const text = String(query || '').trim();
     if (!text) {
-        return { matched: true, score: 0, matchFields: [], matchedExcerpt: null };
+        return { matched: true, matchFields: [], matchedExcerpt: null };
     }
     const queryLower = text.toLocaleLowerCase();
     const normalizedMode = normalizeSearchMode(searchMode);
     const matchFields = [];
-    let score = 0;
     let matchedExcerpt = null;
     const includeField = (value) => String(value ?? '').toLocaleLowerCase().includes(queryLower);
     const keyMatches = Array.isArray(entry?.key) && entry.key.some(includeField);
     const secondaryMatches = Array.isArray(entry?.keysecondary) && entry.keysecondary.some(includeField);
     if (normalizedMode === SEARCH_MODE.ANY && includeField(entry?.comment)) {
         matchFields.push('comment');
-        score += 400;
     }
     if (keyMatches) {
         matchFields.push('key');
-        score += 320;
     }
     if (secondaryMatches) {
         matchFields.push('keysecondary');
-        score += 280;
     }
     if (normalizedMode === SEARCH_MODE.ANY && includeField(entry?.content)) {
         matchFields.push('content');
-        score += 120;
         matchedExcerpt = buildContentExcerpt(entry?.content, text);
     }
-    return { matched: matchFields.length > 0, score, matchFields, matchedExcerpt };
+    return { matched: matchFields.length > 0, matchFields, matchedExcerpt };
 }
 
 async function loadBookByName(context, bookName, { missingReason = STATE_ERROR_REASONS.VALIDATION_TARGET } = {}) {
@@ -327,7 +318,6 @@ function collectWorldBookSources(ctxRoot, character, chatMetadata) {
 }
 
 export const lorebookHelpers = Object.freeze({
-    MATCH_EXCERPT_RADIUS,
     SEARCH_MODE,
     asFiniteInteger,
     normalizeText,

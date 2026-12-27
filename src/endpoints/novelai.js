@@ -3,28 +3,30 @@ import { Buffer } from 'node:buffer';
 import fetch from 'node-fetch';
 import express from 'express';
 
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { requireRequestSecret, SECRET_KEYS } from './secrets.js';
 import { readAllChunks, trimTrailingSlash } from '../util.js';
 import { runLukerDispatch } from '../luker-dispatch/runner.js';
+import { createTextDispatchPipeline } from '../luker-dispatch/text-pipeline.js';
 import { dispatchNovelAI } from '../luker-dispatch/providers/novelai.js';
 import { dispatchSdNovelImage, importNovelVibeFile } from '../luker-dispatch/providers/sd/novel-image.js';
 
-const API_NOVELAI = 'https://api.novelai.net';
+const TEXT_NOVELAI = 'https://text.novelai.net';
 const IMAGE_NOVELAI = 'https://image.novelai.net';
+
+function resolveNovelCustomUrl(body) {
+    return String(body?.novel_url || '').trim()
+        || String(body?.api_url || '').trim()
+        || String(body?.base_url || '').trim();
+}
 
 export const router = express.Router();
 
-router.post('/status', async function (req, res) {
+router.post('/status', requireRequestSecret(SECRET_KEYS.NOVEL), async function (req, res) {
     if (!req.body) return res.sendStatus(400);
-    const api_key_novel = readSecret(req.user.directories, SECRET_KEYS.NOVEL);
-
-    if (!api_key_novel) {
-        console.warn('NovelAI Access Token is missing.');
-        return res.sendStatus(400);
-    }
+    const api_key_novel = req.resolvedSecret;
 
     try {
-        const baseHost = trimTrailingSlash(String(req.body.novel_url || IMAGE_NOVELAI).trim()) || IMAGE_NOVELAI;
+        const baseHost = trimTrailingSlash(resolveNovelCustomUrl(req.body) || IMAGE_NOVELAI) || IMAGE_NOVELAI;
         const response = await fetch(baseHost + '/user/subscription', {
             method: 'GET',
             headers: {
@@ -52,6 +54,7 @@ router.post('/status', async function (req, res) {
 router.post('/generate', (req, res) => runLukerDispatch(req, res, {
     endpoint: 'novelai',
     select: () => dispatchNovelAI,
+    pipeline: createTextDispatchPipeline({ endpoint: 'novelai' }),
 }));
 
 router.post('/generate-image', (req, res) => runLukerDispatch(req, res, {
@@ -73,13 +76,8 @@ router.post('/import-vibe', async (req, res) => {
     }
 });
 
-router.post('/generate-voice', async (request, response) => {
-    const token = readSecret(request.user.directories, SECRET_KEYS.NOVEL);
-
-    if (!token) {
-        console.error('NovelAI Access Token is missing.');
-        return response.sendStatus(400);
-    }
+router.post('/generate-voice', requireRequestSecret(SECRET_KEYS.NOVEL), async (request, response) => {
+    const token = request.resolvedSecret;
 
     const text = request.body.text;
     const voice = request.body.voice;
@@ -89,13 +87,21 @@ router.post('/generate-voice', async (request, response) => {
     }
 
     try {
-        const url = `${API_NOVELAI}/ai/generate-voice?text=${encodeURIComponent(text)}&voice=-1&seed=${encodeURIComponent(voice)}&opus=false&version=v2`;
-        const result = await fetch(url, {
-            method: 'GET',
+        // text.novelai.net only accepts POST here. The old GET request on api.novelai.net was turned off.
+        const result = await fetch(`${TEXT_NOVELAI}/ai/generate-voice`, {
+            method: 'POST',
             headers: {
                 'Authorization': `Bearer ${token}`,
                 'Accept': 'audio/mpeg',
+                'Content-Type': 'application/json',
             },
+            body: JSON.stringify({
+                text: text,
+                voice: -1,
+                seed: voice,
+                opus: false,
+                version: 'v2',
+            }),
         });
 
         if (!result.ok) {

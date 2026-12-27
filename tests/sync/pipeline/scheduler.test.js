@@ -4,13 +4,13 @@ import path from 'node:path';
 
 import { createScheduler } from '../../../src/sync/pipeline/scheduler.js';
 import { consumePairingCode, createPairingCode } from '../../../src/sync/session.js';
-import { registerSyncHooks } from '../../../src/sync/pipeline/sync-hooks.js';
+import { getLiveReconcileState, registerSyncHooks, resetLiveReconcileState } from '../../../src/sync/pipeline/sync-hooks.js';
 import { upsertLanBackend, readRegistry, setSchedule, recordLastSync, updateRegistry } from '../../../src/sync/state.js';
 import { getGateState, setDirtyListener } from '../../../src/sync/in-progress-gate.js';
 import { IncomingRefBackend } from '../../../src/sync/backends/lan/incoming.js';
 import { syncError } from '../../../src/sync/errors.js';
 import { getShadowPaths } from '../../../src/sync/shadow.js';
-import { CONTRACT_HARNESSES } from '../../storage/harness/contract-harness.js';
+import { makeTempSqliteEngineHarness } from '../../storage/harness/contract-harness.js';
 import { withNestedDirs } from '../_lib/nested-dirs.js';
 import { DirectoryBackend } from '../_lib/directory-backend.js';
 import { makeDevice, makeRemote, remoteHead } from '../_lib/devices.js';
@@ -52,7 +52,7 @@ describe('sync scheduler', () => {
     let probes;
     let backendHooks;
 
-    const ownerOf = d => ({ handle: 'u', displayName: 'u', userRoot: d.userRoot, directories: d.directories, engine: d.ctx.engine });
+    const ownerOf = d => ({ handle: 'u', displayName: 'u', userRoot: d.userRoot, directories: d.directories, getEngine: () => d.ctx.engine });
     const scheduler = (extra = {}) => createScheduler({
         makeBackend: (owner, id) => {
             const backend = new DirectoryBackend({ id, remoteDir: remotes[id], userRoot: owner.userRoot });
@@ -152,14 +152,13 @@ describe('sync scheduler', () => {
     });
 
     test('a skip that never changes stops as stalled', async () => {
-        const sqlite = CONTRACT_HARNESSES.find(h => h.name === 'SqliteEngine');
-        const h = withNestedDirs(await sqlite.make());
+        const h = withNestedDirs(await makeTempSqliteEngineHarness());
         cleanups.push(() => h.cleanup());
         fs.mkdirSync(h.dirs.chats, { recursive: true });
         const orphan = await commitFiles(remotes.r1, { 'chats/Seraphina/c1.luker-state.mg.json': '{"v":1}' });
         await git.writeRef({ fs: atomicFs, gitdir: remotes.r1, ref: 'refs/heads/main', value: orphan, force: true });
         await upsertLanBackend({ userRoot: h.dirs.root, backendId: 'r1', label: 'r1', categories: ['chats'] });
-        const owner = { handle: h.handle, displayName: h.handle, userRoot: h.dirs.root, directories: h.dirs, engine: h.engine };
+        const owner = { handle: h.handle, displayName: h.handle, userRoot: h.dirs.root, directories: h.dirs, getEngine: () => h.engine };
         const result = await scheduler().trigger(owner, 'r1', 'manual');
         expect(result).toMatchObject({ ok: true, stalled: ['chats/Seraphina/c1.luker-state.mg.json'] });
         expect(readHeads.r1).toBe(2);
@@ -560,5 +559,166 @@ describe('sync scheduler', () => {
         expect(manual.ok).toBe(true);
         expect(readHeads.r2).toBe(1);
         s.stop();
+    });
+
+    test('loadContext resolves the live engine dynamically across runtime engine swaps', async () => {
+        const d = await device();
+        const { ownerFromUser } = await import('../../../src/sync/sync-service.js');
+        const { SqliteEngine } = await import('../../../src/storage/engines/sqlite-engine.js');
+        const { FsEngine } = await import('../../../src/storage/engines/fs-engine.js');
+        const sqliteEngine = new SqliteEngine({ directoriesByHandle: () => d.directories });
+        const fsEngine = new FsEngine({ directoriesByHandle: () => d.directories });
+        let activeEngine = sqliteEngine;
+        cleanups.push(() => {
+            try { sqliteEngine.close(); } catch { /* already closed */ }
+            return fsEngine.close();
+        });
+        const owner = ownerFromUser(
+            { profile: { handle: 'u', name: 'u', enabled: true }, directories: d.directories },
+            {
+                listHandles: async () => ['u'],
+                getDirectories: () => d.directories,
+                getProfile: async () => ({ handle: 'u', name: 'u', enabled: true }),
+                getEngine: () => activeEngine,
+                selfCallback: () => null,
+            },
+        );
+        expect('engine' in owner).toBe(false);
+        const s = scheduler({
+            listOwners: async () => [owner],
+            getEngine: () => activeEngine,
+        });
+        s.rememberOwner(owner);
+        expect((await s.contextFor(owner, 'r1')).engine).toBe(sqliteEngine);
+
+        activeEngine = fsEngine;
+        sqliteEngine.close();
+        await s.refreshAfterStorageSwap();
+        expect((await s.contextFor(owner, 'r1')).engine).toBe(fsEngine);
+        const result = await s.trigger(s.ownerFor(d.userRoot), 'r1', 'manual');
+        expect(result.ok).toBe(true);
+    });
+
+    test('unregisterOwner cancels timers, revokes sessions and pairing codes, and drains active sync', async () => {
+        const d = await device(['r1']);
+        await setSchedule({ userRoot: d.userRoot, idleSeconds: 10, pollSeconds: 30 });
+        const owner = ownerOf(d);
+        const s = scheduler({ listOwners: async () => [owner] });
+        await s.start();
+        const { createSyncSession, consumeSyncSession } = await import('../../../src/sync/session.js');
+        const session = createSyncSession({ handle: owner.handle, peerId: 'r1', userRoot: d.userRoot });
+        const pairCode = createPairingCode({ handle: owner.handle, peerId: 'r1' });
+
+        s.markDirty({ handle: owner.handle, userRoot: d.userRoot });
+        expect([...timers.pending].map(t => t.ms).sort((a, b) => a - b)).toEqual([10_000, 30_000]);
+
+        const held = gate();
+        gates.r1 = held;
+        const inFlight = s.trigger(owner, 'r1', 'manual');
+        await held.reached;
+
+        let unregistered = false;
+        const unregistering = s.unregisterOwner(d.userRoot, { handle: owner.handle }).then(() => { unregistered = true; });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(unregistered).toBe(false);
+        expect(timers.pending.size).toBe(0);
+        expect(s.ownerFor(d.userRoot)).toBeNull();
+        expect(consumeSyncSession(session.token)).toBeNull();
+        expect(consumePairingCode(pairCode, { handle: owner.handle, peerId: 'r1' })).toBeNull();
+
+        held.release();
+        await Promise.all([inFlight, unregistering]);
+        expect(unregistered).toBe(true);
+        expect(s.getRunning(d.userRoot)).toEqual({});
+
+        // Subsequent dirty notifications for the deleted user must not re-arm timers.
+        s.markDirty({ handle: owner.handle, userRoot: d.userRoot });
+        expect(timers.pending.size).toBe(0);
+        s.stop();
+    });
+
+    test('preserves incoming live-apply mergeCase when the following network step returns equal and tracks liveReconcileSeq', async () => {
+        const { runSyncCycle } = await import('../../../src/sync/pipeline/cycle.js');
+        const { incomingRefFor } = await import('../../../src/sync/backends/lan/incoming.js');
+        const d = await device();
+        const owner = ownerOf(d);
+        resetLiveReconcileState(owner.handle);
+
+        const s = scheduler({ makeIncomingBackend: (o, id) => new IncomingRefBackend({ id, userRoot: o.userRoot }) });
+        d.write('worlds/w.json', 'V0');
+        await s.trigger(owner, 'r1', 'manual');
+
+        // Remote peer advances r1 with a new commit V1.
+        const peer = makeDevice({ remoteDir: remotes.r1 });
+        cleanups.push(() => peer.cleanup());
+        const cyclePeer = () => runSyncCycle({ ...peer.ctx, backendId: 'r1', backend: new DirectoryBackend({ id: 'r1', remoteDir: remotes.r1, userRoot: peer.userRoot }) });
+        await cyclePeer();
+        peer.write('worlds/w.json', 'V1');
+        await cyclePeer();
+        const pushedHead = await remoteHead(remotes.r1);
+
+        // Simulate LAN push copying objects into d's shadow repo and pointing refs/incoming/r1 at pushedHead.
+        const { gitDir } = getShadowPaths({ userRoot: d.userRoot, peerId: 'r1' });
+        const { listObjectsChildrenFirst, readObjectForWire, writeObjectFromWire } = await import('../../../src/sync/objects.js');
+        const oids = await listObjectsChildrenFirst({ gitdir: remotes.r1, headOid: pushedHead, skip: new Set() });
+        for (const oid of oids) {
+            const wire = await readObjectForWire({ gitdir: remotes.r1, oid });
+            await writeObjectFromWire({ gitdir: gitDir, oid, type: wire.type, body: wire.body });
+        }
+        await git.writeRef({ fs: atomicFs, gitdir: gitDir, ref: incomingRefFor('r1'), value: pushedHead, force: true });
+
+        const beforeSeq = getLiveReconcileState(owner.handle).liveReconcileSeq;
+        const result = await s.trigger(owner, 'r1', 'notify');
+
+        expect(result.ok).toBe(true);
+        expect(d.read('worlds/w.json')).toBe('V1');
+        expect(result.outcome.mergeCase).toBe('fast-forward');
+        const { lastSync } = (await readRegistry({ userRoot: d.userRoot })).backends.r1;
+        expect(lastSync.mergeCase).toBe('fast-forward');
+        expect(lastSync.head).toBe(pushedHead);
+
+        const liveState = getLiveReconcileState(owner.handle);
+        expect(liveState.liveReconcileSeq).toBe(beforeSeq + 1);
+        expect(liveState.lastReconcileCategories).toEqual(['characters']);
+    });
+
+    test('runLocalStep records lastSync and increments liveReconcileSeq when incoming applies live changes', async () => {
+        const { runSyncCycle } = await import('../../../src/sync/pipeline/cycle.js');
+        const { incomingRefFor } = await import('../../../src/sync/backends/lan/incoming.js');
+        const d = await device();
+        const owner = ownerOf(d);
+        resetLiveReconcileState(owner.handle);
+
+        const s = scheduler({ makeIncomingBackend: (o, id) => new IncomingRefBackend({ id, userRoot: o.userRoot }) });
+        d.write('worlds/w.json', 'V0');
+        await s.trigger(owner, 'r1', 'manual');
+
+        const peer = makeDevice({ remoteDir: remotes.r1 });
+        cleanups.push(() => peer.cleanup());
+        const cyclePeer = () => runSyncCycle({ ...peer.ctx, backendId: 'r1', backend: new DirectoryBackend({ id: 'r1', remoteDir: remotes.r1, userRoot: peer.userRoot }) });
+        await cyclePeer();
+        peer.write('worlds/w.json', 'V2');
+        await cyclePeer();
+        const pushedHead = await remoteHead(remotes.r1);
+
+        const { gitDir } = getShadowPaths({ userRoot: d.userRoot, peerId: 'r1' });
+        const { listObjectsChildrenFirst, readObjectForWire, writeObjectFromWire } = await import('../../../src/sync/objects.js');
+        const oids = await listObjectsChildrenFirst({ gitdir: remotes.r1, headOid: pushedHead, skip: new Set() });
+        for (const oid of oids) {
+            const wire = await readObjectForWire({ gitdir: remotes.r1, oid });
+            await writeObjectFromWire({ gitdir: gitDir, oid, type: wire.type, body: wire.body });
+        }
+        await git.writeRef({ fs: atomicFs, gitdir: gitDir, ref: incomingRefFor('r1'), value: pushedHead, force: true });
+
+        const beforeSeq = getLiveReconcileState(owner.handle).liveReconcileSeq;
+        const local = await s.runLocalStep(owner, 'r1');
+
+        expect(local.ok).toBe(true);
+        expect(local.outcome.mergeCase).toBe('fast-forward');
+        expect(d.read('worlds/w.json')).toBe('V2');
+        const { lastSync } = (await readRegistry({ userRoot: d.userRoot })).backends.r1;
+        expect(lastSync.mergeCase).toBe('fast-forward');
+        expect(lastSync.head).toBe(pushedHead);
+        expect(getLiveReconcileState(owner.handle).liveReconcileSeq).toBe(beforeSeq + 1);
     });
 });

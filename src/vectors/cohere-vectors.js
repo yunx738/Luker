@@ -1,7 +1,12 @@
-import fetch from 'node-fetch';
-import { SECRET_KEYS, readSecret } from '../endpoints/secrets.js';
+import rawFetch from 'node-fetch';
+import { guardAbortedFetch } from '../util/node-fetch.js';
+import { SECRET_KEYS, parseRequestedSecretId, parseStrictSecretId, resolveRequestSecret, resolveSecretValue } from '../secrets/manager.js';
 import { attachInspectionEndpoint, getInspectionAbortSignal } from '../request-inspector.js';
 import { normalizeProviderBaseUrl } from '../util/base-url.js';
+import { resolveReverseProxyUrl } from '../util/upstream-endpoint.js';
+import { parseVectorJsonResponse, resolveVectorFetch } from './errors.js';
+
+const fetch = guardAbortedFetch(rawFetch);
 
 const DEFAULT_COHERE_URL = 'https://api.cohere.ai/v2';
 
@@ -18,21 +23,40 @@ const DEFAULT_COHERE_URL = 'https://api.cohere.ai/v2';
 export async function getCohereBatchVector(texts, isQuery, directories, model, sourceSettings = null, request = null) {
     const settings = sourceSettings || {};
     const reverseProxy = typeof settings.reverseProxy === 'string' ? settings.reverseProxy.trim() : '';
+    const rawBaseUrl = typeof settings.baseUrl === 'string' && settings.baseUrl.trim()
+        ? settings.baseUrl.trim()
+        : (typeof settings.base_url === 'string' && settings.base_url.trim()
+            ? settings.base_url.trim()
+            : (typeof request?.body?.base_url === 'string' && request.body.base_url.trim()
+                ? request.body.base_url.trim()
+                : ''));
     const proxyPassword = typeof settings.proxyPassword === 'string' ? settings.proxyPassword : '';
-    const secretId = typeof settings.secretId === 'string' && settings.secretId.trim()
-        ? settings.secretId.trim()
-        : null;
 
-    const key = reverseProxy
-        ? proxyPassword
-        : readSecret(directories, SECRET_KEYS.COHERE, secretId);
+    let key;
+    if (reverseProxy) {
+        key = proxyPassword;
+    } else {
+        const secretId = settings.secretId || (request ? parseRequestedSecretId(request) : '');
+        const strictSecretId = parseStrictSecretId(settings.strictSecretId)
+            || parseStrictSecretId(settings.strict_secret_id)
+            || parseStrictSecretId(request);
+        key = request?.user?.directories
+            ? resolveRequestSecret(request, SECRET_KEYS.COHERE, {
+                ...(secretId ? { secretId } : {}),
+                ...(strictSecretId ? { strictSecretId: true } : {}),
+            })
+            : resolveSecretValue({ directories, key: SECRET_KEYS.COHERE, secretId, strictSecretId });
+    }
 
-    if (!key) {
+    const hasCustomUrl = Boolean(reverseProxy || rawBaseUrl);
+    if (!key && !hasCustomUrl) {
         console.warn('No API key found');
         throw new Error('No API key found');
     }
 
-    const baseUrl = normalizeProviderBaseUrl('cohere', reverseProxy || DEFAULT_COHERE_URL);
+    const baseUrl = reverseProxy
+        ? resolveReverseProxyUrl('cohere', reverseProxy)
+        : normalizeProviderBaseUrl('cohere', rawBaseUrl || DEFAULT_COHERE_URL);
     const embedUrl = `${baseUrl}/embed`;
     const body = {
         texts: texts,
@@ -42,13 +66,14 @@ export async function getCohereBatchVector(texts, isQuery, directories, model, s
         truncate: 'END',
     };
 
-    if (request) attachInspectionEndpoint(request, embedUrl, key, body);
+    if (request) attachInspectionEndpoint(request, embedUrl, key || '', body);
 
-    const response = await fetch(embedUrl, {
+    const fetchImpl = resolveVectorFetch(fetch, request);
+    const response = await fetchImpl(embedUrl, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${key}`,
+            ...(key ? { Authorization: `Bearer ${key}` } : {}),
         },
         body: JSON.stringify(body),
         signal: getInspectionAbortSignal(request),
@@ -61,7 +86,7 @@ export async function getCohereBatchVector(texts, isQuery, directories, model, s
     }
 
     /** @type {any} */
-    const data = await response.json();
+    const data = await parseVectorJsonResponse(response, 'cohere');
     if (!Array.isArray(data?.embeddings?.float)) {
         console.warn('API response was not an array');
         throw new Error('API response was not an array');

@@ -125,6 +125,7 @@ html:not(.theme-palettes-active) #theme-palette-row {
 /* Reading & Appearance collapsible drawer */
 #theme-appearance-drawer[hidden],
 #theme-appearance-badge[hidden],
+.theme-role-tab-dot[hidden],
 .theme-custom-font-input[hidden],
 .theme-font-status[hidden],
 .theme-typo-clear-btn[hidden] {
@@ -199,6 +200,190 @@ html:not(.theme-palettes-active) #theme-palette-row {
     font-size: 11px;
     line-height: 1;
     margin: 0;
+}
+
+.theme-appearance-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+#theme-appearance-panel .theme-manage-fonts-btn {
+    padding: 0 8px;
+    height: var(--us-control-height, 28px);
+    flex: none;
+    font-size: 11px;
+    line-height: 1;
+    gap: 5px;
+    margin: 0;
+}
+
+/* Manage Fonts popup */
+.luker-font-manager {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    text-align: left;
+}
+
+.luker-font-manager-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+}
+
+.luker-font-manager-feedback[hidden] {
+    display: none !important;
+}
+
+.luker-font-manager-feedback {
+    font-size: 12px;
+    line-height: 1.4;
+    padding: 6px 10px;
+    border-radius: var(--lt-radius-sm, 7px);
+    border: 1px solid var(--SmartThemeBorderColor);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 5%, transparent);
+}
+
+.luker-font-manager-feedback[data-status="ok"] {
+    border-color: color-mix(in srgb, #2fae7a 45%, var(--SmartThemeBorderColor));
+    background-color: color-mix(in srgb, #2fae7a 12%, transparent);
+}
+
+.luker-font-manager-feedback[data-status="error"] {
+    border-color: color-mix(in srgb, #e0604f 50%, var(--SmartThemeBorderColor));
+    background-color: color-mix(in srgb, #e0604f 13%, transparent);
+}
+
+.luker-font-manager-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: var(--lt-radius-sm, 8px);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 3%, transparent);
+}
+
+.luker-font-manager-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--SmartThemeBodyColor);
+}
+
+.luker-font-manager-card-desc {
+    font-size: 11.5px;
+    color: var(--SmartThemeEmColor, var(--SmartThemeBodyColor));
+    opacity: 0.85;
+}
+
+.luker-font-manager-form-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.luker-font-manager-file-input {
+    font-size: 12px;
+    max-width: 100%;
+    min-width: 0;
+    flex: 1 1 180px;
+}
+
+.luker-font-manager-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.luker-font-manager-empty {
+    font-size: 12px;
+    color: var(--SmartThemeEmColor, var(--SmartThemeBodyColor));
+    opacity: 0.78;
+    padding: 6px 2px;
+}
+
+.luker-font-manager-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: var(--lt-radius-sm, 7px);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 3%, transparent);
+}
+
+.luker-font-manager-item.is-invalid {
+    border-color: color-mix(in srgb, #d99026 48%, var(--SmartThemeBorderColor));
+    background-color: color-mix(in srgb, #d99026 10%, transparent);
+}
+
+.luker-font-manager-item-info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+}
+
+.luker-font-manager-item-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.luker-font-manager-item-name {
+    font-size: 13px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.luker-font-manager-item-badge {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    color: var(--SmartThemeEmColor, var(--SmartThemeBodyColor));
+}
+
+.luker-font-manager-sample {
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--SmartThemeBodyColor);
+    overflow-wrap: anywhere;
+}
+
+.luker-font-manager-item-error {
+    font-size: 11.5px;
+    color: #e0604f;
+    overflow-wrap: anywhere;
+}
+
+.luker-font-manager-item-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+@media (max-width: 720px) {
+    .luker-font-manager-form-row {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .luker-font-manager-item {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .luker-font-manager-item-actions {
+        justify-content: flex-end;
+    }
 }
 
 .theme-appearance-reset-btn:disabled {
@@ -432,6 +617,144 @@ html:not(.theme-palettes-active) #theme-palette-row {
     font-weight: 600;
 }
 
+.theme-role-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    width: 100%;
+}
+
+.theme-role-tab {
+    appearance: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    min-width: 0;
+    min-height: var(--us-control-height, 28px);
+    padding: 3px 6px;
+    margin: 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: var(--lt-radius-sm, 7px);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 3%, transparent);
+    color: var(--SmartThemeEmColor, var(--SmartThemeBodyColor));
+    font-family: var(--mainFontFamily, inherit);
+    font-size: 11.5px;
+    font-weight: 500;
+    line-height: 1.15;
+    cursor: pointer;
+    box-shadow: none;
+    text-shadow: none;
+    transition: background-color 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), color 0.14s, border-color 0.14s;
+}
+
+.theme-role-tab:hover {
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 7%, transparent);
+    color: var(--SmartThemeBodyColor);
+}
+
+.theme-role-tab:focus-visible {
+    outline: 2px solid var(--theme-palette-accent, var(--SmartThemeQuoteColor));
+    outline-offset: -1px;
+}
+
+.theme-role-tab.is-active {
+    background-color: color-mix(in srgb, var(--theme-palette-accent, var(--SmartThemeQuoteColor)) 15%, transparent);
+    border-color: color-mix(in srgb, var(--theme-palette-accent, var(--SmartThemeQuoteColor)) 48%, transparent);
+    color: var(--theme-palette-accent, var(--SmartThemeQuoteColor));
+    font-weight: 600;
+}
+
+.theme-role-tab-dot {
+    display: inline-block;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background-color: var(--theme-palette-accent, var(--SmartThemeQuoteColor));
+    flex-shrink: 0;
+}
+
+/* Live dual-message reading preview card */
+#theme-reading-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: var(--lt-radius-sm, 8px);
+    background-color: var(--lt-panel, color-mix(in srgb, var(--SmartThemeBlurTintColor, rgba(23, 23, 23, 0.85)) 88%, transparent));
+    box-sizing: border-box;
+    transition: border-color 0.14s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+#theme-reading-preview[data-active-role="all"] {
+    border-color: color-mix(in srgb, var(--theme-palette-accent, var(--SmartThemeQuoteColor)) 42%, var(--SmartThemeBorderColor));
+}
+
+#theme-reading-preview .theme-preview-msg {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border: 1px solid color-mix(in srgb, var(--SmartThemeBorderColor) 75%, transparent);
+    border-radius: var(--lt-radius-sm, 6px);
+    background-color: color-mix(in srgb, var(--SmartThemeBodyColor) 3%, transparent);
+    cursor: pointer;
+    transition: border-color 0.14s cubic-bezier(0.2, 0.8, 0.2, 1), background-color 0.14s;
+}
+
+#theme-reading-preview .theme-preview-msg:focus-visible {
+    outline: 2px solid var(--theme-palette-accent, var(--SmartThemeQuoteColor));
+    outline-offset: -1px;
+}
+
+#theme-reading-preview[data-active-role="assistant"] .theme-preview-msg[data-preview-role="assistant"],
+#theme-reading-preview[data-active-role="user"] .theme-preview-msg[data-preview-role="user"] {
+    border-color: color-mix(in srgb, var(--theme-palette-accent, var(--SmartThemeQuoteColor)) 52%, var(--SmartThemeBorderColor));
+    background-color: color-mix(in srgb, var(--theme-palette-accent, var(--SmartThemeQuoteColor)) 8%, transparent);
+}
+
+#theme-reading-preview .theme-preview-role-label {
+    font-family: var(--mainFontFamily, inherit);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    color: var(--SmartThemeEmColor, var(--SmartThemeBodyColor));
+    opacity: 0.82;
+    user-select: none;
+}
+
+#theme-reading-preview[data-active-role="assistant"] .theme-preview-msg[data-preview-role="assistant"] .theme-preview-role-label,
+#theme-reading-preview[data-active-role="user"] .theme-preview-msg[data-preview-role="user"] .theme-preview-role-label {
+    color: var(--theme-palette-accent, var(--SmartThemeQuoteColor));
+    opacity: 1;
+}
+
+#theme-reading-preview .theme-preview-text {
+    font-family: var(--mainFontFamily, inherit);
+    font-size: var(--lt-size, var(--mainFontSize, 15px));
+    font-weight: var(--lt-weight, 500);
+    line-height: var(--lt-line, calc(1em + 0.5rem));
+    color: var(--SmartThemeBodyColor);
+    overflow-wrap: anywhere;
+}
+
+#theme-reading-preview .theme-preview-text > p {
+    margin: 0;
+}
+
+#theme-reading-preview .theme-preview-text > p:not(:last-child) {
+    margin-bottom: var(--lt-para, 10px);
+}
+
+#theme-reading-preview .theme-preview-text em {
+    color: var(--SmartThemeEmColor);
+}
+
+#theme-reading-preview .theme-preview-text q {
+    color: var(--SmartThemeQuoteColor);
+}
+
 @media screen and (max-width: 1000px) {
     #theme-palette-row {
         padding: 8px;
@@ -478,7 +801,10 @@ html:not(.theme-palettes-active) #theme-palette-row {
 @media (prefers-reduced-motion: reduce) {
     #theme-palette-strip .theme-palette-item,
     #theme-palette-strip .theme-palette-swatch,
-    .theme-weight-item {
+    .theme-weight-item,
+    .theme-role-tab,
+    #theme-reading-preview,
+    #theme-reading-preview .theme-preview-msg {
         transition: none;
     }
 }

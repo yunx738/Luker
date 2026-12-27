@@ -1,12 +1,16 @@
 # 主题开发指南
 
-本指南面向主题作者与扩展开发者，介绍 Luker 在 SillyTavern 主题格式基础上的扩展能力，包括声明式多配色定义、样式表层叠顺序、字体与阅读排版覆盖契约，以及主题存储接口。
+本指南面向主题作者与扩展开发者，介绍 Luker 的主题字段归属边界、声明式多配色定义、样式表层叠顺序、字体与阅读排版覆盖契约，以及主题存储接口。
 
-## 主题文件格式
+## 主题文件格式与归属边界
 
-Luker 直接兼容标准的 SillyTavern 主题 JSON 文件，色彩变量、布局参数与 `custom_css` 的行为与 SillyTavern 一致。
+Luker 将视觉皮肤文档、按主题个人覆盖与全局个人偏好划分为正交的职责层：
 
-Luker 随版本提供的内置主题由服务端以只读方式托管，并通过内部元数据字段 `builtin` 与 `builtin_stylesheet` 引用静态样式表。导入主题或基于内置主题创建可编辑副本时，Luker 会剥离这些内部字段，并生成内联完整 `custom_css` 的独立用户主题文件。
+- **主题本体文档** —— 存储在内置 `default/content/themes/*.json` 或用户 `themes/<name>.json` 中，包含 `main_text_color`、`italics_text_color`、`underline_text_color`、`quote_text_color`、`blur_tint_color`、`chat_tint_color`、`user_mes_blur_tint_color`、`bot_mes_blur_tint_color`、`shadow_color`、`border_color` 等颜色变量，`blur_strength`、`shadow_width`、`noShadows` 等效果参数，布局基准默认值 `chat_display` 与 `avatar_style`，以及 `custom_css` 和 `palettes`。在 `power_user` 上，这些字段以不可枚举的运行时访问器暴露，读取当前主题文档与用户主题未保存草稿，不写入 `settings.json`。
+- **按主题个人覆盖** —— 以稀疏结构存储在 `settings.json` 的 `power_user.theme_overrides[themeKey]` 中，包含 `palette`、`ui_font`、`reading_font`、`typography`、`chat_display` 与 `avatar_style`。
+- **全局个人偏好** —— 直接存储在 `settings.json` 的 `power_user` 顶层，涵盖 `font_scale`、`chat_width`、`reduced_motion`、`fast_ui_mode`、`waifuMode`、`media_display`、`hideChatAvatars_enabled`、`toastr_position` 以及消息元数据开关。切换、导入、派生或导出主题均保持全局个人偏好不变，并在导入外部主题 JSON 时自动剥离旧版全局偏好字段。
+
+Luker 随版本提供的内置主题由服务端以只读方式托管，并通过内部元数据字段 `builtin` 与 `builtin_stylesheet` 引用静态样式表。导入主题或基于内置主题创建可编辑副本时，Luker 剥离内部字段，生成内联完整 `custom_css` 且烘焙当前生效 `chat_display` 与 `avatar_style` 的独立用户主题文件。
 
 ## 声明式主题配色
 
@@ -111,11 +115,12 @@ Luker 在 `<head>` 中维护固定的样式表加载顺序：
 | 控制项 | 根节点属性 | 根节点 CSS 变量 | 作用选择器 |
 |--------|------------|-----------------|------------|
 | 界面字体 | `data-ui-font="custom"` | `--luker-ui-font` | 在 `html` 上设置 `--mainFontFamily` 与 `--lt-font`，并对 `body` 设置 `font-family` |
-| 阅读字体 | `data-reading-font="custom"` | `--luker-reading-font` | `.mes_text`、`.mes_reasoning` |
-| 正文字号 | `data-reading-size="custom"` | `--luker-reading-size` | `.mes_text`，值为 `clamp(11px, calc(var(--mainFontSize) ± Npx), 28px)` |
-| 正文字重 | `data-reading-weight="custom"` | `--luker-reading-weight` | `.mes_text`、`.mes_reasoning` |
-| 正文行距 | `data-reading-line-height="custom"` | `--luker-reading-line-height` | `.mes_text`、`.mes_reasoning`、`.mes_text > p`、`.mes_reasoning > p` |
-| 段落间距 | `data-reading-para-spacing="custom"` | `--luker-reading-para-spacing` | `.mes_text > p:not(:last-child)`、`.mes_reasoning > p:not(:last-child)` |
+| 阅读字体（全部） | `data-reading-font="custom"` | `--luker-reading-font` | `#chat .mes .mes_text`、`#chat .mes .mes_reasoning` |
+| 正文字号（全部） | `data-reading-size="custom"` | `--luker-reading-size` | `#chat .mes .mes_text`，值为 `clamp(11px, calc(var(--mainFontSize) ± Npx), 28px)` |
+| 正文字重（全部） | `data-reading-weight="custom"` | `--luker-reading-weight` | `#chat .mes .mes_text`、`#chat .mes .mes_reasoning` |
+| 正文行距（全部） | `data-reading-line-height="custom"` | `--luker-reading-line-height` | `#chat .mes .mes_text`、`#chat .mes .mes_reasoning`、`#chat .mes .mes_text > p`、`#chat .mes .mes_reasoning > p` |
+| 段落间距（全部） | `data-reading-para-spacing="custom"` | `--luker-reading-para-spacing` | `#chat .mes .mes_text > p:not(:last-child)`、`#chat .mes .mes_reasoning > p:not(:last-child)` |
+| 角色覆盖（助手 / 用户） | `data-<role>-reading-*="custom"` | `--luker-<role>-reading-*` | 对应属性作用于 `#chat .mes[is_user="false"]:not(.smallSysMes)` 或 `#chat .mes[is_user="true"]` |
 
 ### 主题编写建议
 
@@ -126,16 +131,20 @@ Luker 在 `<head>` 中维护固定的样式表加载顺序：
 
 ## 主题存储与 HTTP 接口
 
-用户为单个主题设置的配色、界面字体、阅读字体与阅读排版覆盖项，以稀疏结构保存在用户设置的 `power_user.theme_overrides[themeKey]` 中。内置主题与同名用户主题共存时，内置主题的 `themeKey` 为 `builtin:<name>`，其余场景直接使用 `<name>`。
+用户为单个主题设置的 `palette`、`ui_font`、`reading_font`、`typography`、`reading_roles`、`chat_display` 与 `avatar_style` 覆盖项，以稀疏结构保存在用户设置的 `power_user.theme_overrides[themeKey]` 中。内置主题与同名用户主题共存时，内置主题的 `themeKey` 为 `builtin:<name>`，其余场景直接使用 `<name>`。派生主题副本或导出主题时，当前生效的 `chat_display` 与 `avatar_style` 烘焙进目标主题 JSON 基准，并从派生副本继承的 `theme_overrides` 条目中剔除已烘焙的对应键。
 
-前端扩展优先使用 [`Luker.getContext().themes`](/zh-CN/development/extension-api/ui-and-popups#主题) 管理主题，以保持客户端缓存、自定义 CSS 草稿、覆盖配置与主题选择器同步。底层主题文档通过以下鉴权接口进行管理：
+前端扩展优先使用 [`Luker.getContext().themes`](/zh-CN/development/extension-api/ui-and-popups#主题) 管理主题，以保持客户端缓存、主题样式草稿、覆盖配置与主题选择器同步。底层主题文档通过以下鉴权接口进行管理：
 
 - `GET /api/themes/list` —— 返回 `names`、`builtin` 与 `user` 主题名称列表。
 - `GET /api/themes/get?name=<name>&source=<builtin|user>` —— 读取指定主题文档，`source` 用于区分同名内置与用户主题。
 - `POST /api/themes/save` —— 保存用户主题文档。
-- `POST /api/themes/patch` —— 局部更新用户主题文档字段，例如更新 `custom_css`。
-- `POST /api/themes/delete` —— 删除用户主题文档。
+- `POST /api/themes/patch` —— 局部更新用户主题文档字段。
+- `POST /api/themes/rename` —— 原子重命名用户主题，并级联更新 `settings.json` 中的主题引用与覆盖键。
+- `POST /api/themes/delete` —— 删除单个用户主题文档。
+- `POST /api/themes/delete-batch` —— 原子批量删除用户主题，支持回收站暂存与覆盖配置清理。
+
+用户上传的本地字体与清洗后的在线字体清单存放在 `<userRoot>/user/fonts/` 并默认随 `fonts` 同步分类跨设备同步，通过 `/user/fonts/*` 提供静态访问，前端扩展可通过 `Luker.getContext().fonts` 调用，底层鉴权接口为 `GET /api/fonts/list`、`POST /api/fonts/upload`、`POST /api/fonts/import-url`、`POST /api/fonts/rename` 与 `POST /api/fonts/delete`。
 
 ::: tip 相关页面
-[主题系统](/zh-CN/features/themes) · [角色卡开发者指南](/zh-CN/development/card-developers) · [前端插件开发](/zh-CN/development/frontend-plugin)
+[主题系统](/zh-CN/core/settings/themes) · [角色卡开发者指南](/zh-CN/development/card-developers) · [前端插件开发](/zh-CN/development/frontend-plugin)
 :::

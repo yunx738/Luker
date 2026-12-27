@@ -66,7 +66,7 @@ final class LukerBridge: NSObject {
         userContentController.addUserScript(WKUserScript(
             source: Self.bridgeScript,
             injectionTime: .atDocumentStart,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         ))
         userContentController.addUserScript(WKUserScript(
             source: Self.webKeepAliveScript,
@@ -93,6 +93,20 @@ final class LukerBridge: NSObject {
             "window.__lukerIOSViewportChanged && window.__lukerIOSViewportChanged();",
             completionHandler: nil
         )
+    }
+
+    /// Dispatches a native memory-pressure or health payload onto `window` as
+    /// `luker:native-health` using JSON serialization.
+    func notifyNativeHealth(_ payload: [String: Any], in webView: WKWebView?) {
+        guard let webView else { return }
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            LukerDebugTrail.shared.append(category: "native", text: "notifyNativeHealth skipped invalid JSON payload")
+            return
+        }
+        let js = "window.dispatchEvent(new CustomEvent('luker:native-health', { detail: \(json) }));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func setWebBackgroundState(_ inBackground: Bool, in webView: WKWebView?) {
@@ -123,6 +137,26 @@ final class LukerBridge: NSObject {
         _ message: WKScriptMessage,
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
+        guard message.frameInfo.isMainFrame else {
+            replyHandler(nil, "unauthorized frame")
+            return
+        }
+        guard !LukerEndpointConfig.shared.selection.reportedBaseURLString.isEmpty else {
+            replyHandler(nil, "unauthorized origin")
+            return
+        }
+        let activeEndpointURL = LukerRuntimeManager.shared.serverURL
+        let origin = message.frameInfo.securityOrigin
+        let allowed = LukerMediaPermissionPolicy.shouldAllowCameraCapture(
+            originHost: origin.host,
+            port: origin.port,
+            scheme: origin.protocol,
+            activeEndpointURL: activeEndpointURL
+        )
+        guard allowed else {
+            replyHandler(nil, "unauthorized origin")
+            return
+        }
         guard message.name == Self.bridgeHandlerName,
               let body = message.body as? [String: Any] else {
             replyHandler(nil, "invalid message")
@@ -278,6 +312,16 @@ final class LukerBridge: NSObject {
                 self?.presenter?.exportDiagnosticsBundle()
             }
             reply(nil, nil)
+
+        case "getNativeHealthSnapshot":
+            reply(LukerNativeHealthMonitor.shared.currentHealthSnapshot(), nil)
+
+        case "consumePendingRendererExit":
+            if let pending = LukerNativeHealthMonitor.shared.consumePendingRendererExit() {
+                reply(pending, nil)
+            } else {
+                reply(NSNull(), nil)
+            }
 
         case "setSystemBarsColor":
             guard let rawTop = (body["topColor"] as? String) ?? (body["color"] as? String),
@@ -489,6 +533,12 @@ final class LukerBridge: NSObject {
             },
             exportDiagnosticsBundle() {
                 post({ method: 'exportDiagnosticsBundle' });
+            },
+            getNativeHealthSnapshot() {
+                return handler.postMessage({ method: 'getNativeHealthSnapshot' });
+            },
+            consumePendingRendererExit() {
+                return handler.postMessage({ method: 'consumePendingRendererExit' });
             },
         };
     })();

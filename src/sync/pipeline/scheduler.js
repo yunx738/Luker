@@ -2,6 +2,7 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
+import { isReadOnly } from '../../storage/read-only-mode.js';
 import { syncError } from '../errors.js';
 import { setDirtyListener } from '../in-progress-gate.js';
 import { closeSyncSessionsFor, revokePairingCodesFor } from '../session.js';
@@ -24,6 +25,41 @@ import { runAfterReconcile, runBeforeSnapshot } from './sync-hooks.js';
 
 const MS_PER_SECOND = 1000;
 
+const LIVE_APPLY_MERGE_CASES = new Set([
+    'pairing-pull',
+    'fast-forward',
+    'merged',
+    'merged-unrelated',
+]);
+
+function didApplyLiveChanges(outcome, conflicts = 0) {
+    if (!outcome) return false;
+    if (LIVE_APPLY_MERGE_CASES.has(outcome.mergeCase)) return true;
+    if (conflicts > 0) return true;
+    return (outcome.reconcile?.written?.length ?? 0) > 0
+        || (outcome.reconcile?.deleted?.length ?? 0) > 0
+        || (outcome.seeded?.written?.length ?? 0) > 0
+        || (outcome.seeded?.deleted?.length ?? 0) > 0
+        || (outcome.recovered?.reconcile?.written?.length ?? 0) > 0
+        || (outcome.recovered?.reconcile?.deleted?.length ?? 0) > 0;
+}
+
+function mergeStepOutcomes(priorOutcome, priorConflicts, nextOutcome, nextConflicts) {
+    if (!nextOutcome) return priorOutcome;
+    if (!priorOutcome) return nextOutcome;
+    if (
+        (nextOutcome.mergeCase === 'equal' || nextOutcome.mergeCase === 'ahead')
+        && !didApplyLiveChanges(nextOutcome, nextConflicts)
+        && didApplyLiveChanges(priorOutcome, priorConflicts)
+    ) {
+        const preservedMergeCase = LIVE_APPLY_MERGE_CASES.has(priorOutcome.mergeCase)
+            ? priorOutcome.mergeCase
+            : 'merged';
+        return { ...nextOutcome, mergeCase: preservedMergeCase };
+    }
+    return nextOutcome;
+}
+
 /**
  * Run sync cycles per backend of each user. A trigger during a run of the
  * same backend coalesces into one follow-up run; backends run
@@ -36,11 +72,12 @@ const MS_PER_SECOND = 1000;
  *   getEngine: () => object,
  *   canAutoTrigger?: (backendId: string, entry: object) => boolean,
  *   onBackendRemoved?: (owner: SyncOwner, backendId: string) => Promise<void> | void,
+ *   onOwnerUnregistered?: (info: { userRoot: string, handle: string | null, backendIds: string[] }) => Promise<void> | void,
  *   timers?: { setTimeout: Function, clearTimeout: Function },
  *   now?: () => number,
  * }} deps
  */
-export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, getEngine, canAutoTrigger = () => true, onBackendRemoved, timers = { setTimeout, clearTimeout }, now = Date.now }) {
+export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, getEngine, canAutoTrigger = () => true, onBackendRemoved, onOwnerUnregistered, timers = { setTimeout, clearTimeout }, now = Date.now }) {
     const states = new Map();
     const locks = new Map();
     const owners = new Map();
@@ -48,6 +85,7 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
     const idleTimers = new Map();
     const lastDirtyAt = new Map();
     const pollTimers = new Map();
+    const ownerGenerations = new Map();
     const maintenanceScope = new AsyncLocalStorage();
     let started = false;
     let stopped = false;
@@ -55,6 +93,13 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
     // per-user map is keyed by it.
     const rootOf = userRoot => path.resolve(userRoot);
     const keyOf = (userRoot, backendId) => `${rootOf(userRoot)}\u0000${backendId}`;
+    const generationOf = root => ownerGenerations.get(root) ?? 0;
+    const bumpGeneration = root => {
+        const next = generationOf(root) + 1;
+        ownerGenerations.set(root, next);
+        return next;
+    };
+    const resolveEngine = owner => (typeof owner?.getEngine === 'function' ? owner.getEngine() : getEngine());
 
     function stateOf(userRoot, backendId) {
         const key = keyOf(userRoot, backendId);
@@ -235,7 +280,7 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
         }
         const ctx = {
             userRoot: owner.userRoot, handle: owner.handle, directories: owner.directories, backendId,
-            categories: [...entry.categories], engine: owner.engine ?? getEngine(),
+            categories: [...entry.categories], engine: resolveEngine(owner),
             lockShadow: fn => lease ? lease.withLocal(fn) : withBackendOperation(owner, backendId, 'local-mutation', admitted => admitted.withLocal(fn)),
             lease,
             withRead: fn => lease ? lease.withLocal(fn) : withBackendOperation(owner, backendId, 'local-mutation', async admitted => {
@@ -313,14 +358,14 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
             await lease.assertAlive();
             const state = stateOf(owner.userRoot, backendId);
             let conflicts = continuation?.conflicts ?? 0;
-            let last = continuation?.last ?? { outcome: null, stalled: null };
+            let last = continuation?.last ?? { outcome: null, stalled: null, conflicts: 0 };
             let stepKind = continuation?.stepKind ?? 'incoming';
             const incoming = makeIncomingBackend(owner, backendId, entry);
             if (incoming && stepKind === 'incoming') {
                 const step = await settle({ ...ctx, backend: incoming }, state, continuation?.progress, network);
                 if (step.kind === 'yielded') return { kind: 'yielded', continuation: { stepKind, conflicts, last, progress: step.progress } };
                 conflicts += step.conflicts;
-                last = { outcome: step.outcome, stalled: step.stalled };
+                last = { outcome: step.outcome, stalled: step.stalled, conflicts: step.conflicts };
             }
             if (network) {
                 if (stepKind === 'incoming' && controlled(state)) return { kind: 'yielded', continuation: { stepKind: 'network', conflicts, last } };
@@ -330,11 +375,15 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
                 try {
                     const step = await settle({ ...ctx, backend }, state, continuation?.stepKind === 'network' ? continuation.progress : undefined);
                     if (step.kind === 'yielded') return { kind: 'yielded', continuation: { stepKind, conflicts, last, progress: step.progress } };
+                    const mergedOutcome = mergeStepOutcomes(last.outcome, last.conflicts ?? conflicts, step.outcome, step.conflicts);
                     conflicts += step.conflicts;
-                    last = { outcome: step.outcome, stalled: step.stalled ?? last.stalled };
+                    last = { outcome: mergedOutcome, stalled: step.stalled ?? last.stalled, conflicts };
                 } finally {
                     if (typeof backend.close === 'function') await backend.close();
                 }
+                await lease.assertAlive();
+                await recordLastSync({ userRoot: owner.userRoot, backendId, assertAlive: recordingIdentity.assertAlive, success: { head: last.outcome?.localHead ?? null, mergeCase: last.outcome?.mergeCase ?? null, stalled: last.stalled } });
+            } else if (didApplyLiveChanges(last.outcome, conflicts)) {
                 await lease.assertAlive();
                 await recordLastSync({ userRoot: owner.userRoot, backendId, assertAlive: recordingIdentity.assertAlive, success: { head: last.outcome?.localHead ?? null, mergeCase: last.outcome?.mergeCase ?? null, stalled: last.stalled } });
             }
@@ -468,21 +517,27 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
         if (pollTimers.has(root)) timers.clearTimeout(pollTimers.get(root));
         pollTimers.delete(root);
         if (!schedule) return;
+        const generation = generationOf(root);
         pollTimers.set(root, timers.setTimeout(async () => {
             pollTimers.delete(root);
+            if (stopped || generationOf(root) !== generation) return;
             try {
-                await triggerAll(owner, 'poll', { waitForResult: false });
+                if (!isReadOnly()) {
+                    await triggerAll(owner, 'poll', { waitForResult: false });
+                }
             } catch (error) {
                 console.error('[sync] poll failed', error);
             } finally {
-                if (!stopped) armPoll(owner);
+                if (!stopped && schedules.has(root) && generationOf(root) === generation) armPoll(owner);
             }
         }, schedule.pollSeconds * MS_PER_SECOND));
     }
 
     async function reschedule(owner) {
-        const { schedule } = await readRegistry({ userRoot: owner.userRoot });
         const root = rootOf(owner.userRoot);
+        const generation = generationOf(root);
+        const { schedule } = await readRegistry({ userRoot: owner.userRoot });
+        if (stopped || generationOf(root) !== generation) return;
         const previous = schedules.get(root);
         schedules.set(root, { ...schedule });
         armPoll(owner);
@@ -494,10 +549,14 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
     function armIdle(userRoot) {
         const owner = owners.get(userRoot);
         const schedule = schedules.get(userRoot);
+        if (!owner || !schedule) return;
+        const generation = generationOf(userRoot);
         const delay = Math.max(0, schedule.idleSeconds * MS_PER_SECOND - (now() - lastDirtyAt.get(userRoot)));
         if (idleTimers.has(userRoot)) timers.clearTimeout(idleTimers.get(userRoot));
         idleTimers.set(userRoot, timers.setTimeout(() => {
             idleTimers.delete(userRoot);
+            if (stopped || generationOf(userRoot) !== generation) return;
+            if (isReadOnly()) return;
             return triggerAll(owner, 'idle').catch(error => console.error('[sync] idle sync failed', error));
         }, delay));
     }
@@ -508,14 +567,104 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
         if (!owner) return;
         const schedule = schedules.get(userRoot);
         if (!schedule) {
+            const generation = generationOf(userRoot);
             reschedule(owner)
-                .then(() => markDirty({ userRoot }))
+                .then(() => {
+                    if (generationOf(userRoot) === generation && owners.has(userRoot)) markDirty({ userRoot });
+                })
                 .catch(error => console.error('[sync] could not read the sync schedule', error));
             return;
         }
         if (stopped) return;
         lastDirtyAt.set(userRoot, now());
         armIdle(userRoot);
+    }
+
+    function clearOwnerTimers(root) {
+        if (idleTimers.has(root)) {
+            timers.clearTimeout(idleTimers.get(root));
+            idleTimers.delete(root);
+        }
+        if (pollTimers.has(root)) {
+            timers.clearTimeout(pollTimers.get(root));
+            pollTimers.delete(root);
+        }
+        lastDirtyAt.delete(root);
+    }
+
+    async function unregisterOwner(userRoot, { handle = null } = {}) {
+        const root = rootOf(userRoot);
+        bumpGeneration(root);
+        const previousOwner = owners.get(root) ?? null;
+        const ownerHandle = handle || previousOwner?.handle || null;
+        clearOwnerTimers(root);
+        owners.delete(root);
+        schedules.delete(root);
+
+        const matchedStates = [];
+        for (const [key, state] of states.entries()) {
+            if (state.userRoot !== root) continue;
+            matchedStates.push({ key, state });
+            state.removing = true;
+            const result = { ok: false, code: 'UNKNOWN_BACKEND', message: `No sync backend ${state.backendId}` };
+            for (const resolve of state.waiters.splice(0)) resolve(result);
+            if (state.continuation) {
+                for (const resolve of state.continuation.waiters) resolve(result);
+                state.continuation = null;
+            }
+            state.rerun = false;
+            for (const token of state.controls.splice(0)) token.reject(unknown(state.backendId));
+            changed(state);
+        }
+
+        closeSyncSessionsFor({ userRoot: root });
+        if (ownerHandle) {
+            revokePairingCodesFor({ handle: ownerHandle });
+        }
+
+        for (const { key, state } of matchedStates) {
+            while (state.operations || state.activeControl) await waitForChange(state);
+            if (states.get(key) === state) states.delete(key);
+        }
+
+        if (typeof onOwnerUnregistered === 'function') {
+            await onOwnerUnregistered({
+                userRoot: root,
+                handle: ownerHandle,
+                backendIds: matchedStates.map(({ state }) => state.backendId),
+            });
+        }
+    }
+
+    async function refreshAfterStorageSwap() {
+        // Drop any yielded continuation so follow-up runs build a fresh context
+        // against the newly active storage engine.
+        for (const state of states.values()) {
+            if (state.continuation) {
+                state.waiters.push(...state.continuation.waiters);
+                state.continuation = null;
+                state.rerun = true;
+            }
+        }
+        if (stopped) return;
+        const activeOwners = await listOwners();
+        const activeByRoot = new Map(activeOwners.map(owner => [rootOf(owner.userRoot), owner]));
+        for (const root of [...owners.keys()]) {
+            if (activeByRoot.has(root)) {
+                const updated = activeByRoot.get(root);
+                owners.set(root, updated);
+                if (started) await reschedule(updated);
+            } else if (started) {
+                await unregisterOwner(root);
+            }
+        }
+        if (started) {
+            for (const [root, owner] of activeByRoot.entries()) {
+                if (owners.has(root)) continue;
+                owners.set(root, owner);
+                await reschedule(owner);
+            }
+        }
     }
 
     function rememberOwner(owner) {
@@ -567,6 +716,6 @@ export function createScheduler({ makeBackend, makeIncomingBackend, listOwners, 
         start, stop, rememberOwner, ownerFor, trigger, triggerAll, markDirty, runLocalStep,
         withShadowLock, contextFor, reschedule, removeBackend, isRemoving, getRunning,
         withBackendOperation, withIncomingOfferOperation, withBackendMaintenance, withLocalMutationContexts,
-        captureBackendIdentity,
+        captureBackendIdentity, unregisterOwner, refreshAfterStorageSwap,
     };
 }

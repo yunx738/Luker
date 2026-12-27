@@ -4,6 +4,14 @@
 import { t } from './i18n.js';
 import { syncToastContainerForDialogs } from './luker-toast.js';
 import { shouldBlockEscapeClose } from './lib/code-editor-core.js';
+import {
+    cleanupPopupChildOverlays,
+    clearSelectionOutsideDialog,
+    getTopmostNativePopupDialog,
+    hasOpenPopupChildOverlay,
+    registerOpenPopupDialog,
+    unregisterOpenPopupDialog,
+} from './lib/popup-dialog.js';
 
 export const ICONS = {
     sync: '<path d="M20 11a8 8 0 0 0-14.9-3.5M4 4v4h4M4 13a8 8 0 0 0 14.9 3.5M20 20v-4h-4"/>',
@@ -109,6 +117,7 @@ export class LukerWindow {
         this.theme = loadTheme();
         this.modal = null;
         this.shownPw = new Set();
+        this._leaveGuardPending = false;
         this.root.addEventListener('click', e => this.onClick(e));
     }
 
@@ -171,6 +180,30 @@ export class LukerWindow {
     /** Name of a long job in progress; closing the window asks first. */
     get busyJob() {
         return null;
+    }
+
+    /**
+     * Guard invoked before navigating back, switching tabs, or closing the window.
+     * @param {'back' | 'tab' | 'close'} _reason Navigation trigger
+     * @returns {Promise<boolean>} True to proceed, false to stay on the current page
+     */
+    async beforeLeavePage(_reason) {
+        return true;
+    }
+
+    /**
+     * Runs `beforeLeavePage(reason)` while preventing overlapping confirm dialogs.
+     * @param {'back' | 'tab' | 'close'} reason Navigation trigger
+     * @returns {Promise<boolean>} True if navigation is permitted
+     */
+    async canLeavePage(reason) {
+        if (this.modal || this._leaveGuardPending) return false;
+        this._leaveGuardPending = true;
+        try {
+            return Boolean(await this.beforeLeavePage(reason));
+        } finally {
+            this._leaveGuardPending = false;
+        }
     }
 
     /** Handles a data-act the shell does not know. */
@@ -396,12 +429,21 @@ export class LukerWindow {
         if (!el) return;
         switch (act) {
             case 'close': return this.close?.();
-            case 'tab':
-                this.tab = el.dataset.tab;
+            case 'tab': {
+                if (this.modal || this._leaveGuardPending) return;
+                const nextTab = el.dataset.tab;
+                if (nextTab === this.tab) return;
+                if (!await this.canLeavePage('tab')) return;
+                this.tab = nextTab;
                 this.help = false;
                 this.shownPw.clear();
                 return this.render();
-            case 'back': return this.pop();
+            }
+            case 'back': {
+                if (this.stack[this.tab].length <= 1) return;
+                if (!await this.canLeavePage('back')) return;
+                return this.pop();
+            }
             case 'push': return this.push(el.dataset.view);
             case 'help':
                 this.help = !this.help;
@@ -485,29 +527,51 @@ export function mountLukerWindow({ label, create, onClosed }) {
     const ui = create(root);
     layer.dataset.theme = ui.theme;
     ui.onTheme = theme => layer.dataset.theme = theme;
+    const hasBlockingModalOverlay = () => {
+        const topmost = getTopmostNativePopupDialog();
+        if (topmost && topmost !== layer) return true;
+        if (!topmost && Array.from(document.querySelectorAll('dialog[open]:not([closing])')).some(dlg => dlg !== layer)) {
+            return true;
+        }
+        return Boolean(document.querySelector('.lw-dialog-backdrop'));
+    };
     const onKey = e => {
-        if (e.key !== 'Escape') return;
-        // Luker popups opened from the window sit above it and handle their own Escape.
-        if (!layer.contains(e.target) && e.target !== document.body) return;
+        if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+        // Upper dialogs on the shared top-layer stack handle Escape before this window.
+        if (hasBlockingModalOverlay()) return;
+        if (hasOpenPopupChildOverlay(layer, document)) return;
         if (shouldBlockEscapeClose(e.target)) return;
-        e.stopPropagation();
+        e.preventDefault();
+        e.stopImmediatePropagation();
         if (ui.modal) return ui.modal.querySelector('[data-r="0"]')?.click();
         if (ui.hasPopover) return ui.closePopovers();
         requestClose();
     };
     // Long jobs keep running on the server; closing only hides their progress.
+    let closeGuardPending = false;
     async function requestClose() {
-        const job = ui.busyJob;
-        if (job && !await ui.confirm({ title: t`${job}. Close the window anyway?`, text: t`The task keeps running on the server. Reopen the window to see its progress.`, ok: t`Close` })) return;
+        if (closedOnce || ui.modal || closeGuardPending || ui._leaveGuardPending) return;
+        closeGuardPending = true;
+        try {
+            if (typeof ui.canLeavePage === 'function') {
+                if (!await ui.canLeavePage('close')) return;
+            }
+            const job = ui.busyJob;
+            if (job && !await ui.confirm({ title: t`${job}. Close the window anyway?`, text: t`The task keeps running on the server. Reopen the window to see its progress.`, ok: t`Close` })) return;
+        } finally {
+            closeGuardPending = false;
+        }
         close();
     }
     let closedOnce = false;
     function close() {
         if (closedOnce) return;
         closedOnce = true;
+        cleanupPopupChildOverlays(layer);
         ui.destroy();
         document.removeEventListener('keydown', onKey, true);
         layer.setAttribute('closing', '');
+        unregisterOpenPopupDialog(layer);
         if (layer.hasAttribute('open')) {
             layer.close();
         }
@@ -524,10 +588,13 @@ export function mountLukerWindow({ label, create, onClosed }) {
         }
     }, true);
     layer.addEventListener('cancel', e => e.preventDefault());
+    layer.addEventListener('close', () => unregisterOpenPopupDialog(layer));
     document.addEventListener('keydown', onKey, true);
     makeDraggable(win, root);
     document.body.append(layer);
+    clearSelectionOutsideDialog(layer);
     layer.showModal();
+    registerOpenPopupDialog(layer);
     syncToastContainerForDialogs();
     ui.render();
     win.focus();

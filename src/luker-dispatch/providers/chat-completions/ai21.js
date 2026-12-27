@@ -6,11 +6,14 @@ import { dispatchLog as console } from '../../logging.js';
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { convertAI21Messages, getPromptNames } from '../../../prompt-converters.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import { convertAI21Messages, embedOpenRouterMedia, getPromptNames } from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
-import { handleProviderDispatchError, relayUpstreamResponse } from './upstream-relay.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
+import { handleProviderDispatchError, relayUpstreamResponse, resolveProxyCapableEndpoint } from './upstream-relay.js';
 
 const API_AI21 = 'https://api.ai21.com/studio/v1';
 
@@ -25,18 +28,23 @@ const API_AI21 = 'https://api.ai21.com/studio/v1';
 export async function dispatchAI21(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
-    const apiKey = ctx.secrets.read(SECRET_KEYS.AI21) || '';
-
-    if (!apiKey) {
-        console.warn('AI21 API key is missing.');
-        const err = new Error('AI21 API key is missing');
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
-        return;
-    }
 
     try {
+        const endpoint = resolveProxyCapableEndpoint('ai21', body, API_AI21, SECRET_KEYS.AI21, ctx);
+        const apiUrl = endpoint.url;
+        const apiKey = endpoint.apiKey;
+        const isCustomEndpoint = endpoint.mode !== 'official';
+
+        if (!isCustomEndpoint && !apiKey && !shouldSuppressSavedSecretForCustomHeaders(body)) {
+            console.warn('AI21 API key is missing.');
+            const err = createDispatchHttpError('AI21 API key is missing', 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+
         const bodyParams = {};
+        const messages = [...hoistToolMediaToUserMessages(body.messages)];
         // Hack to support JSON schema — mirror legacy sendAI21Request behavior:
         // AI21 has no dedicated schema field, so we append a user message
         // carrying the schema and switch response_format to json_object.
@@ -46,10 +54,11 @@ export async function dispatchAI21(ctx) {
                 role: 'user',
                 content: `JSON schema for the response:\n${JSON.stringify(body.json_schema.value, null, 4)}`,
             };
-            body.messages.push(schemaMessage);
+            messages.push(schemaMessage);
         }
 
-        const convertedPrompt = convertAI21Messages(body.messages, getPromptNames({ body }));
+        const convertedPrompt = convertAI21Messages(messages, getPromptNames({ body }), { isCustomEndpoint });
+        embedOpenRouterMedia(convertedPrompt, { audio: true, video: true });
         const useTools = Array.isArray(body.tools) && body.tools.length > 0;
         // AI21 requires stream=false when tools are present, and n must be 1 when streaming.
         const forceNonStreaming = useTools || Number(body.n) > 1;
@@ -66,11 +75,11 @@ export async function dispatchAI21(ctx) {
             ...bodyParams,
         };
 
-        const fetchUrl = API_AI21 + '/chat/completions';
+        const fetchUrl = apiUrl.endsWith('/') ? apiUrl + 'chat/completions' : apiUrl + '/chat/completions';
         const headers = {
             'accept': 'application/json',
             'content-type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`,
+            ...(apiKey ? { 'Authorization': `Bearer ${apiKey}` } : {}),
         };
         applyAdditionalParameters(requestBody, headers, body);
         ctx.inspection.attach(fetchUrl, resolveEffectiveApiKey(headers, apiKey, ['authorization']), requestBody);

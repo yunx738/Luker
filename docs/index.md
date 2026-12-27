@@ -7,8 +7,11 @@ hero:
   tagline: Early story details quoted accurately, an agent team that explores the context and drafts the reply, and cards you edit through conversation with an AI
   actions:
     - theme: brand
-      text: Quick Start
-      link: /guide/getting-started
+      text: Quick Start Mode
+      link: /getting-started/quick-start?mode=quick&persist=1
+    - theme: alt
+      text: Full Guide
+      link: /getting-started/what-is-luker?mode=full&persist=1
     - theme: alt
       text: GitHub
       link: https://github.com/funnycups/Luker
@@ -24,8 +27,8 @@ features:
     title: Skills
     details: Reusable knowledge packs the agents read on demand, instead of one giant system prompt. Anthropic Claude Skills compatible, and they travel with your cards and presets.
   - icon: ✨
-    title: Card Editor Assistant
-    details: Edit character cards and world info through conversation with an AI. Changes arrive as diffs you approve item by item; cards with a CardApp open in the full Studio.
+    title: Workbench AI Assistant
+    details: Troubleshoot logs and live page state, author character cards, world books, and presets, or tune Memory Graph and Orchestrator through one unified agent with line-by-line diffs and three-way undo. Interactive CardApps open in CardApp Studio.
   - icon: 🔍
     title: Search Tools
     details: Characters can look things up mid-conversation through the provider configured in the Search Tools plugin — as a tool the model calls when it needs one, or as a pre-request agent that writes findings into world info.

@@ -1,36 +1,47 @@
 import express from 'express';
-import { InvalidArgumentError, NotFoundError } from '../storage/errors.js';
-import { getNamedDocRepo } from '../storage/index.js';
-import { assertSafeRepoName } from '../storage/name-validation.js';
+
 import { sendJsonResource, sendResourceReadError } from '../http-resource-cache.js';
+import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { ConflictError, StorageReadOnlyError } from '../storage/errors.js';
+import { isPlainRecord } from '../storage/json-utils.js';
+import { isGatedPath } from '../sync/in-progress-gate.js';
 import {
-    getBuiltinTheme,
-    isBuiltinThemeName,
-    listBuiltinThemeNames,
-    stripInternalThemeFields,
-} from '../themes/builtin-themes.js';
-import { ensureLegacyThemesMigrated } from '../themes/theme-migration.js';
+    ThemeConflictError,
+    ThemeDomainError,
+    ThemeNotFoundError,
+    ThemeReadOnlyError,
+    ThemeValidationError,
+} from '../themes/errors.js';
+import {
+    deleteTheme,
+    deleteThemesBatch,
+    getTheme,
+    getThemeDirectory as getThemeDirectoryForOwner,
+    renameTheme,
+    saveTheme,
+    patchTheme,
+} from '../themes/service.js';
+import { TrashConflictError, TrashValidationError } from '../trash/errors.js';
 
 export const router = express.Router();
 
+function ownerFromRequest(request) {
+    return {
+        handle: request.user.profile.handle,
+        directories: request.user.directories,
+    };
+}
+
+export async function getThemeDirectory(handle) {
+    return getThemeDirectoryForOwner({ handle });
+}
+
 router.get('/list', async (request, response) => {
     try {
-        const handle = request.user.profile.handle;
-        await ensureLegacyThemesMigrated(handle);
-        const entries = await getNamedDocRepo().list(handle, 'themes');
-        const builtinNames = listBuiltinThemeNames();
-        const userNameSet = new Set();
-        for (const entry of entries) {
-            const name = entry?.key?.name;
-            if (typeof name === 'string' && name.length > 0) {
-                userNameSet.add(name);
-            }
-        }
-        const userNames = [...userNameSet].sort((a, b) => a.localeCompare(b));
-        const names = [...new Set([...builtinNames, ...userNames])].sort((a, b) => a.localeCompare(b));
+        const value = await getThemeDirectoryForOwner(ownerFromRequest(request));
         return sendJsonResource(request, response, {
             resource: 'themes:list',
-            value: { names, builtin: builtinNames, user: userNames },
+            value,
         });
     } catch (error) {
         console.error('Error reading themes directory:', error);
@@ -55,80 +66,41 @@ router.get('/get', async (request, response) => {
     }
     const rawSource = request.query?.source;
     const source = rawSource === undefined || rawSource === '' ? '' : String(rawSource);
-    if (source !== '' && source !== 'builtin' && source !== 'user') {
-        return sendResourceReadError(response, {
-            code: 'invalid_args',
-            resource: `themes:${name}`,
-            detail: 'Theme source must be "builtin" or "user".',
-            status: 400,
-        });
-    }
     try {
-        if (source === 'builtin') {
-            const builtinTheme = getBuiltinTheme(name);
-            if (!builtinTheme) {
-                return sendResourceReadError(response, {
-                    code: 'not_found',
-                    resource: `themes:builtin:${name}`,
-                    detail: 'Document does not exist.',
-                    status: 404,
-                });
-            }
-            return sendJsonResource(request, response, {
-                resource: `themes:builtin:${name}`,
-                value: builtinTheme,
+        const result = await getTheme(ownerFromRequest(request), name, {
+            source,
+            includeEnvelope: true,
+        });
+        if (!result.exists) {
+            return sendResourceReadError(response, {
+                code: 'not_found',
+                resource: result.resource,
+                detail: 'Document does not exist.',
+                status: 404,
             });
         }
-
-        const handle = request.user.profile.handle;
-        await ensureLegacyThemesMigrated(handle);
-        const result = await getNamedDocRepo().read(handle, 'themes', name);
-        if (result.exists) {
-            if (!result.valid) {
-                return sendResourceReadError(response, {
-                    code: 'invalid_resource',
-                    resource: `themes:${name}`,
-                    detail: result.detail || 'Document is not valid JSON.',
-                    status: 422,
-                });
-            }
-            const rawDoc = result.value;
-            const hasDirtyInternalFields = Boolean(
-                rawDoc
-                && typeof rawDoc === 'object'
-                && !Array.isArray(rawDoc)
-                && (
-                    Object.prototype.hasOwnProperty.call(rawDoc, 'builtin')
-                    || Object.prototype.hasOwnProperty.call(rawDoc, 'builtin_stylesheet')
-                    || Object.prototype.hasOwnProperty.call(rawDoc, 'source')
-                    || Object.prototype.hasOwnProperty.call(rawDoc, '_summary')
-                ),
-            );
-            const responseValue = hasDirtyInternalFields ? stripInternalThemeFields(rawDoc) : rawDoc;
-            return sendJsonResource(request, response, {
-                resource: `themes:${name}`,
-                value: responseValue,
-                cacheEntry: hasDirtyInternalFields ? null : result.cacheEntry,
+        if (!result.valid) {
+            return sendResourceReadError(response, {
+                code: 'invalid_resource',
+                resource: result.resource,
+                detail: result.detail || 'Document is not valid JSON.',
+                status: 422,
             });
         }
-
-        if (source === '') {
-            const builtinTheme = getBuiltinTheme(name);
-            if (builtinTheme) {
-                return sendJsonResource(request, response, {
-                    resource: `themes:builtin:${name}`,
-                    value: builtinTheme,
-                });
-            }
-        }
-
-        return sendResourceReadError(response, {
-            code: 'not_found',
-            resource: `themes:${name}`,
-            detail: 'Document does not exist.',
-            status: 404,
+        return sendJsonResource(request, response, {
+            resource: result.resource,
+            value: result.value,
+            cacheEntry: result.cacheEntry,
         });
     } catch (error) {
+        if (error instanceof ThemeValidationError) {
+            return sendResourceReadError(response, {
+                code: error.code || 'invalid_args',
+                resource: `themes:${name}`,
+                detail: error.message,
+                status: error.status || 400,
+            });
+        }
         console.error('Error reading themes document:', error);
         return sendResourceReadError(response, {
             code: 'read_failed',
@@ -139,146 +111,178 @@ router.get('/get', async (request, response) => {
     }
 });
 
-router.post('/save', async (request, response) => {
+router.post('/save', async (request, response, next) => {
     if (!request.body || !request.body.name) return response.sendStatus(400);
-    let safeName;
     try {
-        safeName = assertSafeRepoName(request.body.name);
-    } catch (err) {
-        if (err instanceof InvalidArgumentError) {
-            return response.status(400).send({ error: err.message });
-        }
-        throw err;
-    }
-    try {
-        const handle = request.user.profile.handle;
-        await ensureLegacyThemesMigrated(handle);
-        if (request.body.source === 'builtin') {
-            return response.status(403).send({
-                error: 'Built-in themes are read-only and cannot be overwritten.',
-                code: 'builtin_theme_readonly',
-            });
-        }
-        const repo = getNamedDocRepo();
-        if (isBuiltinThemeName(safeName)) {
-            const existingUser = await repo.read(handle, 'themes', safeName);
-            if (!existingUser.exists) {
-                return response.status(403).send({
-                    error: 'Built-in themes are read-only and cannot be overwritten.',
-                    code: 'builtin_theme_readonly',
-                });
-            }
-        }
-        const doc = stripInternalThemeFields(request.body);
-        await repo.save(handle, 'themes', safeName, doc);
+        await saveTheme(ownerFromRequest(request), request.body, { syncGate: false });
         return response.sendStatus(200);
     } catch (err) {
+        if (err instanceof ThemeReadOnlyError) {
+            return response.status(403).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeValidationError) {
+            return response.status(err.status || 400).send({ error: err.message });
+        }
+        if (isForwardedStorageError(err)) {
+            return next(err);
+        }
         console.error('Error saving theme:', err);
         return response.sendStatus(500);
     }
 });
 
-router.post('/patch', async (request, response) => {
+router.post('/patch', async (request, response, next) => {
     const rawName = request.body?.name;
     const patch = request.body?.patch;
     if (!rawName || !patch || typeof patch !== 'object' || Array.isArray(patch)) {
         return response.status(400).send({ error: 'Expected theme name and patch object.' });
     }
-    let safeName;
     try {
-        safeName = assertSafeRepoName(rawName);
+        const result = await patchTheme(ownerFromRequest(request), rawName, patch, {
+            source: request.body?.source,
+            syncGate: false,
+        });
+        return response.status(200).send(result);
     } catch (err) {
-        if (err instanceof InvalidArgumentError) {
-            return response.status(400).send({ error: err.message });
+        if (err instanceof ThemeReadOnlyError) {
+            return response.status(403).send({ error: err.message, code: err.code });
         }
-        throw err;
-    }
-    try {
-        const handle = request.user.profile.handle;
-        await ensureLegacyThemesMigrated(handle);
-        if (request.body?.source === 'builtin') {
-            return response.status(403).send({
-                error: 'Built-in themes are read-only and cannot be modified.',
-                code: 'builtin_theme_readonly',
+        if (err instanceof ThemeNotFoundError) {
+            return response.status(404).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeValidationError) {
+            return response.status(err.status || 400).send({
+                error: err.message,
+                ...(err.code === 'invalid_resource' ? { code: err.code } : {}),
             });
         }
-        const repo = getNamedDocRepo();
-        const readResult = await repo.read(handle, 'themes', safeName);
-        if (!readResult.exists) {
-            if (isBuiltinThemeName(safeName)) {
-                return response.status(403).send({
-                    error: 'Built-in themes are read-only and cannot be modified.',
-                    code: 'builtin_theme_readonly',
-                });
-            }
-            return response.status(404).send({ error: 'Theme not found.', code: 'not_found' });
+        if (isForwardedStorageError(err)) {
+            return next(err);
         }
-        if (!readResult.valid || !readResult.value || typeof readResult.value !== 'object' || Array.isArray(readResult.value)) {
-            return response.status(422).send({
-                error: readResult.detail || 'Theme document is not valid JSON.',
-                code: 'invalid_resource',
-            });
-        }
-        const existing = readResult.value;
-        const sanitizedPatch = stripInternalThemeFields(patch);
-        delete sanitizedPatch.name;
-        const updated = { ...stripInternalThemeFields(existing) };
-        for (const [key, value] of Object.entries(sanitizedPatch)) {
-            if (value === null || value === undefined) {
-                delete updated[key];
-            } else {
-                updated[key] = value;
-            }
-        }
-        if (typeof updated.name !== 'string' || !updated.name) {
-            updated.name = safeName;
-        }
-        await repo.save(handle, 'themes', safeName, updated);
-        return response.status(200).send({ ok: true, theme: updated });
-    } catch (err) {
         console.error('Error patching theme:', err);
         return response.sendStatus(500);
     }
 });
 
-router.post('/delete', async (request, response) => {
-    if (!request.body || !request.body.name) return response.sendStatus(400);
-    let safeName;
+function shouldGateThemeRoute(request) {
+    const reqPath = request.originalUrl
+        ? String(request.originalUrl).split('?')[0]
+        : `${request.baseUrl || ''}${request.path || ''}`;
+    return !isGatedPath(reqPath);
+}
+
+router.post('/rename', async (request, response, next) => {
     try {
-        safeName = assertSafeRepoName(request.body.name);
-    } catch (err) {
-        if (err instanceof InvalidArgumentError) {
-            return response.status(400).send({ error: err.message });
+        if (!isPlainRecord(request.body)) {
+            return response.status(400).send({ error: 'Request body must be a JSON object.' });
         }
-        throw err;
-    }
-    try {
-        const handle = request.user.profile.handle;
-        await ensureLegacyThemesMigrated(handle);
-        if (request.body.source === 'builtin') {
-            return response.status(403).send({
-                error: 'Built-in themes are read-only and cannot be deleted.',
-                code: 'builtin_theme_readonly',
+        const result = await renameTheme(ownerFromRequest(request), {
+            oldName: request.body.oldName,
+            newName: request.body.newName,
+            source: request.body.source,
+            syncGate: shouldGateThemeRoute(request),
+        });
+        return response.status(200).send(result);
+    } catch (err) {
+        if (err instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: err.message });
+        }
+        if (err instanceof ThemeReadOnlyError) {
+            return response.status(403).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeNotFoundError) {
+            return response.status(404).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeConflictError || err instanceof ConflictError) {
+            return response.status(409).send({
+                code: err.code || 'rename_target_exists',
+                ...(err.details !== undefined ? { details: err.details } : {}),
+                error: err.message,
             });
         }
-        const repo = getNamedDocRepo();
-        if (isBuiltinThemeName(safeName)) {
-            const existingUser = await repo.read(handle, 'themes', safeName);
-            if (!existingUser.exists) {
-                return response.status(403).send({
-                    error: 'Built-in themes are read-only and cannot be deleted.',
-                    code: 'builtin_theme_readonly',
-                });
-            }
+        if (err instanceof ThemeValidationError) {
+            return response.status(err.status || 400).send({
+                code: err.code || 'invalid_args',
+                error: err.message,
+            });
         }
-        await repo.delete(handle, 'themes', safeName, { strict: true });
+        if (isForwardedStorageError(err)) {
+            return next(err);
+        }
+        console.error('Error renaming theme:', err);
+        return response.sendStatus(500);
+    }
+});
+
+router.post('/delete', async (request, response, next) => {
+    if (!request.body || !request.body.name) return response.sendStatus(400);
+    try {
+        await deleteTheme(ownerFromRequest(request), request.body.name, {
+            source: request.body.source,
+            syncGate: false,
+        });
         return response.sendStatus(200);
     } catch (err) {
-        if (err instanceof NotFoundError) {
-            console.error('Theme file not found:', safeName);
+        if (err instanceof ThemeReadOnlyError) {
+            return response.status(403).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeNotFoundError) {
+            console.error('Theme file not found:', request.body.name);
             return response.sendStatus(404);
         }
+        if (err instanceof ThemeValidationError) {
+            return response.status(err.status || 400).send({ error: err.message });
+        }
+        if (isForwardedStorageError(err)) {
+            return next(err);
+        }
         console.error('Error deleting theme:', err);
+        return response.sendStatus(500);
+    }
+});
+
+router.post('/delete-batch', async (request, response) => {
+    try {
+        if (!isPlainRecord(request.body)) {
+            return response.status(400).send({ error: 'Request body must be a JSON object.' });
+        }
+        const result = await deleteThemesBatch(ownerFromRequest(request), {
+            names: request.body.names,
+            source: request.body.source,
+            undoable: request.body.undoable,
+            syncGate: false,
+        });
+        return response.send(result);
+    } catch (err) {
+        if (err instanceof StorageReadOnlyError) {
+            return response.status(503).send({ error: 'storage_read_only', message: err.message });
+        }
+        if (err instanceof ThemeReadOnlyError) {
+            return response.status(403).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeNotFoundError) {
+            return response.status(404).send({ error: err.message, code: err.code });
+        }
+        if (err instanceof ThemeValidationError || err instanceof TrashValidationError) {
+            return response.status(err.status || 400).send({
+                code: err.code || 'invalid_args',
+                error: err.message,
+            });
+        }
+        if (err instanceof TrashConflictError) {
+            return response.status(409).send({
+                code: err.code || 'restore_collision',
+                conflicts: err.details?.conflicts,
+                error: err.message,
+            });
+        }
+        if (err instanceof ConflictError) {
+            return response.status(409).send({ code: err.code, details: err.details, error: err.message });
+        }
+        if (err instanceof ThemeDomainError && err.status && err.code) {
+            return response.status(err.status).send({ error: err.message, code: err.code });
+        }
+        console.error('Error batch deleting themes:', err);
         return response.sendStatus(500);
     }
 });

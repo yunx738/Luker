@@ -1,4 +1,4 @@
-import { Fuse } from '../lib.js';
+import { DOMPurify, Fuse } from '../lib.js';
 import { parseServerChatPayload } from './lib/chat-integrity-recovery.js';
 
 import {
@@ -111,19 +111,34 @@ import {
     ensureChatTransition,
     endChatTransition,
     drainPendingReplayPersistedRecovery,
+    flushPendingSettingsSave,
+    printCharacters,
+    reconcileServerSettingsDelta,
+    syncAfterBatchLorebooksMutated,
+    this_chid,
+    startChatOpen,
+    watchChatOpens,
+    reloadAfterChatLoadError,
+    chatLoadFailed,
+    saveSettingsDebounced,
 } from '../script.js';
 import { createGroupGenerationController } from './lib/group-generation-controller.js';
 import { settleChatChanged } from './floor-state.js';
 import { printTagList, createTagMapFromList, applyTagsOnCharacterSelect, tag_map, applyTagsOnGroupSelect, printTagFilters, tag_filter_type } from './tags.js';
 import { FILTER_TYPES, FilterHelper } from './filters.js';
 import { isExternalMediaAllowed } from './chats.js';
-import { POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
+import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { autoSelectPreset } from './preset-manager.js';
 import { showUndoToast } from './undo-toast.js';
 import { compressRequest } from './request-compression.js';
-import { fetchMediaDeletionCandidates, deleteMediaFiles, promptMediaDeletion, notifyMediaDeleteResult } from './media-deletion-dialog.js';
+import { fetchMediaDeletionCandidates, promptMediaDeletion } from './media-deletion-dialog.js';
+import { buildBoundLorebooksPromptHtml } from './character/delete-character-flow.js';
+import { executeDeleteGroupChatFlow, executeDeleteGroupFlow, fetchGroupChatList } from './chats/lifecycle-flows.js';
+import { executeGroupChatSaveAttempt } from './chats/persistence.js';
+import { setActiveCharacterValue, setActiveGroupValue, setChatLoading } from './state/chat-session-store.js';
+import { is_group_generating, setIsGroupGenerating } from './state/generation-runtime-store.js';
 
 export {
     selected_group,
@@ -144,7 +159,6 @@ export {
     getGroupChatNames,
 };
 
-let is_group_generating = false; // Group generation flag
 let is_group_automode_enabled = false;
 let hideMutedSprites = false;
 let primedGroups = null;
@@ -305,48 +319,85 @@ async function validateGroup(group) {
  * Loads the chat messages for a specific group.
  * @param {string} groupId - The ID of the group to load chat messages for.
  * @param {boolean} reload - Whether to reload the group chat after loading.
- * @returns {Promise<void>} A promise that resolves when the chat messages have been loaded.
+ * @param {object} [options] - Load ownership coordination options.
+ * @param {number|null} [options.loadSequence=null] - Load sequence already claimed by the caller.
+ * @returns {Promise<boolean>} Whether the group chat finished loading while still owning the active target.
  */
-export async function getGroupChat(groupId, reload = false) {
+export async function getGroupChat(groupId, reload = false, { loadSequence: claimedLoadSequence = null } = {}) {
     const group = groups.find((x) => x.id === groupId);
     if (!group) {
         console.warn('Group not found', groupId);
-        if (selected_group === groupId) {
-            endChatTransition();
+        if (selected_group === groupId && endChatTransition()) {
+            setChatLoading(false);
         }
-        return;
+        return false;
     }
-    if (selected_group !== groupId) return;
+    if (selected_group !== groupId) return false;
 
-    const chat_id = group.chat_id;
-    const loadSequence = ++groupChatLoadSequence;
-    const ownsChat = () => loadSequence === groupChatLoadSequence
-        && selected_group === groupId
-        && groups.find(x => x.id === groupId)?.chat_id === chat_id;
+    const hasClaimedSequence = Number.isInteger(claimedLoadSequence);
+    if (hasClaimedSequence && claimedLoadSequence !== groupChatLoadSequence) {
+        return false;
+    }
+
+    const isOpenOutdated = watchChatOpens();
+    let expectedChatId = group.chat_id;
+    const loadSequence = hasClaimedSequence ? claimedLoadSequence : ++groupChatLoadSequence;
     const loadEpoch = ensureChatTransition();
+    const ownsChat = () => {
+        if (
+            isOpenOutdated()
+            || loadSequence !== groupChatLoadSequence
+            || getChatTransitionEpoch() !== loadEpoch
+            || selected_group !== groupId
+        ) {
+            return false;
+        }
+        const currentGroup = groups.find(x => x.id === groupId);
+        return Boolean(currentGroup) && currentGroup.chat_id === expectedChatId;
+    };
+    setChatLoading(true);
     let transitionEnded = false;
     const finishTransition = () => {
-        if (!transitionEnded && ownsChat()) {
+        if (!transitionEnded) {
             transitionEnded = true;
-            endChatTransition(loadEpoch);
+            if (loadSequence === groupChatLoadSequence && endChatTransition(loadEpoch)) {
+                setChatLoading(false);
+            }
         }
     };
     // A reload also revokes write authority until its read has been validated.
     updateChatMetadata({}, true);
     try {
         await validateGroup(group);
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
         await unshallowGroupMembers(groupId);
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
 
+        let chat_id = expectedChatId;
         let data;
-        try {
-            data = await loadGroupChat(chat_id);
-        } catch {
-            // The loader reports the target-specific error; keep acknowledged caches.
-            return;
+        if (!String(chat_id || '').trim()) {
+            chat_id = humanizedDateTime();
+            expectedChatId = chat_id;
+            group.chat_id = chat_id;
+            if (!Array.isArray(group.chats)) {
+                group.chats = [];
+            }
+            if (!group.chats.includes(chat_id)) {
+                group.chats.push(chat_id);
+            }
+            data = [];
+            await editGroup(groupId, true, false);
+            if (!ownsChat()) return false;
+        } else {
+            try {
+                data = await loadGroupChat(chat_id);
+            } catch (error) {
+                if (!ownsChat()) return false;
+                finishTransition();
+                return await reloadAfterChatLoadError(error);
+            }
+            if (!ownsChat()) return false;
         }
-        if (!ownsChat()) return;
         const rawMetadata = data?.[0]?.chat_metadata;
         const metadata = (rawMetadata && typeof rawMetadata === 'object' && !Array.isArray(rawMetadata))
             ? rawMetadata
@@ -383,7 +434,7 @@ export async function getGroupChat(groupId, reload = false) {
         finishTransition();
 
         await loadItemizedPrompts(chat_id);
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
         let initialized = false;
 
         // The display lane resolves preset-scoped regex rules while rendering, so a
@@ -391,9 +442,9 @@ export async function getGroupChat(groupId, reload = false) {
         // any group-matched preset settled before this render. The CHAT_CHANGED
         // handlers that also run these fire after printMessages.
         await maybeApplyCharacterBoundPreset();
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
         await autoSelectPreset();
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
 
         if (group && Array.isArray(group.members) && freshChat) {
             chat.splice(0, chat.length);
@@ -405,7 +456,7 @@ export async function getGroupChat(groupId, reload = false) {
                 }
 
                 const mes = await getFirstCharacterMessage(character);
-                if (!ownsChat()) return;
+                if (!ownsChat()) return false;
 
                 // No first message
                 if (!(mes?.mes)) {
@@ -414,18 +465,18 @@ export async function getGroupChat(groupId, reload = false) {
 
                 chat.push(mes);
                 await eventSource.emit(event_types.MESSAGE_RECEIVED, (chat.length - 1), 'first_message');
-                if (!ownsChat()) return;
+                if (!ownsChat()) return false;
                 addOneMessage(mes);
                 await eventSource.emit(event_types.CHARACTER_MESSAGE_RENDERED, (chat.length - 1), 'first_message');
-                if (!ownsChat()) return;
+                if (!ownsChat()) return false;
             }
             initialized = await saveGroupChat(groupId, false);
-            if (!ownsChat()) return;
+            if (!ownsChat()) return false;
             // The writer owns the acknowledged payload snapshot and rotated token.
         } else {
             chatElement.find('.mes').remove();
             await printMessages();
-            if (!ownsChat()) return;
+            if (!ownsChat()) return false;
         }
 
         if (reload) {
@@ -433,9 +484,11 @@ export async function getGroupChat(groupId, reload = false) {
         }
 
         await settleChatChanged();
-        if (!ownsChat()) return;
+        if (!ownsChat()) return false;
         await eventSource.emit(event_types.CHAT_CHANGED, getCurrentChatId());
-        if (initialized && ownsChat()) await eventSource.emit(event_types.GROUP_CHAT_CREATED);
+        if (!ownsChat()) return false;
+        if (initialized) await eventSource.emit(event_types.GROUP_CHAT_CREATED);
+        return ownsChat();
     } finally {
         finishTransition();
     }
@@ -735,7 +788,7 @@ async function getFirstCharacterMessage(character) {
 
 function resetSelectedGroup() {
     selected_group = null;
-    is_group_generating = false;
+    setIsGroupGenerating(false);
 }
 
 /**
@@ -746,250 +799,34 @@ function resetSelectedGroup() {
  * @returns {Promise<boolean>} Whether the captured conversation was acknowledged.
  */
 async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, retryAttempt = 0, context = null) {
-    const metadataSnapshot = context?.metadataSnapshot ?? { ...chat_metadata };
-    // Only metadata captured after a validated load authorizes this write.
-    // A missing token must never bypass the server's integrity check.
-    if (!metadataSnapshot.integrity) {
-        if (isChatTransitionInProgress()) {
-            console.debug('[ChatWrite] Group save dropped: chat transition in progress.');
-            return false;
-        }
-        const resolvedGroupId = String(context?.groupId || groupId || '').trim();
-        const group = groups.find(x => String(x?.id || '') === resolvedGroupId);
-        if (!group || !group.chat_id) {
-            console.debug('[ChatWrite] Group save dropped: no active group chat target.');
-            return false;
-        }
-        consumePendingForceOverwrite(context?.target ?? { is_group: true, id: group.chat_id });
-        console.error('[ChatWrite] Group save refused: chat not fully loaded (integrity missing).');
-        toastr.error(
-            t`Refusing to save: chat is not fully loaded. Reload the page to prevent data loss.`,
-            t`Chat save aborted`,
-            { timeOut: 15000, preventDuplicates: true },
-        );
-        return false;
-    }
-
-    const saveContext = context && typeof context === 'object' ? context : null;
-    const resolvedGroupId = String(saveContext?.groupId || groupId || '').trim();
-    const group = groups.find(x => String(x?.id || '') === resolvedGroupId);
-    if (!group) {
-        if (saveContext?.target) {
-            consumePendingForceOverwrite(saveContext.target);
-        }
-        console.warn('Group not found', resolvedGroupId);
-        return false;
-    }
-    const chatId = saveContext?.target?.id ?? group.chat_id;
-    if (!chatId) {
-        if (saveContext?.target) {
-            consumePendingForceOverwrite(saveContext.target);
-        }
-        console.warn('Group chat id is empty', resolvedGroupId);
-        return false;
-    }
-    group.date_last_chat = Date.now();
-    const messagesSnapshotFromContext = Array.isArray(saveContext?.messagesSnapshot);
-    const liveMessagesSnapshot = messagesSnapshotFromContext
-        ? saveContext.messagesSnapshot
-        : chat;
-    // Freeze a stable deep clone before any await: third-party plugins mutate chat[i] in place
-    // during the network round-trip, and a live reference would let those mutations leak into the
-    // snapshot via the post-success seed — producing test/N guards on the next write that BE has
-    // no chance of matching. Retry callers already pass a cloned snapshot through saveContext.
-    const messagesSnapshot = messagesSnapshotFromContext
-        ? liveMessagesSnapshot
-        : (cloneAsJsonWire(liveMessagesSnapshot) ?? liveMessagesSnapshot);
-    /** @type {ChatHeader} */
-    const chatHeader = {
-        chat_metadata: { ...metadataSnapshot },
-        user_name: 'unused',
-        character_name: 'unused',
-    };
-    const target = saveContext?.target || { is_group: true, id: chatId };
-    // Consume the force-overwrite marker set by a prior 409 recovery so this
-    // save carries force:true — the server skips its integrity check and
-    // accepts the overwrite. See saveChatInternal (script.js) for full
-    // rationale. Consumed once per save; the recursive retry below re-runs
-    // saveGroupChatInternal which consumes its own marker if a fresh 409
-    // sets one.
-    const forceRecovery = consumePendingForceOverwrite(target);
-    const effectiveForce = force || Boolean(forceRecovery);
-    const previousMessages = getChatMessageSnapshot(target);
-    let response = null;
-    /** @type {{endpoint: string, opSummary: string|null} | null} */
-    let requestSummary = null;
-
-    const lukerGenerationId = typeof saveContext?.lukerGenerationId === 'string'
-        ? saveContext.lukerGenerationId.trim()
-        : '';
-
-    if (!effectiveForce && Array.isArray(previousMessages)) {
-        const operations = await buildChatMessagePatchOperations(previousMessages, messagesSnapshot, { nextIsWireForm: true });
-        if (operations.length > 0) {
-            // Pull live integrity in case a concurrent save advanced it after our
-            // saveContext was captured (see script.js helper jsdoc).
-            refreshSnapshotIntegrityFromActiveLive(target, metadataSnapshot);
-            const opPreview = operations.slice(0, 3).map(op => `${op?.op ?? '?'} ${op?.path ?? ''}`.trim()).join(', ')
-                + (operations.length > 3 ? `, +${operations.length - 3} more` : '');
-            requestSummary = { endpoint: 'chats/group/patch', opSummary: opPreview };
-            // Commit the snapshot to the projected post-patch state BEFORE the fetch so the
-            // snapshot reflects what BE will hold once it applies our ops, not whatever chat[]
-            // has been mutated into by plugins while we await.
-            seedChatMessageSnapshot(target, messagesSnapshot, { takeOwnership: true });
-            response = await fetch('/api/chats/group/patch', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({
-                    id: chatId,
-                    operations,
-                    chat_metadata: { ...metadataSnapshot },
-                    integrity: metadataSnapshot?.integrity,
-                    force: effectiveForce,
-                    ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
-                }),
-            });
-        } else {
-            const previousMetadata = getChatMetadataSnapshot(target);
-            const metadataOperations = await buildChatMetadataPatchOperationsAsync(previousMetadata, metadataSnapshot);
-            if (metadataOperations.length === 0) {
-                refreshSnapshotIntegrityFromActiveLive(target, metadataSnapshot);
-                response = { ok: true };
-            } else {
-                refreshSnapshotIntegrityFromActiveLive(target, metadataSnapshot);
-                const opPreview = metadataOperations.slice(0, 3).map(op => `${op?.op ?? '?'} ${op?.path ?? ''}`.trim()).join(', ')
-                    + (metadataOperations.length > 3 ? `, +${metadataOperations.length - 3} more` : '');
-                requestSummary = { endpoint: 'chats/group/meta/patch', opSummary: opPreview };
-                response = await fetch('/api/chats/group/meta/patch', {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: JSON.stringify({
-                        id: chatId,
-                        operations: metadataOperations,
-                        integrity: metadataSnapshot?.integrity,
-                        force: effectiveForce,
-                    }),
-                });
-            }
-        }
-    }
-
-    if (!response || !response.ok) {
-        // Refresh + rebuild chatHeader so the embedded chat_metadata.integrity
-        // (which trySaveChat reads from chatData[0]) matches the live token.
-        refreshSnapshotIntegrityFromActiveLive(target, metadataSnapshot);
-        chatHeader.chat_metadata = { ...metadataSnapshot };
-        requestSummary = {
-            endpoint: 'chats/group/save (full)',
-            opSummary: `full ${Array.isArray(messagesSnapshot) ? messagesSnapshot.length : 0} msgs`,
-        };
-        // Same pre-await commit as the patch path: snapshot must represent what we are sending,
-        // not whatever chat[] looks like after plugins mutate it during the round-trip.
-        seedChatMessageSnapshot(target, messagesSnapshot, { takeOwnership: true });
-        response = await fetch('/api/chats/group/save', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify({
-                id: chatId,
-                chat: [chatHeader, ...messagesSnapshot],
-                force: effectiveForce,
-                ...(lukerGenerationId ? { luker_generation_id: lukerGenerationId } : {}),
-            }),
-        });
-    }
-
-    if (response.ok && requestSummary) {
-        const payload = await response.json();
-        if (payload?.ok !== true || typeof payload.integrity !== 'string' || !payload.integrity.trim()) {
-            throw new Error('Invalid chat write acknowledgement');
-        }
-        applyIntegrityFromWritePayloadToTarget(payload, target, metadataSnapshot);
-    }
-
-    if (!response.ok) {
-        const conflictSnapshot = { attempted: false, snapshot: null, error: null, corrupted: false };
-        const conflictResolution = !effectiveForce
-            ? await resolveChatWriteConflictForTarget(response, target, metadataSnapshot, retryAttempt, {
-                endpoint: requestSummary?.endpoint ?? 'group save',
-                opSummary: requestSummary?.opSummary ?? null,
-                sentIntegrity: metadataSnapshot?.integrity,
-                onServerSnapshot: (result) => {
-                    conflictSnapshot.attempted = true;
-                    conflictSnapshot.snapshot = result?.snapshot ?? null;
-                    conflictSnapshot.error = result?.error ?? null;
-                    conflictSnapshot.corrupted = Boolean(result?.corrupted);
-                },
-            })
-            : 'none';
-        if (conflictResolution !== 'none') {
-            if (conflictResolution === 'integrity' || conflictResolution === 'snapshot') {
-                // Reuse the single /api/chats/group/get result fetched during conflict
-                // diagnostics; rethrow read failures to abort the retry rather than
-                // overwriting concurrent server edits.
-                let serverSnapshot = null;
-                if (conflictSnapshot.attempted) {
-                    if (conflictSnapshot.error) {
-                        throw conflictSnapshot.error;
-                    }
-                    serverSnapshot = conflictSnapshot.snapshot;
-                } else if (conflictResolution === 'integrity') {
-                    const loaded = await loadGroupChat(chatId);
-                    if (loaded.length === 0) {
-                        serverSnapshot = { metadata: {}, messages: [], existsOnServer: false };
-                    } else {
-                        const rawMeta = loaded[0]?.chat_metadata;
-                        const loadedMetadata = (rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta))
-                            ? rawMeta
-                            : {};
-                        const loadedMessages = Object.hasOwn(loaded[0] ?? {}, 'chat_metadata') ? loaded.slice(1) : loaded;
-                        serverSnapshot = { metadata: loadedMetadata, messages: loadedMessages, existsOnServer: true };
-                    }
-                }
-                if (serverSnapshot) {
-                    if (serverSnapshot.existsOnServer === false) {
-                        invalidateChatWriteSnapshot(target);
-                    } else {
-                        seedChatMetadataSnapshot(target, serverSnapshot.metadata);
-                        seedChatMessageSnapshot(target, serverSnapshot.messages);
-                        applyIntegrityFromWritePayloadToTarget(serverSnapshot.metadata, target, metadataSnapshot);
-                    }
-                }
-            }
-            return await saveGroupChatInternal(resolvedGroupId, shouldSaveGroup, force, retryAttempt + 1, {
-                ...(saveContext ?? {}),
-                target,
-                groupId: resolvedGroupId,
-                metadataSnapshot,
-                messagesSnapshot,
-            });
-        }
-
-        if (response.status !== 409) {
-            // Optimistic snapshot commit + non-409 failure: resolver already
-            // invalidated (see script.js resolveChatWriteConflictForTarget),
-            // but force=true skipped the resolver. Invalidate explicitly here
-            // so the next save re-syncs from BE truth.
-            invalidateChatWriteSnapshot(target);
-            consumePendingForceOverwrite(target);
-            toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group Chat could not be saved`);
-            console.error('Group chat could not be saved', response);
-            return false;
-        }
-        // 409 + resolver returned 'none' (retryAttempt > 0): the resolver's
-        // early-return doesn't invalidate, but the optimistic commit is stale.
-        invalidateChatWriteSnapshot(target);
-        consumePendingForceOverwrite(target);
-        toastr.error(t`Group chat changed on server. Reloaded once and save still failed.`, t`Group Chat could not be saved`);
-        return false;
-    }
-
-    seedChatMetadataSnapshot(target, metadataSnapshot);
-    // Snapshot already committed optimistically before each fetch above.
-
-    if (shouldSaveGroup) {
-        await editGroup(resolvedGroupId, false, false);
-    }
-    return true;
+    return await executeGroupChatSaveAttempt({
+        groupId,
+        shouldSaveGroup,
+        force,
+        retryAttempt,
+        context,
+        groups,
+        chat,
+        chatMetadata: chat_metadata,
+        getRequestHeaders,
+        loadGroupChat,
+        editGroup,
+        seedChatMetadataSnapshot,
+        seedChatMessageSnapshot,
+        getChatMetadataSnapshot,
+        getChatMessageSnapshot,
+        buildChatMetadataPatchOperationsAsync,
+        buildChatMessagePatchOperations,
+        applyIntegrityFromWritePayloadToTarget,
+        consumePendingForceOverwrite,
+        refreshSnapshotIntegrityFromActiveLive,
+        resolveChatWriteConflictForTarget,
+        invalidateChatWriteSnapshot,
+        isChatTransitionInProgress,
+        cloneAsJsonWire,
+        toastr,
+        t,
+    });
 }
 
 async function saveGroupChat(groupId, shouldSaveGroup, force = false, retryAttempt = 0, context = null) {
@@ -1020,92 +857,112 @@ async function saveGroupChat(groupId, shouldSaveGroup, force = false, retryAttem
 }
 
 /**
- * Renames a group member across all groups and their chats.
+ * Updates in-memory group memberships and active group chat messages when a member character is renamed.
+ * Persistent group and group chat updates are handled server-side by `/api/characters/rename-atomic`.
  * @param {string} oldAvatar Old avatar name
  * @param {string} newAvatar New avatar name
  * @param {string} newName New character name
+ * @param {object} [options]
+ * @param {Array<object>|null} [options.updatedGroups=null] Server-authoritative updated group summaries from `/api/characters/rename-atomic`
  */
-export async function renameGroupMember(oldAvatar, newAvatar, newName) {
-    // Scan every group for our renamed character
-    for (const group of groups) {
-        try {
-            // Try finding the member by old avatar link
-            const memberIndex = group.members.findIndex(x => x == oldAvatar);
+export async function renameGroupMember(oldAvatar, newAvatar, newName, { updatedGroups = null } = {}) {
+    if (!oldAvatar || !newAvatar) {
+        return;
+    }
 
-            // Character was not present in the group...
-            if (memberIndex == -1) {
+    const encodedOld = encodeURIComponent(oldAvatar);
+    const encodedNew = encodeURIComponent(newAvatar);
+    const affectedGroupIds = new Set();
+
+    if (Array.isArray(updatedGroups)) {
+        for (const updated of updatedGroups) {
+            const existing = groups.find(g => String(g?.id) === String(updated?.id));
+            if (!existing) {
                 continue;
             }
-
-            // Replace group member avatar id and save the changes
-            group.members[memberIndex] = newAvatar;
-            await editGroup(group.id, true, false);
-            console.log(`Renamed character ${newName} in group: ${group.name}`);
-
-            // Load all chats from this group
-            for (const chatId of group.chats) {
-                const messages = await loadGroupChat(chatId);
-
-                // Only save the chat if there were any changes to the chat content
-                let hadChanges = false;
-                const previousMessages = Array.isArray(messages) && messages.length > 1
-                    ? JSON.parse(JSON.stringify(messages.slice(1)))
-                    : [];
-                // Chat shouldn't be empty
-                if (Array.isArray(messages) && messages.length) {
-                    // Iterate over every chat message
-                    for (const message of messages) {
-                        // Skip the chat header
-                        if (Object.hasOwn(message, 'chat_metadata')) {
-                            continue;
-                        }
-
-                        // Only look at character messages
-                        if (message.is_user || message.is_system) {
-                            continue;
-                        }
-
-                        // Message belonged to the old-named character:
-                        // Update name, avatar thumbnail URL and original avatar link
-                        if (message.force_avatar && message.force_avatar.indexOf(encodeURIComponent(oldAvatar)) !== -1) {
-                            message.name = newName;
-                            message.force_avatar = message.force_avatar.replace(encodeURIComponent(oldAvatar), encodeURIComponent(newAvatar));
-                            message.original_avatar = newAvatar;
-                            hadChanges = true;
-                        }
-                    }
-
-                    if (hadChanges) {
-                        await eventSource.emit(event_types.CHARACTER_RENAMED_IN_PAST_CHAT, messages, oldAvatar, newAvatar);
-                        const operations = await buildChatMessagePatchOperations(previousMessages, messages.slice(1));
-                        if (operations.length === 0) {
-                            continue;
-                        }
-
-                        const patchResponse = await fetch('/api/chats/group/patch', {
-                            method: 'POST',
-                            headers: getRequestHeaders(),
-                            body: JSON.stringify({
-                                id: chatId,
-                                operations,
-                                chat_metadata: messages?.[0]?.chat_metadata || {},
-                                integrity: messages?.[0]?.chat_metadata?.integrity,
-                            }),
-                        });
-
-                        if (!patchResponse.ok) {
-                            throw new Error('Group member could not be renamed');
-                        }
-
-                        console.log(`Renamed character ${newName} in group chat: ${chatId}`);
+            existing.members = Array.isArray(updated.members) ? [...updated.members] : [];
+            existing.disabled_members = Array.isArray(updated.disabled_members) ? [...updated.disabled_members] : [];
+            if (Array.isArray(updated.chats)) {
+                existing.chats = [...updated.chats];
+            }
+            if (updated.chat_id !== undefined) {
+                existing.chat_id = updated.chat_id;
+            }
+            affectedGroupIds.add(String(existing.id));
+        }
+    } else {
+        for (const group of groups) {
+            let groupMatches = false;
+            if (Array.isArray(group?.members)) {
+                for (let i = 0; i < group.members.length; i++) {
+                    if (group.members[i] === oldAvatar) {
+                        group.members[i] = newAvatar;
+                        groupMatches = true;
                     }
                 }
             }
-        } catch (error) {
-            console.log(`An error during renaming the character ${newName} in group: ${group.name}`);
-            console.error(error);
+            if (Array.isArray(group?.disabled_members)) {
+                for (let i = 0; i < group.disabled_members.length; i++) {
+                    if (group.disabled_members[i] === oldAvatar) {
+                        group.disabled_members[i] = newAvatar;
+                        groupMatches = true;
+                    }
+                }
+            }
+            if (groupMatches) {
+                affectedGroupIds.add(String(group.id));
+            }
         }
     }
+
+    if (affectedGroupIds.size === 0) {
+        return;
+    }
+
+    if (selected_group && affectedGroupIds.has(String(selected_group)) && Array.isArray(chat)) {
+        let chatChanged = false;
+        for (const message of chat) {
+            if (!message || typeof message !== 'object' || Object.hasOwn(message, 'chat_metadata')) {
+                continue;
+            }
+            if (message.is_user || message.is_system) {
+                continue;
+            }
+            if (typeof message.original_avatar === 'string' && message.original_avatar.length > 0 && message.original_avatar !== oldAvatar) {
+                continue;
+            }
+            const hasForceAvatar = typeof message.force_avatar === 'string' && message.force_avatar.length > 0;
+            const matchesEncoded = hasForceAvatar && message.force_avatar.includes(encodedOld);
+            const matchesRaw = hasForceAvatar && encodedOld !== oldAvatar && message.force_avatar.includes(oldAvatar);
+            const matchesOriginal = message.original_avatar === oldAvatar;
+            if (!matchesEncoded && !matchesRaw && !matchesOriginal) {
+                continue;
+            }
+            let nextForceAvatar = message.force_avatar;
+            if (matchesEncoded) {
+                nextForceAvatar = message.force_avatar.replace(encodedOld, encodedNew);
+            } else if (matchesRaw) {
+                nextForceAvatar = message.force_avatar.replace(oldAvatar, newAvatar);
+            }
+            const resolvedName = newName || message.name;
+            if (resolvedName === message.name && nextForceAvatar === message.force_avatar && message.original_avatar === newAvatar) {
+                continue;
+            }
+            if (newName) {
+                message.name = newName;
+            }
+            if (nextForceAvatar !== undefined) {
+                message.force_avatar = nextForceAvatar;
+            }
+            message.original_avatar = newAvatar;
+            chatChanged = true;
+        }
+        if (chatChanged) {
+            await eventSource.emit(event_types.CHARACTER_RENAMED_IN_PAST_CHAT, chat, oldAvatar, newAvatar);
+        }
+    }
+
+    await eventSource.emit(event_types.GROUP_UPDATED);
 }
 
 /**
@@ -1132,6 +989,8 @@ async function getGroups() {
     }
 
     if (Array.isArray(data)) {
+        // The open chat is the client's to change, as in getOneCharacter.
+        const openChatId = groups.find(x => x.id === selected_group)?.chat_id;
         groups = data.slice();
 
         // Convert groups to new format
@@ -1156,6 +1015,11 @@ async function getGroups() {
             if (Array.isArray(group.chats) && group.chats.some(x => typeof x === 'number')) {
                 group.chats = group.chats.map(x => String(x));
             }
+        }
+
+        const openGroup = groups.find(x => x.id === selected_group);
+        if (openGroup && openChatId) {
+            openGroup.chat_id = openChatId;
         }
     }
 }
@@ -1329,7 +1193,7 @@ const {
     setSelectedGroup: (value) => { selected_group = value; },
     getOpenGroupId: () => openGroupId,
     getIsGroupGenerating: () => is_group_generating,
-    setIsGroupGenerating: (value) => { is_group_generating = value; },
+    setIsGroupGenerating: (value) => setIsGroupGenerating(value),
     setGroupGenerationId: (value) => { group_generation_id = value; },
     getGroupChatQueueOrder: () => groupChatQueueOrder,
     setGroupChatQueueOrder: (value) => { groupChatQueueOrder = value; },
@@ -1346,8 +1210,13 @@ const {
     getChatTransitionEpoch: (...args) => getChatTransitionEpoch(...args),
     bumpChatTransitionEpoch: (...args) => bumpChatTransitionEpoch(...args),
     endChatTransition: (...args) => endChatTransition(...args),
+    setChatLoading: (...args) => setChatLoading(...args),
+    startChatOpen: (...args) => startChatOpen(...args),
+    watchChatOpens: (...args) => watchChatOpens(...args),
+    isChatLoadFailed: () => chatLoadFailed,
     onReplayPersistedSettled: () => drainPendingReplayPersistedRecovery(),
     confirmChatSwitchGuard: (...args) => confirmChatSwitchGuard(...args),
+    flushPendingSettingsSave: (...args) => flushPendingSettingsSave(...args),
     shouldBlockChatSwitchWhileSaving: (...args) => shouldBlockChatSwitchWhileSaving(...args),
     waitForChatSwitchAvailability: (...args) => waitForChatSwitchAvailability(...args),
     stopGeneration: (...args) => stopGeneration(...args),
@@ -1378,6 +1247,15 @@ const {
     updateChatMetadata: (...args) => updateChatMetadata(...args),
     getGroupChat: (...args) => getGroupChat(...args),
     editGroup: (...args) => editGroup(...args),
+    setActiveGroup: (groupId) => {
+        const hasKey = groupId !== null && groupId !== undefined && groupId !== '';
+        const nextGroupKey = hasKey ? String(groupId) : null;
+        setActiveGroupValue(nextGroupKey);
+        if (nextGroupKey) {
+            setActiveCharacterValue(null);
+        }
+    },
+    saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
     deleteGroup: (...args) => deleteGroup(...args),
     captureGroupChatEntryOwnership: (...args) => captureGroupChatEntryOwnership(...args),
     confirmDialog: (...args) => Popup.show.confirm(...args),
@@ -1603,35 +1481,64 @@ function activateNaturalOrder(members, input, lastMessage, allowSelfResponses, i
  * @returns {Promise<void>} Promise that resolves when the group is deleted
  */
 async function deleteGroup(id) {
-    const group = groups.find((x) => x.id === id);
-
-    const response = await fetch('/api/groups/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: id }),
-    });
-
-    if (group && Array.isArray(group.chats)) {
-        for (const chatId of group.chats) {
-            await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatId);
-        }
-    }
-
-    if (response.ok) {
-        if (selected_group === id) {
-            bumpChatTransitionEpoch();
-        }
-        await clearChat();
-        selected_group = null;
-        delete tag_map[id];
-        resetChatState();
-        await printMessages();
-        await getCharacters();
-
-        select_rm_info('group_delete', id);
-
-        $('#rm_button_selected_ch').children('h2').text('');
-    }
+    await executeDeleteGroupFlow({
+        groups,
+        getSelectedGroup: () => selected_group,
+        getThisChid: () => this_chid,
+        getRequestHeaders,
+        fetch: (...args) => fetch(...args),
+        flushPendingSettingsSave,
+        reconcileServerSettingsDelta,
+        bumpChatTransitionEpoch,
+        teardownDeletedGroupUI: async ({ groupId, wasSelectedGroup }) => {
+            delete tag_map[groupId];
+            if (openGroupId === groupId) {
+                openGroupId = null;
+                $('#rm_button_selected_ch').children('h2').text('');
+            }
+            if (wasSelectedGroup) {
+                const isOpenOutdated = startChatOpen();
+                const entryEpoch = getChatTransitionEpoch();
+                let activeTransitionEpoch = entryEpoch;
+                try {
+                    await clearChat();
+                    if (isOpenOutdated() || getChatTransitionEpoch() !== entryEpoch) {
+                        return;
+                    }
+                    selected_group = null;
+                    resetChatState();
+                    activeTransitionEpoch = getChatTransitionEpoch();
+                    if (endChatTransition(activeTransitionEpoch)) {
+                        setChatLoading(false);
+                    }
+                    await printMessages();
+                    if (isOpenOutdated() || getChatTransitionEpoch() !== activeTransitionEpoch) {
+                        return;
+                    }
+                    await getCharacters();
+                    if (isOpenOutdated() || getChatTransitionEpoch() !== activeTransitionEpoch) {
+                        return;
+                    }
+                    $('#rm_button_selected_ch').children('h2').text('');
+                } finally {
+                    if (endChatTransition(activeTransitionEpoch)) {
+                        setChatLoading(false);
+                    }
+                }
+            } else {
+                await printCharacters(false);
+            }
+            select_rm_info('group_delete', groupId);
+        },
+        getGroups,
+        printCharacters,
+        openGroupById,
+        showUndoToast,
+        emitEvent: (type, payload) => eventSource.emit(type, payload),
+        eventTypes: event_types,
+        toastr,
+        t,
+    }, id);
 }
 
 /**
@@ -2371,43 +2278,68 @@ async function createGroup() {
     }
 }
 
-function captureGroupChatEntryOwnership(groupId) {
+function captureGroupChatEntryOwnership(groupId, { peek = false } = {}) {
     const group = groups.find(x => x.id === groupId);
     if (!group || selected_group !== groupId) return null;
     const originatingChatId = group.chat_id;
-    const loadSequence = ++groupChatLoadSequence;
-    return (chatId = originatingChatId) => loadSequence === groupChatLoadSequence
-        && selected_group === groupId
-        && groups.find(x => x.id === groupId)?.chat_id === chatId;
+    const loadSequence = peek ? groupChatLoadSequence : ++groupChatLoadSequence;
+    const ownsChat = (chatId = originatingChatId) => {
+        if (loadSequence !== groupChatLoadSequence || selected_group !== groupId) {
+            return false;
+        }
+        const currentGroup = groups.find(x => x.id === groupId);
+        return Boolean(currentGroup) && currentGroup.chat_id === chatId;
+    };
+    if (!peek) {
+        ownsChat.loadSequence = loadSequence;
+    }
+    return ownsChat;
 }
 
 /**
  * Creates a new group chat within the specified group.
  * @param {string} groupId Group ID
- * @returns {Promise<void>} Promise that resolves when the new group chat is created
+ * @returns {Promise<string|false>} Created chat ID when opened, or false if preempted/invalid
  */
 export async function createNewGroupChat(groupId) {
     const ownsChat = captureGroupChatEntryOwnership(groupId);
-    if (!ownsChat) return;
+    if (!ownsChat) return false;
+    const isOpenOutdated = startChatOpen();
+    const isCurrentOpen = (expectedChatId = undefined) => !isOpenOutdated()
+        && (expectedChatId === undefined ? ownsChat() : ownsChat(expectedChatId));
 
-    bumpChatTransitionEpoch();
-    const clearEpoch = await clearChat({ clearData: true, isCurrent: ownsChat });
+    let activeTransitionEpoch = bumpChatTransitionEpoch();
     let enteredGetGroupChat = false;
     try {
-        if (!ownsChat()) return;
+        const clearEpoch = await clearChat({ clearData: true, isCurrent: () => isCurrentOpen() });
+        if (clearEpoch !== null && clearEpoch !== undefined) {
+            activeTransitionEpoch = clearEpoch;
+        }
+        if (!isCurrentOpen() || (activeTransitionEpoch !== null && activeTransitionEpoch !== undefined && getChatTransitionEpoch() !== activeTransitionEpoch)) {
+            return false;
+        }
         const group = groups.find(x => x.id === groupId);
+        if (!group) return false;
         const newChatName = humanizedDateTime();
         group.chats.push(newChatName);
         group.chat_id = newChatName;
         updateChatMetadata({}, true);
 
         await editGroup(group.id, true, false);
-        if (!ownsChat(newChatName)) return;
+        if (!isCurrentOpen(newChatName) || (activeTransitionEpoch !== null && activeTransitionEpoch !== undefined && getChatTransitionEpoch() !== activeTransitionEpoch)) {
+            return false;
+        }
         enteredGetGroupChat = true;
-        await getGroupChat(group.id);
+        const loaded = await getGroupChat(group.id, false, { loadSequence: ownsChat.loadSequence });
+        if (loaded === false || chatLoadFailed || !isCurrentOpen(newChatName)) {
+            return false;
+        }
+        return newChatName;
     } finally {
-        if (!enteredGetGroupChat && clearEpoch !== null && clearEpoch !== undefined) {
-            endChatTransition(clearEpoch);
+        if (!enteredGetGroupChat && activeTransitionEpoch !== null && activeTransitionEpoch !== undefined) {
+            if (endChatTransition(activeTransitionEpoch)) {
+                setChatLoading(false);
+            }
         }
     }
 }
@@ -2424,24 +2356,10 @@ export async function getGroupPastChats(groupId) {
         return [];
     }
 
-    const chats = [];
-
-    try {
-        for (const chatId of group.chats) {
-            const response = await fetch('/api/chats/group/info', {
-                method: 'POST',
-                headers: getRequestHeaders(),
-                body: JSON.stringify({ id: chatId }),
-            });
-            if (response.ok) {
-                const data = await response.json();
-                chats.push(data);
-            }
-        }
-    } catch (err) {
-        console.error(err);
-    }
-    return chats;
+    return await fetchGroupChatList({
+        getRequestHeaders,
+        fetch: (...args) => fetch(...args),
+    }, groupId);
 }
 
 /**
@@ -2459,10 +2377,24 @@ export async function getGroupPastChats(groupId) {
  * @param {string} newChatId New chat ID
  * @returns {Promise<void>} Promise that resolves when the group chat is renamed
  */
-export async function renameGroupChat(groupId, oldChatId, newChatId) {
+export async function renameGroupChat(groupId, oldChatId, newChatId, updatedGroup = null) {
     const group = groups.find(x => x.id === groupId);
 
-    if (!group || !group.chats.includes(oldChatId)) {
+    if (!group) {
+        return;
+    }
+
+    if (updatedGroup && typeof updatedGroup === 'object') {
+        if (Array.isArray(updatedGroup.chats)) {
+            group.chats = [...updatedGroup.chats];
+        }
+        if (updatedGroup.chat_id !== undefined) {
+            group.chat_id = updatedGroup.chat_id;
+        }
+        return;
+    }
+
+    if (!group.chats.includes(oldChatId)) {
         return;
     }
 
@@ -2472,167 +2404,52 @@ export async function renameGroupChat(groupId, oldChatId, newChatId) {
 
     group.chats.splice(group.chats.indexOf(oldChatId), 1);
     group.chats.push(newChatId);
-
-    await editGroup(groupId, true, true);
-}
-
-async function restoreGroupChatSnapshot(chatId, chatFile) {
-    if (!Array.isArray(chatFile)) {
-        return false;
-    }
-
-    const response = await fetch('/api/chats/group/save', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId, chat: structuredClone(chatFile) }),
-    });
-
-    return response.ok;
 }
 
 async function deleteGroupChatInternal(groupId, chatId, { jumpToNewChat = true, mediaPrompt = true, skipSwitchGuard = false } = {}) {
-    const group = groups.find(x => x.id === groupId);
-
-    if (!group || !group.chats.includes(chatId)) {
-        return false;
-    }
-
-    const previousGroupChatId = String(group.chat_id || '');
-    const deletedCurrentChat = previousGroupChatId === chatId;
-    if (deletedCurrentChat && selected_group === groupId && jumpToNewChat) {
-        if (!await confirmChatSwitchGuard({ skipConfirmation: skipSwitchGuard })) {
+    return await executeDeleteGroupChatFlow({
+        groups,
+        getSelectedGroup: () => selected_group,
+        confirmChatSwitchGuard,
+        releaseChatTransition: (expectedEpoch) => {
+            if (endChatTransition(expectedEpoch)) {
+                setChatLoading(false);
+                return true;
+            }
             return false;
-        }
-    }
-
-    let mediaPathsToDelete = null;
-    if (mediaPrompt) {
-        try {
-            const candidates = await fetchMediaDeletionCandidates({
-                scope: 'chat',
-                is_group: true,
-                chat_name: String(chatId),
+        },
+        fetchMediaDeletionCandidates,
+        promptMediaDeletion,
+        promptBoundLorebooksDeletion: async (entries) => {
+            const promptHtml = buildBoundLorebooksPromptHtml(entries, {
+                escapeHtml: (value) => DOMPurify.sanitize(String(value ?? '')),
+                t,
             });
-            const items = (candidates.groups || []).flatMap(groupEntry => groupEntry.items || []);
-            if (items.length > 0) {
-                const decision = await promptMediaDeletion({
-                    groups: [{ kind: 'image', title: t`Images`, items }],
-                    confirmLabel: t`Delete group chat and selected images`,
-                    skipLabel: t`Delete group chat only`,
-                });
-                if (decision.action === 'cancel') {
-                    return false;
-                }
-                if (decision.action === 'delete') {
-                    mediaPathsToDelete = decision.paths;
-                }
-            }
-        } catch (error) {
-            console.warn('Media candidate lookup failed; continuing without the media prompt.', error);
-        }
-    }
-
-    const rawChatSnapshot = structuredClone(await loadGroupChat(chatId));
-    const previousChats = Array.isArray(group.chats) ? [...group.chats] : [];
-
-    const response = await fetch('/api/chats/group/delete', {
-        method: 'POST',
-        headers: getRequestHeaders(),
-        body: JSON.stringify({ id: chatId }),
-    });
-
-    if (!response.ok) {
-        toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group chat could not be deleted`);
-        console.error('Group chat could not be deleted');
-        return false;
-    }
-
-    if (mediaPathsToDelete && mediaPathsToDelete.length > 0) {
-        try {
-            notifyMediaDeleteResult(await deleteMediaFiles(mediaPathsToDelete));
-        } catch (error) {
-            console.warn('Failed to delete selected media files.', error);
-            toastr.error(t`Some files could not be deleted.`, t`Media cleanup`);
-        }
-    }
-
-    group.chats = group.chats.filter(name => name !== chatId);
-
-    let groupStatePersisted = false;
-    if (deletedCurrentChat) {
-        const fallbackChatId = group.chats.length ? group.chats[group.chats.length - 1] : humanizedDateTime();
-
-        if (selected_group === groupId && jumpToNewChat) {
-            updateChatMetadata({}, true);
-
-            if (group.chats.length) {
-                await openGroupChat(groupId, fallbackChatId, { skipSwitchGuard: true });
-            } else {
-                await createNewGroupChat(groupId);
-            }
-
-            groupStatePersisted = true;
-        } else {
-            group.chat_id = fallbackChatId;
-        }
-    }
-
-    if (!groupStatePersisted) {
-        await editGroup(groupId, true, true);
-        groupStatePersisted = true;
-    }
-
-    const replacementChatId = String(group.chat_id || '');
-
-    if (!Array.isArray(rawChatSnapshot) || rawChatSnapshot.length === 0) {
-        toastr.success(t`Group chat deleted.`);
-        await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatId);
-        return true;
-    }
-
-    showUndoToast({
-        message: t`Group chat deleted.`,
-        onUndo: async () => {
-            const restored = await restoreGroupChatSnapshot(chatId, rawChatSnapshot);
-            if (!restored) {
-                toastr.error(t`Failed to restore group chat.`);
-                return;
-            }
-
-            const shouldReopenDeletedChat = deletedCurrentChat
-                && selected_group === groupId
-                && String(group.chat_id || '') === replacementChatId;
-
-            group.chats = [...previousChats];
-
-            if (selected_group !== groupId) {
-                group.chat_id = previousGroupChatId;
-                await editGroup(groupId, true, true);
-            } else {
-                if (!group.chats.includes(String(group.chat_id || ''))) {
-                    group.chat_id = previousGroupChatId;
-                }
-
-                await editGroup(groupId, true, true);
-
-                if (shouldReopenDeletedChat) {
-                    await openGroupChat(groupId, chatId, { skipSwitchGuard: true });
-                } else if ($('#select_chat_popup').is(':visible')) {
-                    await displayPastChats([chatId]);
-                }
-            }
-
+            const decision = await callGenericPopup(promptHtml, POPUP_TYPE.CONFIRM);
+            return decision === POPUP_RESULT.AFFIRMATIVE;
+        },
+        flushPendingSettingsSave,
+        getRequestHeaders,
+        fetch: (...args) => fetch(...args),
+        reconcileServerSettingsDelta,
+        syncAfterLorebooksMutated: syncAfterBatchLorebooksMutated,
+        updateChatMetadata,
+        openGroupChat,
+        createNewGroupChat,
+        isPastChatsPopupVisible: () => $('#select_chat_popup').is(':visible'),
+        displayPastChats,
+        refreshWelcomeScreenIfVisible: async () => {
             if (document.querySelector('#chat .welcomePanel')) {
                 const welcomeScreen = await import('./welcome-screen.js');
                 await welcomeScreen.openWelcomeScreen({ force: true });
             }
         },
-        onCommit: async () => {
-            await eventSource.emit(event_types.GROUP_CHAT_DELETED, chatId);
-        },
-    });
-
-    return true;
+        showUndoToast,
+        emitEvent: (type, payload) => eventSource.emit(type, payload),
+        eventTypes: event_types,
+        toastr,
+        t,
+    }, groupId, chatId, { jumpToNewChat, mediaPrompt, skipSwitchGuard });
 }
 
 /**
@@ -2668,6 +2485,9 @@ export async function deleteGroupChat(groupId, chatId, { jumpToNewChat = true, m
  * @returns {Promise<string[]>} List of imported file names
  */
 export async function importGroupChat(formData, { refresh = true } = {}) {
+    if (selected_group && formData instanceof FormData && !formData.has('group_id') && !formData.has('groupId')) {
+        formData.append('group_id', selected_group);
+    }
     const fetchResult = await fetch('/api/chats/group/import', {
         method: 'POST',
         headers: getRequestHeaders({ omitContentType: true }),
@@ -2679,11 +2499,15 @@ export async function importGroupChat(formData, { refresh = true } = {}) {
         const data = await fetchResult.json();
         if (data.res) {
             const chatId = data.res;
-            const group = groups.find(x => x.id == selected_group);
+            const groupIndex = groups.findIndex(x => x.id == selected_group);
 
-            if (group) {
-                group.chats.push(chatId);
-                await editGroup(selected_group, true, true);
+            if (groupIndex !== -1) {
+                if (!data.group || typeof data.group !== 'object' || Array.isArray(data.group)) {
+                    console.error('Invalid response from /api/chats/group/import: missing group object', data);
+                    toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group chat could not be saved`);
+                    throw new Error(`Invalid response from /api/chats/group/import: missing group object for chat "${chatId}"`);
+                }
+                groups[groupIndex] = { ...groups[groupIndex], ...data.group };
                 if (refresh) {
                     await displayPastChats();
                 }
@@ -2708,13 +2532,11 @@ export async function importGroupChat(formData, { refresh = true } = {}) {
  * @returns {Promise<void>} Promise that resolves when the group chat is saved
  */
 export async function saveGroupBookmarkChat(groupId, name, metadata, mesId, chatData = undefined) {
-    const group = groups.find(x => x.id === groupId);
+    const groupIndex = groups.findIndex(x => x.id === groupId);
 
-    if (!group) {
+    if (groupIndex === -1) {
         return;
     }
-
-    group.chats.push(name);
 
     /** @type {ChatHeader} */
     const chatHeader = {
@@ -2730,19 +2552,30 @@ export async function saveGroupBookmarkChat(groupId, name, metadata, mesId, chat
             ? chat.slice(0, Number(mesId) + 1)
             : chat;
 
-    await editGroup(groupId, true, false);
-
     const saveChatRequest = await compressRequest({
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ id: name, chat: [chatHeader, ...trimmedChat] }),
+        body: JSON.stringify({
+            id: name,
+            chat: [chatHeader, ...trimmedChat],
+            register_group_id: groupId,
+        }),
     });
     const response = await fetch('/api/chats/group/save', saveChatRequest);
 
     if (!response.ok) {
         toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group chat could not be saved`);
         console.error('Group chat could not be saved', response);
+        return;
     }
+
+    const result = await response.json();
+    if (!result?.group || typeof result.group !== 'object' || Array.isArray(result.group)) {
+        console.error('Invalid response from /api/chats/group/save: missing group object', result);
+        toastr.error(t`Check the server connection and reload the page to prevent data loss.`, t`Group chat could not be saved`);
+        throw new Error(`Invalid response from /api/chats/group/save: missing group object for group "${groupId}"`);
+    }
+    groups[groupIndex] = { ...groups[groupIndex], ...result.group };
 }
 
 function onSendTextareaInput() {

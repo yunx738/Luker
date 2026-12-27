@@ -15,9 +15,11 @@ import { readPresetDocument } from './named-resource-read.js';
 import { getTextTokens, tokenizers } from './tokenizers.js';
 import { getEventSourceStream } from './sse-stream.js';
 import { onLukerResponseMeta } from './ws-delivery.js';
+import { syncLukerSelect } from './lens-shared/select.js';
 import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
+import { findCanonicalNameInList } from './util/lookup-name.js';
 import { peekPresetSlot, readPresetDocumentSync } from './util/lazy-preset-slots.js';
-import { hydrateIndexedPresetEntries, trackPresetApplication } from './util/preset-hydration.js';
+import { hydrateIndexedPresetEntries, syncIndexedPresetSelectOptionValues, trackPresetApplication } from './util/preset-hydration.js';
 import {
     getSortableDelay,
     getOrderedPresetNames,
@@ -232,13 +234,22 @@ export function hydrateNovelPresetData(data = {}, options = {}) {
     });
     novelai_setting_names = hydrated.names;
     novelai_settings = hydrated.bodies;
+    if (typeof document !== 'undefined') {
+        syncIndexedPresetSelectOptionValues(
+            /** @type {HTMLSelectElement | null} */ (document.getElementById('settings_preset_novel')),
+            novelai_setting_names,
+        );
+    }
 }
 
 export async function ensureNovelPresetHydrated(name, { signal } = {}) {
-    const presetName = String(name ?? '').trim();
-    if (!presetName) {
+    const rawName = String(name ?? '');
+    if (!rawName.trim()) {
         return null;
     }
+    const presetName = (novelai_setting_names && Object.prototype.hasOwnProperty.call(novelai_setting_names, rawName))
+        ? rawName
+        : (findCanonicalNameInList(Object.keys(novelai_setting_names || {}), rawName) || rawName);
     const existingIdx = novelai_setting_names?.[presetName];
     const existing = Number.isInteger(existingIdx) ? peekPresetSlot(novelai_settings, existingIdx) : null;
     if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
@@ -272,6 +283,7 @@ export function loadNovelSettings(data, settings) {
     nai_settings.model_novel = settings.model_novel;
     $('#model_novel_select').val(nai_settings.model_novel);
     $(`#model_novel_select option[value=${nai_settings.model_novel}]`).prop('selected', true);
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('model_novel_select')));
 
     if (settings.nai_preamble !== undefined) {
         nai_settings.preamble = settings.nai_preamble;
@@ -557,13 +569,16 @@ function getBadWordPermutations(text) {
     return result.filter(onlyUnique);
 }
 
-export function getNovelGenerationData(finalPrompt, settings, maxLength, isImpersonate, isContinue, _cfgValues, type) {
+export function getNovelGenerationData(finalPrompt, settings, maxLength, isImpersonate, isContinue, _cfgValues, type, { customStoppingStrings = null } = {}) {
     console.debug('NovelAI generation data for', type);
     const isKayra = nai_settings.model_novel.includes('kayra');
     const isErato = nai_settings.model_novel.includes('erato');
+    const isQuiet = String(type || '').trim().toLowerCase() === 'quiet';
 
     const tokenizerType = getTokenizerTypeForModel(nai_settings.model_novel);
-    const stoppingStrings = getStoppingStrings(isImpersonate, isContinue);
+    const stoppingStrings = Array.isArray(customStoppingStrings)
+        ? [...customStoppingStrings]
+        : (isQuiet ? [] : getStoppingStrings(isImpersonate, isContinue));
 
     // Llama 3 tokenizer, huh?
     if (isErato) {
@@ -968,11 +983,23 @@ export function initNovelAISettings() {
         await getStatusNovel();
     });
 
+    function restoreNovelPresetSelect(presetName) {
+        const mappedIndex = novelai_setting_names?.[presetName];
+        if (mappedIndex === undefined) {
+            return;
+        }
+        const rollbackValue = String(mappedIndex);
+        $('#settings_preset_novel').val(rollbackValue);
+        $('#settings_preset_novel option').prop('selected', false);
+        $(`#settings_preset_novel option[value="${rollbackValue}"]`).prop('selected', true);
+        syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('settings_preset_novel')));
+    }
+
     $('#settings_preset_novel').on('change', function () {
         const selectionToken = ++novelPresetSelectionToken;
+        const previousPresetName = nai_settings.preset_settings_novel;
         return trackPresetApplication('novel', (async () => {
             const selectedName = $('#settings_preset_novel').find(':selected').text();
-            nai_settings.preset_settings_novel = selectedName;
             let preset = peekPresetSlot(novelai_settings, novelai_setting_names[selectedName]);
             if (!preset) {
                 try {
@@ -980,6 +1007,10 @@ export function initNovelAISettings() {
                 } catch (error) {
                     console.error(`Failed to load NovelAI preset "${selectedName}"`, error);
                     toastr.error(t`Failed to load preset.`);
+                    if (selectionToken === novelPresetSelectionToken) {
+                        nai_settings.preset_settings_novel = previousPresetName;
+                        restoreNovelPresetSelect(previousPresetName);
+                    }
                     return;
                 }
                 if (selectionToken !== novelPresetSelectionToken || $('#settings_preset_novel').find(':selected').text() !== selectedName) {
@@ -987,8 +1018,13 @@ export function initNovelAISettings() {
                 }
             }
             if (!preset) {
+                if (selectionToken === novelPresetSelectionToken) {
+                    nai_settings.preset_settings_novel = previousPresetName;
+                    restoreNovelPresetSelect(previousPresetName);
+                }
                 return;
             }
+            nai_settings.preset_settings_novel = selectedName;
             loadNovelPreset(preset);
             saveSettingsDebounced();
             await eventSource.emit(event_types.PRESET_CHANGED, { apiId: 'novel', name: selectedName });

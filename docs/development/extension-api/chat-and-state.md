@@ -114,7 +114,7 @@ A rule selects message targets and ephemerality independently.
 
 Plugin lanes, `promptOnly`, and `markdownOnly` are independent; each selected option adds only its own pass.
 
-For the user-facing picture, see [Regex rule scope](/features/regex-scope).
+For the user-facing picture, see [Regex rule scope](/extensions/regex/scope).
 
 ## Messages API
 
@@ -322,6 +322,29 @@ deleteChatState(
 
 Deletes the chat state for a given namespace. On success returns `{ok: true}`; on failure returns `{ok: false, reason, hint}` — see [Error reasons](#error-reasons) below.
 
+### listChatStateNamespaces
+
+```ts
+listChatStateNamespaces(
+  options?: { target?: ChatTarget }
+): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+Lists all persisted state namespaces stored on the active (or specified) chat via `POST /api/chats/state/list`. Returns a sorted `namespaces` array on success, or `{ ok: false, namespaces: [], reason, hint }` on failure.
+
+### invalidateChatStateCache
+
+```ts
+invalidateChatStateCache(
+  options?: { target?: ChatTarget | null, namespaces?: string[] | null }
+): Promise<void>
+```
+
+Drops cached chat-state reads and increments their in-flight request generations so the next `getChatState()` / `getChatStateBatch()` fetches fresh data from `/api/chats/state/get`. When `target` is omitted, targets the active chat; when both `target` and `namespaces` are omitted, clears every cached chat-state entry.
+
 ### Best Practices
 
 - Use `updateChatState()` for read-modify-write instead of manually chaining `getChatState()` + `patchChatState()`
@@ -397,7 +420,7 @@ Use `getContext().createFloorState({ namespace })` from a plugin or CardApp. Eac
 All instance methods that perform writes (`update`, `patch`, `reset`, `destroy({ purge: true })`) and reads (`get`) return a result object — they never throw. Inspect `result.ok` and switch on `result.reason` for the failure modes listed in [Error reasons](#error-reasons-1).
 
 ```js
-const ctx = SillyTavern.getContext();
+const ctx = Luker.getContext();
 const fs = await ctx.createFloorState({ namespace: 'my-plugin' });
 
 // Recommended: reducer-style writes. The reducer receives the current state
@@ -540,6 +563,7 @@ The structural transitions are settled by core synchronously before the matching
 - `instance.get(): Promise<{ok: true, state} | {ok: false, state: null, reason, hint}>` — read the current materialized state. Derived on demand by replaying the log against the current swipe map; never reads a separate data namespace.
 - `instance.ready(): Promise<void>` — resolves when no in-flight write is pending.
 - `instance.destroy(options?): Promise<{ok: true} | {ok: false, reason, hint}>` — detach the instance from the registry. Pass `{ purge: true }` to additionally delete this namespace's state from disk (use for permanent reset / wipe workflows). When called without `purge`, the synchronous detach still returns a result object for consistency.
+- `invalidateFloorStateCache(namespace?)` — non-destructively clears the in-memory replayed cache and matching chat-state read cache entries for one namespace (or all active floor-state instances when omitted) without touching disk logs, forcing the next `instance.get()` to re-read and replay from server storage.
 
 ### Error reasons
 
@@ -692,6 +716,19 @@ deleteCharacterState(
 ```
 
 Removes the character state for the given namespace. Idempotent — succeeds when no state exists. Equivalent to `setCharacterState(avatar, namespace, null)` for callers that prefer an explicit delete verb. Returns `{ok: true}` on success; `{ok: false, reason, hint}` on failure.
+
+### listCharacterStateNamespaces
+
+```ts
+listCharacterStateNamespaces(
+  avatar: string,
+): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+Lists all persisted state namespaces stored on the specified character via `POST /api/characters/state/list`. Returns a sorted `namespaces` array on success, or `{ ok: false, namespaces: [], reason, hint }` on failure.
 
 ### Best Practices
 
@@ -866,6 +903,17 @@ deleteGlobalState(
 
 Deletes the global state entry for the given namespace via `POST /api/state/delete` and invalidates cached reads. Idempotent — succeeds even when no state exists. Returns `{ok: true}` on success; `{ok: false, reason, hint}` on failure.
 
+### listGlobalStateNamespaces
+
+```ts
+listGlobalStateNamespaces(): Promise<
+  | { ok: true, namespaces: string[] }
+  | { ok: false, namespaces: [], reason: string, hint: string }
+>
+```
+
+Lists all persisted global state namespaces for the active user via `POST /api/state/list`. Returns a sorted `namespaces` array on success, or `{ ok: false, namespaces: [], reason, hint }` on failure.
+
 ### Best Practices
 
 - Use `updateGlobalState()` for read-modify-write instead of manually chaining `getGlobalState()` + `setGlobalState()` or `patchGlobalState()`.
@@ -921,6 +969,7 @@ Global state is persisted per user in the `globalStates` repository bucket (`sta
 | `POST` | `/api/state/set` | Body: `{ namespace, data }` | `{ ok: true }` (`data` must be a plain object) |
 | `POST` | `/api/state/patch` | Body: `{ namespace, operations }` or `{ namespace, operation }` | `{ ok: true, applied: number, created: boolean }` (`409` `{ error, code }` on patch conflict; `400` on invalid operations) |
 | `POST` | `/api/state/delete` | Body: `{ namespace }` | `{ ok: true, deleted: boolean }` (idempotent) |
+| `GET` / `POST` | `/api/state/list` | — | `{ ok: true, namespaces: string[] }` (sorted ascending) |
 
 ## Chat Lifecycle
 
@@ -1001,6 +1050,35 @@ openGroupChat(groupId: string, chatId: string): Promise<void>
 ```
 
 Switches to a specific chat within a group.
+
+### context.chats
+
+Unified namespace exposing solo and group chat lifecycle actions identically across `lukerContext` and `getContext()`:
+
+```ts
+context.chats: {
+    rename(oldFileName: string, newName: string): Promise<void>,
+    openCharacter(fileName: string): Promise<void>,
+    openGroup(groupId: string, chatId: string, options?: { skipSwitchGuard?: boolean }): Promise<boolean>,
+    close(): Promise<boolean>,
+    createNew(options?: { deleteCurrentChat?: boolean }): Promise<void>,
+    createNewGroup(groupId: string): Promise<void>,
+    getPastCharacter(characterId?: number): Promise<ChatInfo[]>,
+    getPastGroup(groupId: string): Promise<ChatInfo[]>,
+    deleteCharacter(characterId: string, fileName: string, options?: object): Promise<void>,
+    renameGroup(groupId: string, oldChatId: string, newChatId: string, updatedGroup?: object | null): Promise<void>,
+    deleteGroup(groupId: string, chatId: string, options?: { jumpToNewChat?: boolean, mediaPrompt?: boolean, skipSwitchGuard?: boolean }): Promise<void>,
+    deleteGroupByName(groupId: string, chatName: string, options?: { mediaPrompt?: boolean, skipSwitchGuard?: boolean }): Promise<void>,
+    branch(mesId: number, options?: { swipeId?: number | null }): Promise<string | null>,
+    convertSoloToGroup(): Promise<void>,
+    merge(params: { isGroup: boolean, avatarUrl?: string, groupId?: string, segments: object[], targetName: string }): Promise<string>,
+    split(params: { isGroup: boolean, avatarUrl?: string, groupId?: string, sourceFileName: string, splitPoints: number[], targetNames: string[] }): Promise<string[]>,
+}
+```
+
+- `branch` creates a branch chat from `mesId` and opens it.
+- `convertSoloToGroup` converts the active solo chat into a group chat.
+- `merge` and `split` call the atomic `/api/chats/merge`, `/api/chats/group/merge`, `/api/chats/split`, and `/api/chats/group/split` endpoints and return the created chat names.
 
 ### saveChat
 

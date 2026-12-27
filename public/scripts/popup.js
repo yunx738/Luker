@@ -1,4 +1,17 @@
 import dialogPolyfill from '../lib/dialog-polyfill.esm.js';
+import { event_types, eventSource } from './events.js';
+import {
+    attachBackdropClickDismiss,
+    cleanupPopupChildOverlays,
+    clearSelectionOutsideDialog,
+    getTopmostNativePopupDialog,
+    hasOpenPopupChildOverlay,
+    installPopupTabTrap,
+    isAnyNativePopupOpen,
+    registerOpenPopupDialog,
+    unregisterOpenPopupDialog,
+} from './lib/popup-dialog.js';
+import { shouldBlockEscapeClose } from './lib/code-editor-core.js';
 import { shouldSendOnEnter } from './RossAscends-mods.js';
 import { t } from './i18n.js';
 import { power_user, toastPositionClasses } from './power-user.js';
@@ -60,6 +73,11 @@ export const POPUP_RESULT = {
  * @property {(popup: Popup) => Promise<void?>|void?} [onOpen=null] - Handler called after the popup opens
  * @property {number?} [cropAspect=null] - Aspect ratio for the crop popup
  * @property {string?} [cropImage=null] - Image URL to display in the crop popup
+ * @property {boolean?} [danger=false] - Whether the affirmative button represents a destructive action
+ * @property {boolean?} [closeOnBackdropClick=false] - Whether clicking the dimmed backdrop outside the dialog cancels the popup
+ * @property {boolean?} [flush=false] - Whether to render flush full-bleed content without default content padding
+ * @property {string?} [className=''] - Additional space-separated CSS classes applied to the dialog element
+ * @property {string?} [ariaLabel=''] - Accessible label set on the dialog element
  */
 
 /**
@@ -182,8 +200,13 @@ export class Popup {
 
     /** @type {boolean} */ #allowEscapeClose;
     /** @type {boolean} */ #isClosingPrevented;
+    /** @type {boolean} */ #isCompleting = false;
+    /** @type {boolean} */ #isClosed = false;
     /** @type {number} */ #lastEscapePress = 0;
     /** @type {boolean} */ #isShowingForceCloseConfirm = false;
+    /** @type {Element | null} */ #returnFocus = null;
+    /** @type {(() => void) | null} */ #detachTabTrap = null;
+    /** @type {(() => void) | null} */ #detachBackdropClick = null;
 
     /**
      * Constructs a new Popup object with the given text content, type, inputValue, and options
@@ -216,6 +239,11 @@ export class Popup {
         onOpen = null,
         cropAspect = null,
         cropImage = null,
+        danger = false,
+        closeOnBackdropClick = false,
+        flush = false,
+        className = '',
+        ariaLabel = '',
     } = {}) {
         Popup.util.popups.push(this);
 
@@ -266,7 +294,24 @@ export class Popup {
         if (allowHorizontalScrolling) this.dlg.classList.add('horizontal_scrolling_dialogue_popup');
         if (allowVerticalScrolling) this.dlg.classList.add('vertical_scrolling_dialogue_popup');
         if (leftAlign) this.dlg.classList.add('left_aligned_dialogue_popup');
+        if (danger) this.dlg.classList.add('popup--danger');
+        if (flush) this.dlg.classList.add('popup--flush');
+        if (className) {
+            for (const cls of String(className).split(/\s+/).filter(Boolean)) {
+                this.dlg.classList.add(cls);
+            }
+        }
+        if (ariaLabel) this.dlg.setAttribute('aria-label', String(ariaLabel));
         if (animation) this.dlg.classList.add('popup--animation-' + animation);
+
+        if (closeOnBackdropClick) {
+            this.#detachBackdropClick = attachBackdropClickDismiss(this.dlg, {
+                canDismiss: () => this.#allowEscapeClose,
+                onBackdropClick: () => {
+                    void this.complete(POPUP_RESULT.CANCELLED);
+                },
+            });
+        }
 
         // If custom button captions are provided, we set them beforehand
         this.okButton.textContent = typeof okButton === 'string' ? okButton : 'OK';
@@ -460,6 +505,9 @@ export class Popup {
                 //Text shows OK if not explicitly set to false, and CANCEL only if defined as true or with a caption
                 if (okButton === false) this.okButton.style.display = 'none';
                 if (!cancelButton) this.cancelButton.style.display = 'none';
+                if (okButton === false && !cancelButton && !(customButtons?.length)) {
+                    this.buttonControls.style.display = 'none';
+                }
                 break;
             }
             case POPUP_TYPE.CONFIRM: {
@@ -558,57 +606,10 @@ export class Popup {
         });
 
         // Bind dialog listeners manually, so we can be sure context is preserved
-        const cancelListener = async (evt) => {
-            if (!this.#allowEscapeClose) {
-                evt.preventDefault();
-                evt.stopPropagation();
-                // Set flag so closeListener also blocks the close event (browser may fire it after multiple Escape presses)
-                this.#isClosingPrevented = true;
-
-                // Check for double-escape within 500ms to allow force-closing
-                const now = Date.now();
-                const timeSinceLastEscape = now - this.#lastEscapePress;
-                this.#lastEscapePress = now;
-
-                if (timeSinceLastEscape < 500 && !this.#isShowingForceCloseConfirm) {
-                    this.#isShowingForceCloseConfirm = true;
-
-                    // Defer to next frame to escape the current event context,
-                    // allowing the confirmation popup to stack properly on top
-                    requestAnimationFrame(async () => {
-                        const confirmPopup = new Popup(
-                            PopupUtils.BuildTextWithHeader(
-                                t`Force-close Blocking Popup`, `
-                                <p>${t`This action is blocking and not meant to be closed manually.`}</p>
-                                <p>${t`Force-closing may leave the application in an inconsistent state.`}</p>
-                                <p><strong>${t`Are you sure you want to force-close?`}</strong></p>`),
-                            POPUP_TYPE.CONFIRM,
-                            '',
-                            { okButton: t`Force Close`, cancelButton: t`Cancel` });
-
-                        // If the the main popup closes while the force-close popup is still being displayed, we gracefully cancel that.
-                        const originalOnClose = this.onClose;
-                        this.onClose = async (x) => {
-                            if (originalOnClose) await originalOnClose;
-                            await confirmPopup.completeCancelled();
-                        };
-
-
-                        const result = await confirmPopup.show();
-                        this.#isShowingForceCloseConfirm = false;
-                        if (result === POPUP_RESULT.AFFIRMATIVE) {
-                            // Force-close by bypassing the normal close prevention
-                            this.#isClosingPrevented = false;
-                            await this.complete(POPUP_RESULT.CANCELLED);
-                        }
-                    });
-                }
-                return;
-            }
-
+        const cancelListener = (evt) => {
             evt.preventDefault();
             evt.stopPropagation();
-            await this.complete(POPUP_RESULT.CANCELLED);
+            this.requestEscapeCancel();
         };
         this.dlg.addEventListener('cancel', cancelListener.bind(this));
 
@@ -620,13 +621,20 @@ export class Popup {
             if (this.#isClosingPrevented) {
                 evt.preventDefault();
                 evt.stopPropagation();
+                clearSelectionOutsideDialog(this.dlg);
                 this.dlg.showModal();
             }
         };
         this.dlg.addEventListener('close', closeListener.bind(this));
 
         const keyListener = async (evt) => {
+            if (evt.isComposing || evt.keyCode === 229)
+                return;
             switch (evt.key) {
+                case 'Escape': {
+                    evt.stopPropagation();
+                    break;
+                }
                 case 'Enter': {
                     // CTRL+Enter counts as a closing action, but all other modifiers (ALT, SHIFT) should not trigger this
                     if (evt.altKey || evt.shiftKey)
@@ -686,12 +694,20 @@ export class Popup {
      * @returns {Promise<string|number|boolean?>} A promise that resolves with the value of the popup when it is completed.
      */
     async show() {
+        this.#returnFocus = document.activeElement;
         document.body.append(this.dlg);
 
         // Run opening animation
         this.dlg.setAttribute('opening', '');
 
+        clearSelectionOutsideDialog(this.dlg);
         this.dlg.showModal();
+        registerOpenPopupDialog(this.dlg, {
+            onCancel: () => this.requestEscapeCancel(),
+        });
+        this.#detachTabTrap = installPopupTabTrap(document, this.dlg, {
+            isTopmost: () => getTopmostNativePopupDialog() === this.dlg,
+        });
 
         // We need to fix the toastr to be present inside this dialog
         fixToastrForDialogs();
@@ -708,6 +724,9 @@ export class Popup {
         this.#promise = new Promise((resolve) => {
             this.#resolver = resolve;
         });
+
+        void eventSource.emit(event_types.POPUP_OPENED, this);
+
         return this.#promise;
     }
 
@@ -762,6 +781,11 @@ export class Popup {
      * @returns {Promise<string|number|boolean|undefined?>} A promise that resolves with the value of the popup when it is completed. <b>Returns `undefined` if the closing action was cancelled.</b>
      */
     async complete(result) {
+        if (this.#isCompleting || this.#isClosed) {
+            return this.#promise;
+        }
+        this.#isCompleting = true;
+
         // In all cases besides INPUT the popup value should be the result
         /** @type {POPUP_RESULT|number|boolean|string?} */
         let value = result;
@@ -775,26 +799,43 @@ export class Popup {
 
         // Cropped image should be returned as a data URL
         if (this.type === POPUP_TYPE.CROP) {
-            value = result >= POPUP_RESULT.AFFIRMATIVE
-                ? $(this.cropImage).data('cropper').getCroppedCanvas().toDataURL('image/jpeg')
-                : null;
+            if (result >= POPUP_RESULT.AFFIRMATIVE) {
+                const canvas = $(this.cropImage).data('cropper')?.getCroppedCanvas?.();
+                if (!canvas) {
+                    this.#isCompleting = false;
+                    toastr?.error?.(t`Image is not ready to crop yet.`);
+                    return undefined;
+                }
+                value = canvas.toDataURL('image/jpeg');
+            } else {
+                value = null;
+            }
         }
 
         if (this.customInputs?.length) {
-            this.inputResults = new Map(this.customInputs.map(input => {
-                /** @type {HTMLInputElement} */
-                const inputControl = this.dlg.querySelector(`#${input.id}`);
-                const value = ['text', 'textarea', 'number'].includes(input.type) ? inputControl.value : inputControl.checked;
-                return [inputControl.id, value];
-            }));
+            this.inputResults = new Map();
+            for (const input of this.customInputs) {
+                /** @type {HTMLInputElement | null} */
+                const inputControl = this.dlg.querySelector(`#${CSS.escape(String(input.id))}`);
+                if (!inputControl) continue;
+                const inputValue = ['text', 'textarea', 'number'].includes(input.type) ? inputControl.value : inputControl.checked;
+                this.inputResults.set(inputControl.id, inputValue);
+            }
         }
 
         this.value = value;
         this.result = result;
 
         if (this.onClosing) {
-            const shouldClose = await this.onClosing(this);
+            let shouldClose;
+            try {
+                shouldClose = await this.onClosing(this);
+            } catch (err) {
+                this.#isCompleting = false;
+                throw err;
+            }
             if (!shouldClose) {
+                this.#isCompleting = false;
                 this.#isClosingPrevented = true;
                 // Set values back if we cancel out of closing the popup
                 this.value = undefined;
@@ -821,19 +862,87 @@ export class Popup {
     }
 
     /**
+     * Attempts to cancel this popup using the exact same guards as native `<dialog>` `cancel`
+     * (`#allowEscapeClose`, CodeMirror escape guard, and open child overlays).
+     *
+     * @returns {boolean} True when this popup handled (cancelled or explicitly blocked) the request.
+     */
+    requestEscapeCancel() {
+        if (this.#isCompleting || this.#isClosed || this.dlg.hasAttribute('closing') || !this.dlg.hasAttribute('open')) {
+            return false;
+        }
+        if (shouldBlockEscapeClose(document.activeElement) || hasOpenPopupChildOverlay(this.dlg, document)) {
+            return false;
+        }
+        if (!this.#allowEscapeClose) {
+            // Set flag so closeListener also blocks the close event (browser may fire it after multiple Escape presses)
+            this.#isClosingPrevented = true;
+
+            // Check for double-escape within 500ms to allow force-closing
+            const now = Date.now();
+            const timeSinceLastEscape = now - this.#lastEscapePress;
+            this.#lastEscapePress = now;
+
+            if (timeSinceLastEscape < 500 && !this.#isShowingForceCloseConfirm) {
+                this.#isShowingForceCloseConfirm = true;
+
+                // Defer to next frame to escape the current event context,
+                // allowing the confirmation popup to stack properly on top
+                requestAnimationFrame(async () => {
+                    const confirmPopup = new Popup(
+                        PopupUtils.BuildTextWithHeader(
+                            t`Force-close Blocking Popup`, `
+                            <p>${t`This action is blocking and not meant to be closed manually.`}</p>
+                            <p>${t`Force-closing may leave the application in an inconsistent state.`}</p>
+                            <p><strong>${t`Are you sure you want to force-close?`}</strong></p>`),
+                        POPUP_TYPE.CONFIRM,
+                        '',
+                        { okButton: t`Force Close`, cancelButton: t`Cancel` });
+
+                    // If the main popup closes while the force-close popup is still being displayed, we gracefully cancel that.
+                    const originalOnClose = this.onClose;
+                    this.onClose = async (x) => {
+                        if (typeof originalOnClose === 'function') await originalOnClose(x);
+                        await confirmPopup.completeCancelled();
+                    };
+
+                    const result = await confirmPopup.show();
+                    this.#isShowingForceCloseConfirm = false;
+                    if (result === POPUP_RESULT.AFFIRMATIVE) {
+                        // Force-close by bypassing the normal close prevention
+                        this.#isClosingPrevented = false;
+                        await this.complete(POPUP_RESULT.CANCELLED);
+                    }
+                });
+            }
+            return true;
+        }
+
+        void this.complete(POPUP_RESULT.CANCELLED);
+        return true;
+    }
+
+    /**
      * Hides the popup, using the internal resolver to return the value to the original show promise
      */
     #hide() {
         // We close the dialog, first running the animation
         this.dlg.setAttribute('closing', '');
+        cleanupPopupChildOverlays(this.dlg);
+        this.#detachTabTrap?.();
+        this.#detachTabTrap = null;
+        this.#detachBackdropClick?.();
+        this.#detachBackdropClick = null;
 
         // Once the hiding starts, we need to fix the toastr to the layer below
         fixToastrForDialogs();
 
         // After the dialog is actually completely closed, remove it from the DOM
         runAfterAnimation(this.dlg, async () => {
+            this.#isClosed = true;
             // Call the close on the dialog
             this.dlg.close();
+            unregisterOpenPopupDialog(this.dlg);
 
             // Run a possible custom handler right before DOM removal
             if (this.onClose) {
@@ -846,6 +955,8 @@ export class Popup {
             // Remove it from the popup references
             removeFromArray(Popup.util.popups, this);
 
+            void eventSource.emit(event_types.POPUP_CLOSED, this);
+
             // If there is any popup below this one, see if we can set the focus
             if (Popup.util.popups.length > 0) {
                 const activeDialog = document.activeElement?.closest('.popup');
@@ -855,6 +966,8 @@ export class Popup {
                     if (popup.lastFocus) focusWithoutVirtualKeyboard(popup.lastFocus);
                     else popup.setAutoFocus();
                 }
+            } else if (!isAnyNativePopupOpen() && this.#returnFocus?.isConnected && typeof /** @type {HTMLElement} */ (this.#returnFocus).focus === 'function') {
+                focusWithoutVirtualKeyboard(/** @type {HTMLElement} */ (this.#returnFocus));
             }
 
             this.#resolver(this.value);
@@ -880,7 +993,7 @@ export class Popup {
 
         /** @returns {boolean} Checks if any modal popup dialog is open */
         isPopupOpen() {
-            return Popup.util.popups.filter(x => x.dlg.hasAttribute('open')).length > 0;
+            return Popup.util.popups.filter(x => x.dlg.hasAttribute('open')).length > 0 || isAnyNativePopupOpen();
         },
 
         /**
@@ -891,6 +1004,19 @@ export class Popup {
          */
         getTopmostModalLayer() {
             return getTopmostModalLayer();
+        },
+
+        /**
+         * Attempts to cancel the topmost open `Popup` instance using its Escape / `#allowEscapeClose` guards.
+         *
+         * @returns {boolean} True when the topmost open dialog was a `Popup` that handled the cancel request.
+         */
+        cancelTopmostPopup() {
+            const topDialog = getTopmostNativePopupDialog();
+            if (!topDialog) return false;
+            const popup = Popup.util.popups.find(x => x.dlg === topDialog);
+            if (!popup) return false;
+            return popup.requestEscapeCancel();
         },
     };
 }

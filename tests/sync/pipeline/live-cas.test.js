@@ -101,13 +101,26 @@ describe('reconcileLiveCas (fs)', () => {
 
     test('sync metadata, disabled categories and nested .git paths are never touched', async () => {
         const base = await commitFiles(gitdir, { 'characters/a.png': 'A' });
-        const target = await commitFiles(gitdir, {
-            'characters/a.png': 'A',
-            '.luker-sync/conflicts.json': '{}',
-            'extensions/ext/index.js': 'x',
-            'card-apps/c/.git/HEAD': 'x',
-            'characters/.luker-staging-asset-1/partial.png': 'x',
-        }, [base]);
+        const blobA = await writeBlob(gitdir, 'A');
+        const blobJson = await writeBlob(gitdir, '{}');
+        const blobX = await writeBlob(gitdir, 'x');
+        const gitDirTree = await writeRawTree(gitdir, [{ mode: '100644', name: 'HEAD', oid: blobX }]);
+        const cardAppC = await writeRawTree(gitdir, [{ mode: '40000', name: '.git', oid: gitDirTree }]);
+        const cardAppsTree = await writeRawTree(gitdir, [{ mode: '40000', name: 'c', oid: cardAppC }]);
+        const stagingTree = await writeRawTree(gitdir, [{ mode: '100644', name: 'partial.png', oid: blobX }]);
+        const charactersTree = await writeRawTree(gitdir, [
+            { mode: '100644', name: 'a.png', oid: blobA },
+            { mode: '40000', name: '.luker-staging-asset-1', oid: stagingTree },
+        ]);
+        const extDir = await writeRawTree(gitdir, [{ mode: '100644', name: 'index.js', oid: blobX }]);
+        const extensionsTree = await writeRawTree(gitdir, [{ mode: '40000', name: 'ext', oid: extDir }]);
+        const syncMetaTree = await writeRawTree(gitdir, [{ mode: '100644', name: 'conflicts.json', oid: blobJson }]);
+        const target = await commitTree(gitdir, await writeRawTree(gitdir, [
+            { mode: '40000', name: '.luker-sync', oid: syncMetaTree },
+            { mode: '40000', name: 'card-apps', oid: cardAppsTree },
+            { mode: '40000', name: 'characters', oid: charactersTree },
+            { mode: '40000', name: 'extensions', oid: extensionsTree },
+        ]), [base]);
         const report = await run(base, target, ['characters', 'worlds', 'card-apps']);
         expect(report).toEqual({ written: [], deleted: [], alreadyApplied: [], skipped: [], ignored: [] });
         expect(fs.existsSync(live('.luker-sync'))).toBe(false);
@@ -259,20 +272,20 @@ describe('reconcileLiveCas (fs)', () => {
         } finally { fs.rmSync(outside, { recursive: true }); }
     });
 
-    test('a throwpoint aborts reconcile before the matching write and leaves live untouched', async () => {
-        process.env.LUKER_SYNC_THROWPOINT = 'reconcile-write';
-        process.env.LUKER_SYNC_THROWPOINT_MATCH = 'worlds/w.json';
+    test('a filesystem permission error aborts reconcile and leaves live files intact until permissions recover', async () => {
+        const base = await commitFiles(gitdir, { 'characters/a.png': 'A1', 'worlds/w.json': 'W1' });
+        const target = await commitFiles(gitdir, { 'characters/a.png': 'A2', 'worlds/w.json': 'W2' }, [base]);
+        write('characters/a.png', 'A1');
+        write('worlds/w.json', 'W1');
+        fs.chmodSync(dirs.worlds, 0o555);
         try {
-            const base = await commitFiles(gitdir, { 'characters/a.png': 'A1', 'worlds/w.json': 'W1' });
-            const target = await commitFiles(gitdir, { 'characters/a.png': 'A2', 'worlds/w.json': 'W2' }, [base]);
-            write('characters/a.png', 'A1');
-            write('worlds/w.json', 'W1');
-            await expect(run(base, target)).rejects.toMatchObject({ code: 'THROWPOINT' });
-            expect(read('characters/a.png')).toBe('A2');
+            await expect(run(base, target)).rejects.toMatchObject({ code: expect.stringMatching(/^E(ACCES|PERM)$/) });
             expect(read('worlds/w.json')).toBe('W1');
         } finally {
-            delete process.env.LUKER_SYNC_THROWPOINT;
-            delete process.env.LUKER_SYNC_THROWPOINT_MATCH;
+            fs.chmodSync(dirs.worlds, 0o755);
         }
+        await run(base, target);
+        expect(read('characters/a.png')).toBe('A2');
+        expect(read('worlds/w.json')).toBe('W2');
     });
 });

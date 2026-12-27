@@ -35,7 +35,7 @@
 
 import { FINALIZE_TOOL_SCHEMA, getEnabledToolSchemas, resolveToolSource } from './loop-tools.js';
 import { resolveAgentToolFlags } from './persistence.js';
-import { resolveCardFirstPresetName, resolveModeAwarePromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
+import { resolveCardFirstPresetName, resolveOrchestratorPromptPreset, resolveOrchestratorTaskAi } from './agent-preset-resolver.js';
 import {
     appendText,
     applyPatch,
@@ -44,6 +44,7 @@ import {
 import { gatherGrepMatches } from './grep-tool.js';
 import { createAbortError, isAbortError, isAbortSignalLike, raceAbortSignal, throwIfAborted } from './abort-utils.js';
 import { normalizeToolCallRetryMax, validateToolCall } from '../../lib/iter-tool-calling.js';
+import { isToolResult, normalizeToolResultContent, redactToolResultImagesForDisplay } from '../../lib/tool-result.js';
 import { canonicalStringifyArgs } from './canonical-stringify.js';
 import {
     appendRound, appendToSection, ensureSection, setRoundStatus, setSectionStatus, addTokenUsage,
@@ -95,13 +96,11 @@ function resolveAgentPromptPresetName(settings, agentConfig) {
     const ctx = (typeof Luker !== 'undefined') ? Luker.getContext() : null;
     const character = ctx?.characters?.[ctx?.characterId] ?? null;
     const resolveByName = ctx?.character?.presets?.resolveByName;
-    const cm = ctx?.getExtensionApi?.('connection-manager')?.getState?.();
-    const auxPreset = String(cm?.auxiliaryPreset || '').trim();
-    const fallbackName = String(settings?.llmNodePresetName || '').trim() || auxPreset;
-    const resolved = resolveModeAwarePromptPreset({
-        explicitName: agentConfig?.promptPresetName,
-        fallbackName,
+    const resolved = resolveOrchestratorPromptPreset(ctx, {
+        role: 'auxiliary',
         mode: 'director',
+        explicitName: agentConfig?.promptPresetName,
+        pluginPreset: settings?.llmNodePresetName,
         character,
         resolveByName,
     });
@@ -1319,7 +1318,12 @@ export function createSubagentDispatcher({
                                 // See director-runtime.js's main-agent
                                 // path for the matching pattern.
                                 const toolCtx = Object.create(contextForNotes || null);
-                                toolCtx.chat = chat;
+                                Object.defineProperty(toolCtx, 'chat', {
+                                    value: chat,
+                                    configurable: true,
+                                    enumerable: true,
+                                    writable: true,
+                                });
                                 toolCtx.__customToolRegistry = customToolRegistry;
                                 // Mirror director-runtime.js main-agent path:
                                 // thread per-run lorebookFilter into the sub-
@@ -1357,7 +1361,7 @@ export function createSubagentDispatcher({
                                     executeLoopTool(name, args, toolCtx),
                                     childSignal,
                                 );
-                                toolResult = { ok: true, result: raw };
+                                toolResult = isToolResult(raw) ? raw : { ok: true, result: raw };
                             } catch (err) {
                                 // Let abort errors propagate to the
                                 // outer try / catch which routes the
@@ -1375,9 +1379,10 @@ export function createSubagentDispatcher({
                         subMessages.push({
                             role: 'tool',
                             tool_call_id: callId,
-                            content: JSON.stringify(toolResult),
+                            content: normalizeToolResultContent(toolResult),
                             _round: r,
                         });
+                        const toolSucceeded = isToolResult(toolResult) || !!toolResult?.ok;
                         // Pair the tool-call section with a tool-result
                         // section so the panel renders both halves the
                         // same way the main agent's rounds render them.
@@ -1386,11 +1391,11 @@ export function createSubagentDispatcher({
                             `tool-result-${r}-${i}`,
                             'tool_result',
                             i18nFormat('Tool result: ${0}', name),
-                            { ok: !!toolResult?.ok, err: toolResult?.error || null },
+                            { ok: toolSucceeded, err: toolResult?.error || null },
                         );
                         panelAppendToSection(roundId, toolResultSectionId, stringifyForSection(toolResult));
-                        panelSetSectionStatus(roundId, toolResultSectionId, toolResult?.ok ? 'done' : 'failed');
-                        panelSetSectionStatus(roundId, toolCallSectionId, toolResult?.ok ? 'done' : 'failed');
+                        panelSetSectionStatus(roundId, toolResultSectionId, toolSucceeded ? 'done' : 'failed');
+                        panelSetSectionStatus(roundId, toolCallSectionId, toolSucceeded ? 'done' : 'failed');
                     }
                 }
                 if (childSignal.aborted && !converged) {
@@ -1493,7 +1498,8 @@ function safeStringifyArgs(value) {
 function stringifyForSection(value) {
     if (value == null) return '';
     if (typeof value === 'string') return value;
-    try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+    const display = redactToolResultImagesForDisplay(value);
+    try { return JSON.stringify(display, null, 2); } catch { return String(display); }
 }
 
 /**

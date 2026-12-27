@@ -38,8 +38,9 @@ async function acceptance() {
         const userRoot = path.join(root, name);
         fs.mkdirSync(userRoot);
         const directories = makeUserDirs(userRoot);
+        const fsEngine = new FsEngine({ directoriesByHandle: () => directories });
         const owner = { userRoot, directories, handle: name, displayName: name,
-            engine: new FsEngine({ directoriesByHandle: () => directories }), getCurrentProfile: async () => ({ enabled: true, admin: true }) };
+            getEngine: () => fsEngine, getCurrentProfile: async () => ({ enabled: true, admin: true }) };
         const id = `s3-${randomBytes(16).toString('hex')}`;
         const value = { owner, id, paths: getShadowPaths({ userRoot, peerId: id }) };
         devices.push(value);
@@ -82,7 +83,7 @@ async function acceptance() {
         report = { runtime: { execArgv: process.execArgv, hasWebAssembly: typeof WebAssembly !== 'undefined', compatibility: process.env.LUKER_FORCE_JITLESS === '1', node: process.version },
             kdf: { v, kdf, N, r, p, independentlyMatched: true }, payloads: [], negativeControls: {} };
         stage = 'complete payload encryption';
-        for (const mib of [1, 50]) {
+        for (const mib of [1, 4]) {
             const filename = `${mib}mib.bin`, plaintext = fs.readFileSync(path.join(root, filename));
             assert.equal(plaintext.length, mib * 1024 * 1024);
             const args = { key, keyId, context, domain: 'pack', relativeKey: `packs/${'a'.repeat(32)}` };

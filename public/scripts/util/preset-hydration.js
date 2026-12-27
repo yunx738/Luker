@@ -3,10 +3,201 @@ import { findCanonicalNameInList } from './lookup-name.js';
 import { cloneLazyPresetArray, installLazyPresetSlots, peekPresetSlot } from './lazy-preset-slots.js';
 
 const presetApplicationPromises = new Map();
+/** @type {Map<string, Set<string>>} */
+const deletedPresetTombstonesByApi = new Map();
 
 function normalizeTrackedPresetApiId(apiId) {
     const key = String(apiId || '').trim();
     return key === 'koboldhorde' ? 'kobold' : key;
+}
+
+/**
+ * Records a locally deleted (or renamed-away) preset name for an API so that
+ * an in-flight background preload snapshot cannot resurrect it during
+ * `preserveExisting` hydration.
+ *
+ * @param {string} apiId
+ * @param {string} name
+ */
+export function markPresetDeleted(apiId, name) {
+    const key = normalizeTrackedPresetApiId(apiId);
+    const presetName = String(name ?? '');
+    if (!key || !presetName.trim()) {
+        return;
+    }
+    let set = deletedPresetTombstonesByApi.get(key);
+    if (!set) {
+        set = new Set();
+        deletedPresetTombstonesByApi.set(key, set);
+    }
+    set.add(presetName);
+}
+
+/**
+ * Clears a deleted-preset tombstone when a preset of the same name is created,
+ * renamed into, or restored from trash.
+ *
+ * @param {string} apiId
+ * @param {string} name
+ */
+export function clearPresetDeleted(apiId, name) {
+    const key = normalizeTrackedPresetApiId(apiId);
+    const presetName = String(name ?? '');
+    if (!key || !presetName.trim()) {
+        return;
+    }
+    const set = deletedPresetTombstonesByApi.get(key);
+    if (!set) {
+        return;
+    }
+    set.delete(presetName);
+    if (set.size === 0) {
+        deletedPresetTombstonesByApi.delete(key);
+    }
+}
+
+/**
+ * Clears all deleted-preset tombstones for an API (e.g. on an authoritative
+ * full settings reload with `preserveExisting: false`).
+ *
+ * @param {string} apiId
+ */
+export function clearDeletedPresetTombstones(apiId) {
+    const key = normalizeTrackedPresetApiId(apiId);
+    if (!key) {
+        return;
+    }
+    deletedPresetTombstonesByApi.delete(key);
+}
+
+/**
+ * Returns a snapshot of currently tombstoned preset names for an API.
+ *
+ * @param {string} apiId
+ * @returns {Set<string>}
+ */
+export function getDeletedPresetNames(apiId) {
+    const key = normalizeTrackedPresetApiId(apiId);
+    const set = key ? deletedPresetTombstonesByApi.get(key) : null;
+    return set ? new Set(set) : new Set();
+}
+
+function buildEffectiveDeletedSet(apiId, currentNameSet, explicitDeletedNames) {
+    const effective = new Set();
+    const key = normalizeTrackedPresetApiId(apiId);
+    const tombstones = key ? deletedPresetTombstonesByApi.get(key) : null;
+    if (tombstones) {
+        for (const name of Array.from(tombstones)) {
+            if (currentNameSet && currentNameSet.has(name)) {
+                // Restored or re-created locally (e.g. undo toast) — no longer deleted.
+                tombstones.delete(name);
+            } else {
+                effective.add(name);
+            }
+        }
+        if (tombstones.size === 0) {
+            deletedPresetTombstonesByApi.delete(key);
+        }
+    }
+    if (explicitDeletedNames) {
+        for (const name of explicitDeletedNames) {
+            const raw = String(name ?? '');
+            if (raw.trim()) {
+                effective.add(raw);
+            }
+        }
+    }
+    return effective;
+}
+
+function parsePresetBodyItem(item) {
+    if (typeof item === 'string') {
+        return JSON.parse(item);
+    }
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+        return item;
+    }
+    return null;
+}
+
+/**
+ * Re-synchronizes `<option value="N">` indices in an indexed preset `<select>`
+ * after `hydrateIndexedPresetEntries` compacts or reorders the preset array,
+ * preserving the currently selected preset by name without firing `change`.
+ *
+ * @param {HTMLSelectElement | null | undefined} selectElement
+ * @param {Record<string, number> | null | undefined} nameIndexMap
+ * @param {{
+ *   skipOption?: (option: HTMLOptionElement) => boolean,
+ *   skipSelectedRestore?: boolean,
+ * }} [options]
+ * @returns {string | null} Updated selected value if remapped, otherwise null
+ */
+export function syncIndexedPresetSelectOptionValues(selectElement, nameIndexMap, {
+    skipOption = null,
+    skipSelectedRestore = false,
+} = {}) {
+    if (!selectElement || !nameIndexMap || typeof nameIndexMap !== 'object') {
+        return null;
+    }
+    const options = Array.from(selectElement.querySelectorAll('option'));
+    if (options.length === 0) {
+        return null;
+    }
+
+    const isSkipped = (opt) => Boolean(
+        opt.dataset?.presetGroupHeader === 'true'
+        || opt.getAttribute?.('data-luker-char-bound') === '1'
+        || (typeof skipOption === 'function' && skipOption(opt)),
+    );
+
+    const resolveOptionPresetName = (opt) => {
+        const rawText = String(opt?.textContent || '');
+        if (Object.prototype.hasOwnProperty.call(nameIndexMap, rawText)) {
+            return rawText;
+        }
+        return rawText.replace(/^[\u00A0]+/, '').trim();
+    };
+
+    const selectedOption = selectElement.selectedOptions?.[0]
+        ?? options.find((opt) => opt.selected)
+        ?? null;
+    const selectedNameBefore = (!skipSelectedRestore && selectedOption && !isSkipped(selectedOption))
+        ? resolveOptionPresetName(selectedOption)
+        : '';
+
+    let remappedSelectedOption = null;
+    for (const option of options) {
+        if (isSkipped(option)) {
+            continue;
+        }
+        const optionName = resolveOptionPresetName(option);
+        const nextIndex = nameIndexMap[optionName];
+        if (Number.isInteger(nextIndex)) {
+            const nextValue = String(nextIndex);
+            if (option.value !== nextValue) {
+                option.value = nextValue;
+            }
+            if (selectedNameBefore && optionName === selectedNameBefore) {
+                remappedSelectedOption = option;
+            }
+        }
+    }
+
+    if (selectedNameBefore) {
+        const updatedIndex = nameIndexMap[selectedNameBefore];
+        if (Number.isInteger(updatedIndex)) {
+            const nextValue = String(updatedIndex);
+            if (selectElement.value !== nextValue) {
+                selectElement.value = nextValue;
+            }
+            if (remappedSelectedOption && !remappedSelectedOption.selected) {
+                remappedSelectedOption.selected = true;
+            }
+            return nextValue;
+        }
+    }
+    return null;
 }
 
 /**
@@ -112,8 +303,8 @@ export async function hydrateSummaryTemplateList(
 export function normalizePresetNameIndexMap(presetNames) {
     if (Array.isArray(presetNames)) {
         return presetNames.reduce((acc, name, index) => {
-            const presetName = String(name ?? '').trim();
-            if (presetName) {
+            const presetName = String(name ?? '');
+            if (presetName.trim()) {
                 acc[presetName] = index;
             }
             return acc;
@@ -122,9 +313,9 @@ export function normalizePresetNameIndexMap(presetNames) {
 
     if (presetNames && typeof presetNames === 'object') {
         return Object.entries(presetNames).reduce((acc, [name, index]) => {
-            const presetName = String(name ?? '').trim();
+            const presetName = String(name ?? '');
             const presetIndex = Number(index);
-            if (presetName && Number.isInteger(presetIndex) && presetIndex >= 0) {
+            if (presetName.trim() && Number.isInteger(presetIndex) && presetIndex >= 0) {
                 acc[presetName] = presetIndex;
             }
             return acc;
@@ -155,49 +346,104 @@ export function hydrateIndexedPresetEntries({
     nextBodiesInput,
     preserveExisting = false,
     lazy = null,
+    apiId = lazy?.apiId,
+    deletedNames = null,
 } = {}) {
+    const resolvedApiId = normalizeTrackedPresetApiId(apiId);
+    if (!preserveExisting && resolvedApiId) {
+        clearDeletedPresetTombstones(resolvedApiId);
+    }
+
+    const currentNameSet = new Set();
+    const currentOrderedNames = [];
     const existingByName = new Map();
     if (preserveExisting && currentNames && typeof currentNames === 'object' && Array.isArray(currentBodies)) {
-        for (const [name, index] of Object.entries(currentNames)) {
+        const currentSorted = Object.entries(currentNames)
+            .map(([rawName, rawIdx]) => [String(rawName ?? ''), Number(rawIdx)])
+            .filter(([name, idx]) => Boolean(name.trim()) && Number.isInteger(idx) && idx >= 0)
+            .sort((a, b) => a[1] - b[1]);
+        for (const [name, index] of currentSorted) {
+            if (!currentNameSet.has(name)) {
+                currentNameSet.add(name);
+                currentOrderedNames.push(name);
+            }
             const existing = peekPresetSlot(currentBodies, index);
-            if (name && existing && typeof existing === 'object') {
+            if (existing && typeof existing === 'object') {
                 existingByName.set(name, existing);
             }
         }
     }
 
-    const names = normalizePresetNameIndexMap(nextNamesInput ?? currentNames);
-    const nameAtIndex = new Map();
-    for (const [name, index] of Object.entries(names)) {
-        nameAtIndex.set(index, name);
-    }
+    const deletedSet = preserveExisting
+        ? buildEffectiveDeletedSet(resolvedApiId, currentNameSet, deletedNames)
+        : new Set();
 
-    const bodies = Array.isArray(nextBodiesInput)
-        ? nextBodiesInput.map((item, index) => {
+    const rawNamesMap = normalizePresetNameIndexMap(nextNamesInput ?? currentNames);
+    const hasBodiesInput = Array.isArray(nextBodiesInput);
+    const hasPreservedMissingNames = preserveExisting && currentOrderedNames.some(
+        (name) => !deletedSet.has(name) && !Object.prototype.hasOwnProperty.call(rawNamesMap, name),
+    );
+    const shouldPopulateBodies = hasBodiesInput || (preserveExisting && (existingByName.size > 0 || (hasPreservedMissingNames && Array.isArray(currentBodies) && currentBodies.length > 0)));
+    const names = {};
+    const nameAtIndex = new Map();
+    const bodies = [];
+
+    if (deletedSet.size === 0 && !shouldPopulateBodies) {
+        Object.assign(names, rawNamesMap);
+        for (const [name, index] of Object.entries(names)) {
+            nameAtIndex.set(index, name);
+        }
+    } else if (deletedSet.size === 0 && hasBodiesInput) {
+        Object.assign(names, rawNamesMap);
+        for (const [name, index] of Object.entries(names)) {
+            nameAtIndex.set(index, name);
+        }
+        for (let index = 0; index < nextBodiesInput.length; index += 1) {
             if (preserveExisting) {
                 const candidate = Array.isArray(nextNamesInput)
-                    ? String(nextNamesInput[index] ?? '').trim()
+                    ? String(nextNamesInput[index] ?? '')
                     : nameAtIndex.get(index);
                 if (candidate && existingByName.has(candidate)) {
-                    return existingByName.get(candidate);
+                    bodies.push(existingByName.get(candidate));
+                    continue;
                 }
             }
-            if (typeof item === 'string') {
-                return JSON.parse(item);
+            bodies.push(parsePresetBodyItem(nextBodiesInput[index]));
+        }
+    } else {
+        const sortedEntries = Object.entries(rawNamesMap).sort((a, b) => a[1] - b[1]);
+        for (const [name, rawIndex] of sortedEntries) {
+            if (deletedSet.has(name)) {
+                continue;
             }
-            if (item && typeof item === 'object' && !Array.isArray(item)) {
-                return item;
+            const nextIndex = shouldPopulateBodies ? bodies.length : Object.keys(names).length;
+            names[name] = nextIndex;
+            nameAtIndex.set(nextIndex, name);
+            if (shouldPopulateBodies) {
+                if (preserveExisting && existingByName.has(name)) {
+                    bodies.push(existingByName.get(name));
+                } else if (hasBodiesInput) {
+                    bodies.push(parsePresetBodyItem(nextBodiesInput[rawIndex]));
+                } else {
+                    bodies.push(null);
+                }
             }
-            return null;
-        })
-        : [];
+        }
+    }
 
     if (preserveExisting) {
-        for (const [name, existingBody] of existingByName.entries()) {
-            if (!(name in names)) {
-                bodies.push(existingBody);
+        for (const name of currentOrderedNames) {
+            if (deletedSet.has(name) || name in names) {
+                continue;
+            }
+            if (shouldPopulateBodies) {
+                bodies.push(existingByName.has(name) ? existingByName.get(name) : null);
                 names[name] = bodies.length - 1;
                 nameAtIndex.set(bodies.length - 1, name);
+            } else {
+                const nextIndex = Object.keys(names).length;
+                names[name] = nextIndex;
+                nameAtIndex.set(nextIndex, name);
             }
         }
     }
@@ -235,45 +481,76 @@ export function hydrateOrderedPresetEntries({
     nextBodiesInput,
     preserveExisting = false,
     lazy = null,
+    apiId = lazy?.apiId,
+    deletedNames = null,
 } = {}) {
+    const resolvedApiId = normalizeTrackedPresetApiId(apiId);
+    if (!preserveExisting && resolvedApiId) {
+        clearDeletedPresetTombstones(resolvedApiId);
+    }
+
+    const currentNameSet = new Set();
+    const currentOrderedNames = [];
     const existingByName = new Map();
     if (preserveExisting && Array.isArray(currentNames) && Array.isArray(currentBodies)) {
         for (let index = 0; index < currentNames.length; index += 1) {
             const name = currentNames[index];
+            if (typeof name !== 'string' || !name.trim()) {
+                continue;
+            }
+            if (!currentNameSet.has(name)) {
+                currentNameSet.add(name);
+                currentOrderedNames.push(name);
+            }
             const existing = peekPresetSlot(currentBodies, index);
-            if (typeof name === 'string' && name && existing && typeof existing === 'object') {
+            if (existing && typeof existing === 'object') {
                 existingByName.set(name, existing);
             }
         }
     }
 
-    const names = Array.isArray(nextNamesInput) ? [...nextNamesInput] : [];
-    const bodies = Array.isArray(nextBodiesInput)
-        ? nextBodiesInput.map((item, index) => {
-            if (preserveExisting) {
-                const name = names[index];
-                if (typeof name === 'string' && name && existingByName.has(name)) {
-                    return existingByName.get(name);
-                }
+    const deletedSet = preserveExisting
+        ? buildEffectiveDeletedSet(resolvedApiId, currentNameSet, deletedNames)
+        : new Set();
+
+    const rawNames = Array.isArray(nextNamesInput) ? nextNamesInput : [];
+    const rawNameSet = new Set(rawNames);
+    const hasBodiesInput = Array.isArray(nextBodiesInput);
+    const hasPreservedMissingNames = preserveExisting && currentOrderedNames.some(
+        (name) => !deletedSet.has(name) && !rawNameSet.has(name),
+    );
+    const shouldPopulateBodies = hasBodiesInput || (preserveExisting && (existingByName.size > 0 || (hasPreservedMissingNames && Array.isArray(currentBodies) && currentBodies.length > 0)));
+    const names = [];
+    const bodies = [];
+
+    for (let index = 0; index < rawNames.length; index += 1) {
+        const name = rawNames[index];
+        if (typeof name === 'string' && name.trim() && deletedSet.has(name)) {
+            continue;
+        }
+        names.push(name);
+        if (shouldPopulateBodies) {
+            if (preserveExisting && typeof name === 'string' && name && existingByName.has(name)) {
+                bodies.push(existingByName.get(name));
+            } else if (hasBodiesInput) {
+                bodies.push(parsePresetBodyItem(nextBodiesInput[index]));
+            } else {
+                bodies.push(null);
             }
-            if (typeof item === 'string') {
-                return JSON.parse(item);
-            }
-            if (item && typeof item === 'object' && !Array.isArray(item)) {
-                return item;
-            }
-            return null;
-        })
-        : [];
+        }
+    }
 
     if (preserveExisting) {
         const presentNames = new Set(names);
-        for (const [name, existingBody] of existingByName.entries()) {
-            if (!presentNames.has(name)) {
-                names.push(name);
-                bodies.push(existingBody);
-                presentNames.add(name);
+        for (const name of currentOrderedNames) {
+            if (deletedSet.has(name) || presentNames.has(name)) {
+                continue;
             }
+            names.push(name);
+            if (shouldPopulateBodies) {
+                bodies.push(existingByName.has(name) ? existingByName.get(name) : null);
+            }
+            presentNames.add(name);
         }
     }
 

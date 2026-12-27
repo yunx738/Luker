@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, test, expect, jest, beforeEach, afterEach } from '@jest/globals';
 import { importFromUrl } from '../../src/skills/url-import.js';
 import { createSkillRepository } from '../../src/skills/repository.js';
 import { promises as fs } from 'node:fs';
@@ -15,17 +15,17 @@ describe('url-import (validation paths)', () => {
 
     afterEach(async () => { await fs.rm(tmpRoot, { recursive: true, force: true }); });
 
-    test('rejects non-https URL', async () => {
-        await expect(importFromUrl({
-            url: 'http://example.com/SKILL.md',
-            targetScope: { kind: 'global' },
-            repository: repo,
-        })).rejects.toThrow(/https/i);
+    test('rejects non-http(s) URL', async () => {
         await expect(importFromUrl({
             url: 'file:///etc/passwd',
             targetScope: { kind: 'global' },
             repository: repo,
-        })).rejects.toThrow(/https/i);
+        })).rejects.toThrow(/http:\/\/ and https:\/\//i);
+        await expect(importFromUrl({
+            url: 'ftp://example.com/SKILL.md',
+            targetScope: { kind: 'global' },
+            repository: repo,
+        })).rejects.toThrow(/http:\/\/ and https:\/\//i);
     });
 
     test('rejects non-string URL', async () => {
@@ -33,7 +33,7 @@ describe('url-import (validation paths)', () => {
             url: null,
             targetScope: { kind: 'global' },
             repository: repo,
-        })).rejects.toThrow(/https/i);
+        })).rejects.toThrow(/http:\/\/ and https:\/\//i);
     });
 });
 
@@ -57,7 +57,7 @@ describe('url-import (body validation via fetch stub)', () => {
     });
 
     test('rejects non-frontmatter body', async () => {
-        global.fetch = async () => ({
+        const fetchImpl = async () => ({
             ok: true, status: 200,
             text: async () => '<html>not a skill</html>',
         });
@@ -65,12 +65,13 @@ describe('url-import (body validation via fetch stub)', () => {
             url: 'https://example.com/x.md',
             targetScope: { kind: 'global' },
             repository: repo,
+            fetchImpl,
         })).rejects.toThrow(/frontmatter/i);
     });
 
     test('rejects oversized body', async () => {
         const huge = '---\nname: x\ndescription: y\n---\n' + 'x'.repeat(600 * 1024);
-        global.fetch = async () => ({
+        const fetchImpl = async () => ({
             ok: true, status: 200,
             text: async () => huge,
         });
@@ -78,23 +79,110 @@ describe('url-import (body validation via fetch stub)', () => {
             url: 'https://example.com/x.md',
             targetScope: { kind: 'global' },
             repository: repo,
+            fetchImpl,
         })).rejects.toThrow(/exceeds/);
     });
 
-    test('propagates non-2xx HTTP status', async () => {
-        global.fetch = async () => ({
+    test('rejects redirect to non-http(s) URL', async () => {
+        const fetchImpl = async () => ({
+            ok: false, status: 302,
+            headers: new Map([['location', 'file:///etc/passwd']]),
+        });
+        await expect(importFromUrl({
+            url: 'https://example.com/skill.md',
+            targetScope: { kind: 'global' },
+            repository: repo,
+            fetchImpl,
+        })).rejects.toThrow(/http:\/\/ and https:\/\//i);
+    });
+
+    test('allows http:// URLs and passes untrusted request agent', async () => {
+        let seenOptions = null;
+        const fetchImpl = async (_url, opts) => {
+            seenOptions = opts;
+            return {
+                ok: true, status: 200,
+                text: async () => '---\nname: from-http-url\ndescription: imported over http\n---\nbody\n',
+            };
+        };
+        const result = await importFromUrl({
+            url: 'http://skills.internal:8080/SKILL.md',
+            targetScope: { kind: 'global' },
+            repository: repo,
+            fetchImpl,
+        });
+        expect(result.name).toBe('from-http-url');
+        expect(result.conflict).toBe('new');
+        expect(seenOptions).toMatchObject({ redirect: 'manual' });
+        expect('agent' in seenOptions).toBe(true);
+    });
+
+    test('propagates non-2xx HTTP status and destroys response body', async () => {
+        const destroyBody = jest.fn();
+        const fetchImpl = async () => ({
             ok: false, status: 404,
+            body: { destroy: destroyBody },
             text: async () => 'not found',
         });
         await expect(importFromUrl({
             url: 'https://example.com/missing.md',
             targetScope: { kind: 'global' },
             repository: repo,
+            fetchImpl,
         })).rejects.toThrow(/HTTP 404/);
+        expect(destroyBody).toHaveBeenCalledTimes(1);
+    });
+
+    test('destroys redirect response bodies across 302 hops and on missing Location errors', async () => {
+        const firstHopDestroy = jest.fn();
+        const seenUrls = [];
+        const fetchImpl = async (reqUrl) => {
+            seenUrls.push(reqUrl);
+            if (seenUrls.length === 1) {
+                return {
+                    ok: false,
+                    status: 302,
+                    headers: new Map([['location', 'https://cdn.example.com/SKILL.md']]),
+                    body: { destroy: firstHopDestroy },
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: async () => '---\nname: redirected-skill\ndescription: followed 302\n---\nbody\n',
+            };
+        };
+
+        const result = await importFromUrl({
+            url: 'https://example.com/latest/SKILL.md',
+            targetScope: { kind: 'global' },
+            repository: repo,
+            fetchImpl,
+        });
+        expect(result).toEqual({ name: 'redirected-skill', conflict: 'new' });
+        expect(seenUrls).toEqual([
+            'https://example.com/latest/SKILL.md',
+            'https://cdn.example.com/SKILL.md',
+        ]);
+        expect(firstHopDestroy).toHaveBeenCalledTimes(1);
+
+        const missingLocDestroy = jest.fn();
+        await expect(importFromUrl({
+            url: 'https://example.com/broken-redirect',
+            targetScope: { kind: 'global' },
+            repository: repo,
+            fetchImpl: async () => ({
+                ok: false,
+                status: 302,
+                headers: new Map(),
+                body: { destroy: missingLocDestroy },
+            }),
+        })).rejects.toThrow(/missing Location/);
+        expect(missingLocDestroy).toHaveBeenCalledTimes(1);
     });
 
     test('installs valid SKILL.md', async () => {
-        global.fetch = async () => ({
+        const fetchImpl = async () => ({
             ok: true, status: 200,
             text: async () => '---\nname: from-url\ndescription: imported\n---\nbody\n',
         });
@@ -102,6 +190,7 @@ describe('url-import (body validation via fetch stub)', () => {
             url: 'https://example.com/skill.md',
             targetScope: { kind: 'global' },
             repository: repo,
+            fetchImpl,
         });
         expect(result.name).toBe('from-url');
         expect(result.conflict).toBe('new');

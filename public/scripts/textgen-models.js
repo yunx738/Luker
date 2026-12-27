@@ -1,5 +1,4 @@
 import { DOMPurify } from '../lib.js';
-import { isMobile } from './RossAscends-mods.js';
 import { amount_gen, eventSource, event_types, getRequestHeaders, max_context, online_status, setGenerationParamsFromPreset } from '../script.js';
 import { textgenerationwebui_settings as textgen_settings, textgen_types } from './textgen-settings.js';
 import { tokenizers } from './tokenizers.js';
@@ -7,7 +6,8 @@ import { renderTemplateAsync } from './templates.js';
 import { POPUP_TYPE, callGenericPopup } from './popup.js';
 import { t } from './i18n.js';
 import { accountStorage } from './util/AccountStorage.js';
-import { localizePagination, PAGINATION_TEMPLATE, textValueMatcher } from './utils.js';
+import { enhanceLukerSelect, syncLukerSelect } from './lens-shared/select.js';
+import { compareIgnoreCaseAndAccents, localizePagination, PAGINATION_TEMPLATE } from './utils.js';
 
 let mancerModels = [];
 let togetherModels = [];
@@ -32,83 +32,137 @@ const OPENROUTER_PROVIDERS = [
     // Their docs no longer displays the list, which had "super dead" ones at top, thankfully gone from /v1/providers
     'AI21',
     'AionLabs',
-    'Alibaba',
     'AkashML',
+    'Alibaba',
     'Amazon Bedrock',
     'Amazon Nova',
     'Ambient',
+    'Ant Digital',
     'Anthropic',
+    'Anyscale',
     'Arcee AI',
+    'AssemblyAI',
     'AtlasCloud',
     'Avian',
     'Azure',
     'Baidu',
     'BaseTen',
     'Black Forest Labs',
+    'Celeris',
     'Cerebras',
     'Chutes',
     'Cirrascale',
     'Clarifai',
+    'Claude Platform on AWS',
     'Cloudflare',
     'Cohere',
+    'Confidential AI',
+    'CoreWeave',
+    'Cosine',
     'Crucible',
     'Crusoe',
+    'Darkbloom',
+    'Databricks',
+    'Decart',
+    'Deepgram',
     'DeepInfra',
     'DeepSeek',
     'DekaLLM',
+    'DigitalOcean',
+    'Doubleword',
+    'ElevenLabs',
     'FakeProvider',
     'Featherless',
     'Fireworks',
+    'Fish Audio',
     'Friendli',
     'GMICloud',
     'Google',
     'Google AI Studio',
     'Groq',
+    'HeyGen',
     'Hyperbolic',
     'Inception',
     'Inceptron',
+    'Inferact vLLM',
     'InferenceNet',
     'Infermatic',
     'Inflection',
+    'Inworld',
     'Io Net',
     'Ionstream',
+    'Juice',
+    'Krea',
+    'KT',
+    'LangChain',
     'Liquid',
+    'Makora',
     'Mancer 2',
     'Mara',
+    'Meta',
     'Minimax',
     'Mistral',
+    'Modal',
     'ModelRun',
     'Modular',
     'Moonshot AI',
     'Morph',
-    'NCompass',
+    'Near AI',
     'Nebius',
     'Nex AGI',
     'NextBit',
     'Novita',
+    'Nscale',
     'Nvidia',
+    'Ollama',
     'OpenAI',
     'OpenInference',
+    'Ornn',
+    'Parallel',
     'Parasail',
+    'Pareto Inference',
+    'ParetoAlpha',
+    'Particle AI',
+    'Pearl Research',
     'Perceptron',
     'Perplexity',
     'Phala',
     'Poolside',
+    'PrimaLabs',
+    'PrimeIntellect',
+    'Quiver',
     'Recraft',
+    'Recursive',
+    'Reflection',
     'Reka',
     'Relace',
+    'Respan',
+    'River',
+    'Runway',
+    'Sail Research',
+    'Sakana AI',
     'SambaNova',
+    'ScaleDown',
     'Seed',
     'SiliconFlow',
     'Sourceful',
+    'Speechify',
     'Stealth',
     'StepFun',
     'StreamLake',
+    'Subquadratic',
     'Switchpoint',
+    'Tencent',
+    'Tenstorrent',
+    'Thinking Machines',
+    'Tinfoil',
     'Together',
+    'TypeSafe',
+    'Unbiased',
     'Upstage',
     'Venice',
-    'WandB',
+    'VoyageAI by MongoDB',
+    'Wafer',
     'xAI',
     'Xiaomi',
     'Z.AI',
@@ -120,6 +174,14 @@ const OPENROUTER_PROVIDERS = [
  * @type {{id: string, label: string}[]}
  */
 const NANOGPT_PROVIDERS = [
+    {
+        'id': 'aionlabs',
+        'label': 'Aion',
+    },
+    {
+        'id': 'aoru',
+        'label': 'Aoru AI',
+    },
     {
         'id': 'akash',
         'label': 'Akash',
@@ -133,8 +195,20 @@ const NANOGPT_PROVIDERS = [
         'label': 'Ambient',
     },
     {
+        'id': 'anthropic',
+        'label': 'Anthropic',
+    },
+    {
         'id': 'arliai',
         'label': 'ArliAI',
+    },
+    {
+        'id': 'aster',
+        'label': 'Aster',
+    },
+    {
+        'id': 'aster-fast',
+        'label': 'Aster Fast',
     },
     {
         'id': 'atlascloud',
@@ -165,16 +239,20 @@ const NANOGPT_PROVIDERS = [
         'label': 'Chutes',
     },
     {
-        'id': 'clarifai',
-        'label': 'Clarifai',
-    },
-    {
         'id': 'cloudflare',
         'label': 'Cloudflare',
     },
     {
+        'id': 'coreweave',
+        'label': 'CoreWeave',
+    },
+    {
         'id': 'crusoe',
         'label': 'Crusoe',
+    },
+    {
+        'id': 'decart',
+        'label': 'Decart',
     },
     {
         'id': 'dekallm',
@@ -185,28 +263,252 @@ const NANOGPT_PROVIDERS = [
         'label': 'DeepInfra',
     },
     {
+        'id': 'deepinfra-flex',
+        'label': 'DeepInfra Flex',
+    },
+    {
         'id': 'deepseek',
         'label': 'DeepSeek',
+    },
+    {
+        'id': 'darkbloom',
+        'label': 'Darkbloom',
+    },
+    {
+        'id': 'engy',
+        'label': 'EngyAI',
     },
     {
         'id': 'fireworks',
         'label': 'Fireworks',
     },
     {
+        'id': 'fireworks-fast',
+        'label': 'Fireworks Fast',
+    },
+    {
         'id': 'friendli',
         'label': 'Friendli',
+    },
+    {
+        'id': 'gerra',
+        'label': 'Gerra',
+    },
+    {
+        'id': 'ionos',
+        'label': 'IONOS',
+    },
+    {
+        'id': 'gonkaai',
+        'label': 'Gonka24',
+    },
+    {
+        'id': 'netra',
+        'label': 'Netra Runtime',
+    },
+    {
+        'id': 'hyperfusion',
+        'label': 'Hyperfusion',
+    },
+    {
+        'id': 'entrim',
+        'label': 'Entrim',
+    },
+    {
+        'id': 'unrestricted',
+        'label': 'Unrestricted',
+    },
+    {
+        'id': 'runanywhere',
+        'label': 'RunAnywhere (Wally)',
+    },
+    {
+        'id': 'runanywhere-fast',
+        'label': 'RunAnywhere Fast (Wally)',
+    },
+    {
+        'id': 'abliteratedllm',
+        'label': 'AbliteratedLLM',
+    },
+    {
+        'id': 'pearl',
+        'label': 'Pearl Research (direct ZDR)',
+    },
+    {
+        'id': 'creekside',
+        'label': 'Creekside Compute',
+    },
+    {
+        'id': 'coralbricks',
+        'label': 'CoralBricks',
+    },
+    {
+        'id': 'coralbricks-standard',
+        'label': 'CoralBricks Standard',
+    },
+    {
+        'id': 'coralbricks-value',
+        'label': 'CoralBricks Value',
+    },
+    {
+        'id': 'orcarouter',
+        'label': 'OrcaRouter',
+    },
+    {
+        'id': 'autoloops',
+        'label': 'Autoloops',
     },
     {
         'id': 'gmicloud',
         'label': 'GMICloud',
     },
     {
-        'id': 'lilac',
-        'label': 'Lilac',
+        'id': 'river',
+        'label': 'River',
+    },
+    {
+        'id': 'nex-agi',
+        'label': 'Nex AGI',
+    },
+    {
+        'id': 'anyscale',
+        'label': 'AnyScale',
+    },
+    {
+        'id': 'confidential-ai',
+        'label': 'Confidential AI',
+    },
+    {
+        'id': 'cohere',
+        'label': 'Cohere',
+    },
+    {
+        'id': 'makora',
+        'label': 'Makora',
+    },
+    {
+        'id': 'pearl-research',
+        'label': 'Pearl Research',
+    },
+    {
+        'id': 'inferact',
+        'label': 'Inferact',
+    },
+    {
+        'id': 'kt',
+        'label': 'KT',
+    },
+    {
+        'id': 'aptos',
+        'label': 'Aptos Labs',
+    },
+    {
+        'id': 'arnict',
+        'label': 'Arnict',
+    },
+    {
+        'id': 'kitani',
+        'label': 'Kitani',
+    },
+    {
+        'id': 'lucidity',
+        'label': 'Lucidity',
+    },
+    {
+        'id': 'sable',
+        'label': 'Sable',
+    },
+    {
+        'id': 'publicai',
+        'label': 'Public AI',
+    },
+    {
+        'id': 'munito',
+        'label': 'Munito',
+    },
+    {
+        'id': 'discretestack',
+        'label': 'DiscreteStack',
+    },
+    {
+        'id': 'mango',
+        'label': 'Mango Inference',
+    },
+    {
+        'id': 'asari',
+        'label': 'Asari AI',
+    },
+    {
+        'id': 'asari-flex',
+        'label': 'Asari AI Flex',
+    },
+    {
+        'id': 'cambrian',
+        'label': 'Cambrian',
+    },
+    {
+        'id': 'valfather',
+        'label': 'Valfather',
+    },
+    {
+        'id': 'qufas',
+        'label': 'Qufas AI',
+    },
+    {
+        'id': 'fiftyx',
+        'label': '50X',
+    },
+    {
+        'id': 'primaera',
+        'label': 'Prima Era',
+    },
+    {
+        'id': 'inworld',
+        'label': 'Inworld',
+    },
+    {
+        'id': 'routerhub',
+        'label': 'RouterHub',
+    },
+    {
+        'id': 'minima',
+        'label': 'Minima',
+    },
+    {
+        'id': 'openscale',
+        'label': 'OpenScale',
+    },
+    {
+        'id': 'empiriolabs',
+        'label': 'EmpirioLabs AI',
+    },
+    {
+        'id': 'heabsy',
+        'label': 'Heabsy',
+    },
+    {
+        'id': 'scx',
+        'label': 'SCX (Global)',
+    },
+    {
+        'id': 'scx-eu',
+        'label': 'SCX (EU only)',
+    },
+    {
+        'id': 'scx-fast',
+        'label': 'SCX Fast',
     },
     {
         'id': 'google',
-        'label': 'Google',
+        'label': 'Google Vertex',
+    },
+    {
+        'id': 'googlenative',
+        'label': 'Google AI Studio',
+    },
+    {
+        'id': 'greenference',
+        'label': 'Greenference',
     },
     {
         'id': 'groq',
@@ -225,6 +527,10 @@ const NANOGPT_PROVIDERS = [
         'label': 'Inceptron',
     },
     {
+        'id': 'inference-net',
+        'label': 'InferenceNet',
+    },
+    {
         'id': 'mancer',
         'label': 'Mancer',
     },
@@ -237,8 +543,28 @@ const NANOGPT_PROVIDERS = [
         'label': 'MegaNova',
     },
     {
+        'id': 'meta',
+        'label': 'Meta',
+    },
+    {
+        'id': 'mixlayer',
+        'label': 'Mixlayer',
+    },
+    {
         'id': 'minimax',
         'label': 'MiniMax',
+    },
+    {
+        'id': 'mistral',
+        'label': 'Mistral',
+    },
+    {
+        'id': 'modal',
+        'label': 'Modal',
+    },
+    {
+        'id': 'modal-fast',
+        'label': 'Modal Fast',
     },
     {
         'id': 'modelrun',
@@ -253,6 +579,10 @@ const NANOGPT_PROVIDERS = [
         'label': 'Morph',
     },
     {
+        'id': 'morph-fast',
+        'label': 'Morph Fast',
+    },
+    {
         'id': 'ncompass',
         'label': 'NCompass',
     },
@@ -265,8 +595,16 @@ const NANOGPT_PROVIDERS = [
         'label': 'NeuralWatt',
     },
     {
+        'id': 'neuralwatt-fast',
+        'label': 'NeuralWatt Fast',
+    },
+    {
+        'id': 'neuralwatt-flex',
+        'label': 'NeuralWatt Flex',
+    },
+    {
         'id': 'tensorix',
-        'label': 'Tensorix',
+        'label': 'TensorX',
     },
     {
         'id': 'nextbit',
@@ -277,16 +615,100 @@ const NANOGPT_PROVIDERS = [
         'label': 'Novita',
     },
     {
+        'id': 'openai',
+        'label': 'OpenAI',
+    },
+    {
+        'id': 'ollama',
+        'label': 'Ollama',
+    },
+    {
+        'id': 'particle',
+        'label': 'Particle AI',
+    },
+    {
         'id': 'parasail',
         'label': 'Parasail',
+    },
+    {
+        'id': 'parasail-fast',
+        'label': 'Parasail Fast',
+    },
+    {
+        'id': 'pareto',
+        'label': 'Pareto Inference',
+    },
+    {
+        'id': 'ormiston',
+        'label': 'Ormiston Special Computing',
+    },
+    {
+        'id': 'astorias',
+        'label': 'Astorias',
+    },
+    {
+        'id': 'tokenwatt',
+        'label': 'TokenWatt',
     },
     {
         'id': 'phala',
         'label': 'Phala',
     },
     {
+        'id': 'plubo',
+        'label': 'Plubo AI',
+    },
+    {
+        'id': 'primalabs',
+        'label': 'PrimaLabs',
+    },
+    {
+        'id': 'primeintellect',
+        'label': 'PrimeIntellect',
+    },
+    {
+        'id': 'pokee',
+        'label': 'Pokee',
+    },
+    {
+        'id': 'abliteration',
+        'label': 'Abliteration.ai',
+    },
+    {
         'id': 'redpill',
         'label': 'Redpill',
+    },
+    {
+        'id': 'reka',
+        'label': 'Reka',
+    },
+    {
+        'id': 'relace',
+        'label': 'Relace',
+    },
+    {
+        'id': 'runware',
+        'label': 'Runware',
+    },
+    {
+        'id': 'sailresearch-asap',
+        'label': 'Sail Research (ASAP)',
+    },
+    {
+        'id': 'sailresearch-priority',
+        'label': 'Sail Research (Priority)',
+    },
+    {
+        'id': 'sailresearch-standard',
+        'label': 'Sail Research (Standard)',
+    },
+    {
+        'id': 'nodecode',
+        'label': 'Nodecode',
+    },
+    {
+        'id': 'lyber',
+        'label': 'Lyber',
     },
     {
         'id': 'sambanova',
@@ -305,6 +727,10 @@ const NANOGPT_PROVIDERS = [
         'label': 'StreamLake',
     },
     {
+        'id': 'tencent',
+        'label': 'Tencent Cloud',
+    },
+    {
         'id': 'tinfoil',
         'label': 'Tinfoil',
     },
@@ -314,19 +740,27 @@ const NANOGPT_PROVIDERS = [
     },
     {
         'id': 'uomi',
-        'label': 'UOMI',
+        'label': 'Uomi',
     },
     {
         'id': 'venice',
         'label': 'Venice',
     },
     {
+        'id': 'wandb',
+        'label': 'Weights & Biases',
+    },
+    {
         'id': 'wafer',
         'label': 'Wafer',
     },
     {
-        'id': 'wandb',
-        'label': 'Weights & Biases',
+        'id': 'wafer-us',
+        'label': 'Wafer US',
+    },
+    {
+        'id': 'xai',
+        'label': 'SpaceXAI',
     },
     {
         'id': 'xiaomi',
@@ -335,6 +769,10 @@ const NANOGPT_PROVIDERS = [
     {
         'id': 'zai',
         'label': 'Z.AI',
+    },
+    {
+        'id': 'zenmux',
+        'label': 'ZenMux',
     },
 ];
 
@@ -378,7 +816,7 @@ export async function syncOpenRouterProvidersForModel(modelId, providersSelector
 
     if (!modelId || !modelId.includes('/')) {
         $providers.find('option').prop('disabled', false);
-        $providers.trigger('change.select2');
+        $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
         refreshWarningState();
         return;
     }
@@ -399,7 +837,7 @@ export async function syncOpenRouterProvidersForModel(modelId, providersSelector
 
         if (!Array.isArray(providerNames) || providerNames.length === 0) {
             $providers.find('option').prop('disabled', false);
-            $providers.trigger('change.select2');
+            $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
             refreshWarningState();
             return;
         }
@@ -409,7 +847,7 @@ export async function syncOpenRouterProvidersForModel(modelId, providersSelector
             $(this).prop('disabled', !isAvailable);
         });
 
-        $providers.trigger('change.select2');
+        $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
         refreshWarningState();
     } catch (error) {
         console.error('Failed to fetch OpenRouter providers for model', error);
@@ -426,7 +864,7 @@ export async function syncNanoGptProvidersForModel(modelId, providersSelector) {
 
     if (!modelId) {
         $providers.find('option').prop('disabled', false);
-        $providers.trigger('change.select2');
+        $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
         refreshWarningState();
         return;
     }
@@ -450,7 +888,8 @@ export async function syncNanoGptProvidersForModel(modelId, providersSelector) {
             $providers.find('option').each(function () {
                 $(this).prop('disabled', Boolean($(this).val()));
             });
-            $providers.trigger('change').trigger('change.select2');
+            $providers.trigger('change');
+            $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
             refreshWarningState();
             return;
         }
@@ -461,7 +900,7 @@ export async function syncNanoGptProvidersForModel(modelId, providersSelector) {
             $(this).prop('disabled', !isAvailable);
         });
 
-        $providers.trigger('change.select2');
+        $providers.each((_, el) => syncLukerSelect(/** @type {HTMLSelectElement} */ (el)));
         refreshWarningState();
     } catch (error) {
         console.error('Failed to fetch NanoGPT providers for model', error);
@@ -501,6 +940,7 @@ export async function loadOllamaModels(data) {
         option.selected = model.id === textgen_settings.ollama_model;
         $('#ollama_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('ollama_model')));
 }
 
 export async function loadTabbyModels(data) {
@@ -525,6 +965,7 @@ export async function loadTabbyModels(data) {
         option.selected = model.id === textgen_settings.tabby_model;
         $('#tabby_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('tabby_model')));
 }
 
 export async function loadLlamaCppModels(data) {
@@ -549,6 +990,7 @@ export async function loadLlamaCppModels(data) {
         option.selected = model.id === textgen_settings.llamacpp_model;
         $('#llamacpp_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('llamacpp_model')));
 }
 
 export async function loadTogetherAIModels(data) {
@@ -577,6 +1019,7 @@ export async function loadTogetherAIModels(data) {
         option.selected = model.id === textgen_settings.togetherai_model;
         $('#model_togetherai_select').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('model_togetherai_select')));
 }
 
 export async function loadInfermaticAIModels(data) {
@@ -604,6 +1047,7 @@ export async function loadInfermaticAIModels(data) {
         option.selected = model.id === textgen_settings.infermaticai_model;
         $('#model_infermaticai_select').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('model_infermaticai_select')));
 }
 
 export function loadGenericModels(data) {
@@ -644,6 +1088,7 @@ export function loadGenericModels(data) {
             selected: true,
         }));
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('generic_model_select')));
 }
 
 export async function loadDreamGenModels(data) {
@@ -670,6 +1115,7 @@ export async function loadDreamGenModels(data) {
         option.selected = model.id === textgen_settings.dreamgen_model;
         $('#model_dreamgen_select').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('model_dreamgen_select')));
 }
 
 export async function loadMancerModels(data) {
@@ -693,6 +1139,7 @@ export async function loadMancerModels(data) {
         option.selected = model.id === textgen_settings.mancer_model;
         $('#mancer_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('mancer_model')));
 }
 
 export async function loadOpenRouterModels(data) {
@@ -716,6 +1163,7 @@ export async function loadOpenRouterModels(data) {
         option.selected = model.id === textgen_settings.openrouter_model;
         $('#openrouter_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('openrouter_model')));
 
     // Calculate the cost of the selected model + update on settings change
     calculateOpenRouterCost();
@@ -742,6 +1190,7 @@ export async function loadVllmModels(data) {
         option.selected = model.id === textgen_settings.vllm_model;
         $('#vllm_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('vllm_model')));
 }
 
 export async function loadAphroditeModels(data) {
@@ -764,6 +1213,7 @@ export async function loadAphroditeModels(data) {
         option.selected = model.id === textgen_settings.aphrodite_model;
         $('#aphrodite_model').append(option);
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('aphrodite_model')));
 }
 
 let featherlessCurrentPage = 1;
@@ -877,32 +1327,22 @@ export async function loadFeatherlessModels(data) {
     }
 
     // Unset previously added listeners
-    $(searchBar).off('input');
-    $(sortOrderSelect).off('change');
-    $(classSelect).off('change');
-    $(categoriesSelect).off('change');
-
-    // Add event listener for input on the search bar
-    searchBar.addEventListener('input', function () {
+    $(searchBar).off('input.featherless').on('input.featherless', () => {
         applyFiltersAndSort();
     });
-
-    // Add event listener for the sort order select
-    sortOrderSelect.addEventListener('change', function () {
+    $(sortOrderSelect).off('change.featherless').on('change.featherless', () => {
         applyFiltersAndSort();
     });
-
-    // Add event listener for the class select
-    classSelect.addEventListener('change', function () {
+    $(classSelect).off('change.featherless').on('change.featherless', () => {
         applyFiltersAndSort();
     });
-
-    categoriesSelect.addEventListener('change', function () {
+    $(categoriesSelect).off('change.featherless').on('change.featherless', () => {
         applyFiltersAndSort();
     });
 
     // Function to populate class selection dropdown
     function populateClassSelection(models) {
+        $(classSelect).find('option:not(:first)').remove();
         const uniqueClasses = [...new Set(models.map(model => model.model_class).filter(Boolean))];  // Get unique class names
         uniqueClasses.sort((a, b) => a.localeCompare(b));
         uniqueClasses.forEach(className => {
@@ -999,7 +1439,9 @@ function onFeatherlessModelSelect(modelId) {
     textgen_settings.featherless_model = modelId;
     $('#featherless_model').val(modelId);
     $('#api_button_textgenerationwebui').trigger('click');
-    setGenerationParamsFromPreset({ max_length: model.context_length });
+    if (Number.isFinite(model?.context_length)) {
+        setGenerationParamsFromPreset({ max_length: model.context_length });
+    }
 }
 
 let featherlessIsGridView = false;  // Default state set to grid view
@@ -1031,7 +1473,9 @@ function onMancerModelSelect() {
     $('#api_button_textgenerationwebui').trigger('click');
 
     const limits = mancerModels.find(x => x.id === modelId)?.limits;
-    setGenerationParamsFromPreset({ max_length: limits.context });
+    if (Number.isFinite(limits?.context)) {
+        setGenerationParamsFromPreset({ max_length: limits.context });
+    }
 }
 
 function onTogetherModelSelect() {
@@ -1039,7 +1483,9 @@ function onTogetherModelSelect() {
     textgen_settings.togetherai_model = modelName;
     $('#api_button_textgenerationwebui').trigger('click');
     const model = togetherModels.find(x => x.id === modelName);
-    setGenerationParamsFromPreset({ max_length: model.context_length });
+    if (Number.isFinite(model?.context_length)) {
+        setGenerationParamsFromPreset({ max_length: model.context_length });
+    }
 }
 
 function onInfermaticAIModelSelect() {
@@ -1047,7 +1493,9 @@ function onInfermaticAIModelSelect() {
     textgen_settings.infermaticai_model = modelName;
     $('#api_button_textgenerationwebui').trigger('click');
     const model = infermaticAIModels.find(x => x.id === modelName);
-    setGenerationParamsFromPreset({ max_length: model.context_length });
+    if (Number.isFinite(model?.context_length)) {
+        setGenerationParamsFromPreset({ max_length: model.context_length });
+    }
 }
 
 function onDreamGenModelSelect() {
@@ -1088,7 +1536,9 @@ function onOpenRouterModelSelect() {
     $('#api_button_textgenerationwebui').trigger('click');
     const model = openRouterModels.find(x => x.id === modelId);
     syncOpenRouterProvidersForModel(modelId, '#openrouter_providers_text');
-    setGenerationParamsFromPreset({ max_length: model.context_length });
+    if (Number.isFinite(model?.context_length)) {
+        setGenerationParamsFromPreset({ max_length: model.context_length });
+    }
 }
 
 function onVllmModelSelect() {
@@ -1216,7 +1666,7 @@ async function downloadOllamaModel() {
         const serverUrl = textgen_settings.server_urls[textgen_types.OLLAMA];
 
         if (!serverUrl) {
-            toastr.info('Please connect to an Ollama server first.');
+            toastr.info(t`Please connect to an Ollama server first.`);
             return;
         }
 
@@ -1228,7 +1678,7 @@ async function downloadOllamaModel() {
             return;
         }
 
-        toastr.info('Download may take a while, please wait...', 'Working on it');
+        toastr.info(t`Download may take a while, please wait...`, 'Working on it');
 
         const response = await fetch('/api/backends/text-completions/ollama/download', {
             method: 'POST',
@@ -1244,11 +1694,11 @@ async function downloadOllamaModel() {
         }
 
         // Force refresh the model list
-        toastr.success('Download complete. Please select the model from the dropdown.');
+        toastr.success(t`Download complete. Please select the model from the dropdown.`);
         $('#api_button_textgenerationwebui').trigger('click');
     } catch (err) {
         console.error(err);
-        toastr.error('Failed to download Ollama model. Please try again.');
+        toastr.error(t`Failed to download Ollama model. Please try again.`);
     }
 }
 
@@ -1257,7 +1707,7 @@ async function downloadTabbyModel() {
         const serverUrl = textgen_settings.server_urls[textgen_types.TABBY];
 
         if (online_status === 'no_connection' || !serverUrl) {
-            toastr.info('Please connect to a TabbyAPI server first.');
+            toastr.info(t`Please connect to a TabbyAPI server first.`);
             return;
         }
 
@@ -1271,12 +1721,12 @@ async function downloadTabbyModel() {
 
         const repoId = downloadHtml.find('input[name="hf_repo_id"]').val().toString();
         if (!repoId) {
-            toastr.error('A HuggingFace repo ID must be provided. Skipping Download.');
+            toastr.error(t`A HuggingFace repo ID must be provided. Skipping Download.`);
             return;
         }
 
         if (repoId.split('/').length !== 2) {
-            toastr.error('A HuggingFace repo ID must be formatted as Author/Name. Please try again.');
+            toastr.error(t`A HuggingFace repo ID must be formatted as Author/Name. Please try again.`);
             return;
         }
 
@@ -1298,7 +1748,7 @@ async function downloadTabbyModel() {
         params.api_server = serverUrl;
         params.api_type = textgen_settings.type;
 
-        toastr.info('Downloading. Check the Tabby console for progress reports.');
+        toastr.info(t`Downloading. Check the Tabby console for progress reports.`);
 
         const response = await fetch('/api/backends/text-completions/tabby/download', {
             method: 'POST',
@@ -1307,16 +1757,16 @@ async function downloadTabbyModel() {
         });
 
         if (response.status === 403) {
-            toastr.error('The provided key has invalid permissions. Please use an admin key for downloading.');
+            toastr.error(t`The provided key has invalid permissions. Please use an admin key for downloading.`);
             return;
         } else if (!response.ok) {
             throw new Error(response.statusText);
         }
 
-        toastr.success('Download complete.');
+        toastr.success(t`Download complete.`);
     } catch (err) {
         console.error(err);
-        toastr.error('Failed to download HuggingFace model in TabbyAPI. Please try again.');
+        toastr.error(t`Failed to download HuggingFace model in TabbyAPI. Please try again.`);
     }
 }
 
@@ -1377,9 +1827,10 @@ export function getCurrentOpenRouterModelTokenizer() {
 export function getCurrentDreamGenModelTokenizer() {
     const modelId = textgen_settings.dreamgen_model;
     const model = dreamGenModels.find(x => x.id === modelId);
-    if (model.id.startsWith('lucid-v1-medium') || model.id.startsWith('lucid-v1-base')) {
+    const id = model?.id ?? String(modelId || '');
+    if (id.startsWith('lucid-v1-medium') || id.startsWith('lucid-v1-base')) {
         return tokenizers.MISTRAL;
-    } else if (model.id.startsWith('lucid-v1-extra-large') || model.id.startsWith('lucid-v1-max')) {
+    } else if (id.startsWith('lucid-v1-extra-large') || id.startsWith('lucid-v1-max')) {
         return tokenizers.LLAMA3;
     } else {
         return tokenizers.MISTRAL;
@@ -1400,6 +1851,7 @@ function populateOpenRouterProviders() {
                 text: provider,
             }));
         }
+        syncLukerSelect(/** @type {HTMLSelectElement} */ (element));
     });
 }
 
@@ -1433,123 +1885,143 @@ export function initTextGenModels() {
             text: provider.label,
         }));
     }
+    syncLukerSelect(/** @type {HTMLSelectElement | undefined} */ (nanoGptProvidersSelect[0]));
 }
 
 export function initTextGenModelSelects() {
-    if (textGenModelSelectsInitialized || isMobile()) {
+    if (textGenModelSelectsInitialized) {
         return;
     }
 
     textGenModelSelectsInitialized = true;
-    const providersSelect = $('.openrouter_providers');
-    const nanoGptProvidersSelect = $('#nanogpt_provider');
 
-    $('#mancer_model').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getMancerModelTemplate,
-    });
-    $('#model_togetherai_select').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getTogetherModelTemplate,
-    });
-    $('#ollama_model').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-    });
-    $('#tabby_model').select2({
-        placeholder: t`[Currently loaded]`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        allowClear: true,
-    });
-    $('#llamacpp_model').select2({
-        placeholder: t`[Currently loaded]`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        allowClear: true,
-    });
-    $('#generic_model_select').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        allowClear: true,
-    });
-    $('#model_infermaticai_select').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getInfermaticAIModelTemplate,
-    });
-    $('#model_dreamgen_select').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getDreamGenModelTemplate,
-    });
-    $('#openrouter_model').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getOpenRouterModelTemplate,
-        matcher: textValueMatcher,
-    });
-    $('#vllm_model').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getVllmModelTemplate,
-    });
-    $('#aphrodite_model').select2({
-        placeholder: t`Select a model`,
-        searchInputPlaceholder: t`Search models...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        templateResult: getAphroditeModelTemplate,
-    });
-    $('.openrouter_quantizations').select2({
-        closeOnSelect: false,
-        placeholder: t`Select quantizations. No selection = all quantizations.`,
-        searchInputCssClass: 'text_pole',
-        searchInputPlaceholder: t`Search quantizations...`,
-        width: '100%',
-    });
-    providersSelect.select2({
-        sorter: data => data.sort((a, b) => a.text.localeCompare(b.text)),
-        placeholder: t`Select providers. No selection = all providers.`,
-        searchInputPlaceholder: t`Search providers...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
-        closeOnSelect: false,
-    });
-    providersSelect.on('select2:select', function (/** @type {any} */ evt) {
-        const element = evt.params.data.element;
-        const $element = $(element);
+    const matchModelTextOrValue = (query, item) => (
+        compareIgnoreCaseAndAccents(item.label, query, (a, b) => a.indexOf(b) > -1)
+        || compareIgnoreCaseAndAccents(item.value, query, (a, b) => a.indexOf(b) > -1)
+    );
+    const adaptModelTemplate = (templateFn) => (item) => {
+        const rendered = templateFn({
+            id: item.value,
+            text: item.label,
+            element: item.element,
+        });
+        if (rendered?.jquery) {
+            const nodes = Array.from(rendered).filter(
+                (node) => node.nodeType !== Node.TEXT_NODE || node.textContent?.trim(),
+            );
+            if (nodes.length === 1) {
+                return nodes[0];
+            }
+            if (nodes.length > 1) {
+                const frag = document.createDocumentFragment();
+                frag.append(...nodes);
+                return frag;
+            }
+            return item.label;
+        }
+        return rendered;
+    };
+    const enhanceById = (id, options) => {
+        const el = document.getElementById(id);
+        if (el instanceof HTMLSelectElement) {
+            enhanceLukerSelect(el, options);
+        }
+    };
+    const sortByLabel = (items) => items.sort((a, b) => a.label.localeCompare(b.label));
 
-        $element.detach();
-        $(this).append($element);
-        $(this).trigger('change');
+    enhanceById('mancer_model', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getMancerModelTemplate),
     });
-    nanoGptProvidersSelect.select2({
-        sorter: data => data.sort((a, b) => a.text.localeCompare(b.text)),
+    enhanceById('model_togetherai_select', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getTogetherModelTemplate),
+    });
+    enhanceById('ollama_model', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+    });
+    enhanceById('tabby_model', {
+        placeholder: t`[Currently loaded]`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        allowClear: true,
+    });
+    enhanceById('llamacpp_model', {
+        placeholder: t`[Currently loaded]`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        allowClear: true,
+    });
+    enhanceById('generic_model_select', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        allowClear: true,
+    });
+    enhanceById('model_infermaticai_select', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getInfermaticAIModelTemplate),
+    });
+    enhanceById('model_dreamgen_select', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getDreamGenModelTemplate),
+    });
+    enhanceById('openrouter_model', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getOpenRouterModelTemplate),
+        matchOption: matchModelTextOrValue,
+    });
+    enhanceById('vllm_model', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getVllmModelTemplate),
+    });
+    enhanceById('aphrodite_model', {
+        placeholder: t`Select a model`,
+        searchPlaceholder: t`Search models...`,
+        searchable: true,
+        renderOption: adaptModelTemplate(getAphroditeModelTemplate),
+    });
+    for (const el of document.querySelectorAll('.openrouter_quantizations')) {
+        if (el instanceof HTMLSelectElement) {
+            enhanceLukerSelect(el, {
+                closeOnSelect: false,
+                placeholder: t`Select quantizations. No selection = all quantizations.`,
+                searchPlaceholder: t`Search quantizations...`,
+                searchable: true,
+            });
+        }
+    }
+    for (const el of document.querySelectorAll('.openrouter_providers')) {
+        if (el instanceof HTMLSelectElement) {
+            enhanceLukerSelect(el, {
+                sortOptions: sortByLabel,
+                placeholder: t`Select providers. No selection = all providers.`,
+                searchPlaceholder: t`Search providers...`,
+                searchable: true,
+                closeOnSelect: false,
+                preserveSelectionOrder: true,
+            });
+        }
+    }
+    enhanceById('nanogpt_provider', {
+        sortOptions: sortByLabel,
         placeholder: t`Select providers. No selection = all providers.`,
-        searchInputPlaceholder: t`Search providers...`,
-        searchInputCssClass: 'text_pole',
-        width: '100%',
+        searchPlaceholder: t`Search providers...`,
+        searchable: true,
         allowClear: true,
     });
 }

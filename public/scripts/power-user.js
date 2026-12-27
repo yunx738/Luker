@@ -2,6 +2,8 @@ import { Fuse, Handlebars } from '../lib.js';
 
 import {
     saveSettingsDebounced,
+    flushPendingSettingsSave,
+    reconcileServerSettingsDelta,
     setImmersiveMode,
     scrollChatToBottom,
     characters,
@@ -46,6 +48,7 @@ import {
     NOTIFICATION_PERMISSION_STORAGE_KEY,
 } from './lib/settings-onboarding-state.js';
 import { getPipViewStatus, updatePipView } from './luker-pip-view.js';
+import { installNativeSystemBarsWatchers as createNativeSystemBarsWatchers } from './shell/native-system-bars-watcher.js';
 import { DEFAULT_IMPERSONATE_SETTINGS, normalizeImpersonateSettings } from './impersonate-core.js';
 import { initImpersonateSettingsUi, syncImpersonateSettingsUi } from './impersonate.js';
 import { isMobile, initMovingUI, favsToHotswap, shouldSendOnEnter, autoFitSendTextAreaDebounced } from './RossAscends-mods.js';
@@ -60,6 +63,7 @@ import {
     onKeepAliveStateChanged,
     primePipKeepAlive,
     releasePipKeepAlive,
+    setAndroidGenerationActive,
     setKeepAliveMode,
     setPipPrimingEnabled,
     updateIOSGenerationStatus,
@@ -68,7 +72,9 @@ import { initAppEndpointControls } from './app-endpoint-controls.js';
 import { applyComposerDraftLayout, refreshComposerDraftLayout } from './composer-draft-layout.js';
 import {
     groups,
+    selected_group,
 } from './group-chats.js';
+import { getActiveCharacterForPersonas, getCharacterDedicatedPersonas } from './lib/active-personas.js';
 import {
     instruct_presets,
     loadInstructMode,
@@ -82,7 +88,7 @@ import { initTokenizerSelects, isSelectableTokenizer, tokenizers } from './token
 import { BIAS_CACHE } from './logit-bias.js';
 import { renderTemplateAsync } from './templates.js';
 
-import { countOccurrences, debounce, delay, download, getFileText, getSanitizedFilename, getStringHash, isOdd, isTrueBoolean, onlyUnique, resetScrollHeight, shuffle, sortMoments, stringToRange, timestampToMoment } from './utils.js';
+import { countOccurrences, debounce, delay, download, getFileText, getSanitizedFilename, getStringHash, isFalseBoolean, isOdd, isTrueBoolean, onlyUnique, resetScrollHeight, shuffle, sortMoments, stringToRange, timestampToMoment } from './utils.js';
 import { FILTER_TYPES } from './filters.js';
 import { PARSER_FLAG, SlashCommandParser } from './slash-commands/SlashCommandParser.js';
 import { SlashCommand } from './slash-commands/SlashCommand.js';
@@ -120,22 +126,37 @@ import {
     refreshTypographySizeReadout,
     syncThemeAppearance,
 } from './theme-appearance.js';
+import { initFontLibrary, loadUserFonts } from './font-library.js';
+import { openFontManagerPopup } from './font-manager-popup.js';
 import {
     CUSTOM_STYLE_ID,
+    RETIRED_THEME_PREFERENCE_KEYS,
+    THEME_LAYOUT_DEFAULT_KEYS,
+    THEME_SKIN_SCALAR_KEYS,
+    buildThemeDraftStoragePayload,
     createThemeManager,
-    reconcileThemeCssDraft,
+    isValidThemeLayoutValue,
+    parseThemeDraftStoragePayload,
+    reconcileThemeDraft,
+    resolveThemeLayoutBase,
     sanitizeImportedTheme,
     stripInternalThemeFieldsClient,
 } from './theme-manager.js';
-import { createThemeLifecycle } from './theme-lifecycle.js';
-import { initActionableSingleSelect, refreshOpenDropdown } from './select2-actionable-single.js';
-import { buildBulkDeleteConfirmBody } from './select2-multiselect.js';
+import {
+    commitThemeTrashWithErrorReport,
+    createThemeLifecycle,
+    mountThemeRenameButton,
+    syncThemeRenameButtonState,
+} from './theme-lifecycle.js';
+import { enhanceLukerSelect, refreshOpenLukerSelect, syncLukerSelect, syncLukerSelectsIn } from './lens-shared/select.js';
+import { buildBulkDeleteConfirmBody } from './lens-shared/select-actions.js';
 import { showUndoToast } from './undo-toast.js';
 import { downloadTextFilesAsZip } from './zip-export.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { downloadCurrentSelfProfileReport, setSelfProfilerPreference, syncSelfProfilerEnabled } from './self-profiler.js';
 import { registerDebugMenuAction, setDebugMenuToggleState } from './debug-export.js';
 import { isSummaryResourceEntry, readNamedDocument, readPresetDocument } from './named-resource-read.js';
+import { invalidateResourceReadsByPrefix } from './resource-read.js';
 import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
 import { persona_description_positions as _persona_description_positions } from './personas.js';
 import { registerCustomCssVisibleCallback, revealUserSettingsControl } from './user-settings-ui.js';
@@ -188,27 +209,18 @@ const messageNotificationDetailModes = {
     CONTENT: 'content',
 };
 
-const NEUTRAL_THEME_DEFAULTS = Object.freeze({
-    main_text_color: 'rgba(220, 220, 210, 1)',
-    italics_text_color: 'rgba(145, 145, 145, 1)',
-    underline_text_color: 'rgba(188, 231, 207, 1)',
-    quote_text_color: 'rgba(225, 138, 36, 1)',
-    blur_tint_color: 'rgba(23, 23, 23, 1)',
-    chat_tint_color: 'rgba(23, 23, 23, 1)',
-    user_mes_blur_tint_color: 'rgba(0, 0, 0, 0.3)',
-    bot_mes_blur_tint_color: 'rgba(60, 60, 60, 0.3)',
-    shadow_color: 'rgba(0, 0, 0, 0.5)',
-    border_color: 'rgba(0, 0, 0, 0.5)',
-    blur_strength: 10,
-    shadow_width: 2,
-    font_scale: 1,
-    fast_ui_mode: false,
-    waifuMode: false,
-    avatar_style: avatar_styles.ROUND,
-    chat_display: chat_styles.DEFAULT,
-    noShadows: false,
-    chat_width: 50,
-});
+const THEME_COLOR_PICKER_DEFS = Object.freeze([
+    Object.freeze({ key: 'main_text_color', selector: '#main-text-color-picker', type: 'main' }),
+    Object.freeze({ key: 'italics_text_color', selector: '#italics-color-picker', type: 'italics' }),
+    Object.freeze({ key: 'underline_text_color', selector: '#underline-color-picker', type: 'underline' }),
+    Object.freeze({ key: 'quote_text_color', selector: '#quote-color-picker', type: 'quote' }),
+    Object.freeze({ key: 'blur_tint_color', selector: '#blur-tint-color-picker', type: 'blurTint' }),
+    Object.freeze({ key: 'chat_tint_color', selector: '#chat-tint-color-picker', type: 'chatTint' }),
+    Object.freeze({ key: 'user_mes_blur_tint_color', selector: '#user-mes-blur-tint-color-picker', type: 'userMesBlurTint' }),
+    Object.freeze({ key: 'bot_mes_blur_tint_color', selector: '#bot-mes-blur-tint-color-picker', type: 'botMesBlurTint' }),
+    Object.freeze({ key: 'shadow_color', selector: '#shadow-color-picker', type: 'shadow' }),
+    Object.freeze({ key: 'border_color', selector: '#border-color-picker', type: 'border' }),
+]);
 
 export const power_user = {
     charListGrid: false,
@@ -237,8 +249,6 @@ export const power_user = {
     stream_fade_in: false,
 
     fast_ui_mode: true,
-    avatar_style: avatar_styles.ROUND,
-    chat_display: chat_styles.DEFAULT,
     toastr_position: defaultToastPosition,
     chat_width: 50,
     never_resize_avatars: false,
@@ -254,25 +264,13 @@ export const power_user = {
     sort_order: 'asc',
     sort_rule: null,
     font_scale: 1,
-    blur_strength: 10,
-    shadow_width: 2,
 
-    main_text_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeBodyColor').trim()}`,
-    italics_text_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeEmColor').trim()}`,
-    underline_text_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeUnderlineColor').trim()}`,
-    quote_text_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeQuoteColor').trim()}`,
-    blur_tint_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeBlurTintColor').trim()}`,
-    chat_tint_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeChatTintColor').trim()}`,
-    user_mes_blur_tint_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeUserMesBlurTintColor').trim()}`,
-    bot_mes_blur_tint_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeBotMesBlurTintColor').trim()}`,
-    shadow_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeShadowColor').trim()}`,
-    border_color: `${getComputedStyle(document.documentElement).getPropertyValue('--SmartThemeBorderColor').trim()}`,
+    custom_css_enabled: true,
 
     waifuMode: false,
     movingUI: false,
     movingUIState: {},
     movingUIPreset: '',
-    noShadows: false,
     theme: 'Lens',
     theme_overrides: {},
 
@@ -473,8 +471,20 @@ Object.defineProperty(power_user, 'tokenizer', {
 
 const THEME_CSS_DRAFT_STORAGE_PREFIX = 'luker_theme_css_draft:';
 let accountsEnabledHint = false;
-/** @type {{ mode: 'draft' | 'conflict', themeKey: string, draftCss: string, serverBaseCss: string, serverBaseHash: string } | null} */
-let pendingCssDraftState = null;
+/**
+ * @type {{
+ *   mode: 'draft' | 'conflict',
+ *   themeKey: string,
+ *   draftCss: string | undefined,
+ *   draftScalars: Record<string, any>,
+ *   serverBaseCss: string,
+ *   serverBaseScalars: Record<string, any>,
+ *   serverBaseHash: string,
+ *   serverScalarsBaseHash: string,
+ * } | null}
+ */
+let pendingThemeDraftState = null;
+let lastAutoRevealedDraftKey = '';
 
 const themeCssDraftStorage = accountLocalStorage(() => {
     const ctx = globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
@@ -495,33 +505,24 @@ function readLocalThemeCssDraft(themeKey) {
         return null;
     }
     const raw = themeCssDraftStorage.getItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`);
-    if (!raw) {
-        return null;
-    }
-    try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object' && typeof parsed.draftCss === 'string' && typeof parsed.baseHash === 'string') {
-            return {
-                baseHash: parsed.baseHash,
-                draftCss: parsed.draftCss,
-                updatedAt: Number(parsed.updatedAt) || 0,
-            };
-        }
-    } catch {
-        // Ignore malformed local draft JSON
-    }
-    return null;
+    return parseThemeDraftStoragePayload(raw);
 }
 
-function writeLocalThemeCssDraft(themeKey, { baseCss, draftCss }) {
+function writeLocalThemeDraft(themeKey, { baseCss, draftCss, baseScalars, draftScalars }) {
     if (typeof themeKey !== 'string' || !themeKey) {
         return;
     }
-    const payload = {
-        baseHash: String(getStringHash(String(baseCss ?? ''))),
-        draftCss: String(draftCss ?? ''),
-        updatedAt: Date.now(),
-    };
+    const payload = buildThemeDraftStoragePayload({
+        baseCss,
+        draftCss,
+        baseScalars,
+        draftScalars,
+        hashFn: getStringHash,
+    });
+    if (!payload) {
+        clearLocalThemeCssDraft(themeKey);
+        return;
+    }
     themeCssDraftStorage.setItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`, JSON.stringify(payload));
 }
 
@@ -533,18 +534,16 @@ function clearLocalThemeCssDraft(themeKey) {
 }
 
 function restoreLocalThemeCssDraft(themeKey, savedDraft) {
-    if (
-        typeof themeKey !== 'string' || !themeKey
-        || !savedDraft || typeof savedDraft !== 'object'
-        || typeof savedDraft.draftCss !== 'string'
-        || typeof savedDraft.baseHash !== 'string'
-    ) {
+    if (typeof themeKey !== 'string' || !themeKey) {
+        return;
+    }
+    const parsed = parseThemeDraftStoragePayload(savedDraft);
+    if (!parsed) {
         return;
     }
     const payload = {
-        baseHash: savedDraft.baseHash,
-        draftCss: savedDraft.draftCss,
-        updatedAt: Number(savedDraft.updatedAt) || Date.now(),
+        ...parsed,
+        updatedAt: parsed.updatedAt || Date.now(),
     };
     themeCssDraftStorage.setItem(`${THEME_CSS_DRAFT_STORAGE_PREFIX}${themeKey}`, JSON.stringify(payload));
 }
@@ -709,36 +708,51 @@ function openCustomCssMaximizeModal() {
     void popup.show().finally(cleanup);
 }
 
+/**
+ * Tells listeners that a theme value was applied: a colour, blur, shadow, avatar style, chat style or Custom CSS.
+ * Switching themes applies many values at once, so the event fires once after they settle.
+ */
+const emitThemeUpdated = debounce(() => eventSource.emit(event_types.THEME_UPDATED));
+
 const themeManager = createThemeManager({
+    getThemeOverride: (themeKey) => getThemeOverride(themeKey),
+    onLayoutOverrideChanged: (themeKey, patch) => patchThemeOverride(themeKey, patch),
     onCustomCssApplied: (cssText, options = {}) => {
         const next = String(cssText ?? '');
+        const enabled = power_user.custom_css_enabled !== false;
         if (!options?.builtinSessionOverlay) {
             customCssEditorController.setValue(next, { resetHistory: Boolean(options?.resetHistory) });
-            themeManager.applyCustomStyleTag(next);
+            themeManager.applyCustomStyleTag(enabled ? next : '');
+        } else if (!enabled) {
+            themeManager.applyCustomStyleTag('');
         }
         refreshComposerDraftLayout();
         syncNativeSystemBarsColor();
+        emitThemeUpdated();
     },
-    onCustomCssDraftChanged: ({ themeKey, baseCss, draftCss, isDirty }) => {
+    onThemeDraftChanged: ({ themeKey, baseCss, draftCss, baseScalars, draftScalars, isDirty }) => {
         if (!themeKey) {
             return;
         }
         if (isDirty) {
-            writeLocalThemeCssDraft(themeKey, { baseCss, draftCss });
-            pendingCssDraftState = {
+            writeLocalThemeDraft(themeKey, { baseCss, draftCss, baseScalars, draftScalars });
+            pendingThemeDraftState = {
                 mode: 'draft',
                 themeKey,
                 draftCss,
+                draftScalars: { ...draftScalars },
                 serverBaseCss: baseCss,
+                serverBaseScalars: { ...baseScalars },
                 serverBaseHash: String(getStringHash(baseCss)),
+                serverScalarsBaseHash: String(getStringHash(JSON.stringify(baseScalars))),
             };
         } else {
             clearLocalThemeCssDraft(themeKey);
-            if (pendingCssDraftState?.themeKey === themeKey) {
-                pendingCssDraftState = null;
+            if (pendingThemeDraftState?.themeKey === themeKey) {
+                pendingThemeDraftState = null;
             }
         }
-        renderCustomCssDraftNotice();
+        syncThemeActionControls();
     },
     onPalettesApplied: (themeKey, palettes, themeName) => {
         syncThemePalettes(themeKey, palettes, { legacyThemeName: themeName || themeKey, notify: false });
@@ -760,14 +774,18 @@ const themeLifecycle = createThemeLifecycle({
     themeManager,
     powerUser: power_user,
     getRequestHeaders: () => getRequestHeaders(),
-    persistTheme: async (name, doc) => await persistThemeDocToServer(name, doc),
+    flushPendingSettingsSave: () => flushPendingSettingsSave(),
+    reconcileServerSettingsDelta: (operations) => reconcileServerSettingsDelta(operations),
     readCssDraft: (themeKey) => readLocalThemeCssDraft(themeKey),
     writeCssDraft: (themeKey, savedDraft) => restoreLocalThemeCssDraft(themeKey, savedDraft),
     clearCssDraft: (themeKey) => clearLocalThemeCssDraft(themeKey),
     clearPendingCssDraft: (themeKey) => {
-        if (pendingCssDraftState?.themeKey === themeKey) {
-            pendingCssDraftState = null;
+        if (pendingThemeDraftState?.themeKey === themeKey) {
+            pendingThemeDraftState = null;
         }
+    },
+    reconcileActiveDraft: () => {
+        reconcileActiveThemeDraft();
     },
     readPalettePref: (themeKey) => getStoredThemePalettePreference(themeKey),
     setPalettePref: (themeKey, mode) => setStoredThemePalettePreference(themeKey, mode),
@@ -775,13 +793,19 @@ const themeLifecycle = createThemeLifecycle({
     rebindActiveThemeKeys: (nextThemeKey) => {
         rebindActiveThemePaletteKey(nextThemeKey);
         rebindActiveThemeAppearanceKey(nextThemeKey);
+        syncLayoutOverrideResetButtons();
     },
     applyTheme: async (name, options) => await applyTheme(name, options),
     resetToNoTheme: async () => {
+        themeManager.setActiveTheme(null);
         await themeManager.mountBuiltinStylesheet('');
+        applyAllThemeSkinScalarsToDomAndUi();
+        applyChatDisplay();
+        applyAvatarStyle();
         applyCustomCSS();
         syncThemePalettes('', null, { notify: false });
         syncThemeAppearance('');
+        syncLayoutOverrideResetButtons();
         syncThemeChromeColors();
     },
     renderSelect: (selectedName, selectedSource) => {
@@ -816,6 +840,33 @@ export function getActiveTheme() {
  */
 export async function deleteUserTheme(name) {
     return await themeLifecycle.deleteUserTheme(name);
+}
+
+/**
+ * Atomically renames a user theme by name and synchronizes caches, overrides, and UI.
+ * @param {string} oldName Existing user theme name.
+ * @param {string} newName New user theme name.
+ */
+export async function renameUserTheme(oldName, newName) {
+    return await themeLifecycle.renameUserTheme(oldName, newName);
+}
+
+/**
+ * Deletes one or more user themes atomically via `/api/themes/delete-batch`.
+ * @param {string[]} names User theme names to delete.
+ * @param {{ undoable?: boolean }} [options]
+ */
+export async function deleteUserThemes(names, options = {}) {
+    return await themeLifecycle.deleteUserThemes(names, options);
+}
+
+/**
+ * Restores previously deleted user themes from a server trash token.
+ * @param {string} tokenId Trash token returned by `deleteUserThemes`.
+ * @param {{ deletedNames?: string[], wasActiveName?: string | null, localExtrasByName?: Record<string, { cssDraft?: object | null, palettePref?: string | null }> }} [context]
+ */
+export async function restoreDeletedThemes(tokenId, context = {}) {
+    return await themeLifecycle.restoreDeletedThemes(tokenId, context);
 }
 
 function getActiveThemeKey() {
@@ -890,6 +941,46 @@ function patchThemeOverride(themeKey, patch) {
     saveSettingsDebounced();
 }
 
+function isThemeSkinEditable() {
+    return Boolean(themeManager.getActiveTheme()) && !themeManager.isActiveThemeBuiltin();
+}
+
+function syncLayoutOverrideResetButtons() {
+    if (typeof document === 'undefined') {
+        return;
+    }
+    const activeTheme = themeManager.getActiveTheme();
+    const activeThemeKey = getActiveThemeKey();
+    const override = activeThemeKey ? getThemeOverride(activeThemeKey) : null;
+    for (const key of THEME_LAYOUT_DEFAULT_KEYS) {
+        const btn = document.getElementById(`${key}_reset_btn`);
+        if (!btn) {
+            continue;
+        }
+        const hasExplicitOverride = Boolean(
+            activeTheme
+            && isPlainThemeOverrideObject(override)
+            && Object.prototype.hasOwnProperty.call(override, key)
+            && isValidThemeLayoutValue(key, Number(override[key]))
+            && Number(override[key]) !== resolveThemeLayoutBase(key, activeTheme),
+        );
+        btn.hidden = !hasExplicitOverride;
+    }
+}
+
+function resetThemeLayoutOverride(key) {
+    const activeThemeKey = getActiveThemeKey();
+    if (!activeThemeKey) {
+        return;
+    }
+    patchThemeOverride(activeThemeKey, { [key]: null });
+    if (key === 'chat_display') {
+        applyChatDisplay();
+    } else if (key === 'avatar_style') {
+        applyAvatarStyle();
+    }
+}
+
 function renderCustomCssDraftNotice() {
     if (typeof document === 'undefined') {
         return;
@@ -903,20 +994,22 @@ function renderCustomCssDraftNotice() {
     const secondaryBtn = document.getElementById('customCSS_draft_secondary_btn');
     const activeThemeKey = getActiveThemeKey();
     const shouldShow = Boolean(
-        pendingCssDraftState
+        pendingThemeDraftState
         && !themeManager.isActiveThemeBuiltin()
         && activeThemeKey
-        && pendingCssDraftState.themeKey === activeThemeKey,
+        && pendingThemeDraftState.themeKey === activeThemeKey,
     );
     if (!shouldShow) {
         notice.classList.add('displayNone');
         delete notice.dataset.state;
+        lastAutoRevealedDraftKey = '';
         return;
     }
-    notice.dataset.state = pendingCssDraftState.mode;
-    if (pendingCssDraftState.mode === 'conflict') {
+    const revealSignature = `${activeThemeKey}::${pendingThemeDraftState.mode}`;
+    notice.dataset.state = pendingThemeDraftState.mode;
+    if (pendingThemeDraftState.mode === 'conflict') {
         if (textEl) {
-            textEl.textContent = t`This theme was updated on another device, and an older local Custom CSS draft was found.`;
+            textEl.textContent = t`This theme was updated on another device, and an older local draft was found.`;
         }
         if (primaryBtn) {
             primaryBtn.textContent = t`Keep remote version`;
@@ -926,7 +1019,7 @@ function renderCustomCssDraftNotice() {
         }
     } else {
         if (textEl) {
-            textEl.textContent = t`You have unsaved Custom CSS changes for this theme.`;
+            textEl.textContent = t`You have unsaved style changes for this theme.`;
         }
         if (primaryBtn) {
             primaryBtn.textContent = t`Save update`;
@@ -936,11 +1029,15 @@ function renderCustomCssDraftNotice() {
         }
     }
     notice.classList.remove('displayNone');
-    revealUserSettingsControl('CustomCSS-block', { switchTab: false, scroll: false });
+    if (lastAutoRevealedDraftKey !== revealSignature) {
+        lastAutoRevealedDraftKey = revealSignature;
+        revealUserSettingsControl('customCSS_draft_notice', { switchTab: false, scroll: false });
+    }
 }
 
-function reconcileActiveThemeCssDraft() {
-    pendingCssDraftState = null;
+function reconcileActiveThemeDraft() {
+    pendingThemeDraftState = null;
+    lastAutoRevealedDraftKey = '';
     const activeTheme = themeManager.getActiveTheme();
     if (!activeTheme || themeManager.isActiveThemeBuiltin()) {
         renderCustomCssDraftNotice();
@@ -948,43 +1045,55 @@ function reconcileActiveThemeCssDraft() {
     }
     const themeKey = getActiveThemeKey();
     const serverCss = themeManager.getActiveThemeBaseCss();
+    const serverScalars = themeManager.getActiveThemeBaseScalars();
     const savedDraft = readLocalThemeCssDraft(themeKey);
-    const result = reconcileThemeCssDraft({
+    const result = reconcileThemeDraft({
         savedDraft,
         serverCss,
+        serverScalars,
         hashFn: getStringHash,
     });
     if (result.status === 'clear') {
         clearLocalThemeCssDraft(themeKey);
     } else if (result.status === 'draft') {
-        themeManager.setCustomCssDraft(result.draftCss, { notify: false });
-        pendingCssDraftState = {
+        themeManager.setThemeDraft({
+            css: result.draftCss,
+            scalars: result.draftScalars,
+        }, { notify: false });
+        pendingThemeDraftState = {
             mode: 'draft',
             themeKey,
             draftCss: result.draftCss,
+            draftScalars: { ...(result.draftScalars || {}) },
             serverBaseCss: serverCss,
+            serverBaseScalars: { ...serverScalars },
             serverBaseHash: result.baseHash || String(getStringHash(serverCss)),
+            serverScalarsBaseHash: result.scalarsBaseHash || String(getStringHash(JSON.stringify(serverScalars))),
         };
     } else if (result.status === 'conflict') {
-        pendingCssDraftState = {
+        pendingThemeDraftState = {
             mode: 'conflict',
             themeKey,
             draftCss: result.draftCss,
+            draftScalars: { ...(result.draftScalars || {}) },
             serverBaseCss: serverCss,
+            serverBaseScalars: { ...serverScalars },
             serverBaseHash: result.baseHash || String(getStringHash(serverCss)),
+            serverScalarsBaseHash: result.scalarsBaseHash || String(getStringHash(JSON.stringify(serverScalars))),
         };
     }
     renderCustomCssDraftNotice();
 }
 
-function discardActiveThemeCssDraft() {
+function discardActiveThemeDraft() {
     const themeKey = getActiveThemeKey();
     if (themeKey) {
         clearLocalThemeCssDraft(themeKey);
     }
-    pendingCssDraftState = null;
-    themeManager.discardCustomCssDraft();
-    renderCustomCssDraftNotice();
+    pendingThemeDraftState = null;
+    themeManager.discardThemeDraft();
+    applyAllThemeSkinScalarsToDomAndUi();
+    syncThemeActionControls();
 }
 
 let movingUIPresets = [];
@@ -1128,7 +1237,7 @@ function canUseNativeSystemBarsColorBridge() {
 }
 
 function clampUnitChannel(value) {
-    // cap-ok: CSS normalized sRGB/alpha channel range is [0, 1]
+    // CSS normalized sRGB/alpha channel range is [0, 1]
     return Math.min(1, Math.max(0, value));
 }
 
@@ -1221,8 +1330,20 @@ function sampleCompositeBarColor(selectors, fallbackCssColor) {
             ? `rgb(${Math.round(parsed.r)}, ${Math.round(parsed.g)}, ${Math.round(parsed.b)})`
             : (resolved || null);
     }
-    let acc = { r: layers[0].r, g: layers[0].g, b: layers[0].b };
-    for (let i = 1; i < layers.length; i++) {
+    let acc = null;
+    let startIndex = 0;
+    if (layers[0].a < 1 && fallbackCssColor) {
+        const resolvedFallback = resolveCssColorForNative(fallbackCssColor);
+        const parsedFallback = parseRgbaCssColor(resolvedFallback);
+        if (parsedFallback) {
+            acc = { r: parsedFallback.r, g: parsedFallback.g, b: parsedFallback.b };
+        }
+    }
+    if (!acc) {
+        acc = { r: layers[0].r, g: layers[0].g, b: layers[0].b };
+        startIndex = 1;
+    }
+    for (let i = startIndex; i < layers.length; i++) {
         const layer = layers[i];
         const a = Math.min(1, Math.max(0, layer.a));
         acc = {
@@ -1236,7 +1357,7 @@ function sampleCompositeBarColor(selectors, fallbackCssColor) {
 
 const pendingNativeBarSyncStyleLinks = new WeakSet();
 const observedNativeBarSyncStyles = new WeakSet();
-let nativeSystemBarsWatchersInstalled = false;
+let nativeSystemBarsWatcher = null;
 
 function styleElementHasImportRule(style) {
     try {
@@ -1262,56 +1383,14 @@ function styleElementHasImportRule(style) {
     return /@import\b/i.test(style?.textContent || '');
 }
 
-function isHeadStyleMutation(records) {
-    for (const record of records) {
-        for (const node of record.addedNodes) {
-            if (node?.nodeType === 1 && (node.tagName === 'STYLE' || node.tagName === 'LINK')) {
-                return true;
-            }
-        }
-        for (const node of record.removedNodes) {
-            if (node?.nodeType === 1 && (node.tagName === 'STYLE' || node.tagName === 'LINK')) {
-                return true;
-            }
-        }
+function ensureNativeSystemBarsWatchers() {
+    if (nativeSystemBarsWatcher) {
+        return nativeSystemBarsWatcher;
     }
-    return false;
-}
-
-function installNativeSystemBarsWatchers() {
-    if (nativeSystemBarsWatchersInstalled) {
-        return;
-    }
-    nativeSystemBarsWatchersInstalled = true;
-
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-        const colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
-        if (typeof colorSchemeQuery.addEventListener === 'function') {
-            colorSchemeQuery.addEventListener('change', () => {
-                syncNativeSystemBarsColor();
-            });
-        }
-    }
-
-    if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
-        if (document.documentElement) {
-            const rootAttrObserver = new MutationObserver(() => {
-                syncNativeSystemBarsColor();
-            });
-            rootAttrObserver.observe(document.documentElement, {
-                attributes: true,
-                attributeFilter: ['class', 'style'],
-            });
-        }
-        if (document.head) {
-            const headStyleObserver = new MutationObserver((records) => {
-                if (isHeadStyleMutation(records)) {
-                    syncNativeSystemBarsColor();
-                }
-            });
-            headStyleObserver.observe(document.head, { childList: true });
-        }
-    }
+    nativeSystemBarsWatcher = createNativeSystemBarsWatchers({
+        onSync: () => syncNativeSystemBarsColor(),
+    });
+    return nativeSystemBarsWatcher;
 }
 
 function scheduleNativeSystemBarsSyncAfterPendingStylesheets() {
@@ -1384,7 +1463,7 @@ export function syncNativeSystemBarsColor() {
     if (!canUseNativeSystemBarsColorBridge()) {
         return;
     }
-    installNativeSystemBarsWatchers();
+    ensureNativeSystemBarsWatchers().markSynced();
     scheduleNativeSystemBarsSyncAfterPendingStylesheets();
     const colors = sampleNativeSystemBarColors();
     if (!colors) {
@@ -1476,6 +1555,7 @@ const mobileKeepAliveController = createMobileKeepAliveController({
     setPipPrimingEnabled: (...args) => setPipPrimingEnabled(...args),
     getPipViewStatus: (...args) => getPipViewStatus(...args),
     updatePipView: (...args) => updatePipView(...args),
+    setAndroidGenerationActive: (...args) => setAndroidGenerationActive(...args),
     updateIOSGenerationStatus: (...args) => updateIOSGenerationStatus(...args),
     hasActiveSource: (...args) => hasActiveSource(...args),
     hasKeepAliveHold: (...args) => hasKeepAliveHold(...args),
@@ -1574,6 +1654,7 @@ export function syncMessageNotificationUi() {
     $('#message_complete_notification').prop('checked', !!power_user.message_complete_notification);
     $('#message_complete_notification_detail_mode').val(power_user.message_complete_notification_detail_mode);
     $('#message_complete_notification_detail_mode').prop('disabled', !power_user.message_complete_notification);
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('message_complete_notification_detail_mode')));
 }
 
 function syncAutoScrollSettingsUi() {
@@ -1590,6 +1671,7 @@ const settingsPreferenceAppliers = createSettingsPreferenceAppliers({
     syncMobileKeepAliveUiControls: () => {
         syncMobileKeepAliveCheckbox();
         syncPipReopenBanner();
+        mobileKeepAliveController.syncAndroidGenerationKeepAlive();
     },
     cancelScopedKeepAliveDeactivateTimer: () => cancelScopedKeepAliveDeactivateTimer(),
     setKeepAliveMode: (...args) => setKeepAliveMode(...args),
@@ -2511,13 +2593,10 @@ async function CreateZenSliders(elmnt) {
 function switchUiMode() {
     $('body').toggleClass('no-blur', power_user.fast_ui_mode);
     $('#fast_ui_mode').prop('checked', power_user.fast_ui_mode);
-    if (power_user.fast_ui_mode) {
-        $('#blur-strength-block').css('opacity', '0.2');
-        $('#blur_strength').prop('disabled', true);
-    } else {
-        $('#blur-strength-block').css('opacity', '1');
-        $('#blur_strength').prop('disabled', false);
-    }
+    const editable = isThemeSkinEditable();
+    const blurDisabled = !editable || Boolean(power_user.fast_ui_mode);
+    $('#blur-strength-block').css('opacity', power_user.fast_ui_mode ? '0.2' : (!editable ? '0.58' : '1'));
+    $('#blur_strength, #blur_strength_counter').prop('disabled', blurDisabled);
 }
 
 function toggleWaifu() {
@@ -2571,35 +2650,36 @@ function switchMovingUI() {
     }
 }
 
-function applyNoShadows() {
+function applyNoShadows({ scrollChat = true } = {}) {
     $('body').toggleClass('noShadows', power_user.noShadows);
     $('#noShadowsmode').prop('checked', power_user.noShadows);
-    if (power_user.noShadows) {
-        $('#shadow-width-block').css('opacity', '0.2');
-        $('#shadow_width').prop('disabled', true);
-    } else {
-        $('#shadow-width-block').css('opacity', '1');
-        $('#shadow_width').prop('disabled', false);
+    const editable = isThemeSkinEditable();
+    const shadowDisabled = !editable || Boolean(power_user.noShadows);
+    $('#shadow-width-block').css('opacity', power_user.noShadows ? '0.2' : (!editable ? '0.58' : '1'));
+    $('#shadow_width, #shadow_width_counter').prop('disabled', shadowDisabled);
+    if (scrollChat) {
+        scrollChatToBottom();
     }
-    scrollChatToBottom();
 }
 
 function applyAvatarStyle() {
     $('body').toggleClass('big-avatars', power_user.avatar_style === avatar_styles.RECTANGULAR);
     $('body').toggleClass('square-avatars', power_user.avatar_style === avatar_styles.SQUARE);
     $('body').toggleClass('rounded-avatars', power_user.avatar_style === avatar_styles.ROUNDED);
-    $('#avatar_style').val(power_user.avatar_style).prop('selected', true);
+    $('#avatar_style').val(String(power_user.avatar_style));
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('avatar_style')));
+    syncLayoutOverrideResetButtons();
+    emitThemeUpdated();
 }
 
 function applyChatDisplay() {
-    if ([null, undefined].includes(power_user.chat_display)) {
-        console.debug('applyChatDisplay: saw no chat display type defined');
-        power_user.chat_display = chat_styles.DEFAULT;
-    }
-    console.debug(`poweruser.chat_display ${power_user.chat_display}`);
-    $('#chat_display').val(power_user.chat_display).prop('selected', true);
+    const displayMode = power_user.chat_display;
+    console.debug(`poweruser.chat_display ${displayMode}`);
+    $('#chat_display').val(String(displayMode));
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('chat_display')));
+    syncLayoutOverrideResetButtons();
 
-    switch (power_user.chat_display) {
+    switch (displayMode) {
         case 0: {
             console.debug('applying default chat');
             $('body').removeClass('bubblechat');
@@ -2619,6 +2699,7 @@ function applyChatDisplay() {
             break;
         }
     }
+    emitThemeUpdated();
 }
 
 function applyToastrPosition() {
@@ -2631,6 +2712,7 @@ function applyToastrPosition() {
     fixToastrForDialogs();
     $('#toastr_position').val(power_user.toastr_position);
     $(`#toastr_position option[value="${power_user.toastr_position}"]`).prop('selected', true);
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('toastr_position')));
 }
 
 function shouldForceAndroidFullWidthChatLayout() {
@@ -2666,14 +2748,35 @@ function applyChatWidth(type) {
     $('#chat_width_slider_counter').val(power_user.chat_width);
 }
 
+let syncingThemeColorPickersDepth = 0;
+
+function syncColorPickerElementAttr(selector, colorValue) {
+    syncingThemeColorPickersDepth += 1;
+    try {
+        $(selector).attr('color', colorValue);
+    } finally {
+        syncingThemeColorPickersDepth -= 1;
+    }
+}
+
 function applyThemeColor(type) {
+    if (!type) {
+        for (const def of THEME_COLOR_PICKER_DEFS) {
+            syncColorPickerElementAttr(def.selector, power_user[def.key]);
+            applyThemeColor(def.type);
+        }
+        return;
+    }
     if (type === 'main') {
         document.documentElement.style.setProperty('--SmartThemeBodyColor', power_user.main_text_color);
-        const color = power_user.main_text_color.split('(')[1].split(')')[0].split(',');
-        document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorR', color[0]);
-        document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorG', color[1]);
-        document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorB', color[2]);
-        document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorA', color[3]);
+        const parenMatch = String(power_user.main_text_color || '').match(/\(([^)]+)\)/);
+        if (parenMatch) {
+            const color = parenMatch[1].split(',');
+            document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorR', color[0]);
+            document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorG', color[1]);
+            document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorB', color[2]);
+            document.documentElement.style.setProperty('--SmartThemeCheckboxBgColorA', color[3] ?? '1');
+        }
     }
     if (type === 'italics') {
         document.documentElement.style.setProperty('--SmartThemeEmColor', power_user.italics_text_color);
@@ -2706,18 +2809,83 @@ function applyThemeColor(type) {
     if (type === 'border') {
         document.documentElement.style.setProperty('--SmartThemeBorderColor', power_user.border_color);
     }
+    emitThemeUpdated();
+}
+
+function applyAllThemeSkinScalarsToDomAndUi() {
+    applyThemeColor();
+    applyBlurStrength();
+    applyShadowWidth();
+    applyNoShadows({ scrollChat: false });
 }
 
 function syncThemeActionControls() {
     const activeTheme = themeManager.getActiveTheme();
     const builtin = themeManager.isActiveThemeBuiltin();
     const editable = Boolean(activeTheme) && !builtin;
-    $('#ui-preset-update-button')
-        .toggleClass('disabled', !editable)
-        .attr('aria-disabled', String(!editable));
-    $('#ui-preset-delete-button')
-        .toggleClass('disabled', !editable)
-        .attr('aria-disabled', String(!editable));
+    const isDirty = editable && themeManager.hasUnsavedThemeDraft();
+
+    const readonlyBadge = typeof document !== 'undefined' ? document.getElementById('ui_theme_readonly_badge') : null;
+    if (readonlyBadge) {
+        readonlyBadge.hidden = !builtin;
+    }
+
+    syncThemeRenameButtonState({ editable });
+
+    const updateBtn = typeof document !== 'undefined' ? document.getElementById('ui-preset-update-button') : null;
+    if (updateBtn) {
+        updateBtn.hidden = !editable;
+        updateBtn.classList.remove('disabled');
+        updateBtn.dataset.dirty = String(isDirty);
+        updateBtn.classList.toggle('luker-theme-update-dirty', isDirty);
+        updateBtn.setAttribute('aria-disabled', String(!isDirty));
+        const updateTitleKey = isDirty
+            ? 'Save style changes to theme file'
+            : 'No unsaved theme file changes';
+        const translatedTitle = translate(updateTitleKey);
+        updateBtn.setAttribute('data-i18n', `[title]${updateTitleKey}`);
+        updateBtn.setAttribute('title', translatedTitle);
+        updateBtn.setAttribute('aria-label', translatedTitle);
+    }
+
+    const deleteBtn = typeof document !== 'undefined' ? document.getElementById('ui-preset-delete-button') : null;
+    if (deleteBtn) {
+        deleteBtn.hidden = !editable;
+        deleteBtn.classList.remove('disabled');
+        deleteBtn.setAttribute('aria-disabled', String(!editable));
+    }
+
+    const colorPickerBlock = typeof document !== 'undefined' ? document.getElementById('color-picker-block') : null;
+    if (colorPickerBlock) {
+        colorPickerBlock.dataset.readonly = String(!editable);
+        for (const picker of colorPickerBlock.querySelectorAll('toolcool-color-picker')) {
+            picker.toggleAttribute('disabled', !editable);
+            picker.setAttribute('aria-disabled', String(!editable));
+            if (!editable) {
+                picker.setAttribute('tabindex', '-1');
+                if (/** @type {any} */ (picker).state?.isPopupVisible) {
+                    /** @type {any} */ (picker).state.isPopupVisible = false;
+                }
+            } else {
+                picker.removeAttribute('tabindex');
+            }
+            const shadowBtn = picker.shadowRoot?.querySelector?.('button');
+            if (shadowBtn) {
+                shadowBtn.disabled = !editable;
+                shadowBtn.tabIndex = editable ? 0 : -1;
+            }
+        }
+    }
+
+    const blurDisabled = !editable || Boolean(power_user.fast_ui_mode);
+    $('#blur-strength-block').css('opacity', power_user.fast_ui_mode ? '0.2' : (!editable ? '0.58' : '1'));
+    $('#blur_strength, #blur_strength_counter').prop('disabled', blurDisabled);
+
+    const shadowDisabled = !editable || Boolean(power_user.noShadows);
+    $('#shadow-width-block').css('opacity', power_user.noShadows ? '0.2' : (!editable ? '0.58' : '1'));
+    $('#shadow_width, #shadow_width_counter').prop('disabled', shadowDisabled);
+    $('#noShadowsmode').prop('disabled', !editable);
+
     $('#customCSS_builtin_notice').toggleClass('displayNone', !builtin);
     customCssEditorController.setReadOnly(!editable);
     $('#customCSS_maximize').toggleClass('displayNone', !editable);
@@ -2725,15 +2893,29 @@ function syncThemeActionControls() {
 }
 
 function applyCustomCSS() {
+    // Only an explicit false turns it off, so settings saved before the toggle existed keep their CSS
+    const enabled = power_user.custom_css_enabled !== false;
     const cssText = power_user.custom_css;
     const editorCss = themeManager.isActiveThemeBuiltin()
         ? themeManager.getActiveThemeBaseCss()
         : cssText;
+    $('#customCSSEnabled').prop('checked', enabled);
     customCssEditorController.setValue(editorCss, { resetHistory: true });
-    themeManager.applyCustomStyleTag(cssText);
+    themeManager.applyCustomStyleTag(enabled ? cssText : '');
     refreshComposerDraftLayout();
     syncThemeActionControls();
     syncNativeSystemBarsColor();
+    emitThemeUpdated();
+}
+
+/**
+ * Turns the Custom CSS on or off without changing its text.
+ * @param {boolean} enabled Whether the Custom CSS is applied
+ */
+function setCustomCssEnabled(enabled) {
+    power_user.custom_css_enabled = !!enabled;
+    saveSettingsDebounced();
+    applyCustomCSS();
 }
 
 function applyBlurStrength() {
@@ -2744,12 +2926,14 @@ function applyBlurStrength() {
     document.documentElement.style.setProperty('--SmartThemeBackdropFilter2x', hasBlur ? 'blur(calc(var(--SmartThemeBlurStrength) * 2))' : 'none');
     $('#blur_strength_counter').val(power_user.blur_strength);
     $('#blur_strength').val(power_user.blur_strength);
+    emitThemeUpdated();
 }
 
 function applyShadowWidth() {
     document.documentElement.style.setProperty('--shadowWidth', String(power_user.shadow_width));
     $('#shadow_width_counter').val(power_user.shadow_width);
     $('#shadow_width').val(power_user.shadow_width);
+    emitThemeUpdated();
 }
 
 function applyFontScale(type) {
@@ -2794,21 +2978,6 @@ function isMediaDisplayReloadNeeded() {
     });
 
     return hasUnprocessedMediaMessages;
-}
-
-/**
- * Shows a toast notification prompting the user to reload the chat if media display settings have changed
- * and there are messages with media attachments that haven't been processed with the new display format.
- */
-function showMediaDisplayReloadPrompt() {
-    if (!isMediaDisplayReloadNeeded()) {
-        return;
-    }
-    toastr.info(
-        t`Reload the chat to apply the changes. Click here to reload.`,
-        t`Media Style changed`,
-        { onclick: () => void reloadCurrentChat() },
-    );
 }
 
 let applyThemeSeq = 0;
@@ -2856,210 +3025,10 @@ async function applyTheme(name, { source = undefined } = {}) {
     themeManager.setActiveTheme(theme);
     syncThemeSourceSetting(theme.name, theme.source);
 
-    const themeProperties = [
-        { key: 'main_text_color', selector: '#main-text-color-picker', type: 'main' },
-        { key: 'italics_text_color', selector: '#italics-color-picker', type: 'italics' },
-        { key: 'underline_text_color', selector: '#underline-color-picker', type: 'underline' },
-        { key: 'quote_text_color', selector: '#quote-color-picker', type: 'quote' },
-        { key: 'blur_tint_color', selector: '#blur-tint-color-picker', type: 'blurTint' },
-        { key: 'chat_tint_color', selector: '#chat-tint-color-picker', type: 'chatTint' },
-        { key: 'user_mes_blur_tint_color', selector: '#user-mes-blur-tint-color-picker', type: 'userMesBlurTint' },
-        { key: 'bot_mes_blur_tint_color', selector: '#bot-mes-blur-tint-color-picker', type: 'botMesBlurTint' },
-        { key: 'shadow_color', selector: '#shadow-color-picker', type: 'shadow' },
-        { key: 'border_color', selector: '#border-color-picker', type: 'border' },
-        {
-            key: 'blur_strength',
-            action: () => {
-                applyBlurStrength();
-            },
-        },
-        {
-            key: 'shadow_width',
-            action: () => {
-                applyShadowWidth();
-            },
-        },
-        {
-            key: 'font_scale',
-            action: () => {
-                applyFontScale('forced');
-            },
-        },
-        {
-            key: 'fast_ui_mode',
-            action: () => {
-                switchUiMode();
-            },
-        },
-        {
-            key: 'waifuMode',
-            action: () => {
-                switchWaifuMode();
-            },
-        },
-        {
-            key: 'chat_display',
-            action: () => {
-                applyChatDisplay();
-            },
-        },
-        {
-            key: 'toastr_position',
-            action: () => {
-                applyToastrPosition();
-            },
-        },
-        {
-            key: 'avatar_style',
-            action: () => {
-                applyAvatarStyle();
-            },
-        },
-        {
-            key: 'noShadows',
-            action: () => {
-                applyNoShadows();
-            },
-        },
-        {
-            key: 'chat_width',
-            action: () => {
-                // If chat width is not set, set it to 50
-                if (!power_user.chat_width) {
-                    power_user.chat_width = 50;
-                }
-                applyChatWidth('forced');
-            },
-        },
-        {
-            key: 'timer_enabled',
-            action: () => {
-                switchTimer();
-            },
-        },
-        {
-            key: 'timestamps_enabled',
-            action: () => {
-                switchTimestamps();
-            },
-        },
-        {
-            key: 'timestamp_model_icon',
-            action: () => {
-                switchIcons();
-            },
-        },
-        {
-            key: 'message_token_count_enabled',
-            action: () => {
-                switchTokenCount();
-            },
-        },
-        {
-            key: 'mesIDDisplay_enabled',
-            action: () => {
-                switchMesIDDisplay();
-            },
-        },
-        {
-            key: 'hideChatAvatars_enabled',
-            action: () => {
-                switchHideChatAvatars();
-            },
-        },
-        {
-            key: 'expand_message_actions',
-            action: () => {
-                switchMessageActions();
-            },
-        },
-        {
-            key: 'enableZenSliders',
-            action: () => {
-                switchMessageActions();
-            },
-        },
-        {
-            key: 'enableLabMode',
-            action: () => {
-                switchMessageActions();
-            },
-        },
-        {
-            key: 'hotswap_enabled',
-            action: () => {
-                switchHotswap();
-            },
-        },
-        {
-            key: 'bogus_folders',
-            action: () => {
-                $('#bogus_folders').prop('checked', power_user.bogus_folders);
-                printCharactersDebounced();
-            },
-        },
-        {
-            key: 'zoomed_avatar_magnification',
-            action: () => {
-                $('#zoomed_avatar_magnification').prop('checked', power_user.zoomed_avatar_magnification);
-                printCharactersDebounced();
-            },
-        },
-        {
-            key: 'reduced_motion',
-            action: () => {
-                $('#reduced_motion').prop('checked', power_user.reduced_motion);
-                switchReducedMotion();
-            },
-        },
-        {
-            key: 'compact_input_area',
-            action: () => {
-                $('#compact_input_area').prop('checked', power_user.compact_input_area);
-                switchCompactInputArea();
-            },
-        },
-        {
-            key: 'show_swipe_num_all_messages',
-            action: () => {
-                $('#show_swipe_num_all_messages').prop('checked', power_user.show_swipe_num_all_messages);
-                switchSwipeNumAllMessages();
-            },
-        },
-        {
-            key: 'click_to_edit',
-            action: () => {
-                $('#click_to_edit').prop('checked', power_user.click_to_edit);
-            },
-        },
-        {
-            key: 'media_display',
-            action: (oldValue, newValue) => {
-                $('#media_display').val(power_user.media_display);
-                if (oldValue !== newValue) {
-                    showMediaDisplayReloadPrompt();
-                }
-            },
-        },
-    ];
-
-    for (const { key, selector, type, action } of themeProperties) {
-        const hasDeclaredValue = theme[key] !== undefined;
-        const newValue = hasDeclaredValue
-            ? theme[key]
-            : (Object.hasOwn(NEUTRAL_THEME_DEFAULTS, key) ? NEUTRAL_THEME_DEFAULTS[key] : undefined);
-        if (newValue !== undefined) {
-            const oldValue = power_user[key];
-            power_user[key] = newValue;
-            if (selector) $(selector).attr('color', newValue);
-            if (type) applyThemeColor(type);
-            if (action) action(oldValue, newValue);
-        } else {
-            console.debug(`Empty theme key: ${key}`);
-        }
-    }
-
-    reconcileActiveThemeCssDraft();
+    reconcileActiveThemeDraft();
+    applyAllThemeSkinScalarsToDomAndUi();
+    applyChatDisplay();
+    applyAvatarStyle();
     applyCustomCSS();
     const themeKey = themeManager.getThemeKey(theme.name, theme.source);
     syncThemePalettes(themeKey, normalizeThemePalettes(theme.palettes), { legacyThemeName: theme.name, notify: false });
@@ -3165,25 +3134,26 @@ export function applyPowerUserSettings() {
         // back to settings.json instead of resurrecting the stale value).
         setDebugMenuToggleState('toggle-android-debug-recording', nativeDebugPref);
     }
-    switchUiMode();
-    applyFontScale('forced');
-    applyThemeColor();
-    syncExternalLinkPolicyUi();
-    applyChatWidth('forced');
-    applyAvatarStyle();
-    applyBlurStrength();
-    applyShadowWidth();
     const activeTheme = themeManager.getActiveTheme();
     const activeThemeName = activeTheme?.name || power_user.theme || '';
     const activeThemeKey = getActiveThemeKey();
     void themeManager.mountBuiltinStylesheet(activeTheme?.builtin ? activeTheme.builtin_stylesheet : '');
-    reconcileActiveThemeCssDraft();
+    reconcileActiveThemeDraft();
+    switchUiMode();
+    applyFontScale('forced');
+    applyAllThemeSkinScalarsToDomAndUi();
+    syncExternalLinkPolicyUi();
+    applyChatWidth('forced');
+    applyChatDisplay();
+    applyAvatarStyle();
     applyCustomCSS();
     syncThemePalettes(activeThemeKey, power_user.palettes, { legacyThemeName: activeThemeName, notify: false });
     syncThemeAppearance(activeThemeKey);
+    void loadUserFonts().catch((error) => {
+        console.error('[Fonts] Failed to load custom font library:', error);
+    });
     syncThemeChromeColors();
     switchMovingUI();
-    applyNoShadows();
     switchHotswap();
     switchTimer();
     switchTimestamps();
@@ -3297,6 +3267,12 @@ export async function loadPowerUserSettings(settings, data) {
         const powerUserSnapshot = { ...settings.power_user };
         delete powerUserSnapshot.custom_css;
         delete powerUserSnapshot.palettes;
+        for (const key of THEME_SKIN_SCALAR_KEYS) {
+            delete powerUserSnapshot[key];
+        }
+        for (const key of THEME_LAYOUT_DEFAULT_KEYS) {
+            delete powerUserSnapshot[key];
+        }
         Object.assign(power_user, powerUserSnapshot);
     }
     power_user.theme_overrides = normalizeThemeOverridesMap(power_user.theme_overrides);
@@ -3385,10 +3361,6 @@ export async function loadPowerUserSettings(settings, data) {
 
     if (data.context !== undefined) {
         context_presets = data.context;
-    }
-
-    if (typeof power_user.chat_display !== 'number') {
-        power_user.chat_display = chat_styles.DEFAULT;
     }
 
     if (typeof power_user.waifuMode !== 'boolean') {
@@ -3509,8 +3481,8 @@ export async function loadPowerUserSettings(settings, data) {
     $('#enableLabMode').prop('checked', power_user.enableLabMode).trigger('input', { fromInit: true });
     setSelfProfilerPreference(!!power_user.self_profiling_enabled);
     void syncSelfProfilerEnabled(!!power_user.self_profiling_enabled);
-    $(`input[name="avatar_style"][value="${power_user.avatar_style}"]`).prop('checked', true);
-    $(`#chat_display option[value=${power_user.chat_display}]`).prop('selected', true).trigger('change');
+    $('#avatar_style').val(String(power_user.avatar_style));
+    $('#chat_display').val(String(power_user.chat_display));
     $(`#toastr_position option[value=${power_user.toastr_position}]`).prop('selected', true).trigger('change');
     $('#chat_width_slider').val(power_user.chat_width);
     $('#token_padding').val(power_user.token_padding);
@@ -3557,16 +3529,9 @@ export async function loadPowerUserSettings(settings, data) {
     $('#shadow_width').val(power_user.shadow_width);
     $('#shadow_width_counter').val(power_user.shadow_width);
 
-    $('#main-text-color-picker').attr('color', power_user.main_text_color);
-    $('#italics-color-picker').attr('color', power_user.italics_text_color);
-    $('#underline-color-picker').attr('color', power_user.underline_text_color);
-    $('#quote-color-picker').attr('color', power_user.quote_text_color);
-    $('#blur-tint-color-picker').attr('color', power_user.blur_tint_color);
-    $('#chat-tint-color-picker').attr('color', power_user.chat_tint_color);
-    $('#user-mes-blur-tint-color-picker').attr('color', power_user.user_mes_blur_tint_color);
-    $('#bot-mes-blur-tint-color-picker').attr('color', power_user.bot_mes_blur_tint_color);
-    $('#shadow-color-picker').attr('color', power_user.shadow_color);
-    $('#border-color-picker').attr('color', power_user.border_color);
+    for (const def of THEME_COLOR_PICKER_DEFS) {
+        syncColorPickerElementAttr(def.selector, power_user[def.key]);
+    }
     $('#reduced_motion').prop('checked', power_user.reduced_motion);
     $('#auto-connect-checkbox').prop('checked', power_user.auto_connect);
     $('#auto-load-chat-checkbox').prop('checked', power_user.auto_load_chat);
@@ -3586,6 +3551,7 @@ export async function loadPowerUserSettings(settings, data) {
         option.selected = movingUIPreset.name == power_user.movingUIPreset;
         $('#movingUIPresets').append(option);
     }
+    syncLukerSelectsIn(document.getElementById('user-settings-block'));
 
 
     $(`#character_sort_order option[data-order="${power_user.sort_order}"][data-field="${power_user.sort_field}"]`).prop('selected', true);
@@ -3999,11 +3965,22 @@ export function fuzzySearchWorldInfo(data, searchValue, fuzzySearchCaches = null
  * @returns {import('fuse.js').FuseResult<any>[]} Results as items with their score
  */
 export function fuzzySearchPersonas(data, searchValue, fuzzySearchCaches = null) {
-    const mappedData = data.map(x => ({
-        key: x,
-        name: power_user.personas[x] ?? '',
-        description: power_user.persona_descriptions[x]?.description ?? '',
-    }));
+    const activeCharacter = getActiveCharacterForPersonas({
+        characters,
+        thisChid: this_chid,
+        selectedGroup: selected_group,
+    });
+    const dedicatedByAvatar = new Map(
+        getCharacterDedicatedPersonas(activeCharacter).map((entry) => [entry.avatar, entry]),
+    );
+    const mappedData = data.map(x => {
+        const dedicated = dedicatedByAvatar.get(x);
+        return {
+            key: x,
+            name: dedicated ? dedicated.name : (power_user.personas[x] ?? ''),
+            description: dedicated ? dedicated.description : (power_user.persona_descriptions[x]?.description ?? ''),
+        };
+    });
 
     const keys = [
         { name: 'name', weight: 20 },
@@ -4084,7 +4061,7 @@ export function renderStoryString(params, { customStoryString = null, customInst
 
         return output;
     } catch (e) {
-        toastr.error('Check the story string template for validity', 'Error rendering story string');
+        toastr.error(t`Check the story string template for validity`, 'Error rendering story string');
         console.error('Error rendering story string', e);
         throw e; // rethrow the error
     }
@@ -4228,14 +4205,8 @@ function renderThemeSelectOptions(
     } else {
         $select.val('');
     }
-    if ($select.data('select2')) {
-        const isOpen = $select.next('.select2-container').hasClass('select2-container--open');
-        if (isOpen) {
-            refreshOpenDropdown($select.get(0));
-        } else {
-            $select.trigger('change.select2');
-        }
-    }
+    syncLukerSelect($select.get(0));
+    refreshOpenLukerSelect($select.get(0));
     syncThemeActionControls();
 }
 
@@ -4274,10 +4245,103 @@ async function updateTheme() {
         toastr.info(t`No theme selected.`);
         return;
     }
+    if (!themeManager.hasUnsavedThemeDraft()) {
+        toastr.info(t`Theme file is already up to date. Layout and personal settings save automatically.`);
+        return;
+    }
     const saved = await saveTheme(activeName, undefined, { source: 'user' });
     if (saved) {
         toastr.success(t`Theme saved.`);
     }
+}
+
+function notifyThemeRestoreError(error) {
+    if (error?.status === 409 || error?.code === 'restore_collision') {
+        const conflictName = String(error?.conflicts?.[0]?.target || error?.conflicts?.[0]?.name || '');
+        toastr.error(
+            conflictName
+                ? t`Cannot undo deletion because ${conflictName} already exists.`
+                : t`Cannot undo deletion because a target with the same name already exists.`,
+        );
+    } else if (error?.status === 404 || error?.code === 'trash_not_found') {
+        toastr.error(t`Undo window expired or deleted data is no longer available.`);
+    } else if (error?.status === 503 || error?.code === 'storage_read_only') {
+        toastr.error(t`Storage is currently read-only.`);
+    } else {
+        toastr.error(t`Failed to restore theme.`);
+    }
+}
+
+async function renameThemeInteractive(targetName = undefined) {
+    let themeName;
+    if (typeof targetName === 'string' && targetName) {
+        if (!themeManager.hasUserTheme(targetName)) {
+            if (themeManager.hasBuiltinTheme(targetName)) {
+                toastr.info(t`Built-in themes are read-only. Create an editable copy to save changes.`);
+            }
+            return false;
+        }
+        themeName = targetName;
+    } else {
+        if (themeManager.isActiveThemeBuiltin()) {
+            toastr.info(t`Built-in themes are read-only. Create an editable copy to save changes.`);
+            return false;
+        }
+        themeName = themeManager.getActiveTheme()?.name;
+        if (!themeName) {
+            toastr.info(t`No theme selected.`);
+            return false;
+        }
+    }
+
+    const entered = await callGenericPopup(t`Enter a theme preset name:`, POPUP_TYPE.INPUT, themeName);
+    if (!entered) {
+        return false;
+    }
+    const nextName = await getSanitizedFilename(String(entered));
+    if (!nextName || nextName === themeName) {
+        return false;
+    }
+    if (themeManager.hasBuiltinTheme(nextName)) {
+        toastr.warning(t`Built-in theme names are reserved. Please choose another name.`);
+        return false;
+    }
+    if (themeManager.hasUserTheme(nextName)) {
+        toastr.error(t`Theme with that name already exists`);
+        return false;
+    }
+
+    try {
+        const result = await themeLifecycle.renameUserTheme(themeName, nextName);
+        if (result.renamed) {
+            toastr.success(t`Renamed: ${themeName} -> ${result.newName}`);
+        }
+        return Boolean(result.renamed);
+    } catch (error) {
+        console.error('Failed to rename theme:', error);
+        if (error?.status === 503 || error?.code === 'storage_read_only') {
+            toastr.error(t`Storage is currently read-only.`);
+        } else if (error?.status === 409 || error?.code === 'conflict') {
+            toastr.error(t`Theme with that name already exists`);
+        } else if (error?.status === 403 || error?.code === 'builtin_theme_readonly') {
+            toastr.warning(t`Built-in theme names are reserved. Please choose another name.`);
+        } else {
+            const errMsg = String(error?.message || error);
+            toastr.error(t`Rename failed: ${errMsg}`);
+        }
+        return false;
+    }
+}
+
+function isInvalidThemeDeleteItem(item) {
+    return item?.code === 'invalid_resource' || item?.error?.code === 'invalid_resource';
+}
+
+async function confirmPermanentDeleteThemes(invalidNames) {
+    return Boolean(await Popup.show.confirm(
+        t`Permanently delete unreadable files?`,
+        `${t`The following themes contain unreadable data and cannot be moved to trash. Permanently delete them? This cannot be undone.`}<br><br>${buildBulkDeleteConfirmBody(invalidNames)}`,
+    ));
 }
 
 async function deleteThemeInteractive(targetName = undefined) {
@@ -4309,33 +4373,74 @@ async function deleteThemeInteractive(targetName = undefined) {
         return false;
     }
 
-    const snapshot = await themeLifecycle.captureUserThemeSnapshot(themeName);
-    let result;
+    let batch;
+    let shouldOfferPermanentDelete = false;
     try {
-        result = await themeLifecycle.deleteUserTheme(themeName);
+        batch = await themeLifecycle.deleteUserThemes([themeName], { undoable: true });
+        shouldOfferPermanentDelete = Array.isArray(batch?.failed) && batch.failed.some(isInvalidThemeDeleteItem);
     } catch (error) {
-        console.error('Failed to delete theme:', error);
+        if (error?.status === 422 && error?.code === 'invalid_resource') {
+            shouldOfferPermanentDelete = true;
+        } else {
+            console.error('Failed to delete theme:', error);
+            if (error?.status === 503 || error?.code === 'storage_read_only') {
+                toastr.error(t`Storage is currently read-only.`);
+            } else {
+                toastr.error(t`Failed to delete theme. Check the console for more information.`);
+            }
+            return false;
+        }
+    }
+
+    if (shouldOfferPermanentDelete) {
+        const confirmedPermanent = await confirmPermanentDeleteThemes([themeName]);
+        if (!confirmedPermanent) {
+            return false;
+        }
+        try {
+            batch = await themeLifecycle.deleteUserThemes([themeName], { undoable: false });
+        } catch (error) {
+            console.error('Failed to permanently delete theme:', error);
+            if (error?.status === 503 || error?.code === 'storage_read_only') {
+                toastr.error(t`Storage is currently read-only.`);
+            } else {
+                toastr.error(t`Failed to delete theme. Check the console for more information.`);
+            }
+            return false;
+        }
+    }
+
+    if (batch.fallbackError) {
+        toastr.error(String(batch.fallbackError?.message || batch.fallbackError), t`Failed to apply theme.`);
+    }
+
+    if (!batch.removed.length) {
         toastr.error(t`Failed to delete theme. Check the console for more information.`);
         return false;
     }
 
-    if (result.fallbackError) {
-        toastr.error(String(result.fallbackError?.message || result.fallbackError), t`Failed to apply theme.`);
-    }
-
-    if (snapshot.doc) {
+    if (batch.undoToken) {
         showUndoToast({
             message: t`Theme deleted.`,
             onUndo: async () => {
                 try {
-                    await themeLifecycle.restoreDeletedThemeSnapshots([snapshot]);
+                    await themeLifecycle.restoreDeletedThemes(batch.undoToken, {
+                        deletedNames: batch.removed,
+                        wasActiveName: batch.wasActiveName,
+                        localExtrasByName: batch.localExtrasByName,
+                    });
                 } catch (error) {
                     console.error('Failed to restore deleted theme:', error);
-                    toastr.error(t`Failed to restore theme.`);
+                    notifyThemeRestoreError(error);
                 }
             },
+            onCommit: async () => {
+                await commitThemeTrashWithErrorReport(themeLifecycle, batch.undoToken, {
+                    readOnlyMessage: t`Storage is currently read-only.`,
+                });
+            },
         });
-    } else if (!result.fallbackError) {
+    } else if (!batch.fallbackError) {
         toastr.success(t`Theme deleted.`);
     }
 
@@ -4359,42 +4464,137 @@ async function deleteThemesInteractive(names) {
         return false;
     }
 
-    const batch = await themeLifecycle.deleteUserThemes(resolvedNames);
-
-    if (batch.failed.length) {
-        toastr.warning(batch.failed.map((item) => item.name).join(', '), t`Some themes could not be deleted`);
+    let batch;
+    let retriedWholeBatchAsPermanent = false;
+    try {
+        batch = await themeLifecycle.deleteUserThemes(resolvedNames, { undoable: true });
+    } catch (error) {
+        if (error?.status === 422 && error?.code === 'invalid_resource') {
+            const confirmedPermanent = await confirmPermanentDeleteThemes(resolvedNames);
+            if (!confirmedPermanent) {
+                return false;
+            }
+            retriedWholeBatchAsPermanent = true;
+            try {
+                batch = await themeLifecycle.deleteUserThemes(resolvedNames, { undoable: false });
+            } catch (retryError) {
+                console.error('Failed to permanently delete themes:', retryError);
+                if (retryError?.status === 503 || retryError?.code === 'storage_read_only') {
+                    toastr.error(t`Storage is currently read-only.`);
+                } else {
+                    toastr.error(t`Failed to delete theme. Check the console for more information.`);
+                }
+                return false;
+            }
+        } else {
+            console.error('Failed to delete themes:', error);
+            if (error?.status === 503 || error?.code === 'storage_read_only') {
+                toastr.error(t`Storage is currently read-only.`);
+            } else {
+                toastr.error(t`Failed to delete theme. Check the console for more information.`);
+            }
+            return false;
+        }
     }
 
-    if (batch.fallbackError) {
-        toastr.error(String(batch.fallbackError?.message || batch.fallbackError), t`Failed to apply theme.`);
+    const undoableRemoved = !retriedWholeBatchAsPermanent && batch.undoToken ? [...batch.removed] : [];
+    let totalRemoved = [...batch.removed];
+    let fallbackError = batch.fallbackError;
+    const invalidFailed = retriedWholeBatchAsPermanent
+        ? []
+        : (batch.failed || []).filter(isInvalidThemeDeleteItem);
+    let remainingFailed = retriedWholeBatchAsPermanent
+        ? [...(batch.failed || [])]
+        : (batch.failed || []).filter((item) => !isInvalidThemeDeleteItem(item));
+
+    if (invalidFailed.length) {
+        const invalidNames = invalidFailed.map((item) => item.name).filter(Boolean);
+        const confirmedPermanent = await confirmPermanentDeleteThemes(invalidNames);
+        if (confirmedPermanent) {
+            try {
+                const permBatch = await themeLifecycle.deleteUserThemes(invalidNames, { undoable: false });
+                totalRemoved = [...new Set([...totalRemoved, ...(permBatch.removed || [])])];
+                if (!fallbackError && permBatch.fallbackError) {
+                    fallbackError = permBatch.fallbackError;
+                }
+                if (Array.isArray(permBatch.failed) && permBatch.failed.length) {
+                    remainingFailed = [...remainingFailed, ...permBatch.failed];
+                }
+            } catch (retryError) {
+                console.error('Failed to permanently delete unreadable themes:', retryError);
+                if (retryError?.status === 503 || retryError?.code === 'storage_read_only') {
+                    toastr.error(t`Storage is currently read-only.`);
+                } else {
+                    toastr.error(t`Failed to delete theme. Check the console for more information.`);
+                }
+                remainingFailed = [...remainingFailed, ...invalidFailed];
+            }
+        } else {
+            remainingFailed = [...remainingFailed, ...invalidFailed];
+        }
     }
 
-    if (!batch.removed.length) {
-        if (!batch.failed.length) {
+    if (remainingFailed.length) {
+        toastr.warning(remainingFailed.map((item) => item.name).join(', '), t`Some themes could not be deleted`);
+    }
+
+    if (fallbackError) {
+        toastr.error(String(fallbackError?.message || fallbackError), t`Failed to apply theme.`);
+    }
+
+    if (!totalRemoved.length) {
+        if (!remainingFailed.length) {
             toastr.error(t`Failed to delete theme. Check the console for more information.`);
         }
         return false;
     }
 
-    const restorable = batch.removed.filter((snapshot) => Boolean(snapshot.doc));
-    const successMessage = batch.removed.length === 1 ? t`Theme deleted.` : t`Themes deleted`;
-    if (restorable.length) {
+    const successMessage = totalRemoved.length === 1 ? t`Theme deleted.` : t`Themes deleted`;
+    if (batch.undoToken && undoableRemoved.length) {
         showUndoToast({
             message: successMessage,
             onUndo: async () => {
                 try {
-                    await themeLifecycle.restoreDeletedThemeSnapshots(restorable);
+                    await themeLifecycle.restoreDeletedThemes(batch.undoToken, {
+                        deletedNames: undoableRemoved,
+                        wasActiveName: batch.wasActiveName,
+                        localExtrasByName: batch.localExtrasByName,
+                    });
                 } catch (error) {
                     console.error('Failed to restore deleted themes:', error);
-                    toastr.error(t`Failed to restore theme.`);
+                    notifyThemeRestoreError(error);
                 }
             },
+            onCommit: async () => {
+                await commitThemeTrashWithErrorReport(themeLifecycle, batch.undoToken, {
+                    readOnlyMessage: t`Storage is currently read-only.`,
+                });
+            },
         });
-    } else if (!batch.fallbackError) {
+    } else if (!fallbackError) {
         toastr.success(successMessage);
     }
 
     return true;
+}
+
+function buildBakedLayoutFields(sourceTheme, override) {
+    /** @type {Record<string, number>} */
+    const baked = {};
+    for (const key of THEME_LAYOUT_DEFAULT_KEYS) {
+        let resolved = resolveThemeLayoutBase(key, sourceTheme);
+        if (isPlainThemeOverrideObject(override) && Object.prototype.hasOwnProperty.call(override, key)) {
+            const raw = override[key];
+            const num = (raw !== undefined && raw !== null && typeof raw !== 'boolean' && raw !== '')
+                ? Number(raw)
+                : NaN;
+            if (isValidThemeLayoutValue(key, num)) {
+                resolved = num;
+            }
+        }
+        baked[key] = resolved;
+    }
+    return baked;
 }
 
 async function exportUserThemesAsZip(names) {
@@ -4417,13 +4617,13 @@ async function exportUserThemesAsZip(names) {
             continue;
         }
         const isActiveUser = Boolean(activeTheme && activeTheme.source === 'user' && activeTheme.name === name);
-        const exportedDoc = isActiveUser
-            ? await themeManager.buildIndependentThemeSnapshot({
-                name,
-                baseFields: getThemeObject(name),
-                sourceTheme,
-            })
-            : stripInternalThemeFieldsClient(sourceTheme);
+        const overrideKey = themeManager.getThemeKey(name, 'user');
+        const inactiveBaseFields = buildBakedLayoutFields(sourceTheme, getThemeOverride(overrideKey));
+        const exportedDoc = await themeManager.buildIndependentThemeSnapshot({
+            name,
+            baseFields: isActiveUser ? getThemeObject(name) : inactiveBaseFields,
+            sourceTheme,
+        });
         exportedDoc.name = name;
         files.push({
             name: `${name}.json`,
@@ -4478,26 +4678,46 @@ async function deriveTheme({
         return null;
     }
 
-    const baseFields = getThemeObject(targetName);
+    const sourceOverrideKey = themeManager.getThemeKey(resolvedSourceName, sourceTheme?.source ?? source);
+    const sourceOverride = getThemeOverride(sourceOverrideKey);
+    const activeNow = themeManager.getActiveTheme();
+    const isDerivingActive = Boolean(
+        activeNow
+        && activeNow.name === resolvedSourceName
+        && (!sourceTheme || activeNow.source === sourceTheme.source),
+    );
+    const baseFields = isDerivingActive
+        ? getThemeObject(targetName)
+        : buildBakedLayoutFields(sourceTheme, sourceOverride);
     const standaloneTheme = await themeManager.buildIndependentThemeSnapshot({
         name: targetName,
         baseFields,
         sourceTheme,
     });
 
-    const sourceOverrideKey = themeManager.getThemeKey(resolvedSourceName, sourceTheme?.source ?? source);
     await persistThemeDocToServer(targetName, standaloneTheme);
-    const sourceOverride = getThemeOverride(sourceOverrideKey);
     const hadPrevTargetOverride = isPlainThemeOverrideObject(power_user.theme_overrides)
         && Object.prototype.hasOwnProperty.call(power_user.theme_overrides, targetName);
     const prevTargetOverride = hadPrevTargetOverride
         ? JSON.parse(JSON.stringify(power_user.theme_overrides[targetName]))
         : undefined;
+    let inheritedOverride = null;
     if (sourceOverride) {
+        const clonedOverride = JSON.parse(JSON.stringify(sourceOverride));
+        for (const key of THEME_LAYOUT_DEFAULT_KEYS) {
+            delete clonedOverride[key];
+        }
+        if (Object.keys(clonedOverride).length > 0) {
+            inheritedOverride = clonedOverride;
+        }
+    }
+    if (inheritedOverride) {
         if (!isPlainThemeOverrideObject(power_user.theme_overrides)) {
             power_user.theme_overrides = {};
         }
-        power_user.theme_overrides[targetName] = JSON.parse(JSON.stringify(sourceOverride));
+        power_user.theme_overrides[targetName] = inheritedOverride;
+    } else if (hadPrevTargetOverride) {
+        delete power_user.theme_overrides[targetName];
     }
     power_user.theme = targetName;
     syncThemeSourceSetting(targetName, 'user');
@@ -4505,7 +4725,7 @@ async function deriveTheme({
     const applied = await applyTheme(targetName, { source: 'user' });
     if (applied) {
         saveSettingsDebounced();
-    } else if (sourceOverride && isPlainThemeOverrideObject(power_user.theme_overrides)) {
+    } else if ((sourceOverride || hadPrevTargetOverride) && isPlainThemeOverrideObject(power_user.theme_overrides)) {
         if (hadPrevTargetOverride) {
             power_user.theme_overrides[targetName] = prevTargetOverride;
         } else {
@@ -4628,10 +4848,24 @@ async function saveTheme(name = undefined, theme = undefined, { saveSettings = t
 
     if (typeof theme !== 'object' || theme === null) {
         const active = themeManager.getActiveTheme();
-        const baseDoc = (active && !active.builtin && active.name === name)
+        const isUpdatingActiveUser = Boolean(active && !active.builtin && active.name === name);
+        const baseDoc = isUpdatingActiveUser
             ? stripInternalThemeFieldsClient(active)
             : {};
-        theme = { ...baseDoc, ...getThemeObject(name) };
+        for (const retiredKey of RETIRED_THEME_PREFERENCE_KEYS) {
+            delete baseDoc[retiredKey];
+        }
+        const currentFields = getThemeObject(name);
+        if (isUpdatingActiveUser) {
+            for (const key of THEME_LAYOUT_DEFAULT_KEYS) {
+                if (Object.prototype.hasOwnProperty.call(baseDoc, key)) {
+                    currentFields[key] = resolveThemeLayoutBase(key, baseDoc);
+                } else {
+                    delete currentFields[key];
+                }
+            }
+        }
+        theme = { ...baseDoc, ...currentFields };
         if (theme.palettes === undefined) {
             delete theme.palettes;
         }
@@ -4640,8 +4874,8 @@ async function saveTheme(name = undefined, theme = undefined, { saveSettings = t
     const saved = await persistThemeDocToServer(name, theme);
     const savedKey = themeManager.getThemeKey(name, 'user');
     clearLocalThemeCssDraft(savedKey);
-    if (pendingCssDraftState?.themeKey === savedKey) {
-        pendingCssDraftState = null;
+    if (pendingThemeDraftState?.themeKey === savedKey) {
+        pendingThemeDraftState = null;
     }
     power_user.theme = name;
     syncThemeSourceSetting(name, 'user');
@@ -4655,7 +4889,8 @@ async function saveTheme(name = undefined, theme = undefined, { saveSettings = t
 }
 
 /**
- * Gets a snapshot of the current theme settings.
+ * Gets a snapshot of the current theme document fields (Tier 1 skin scalars,
+ * layout defaults/effective values, Custom CSS, and declarative palettes).
  * @param {string} name Name of the theme
  */
 export function getThemeObject(name) {
@@ -4673,34 +4908,11 @@ export function getThemeObject(name) {
         shadow_color: power_user.shadow_color,
         shadow_width: power_user.shadow_width,
         border_color: power_user.border_color,
-        font_scale: power_user.font_scale,
-        fast_ui_mode: power_user.fast_ui_mode,
-        waifuMode: power_user.waifuMode,
         avatar_style: power_user.avatar_style,
         chat_display: power_user.chat_display,
-        toastr_position: power_user.toastr_position,
         noShadows: power_user.noShadows,
-        chat_width: power_user.chat_width,
-        timer_enabled: power_user.timer_enabled,
-        timestamps_enabled: power_user.timestamps_enabled,
-        timestamp_model_icon: power_user.timestamp_model_icon,
-
-        mesIDDisplay_enabled: power_user.mesIDDisplay_enabled,
-        hideChatAvatars_enabled: power_user.hideChatAvatars_enabled,
-        message_token_count_enabled: power_user.message_token_count_enabled,
-        expand_message_actions: power_user.expand_message_actions,
-        enableZenSliders: power_user.enableZenSliders,
-        enableLabMode: power_user.enableLabMode,
-        hotswap_enabled: power_user.hotswap_enabled,
         custom_css: power_user.custom_css,
         palettes: normalizeThemePalettes(power_user.palettes) ?? undefined,
-        bogus_folders: power_user.bogus_folders,
-        zoomed_avatar_magnification: power_user.zoomed_avatar_magnification,
-        reduced_motion: power_user.reduced_motion,
-        compact_input_area: power_user.compact_input_area,
-        show_swipe_num_all_messages: power_user.show_swipe_num_all_messages,
-        click_to_edit: power_user.click_to_edit,
-        media_display: power_user.media_display,
     };
 }
 
@@ -4736,6 +4948,7 @@ async function saveMovingUI() {
     });
 
     if (response.ok) {
+        invalidateResourceReadsByPrefix('/api/moving-ui');
         const movingUIPresetIndex = movingUIPresets.findIndex(x => x.name == name);
 
         if (movingUIPresetIndex == -1) {
@@ -4749,11 +4962,12 @@ async function saveMovingUI() {
             movingUIPresets[movingUIPresetIndex] = movingUIPreset;
             $(`#movingUIPresets option[value="${name}"]`).prop('selected', true);
         }
+        syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('movingUIPresets')));
 
         power_user.movingUIPreset = name;
         saveSettingsDebounced();
     } else {
-        toastr.error('Failed to save MovingUI state.');
+        toastr.error(t`Failed to save MovingUI state.`);
         console.error('MovingUI could not be saved', response);
     }
 }
@@ -4826,6 +5040,7 @@ async function resetMovablePanels(type) {
     if (type !== 'quiet' && type !== 'resize') {
         power_user.movingUIPreset = 'Default';
         $('#movingUIPresets option[value="Default"]').prop('selected', true);
+        syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('movingUIPresets')));
     }
 
     saveSettingsDebounced();
@@ -4838,10 +5053,10 @@ async function resetMovablePanels(type) {
             return;
             //if happening due to resize, tell user.
         } else if (type === 'resize') {
-            toastr.warning('Panel positions reset due to zoom/resize');
+            toastr.warning(t`Panel positions reset due to zoom/resize`);
             //if happening due to manual button press
         } else {
-            toastr.success('Panel positions reset');
+            toastr.success(t`Panel positions reset`);
         }
     });
 }
@@ -4921,7 +5136,7 @@ async function doMesCut(args, text) {
 
     //reject invalid args or no args
     if (!range) {
-        toastr.warning('Must provide a Message ID or a range to cut.');
+        toastr.warning(t`Must provide a Message ID or a range to cut.`);
         return;
     }
 
@@ -4957,7 +5172,7 @@ async function doMesCut(args, text) {
 async function doDelMode(args, text) {
     //reject invalid args
     if (text && isNaN(text)) {
-        toastr.warning('Must enter a number or nothing.');
+        toastr.warning(t`Must enter a number or nothing.`);
         return '';
     }
 
@@ -5009,7 +5224,7 @@ async function setAvgBG(args) {
     }
 
     if (!bgUrl || bgUrl === 'none') {
-        toastr.warning('No background image set.');
+        toastr.warning(t`No background image set.`);
         return '';
     }
 
@@ -5024,7 +5239,7 @@ async function setAvgBG(args) {
 
     // Check if a theme with the same name already exists
     if (themeManager.hasTheme(themeName) && !force) {
-        toastr.warning('Pass "force=true" to overwrite.', `A theme named "${themeName}" already exists.`);
+        toastr.warning(t`Pass "force=true" to overwrite.`, `A theme named "${themeName}" already exists.`);
         return '';
     }
 
@@ -5092,7 +5307,8 @@ async function switchThemeWithRollback(themeName, { source = undefined, updateSe
             power_user.theme = appliedName;
             syncThemeSourceSetting(appliedName, appliedSource);
             if (updateSelect || $('#themes').val() !== selectValue) {
-                $('#themes').val(selectValue).trigger('change.select2');
+                $('#themes').val(selectValue);
+                syncLukerSelect(document.getElementById('themes'));
             }
             saveSettingsDebounced();
             return true;
@@ -5101,7 +5317,8 @@ async function switchThemeWithRollback(themeName, { source = undefined, updateSe
         const rollbackSource = themeManager.getActiveTheme()?.source ?? committedSource;
         power_user.theme = rollbackTheme;
         syncThemeSourceSetting(rollbackTheme, rollbackSource);
-        $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource)).trigger('change.select2');
+        $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource));
+        syncLukerSelect(document.getElementById('themes'));
         return false;
     } catch (err) {
         console.error('Failed to apply theme:', err);
@@ -5111,7 +5328,8 @@ async function switchThemeWithRollback(themeName, { source = undefined, updateSe
             const rollbackSource = themeManager.getActiveTheme()?.source ?? committedSource;
             power_user.theme = rollbackTheme;
             syncThemeSourceSetting(rollbackTheme, rollbackSource);
-            $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource)).trigger('change.select2');
+            $('#themes').val(themeManager.getThemeKey(rollbackTheme, rollbackSource));
+            syncLukerSelect(document.getElementById('themes'));
         }
         return false;
     }
@@ -5164,6 +5382,7 @@ async function setmovingUIPreset(_, text) {
     power_user.movingUIPreset = preset.name;
     applyMovingUIPreset(preset.name);
     $('#movingUIPresets').val(preset.name);
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('movingUIPresets')));
     saveSettingsDebounced();
     return '';
 }
@@ -5297,10 +5516,14 @@ jQuery(() => {
             syncThemeChromeColors();
         },
     });
+    initFontLibrary({ getRequestHeaders });
     initThemeAppearance({
         translate,
         getOverride: getThemeOverride,
         patchOverride: patchThemeOverride,
+        openFontManager: () => {
+            void openFontManagerPopup();
+        },
         onUiFontChange: () => {
             refreshComposerDraftLayout();
         },
@@ -5558,13 +5781,13 @@ jQuery(() => {
     });
 
     $('#customCSS_draft_primary_btn').on('click', () => {
-        if (!pendingCssDraftState) {
+        if (!pendingThemeDraftState) {
             return;
         }
-        if (pendingCssDraftState.mode === 'conflict') {
-            clearLocalThemeCssDraft(pendingCssDraftState.themeKey);
-            pendingCssDraftState = null;
-            renderCustomCssDraftNotice();
+        if (pendingThemeDraftState.mode === 'conflict') {
+            clearLocalThemeCssDraft(pendingThemeDraftState.themeKey);
+            pendingThemeDraftState = null;
+            syncThemeActionControls();
             return;
         }
         void updateTheme().catch((err) => {
@@ -5574,25 +5797,46 @@ jQuery(() => {
     });
 
     $('#customCSS_draft_secondary_btn').on('click', () => {
-        if (!pendingCssDraftState) {
+        if (!pendingThemeDraftState) {
             return;
         }
-        if (pendingCssDraftState.mode === 'conflict') {
-            const { themeKey, draftCss, serverBaseCss, serverBaseHash } = pendingCssDraftState;
-            themeManager.setCustomCssDraft(draftCss, { notify: false });
-            writeLocalThemeCssDraft(themeKey, { baseCss: serverBaseCss, draftCss });
-            pendingCssDraftState = {
+        if (pendingThemeDraftState.mode === 'conflict') {
+            const {
+                themeKey,
+                draftCss,
+                draftScalars,
+                serverBaseCss,
+                serverBaseScalars,
+                serverBaseHash,
+                serverScalarsBaseHash,
+            } = pendingThemeDraftState;
+            themeManager.setThemeDraft({ css: draftCss, scalars: draftScalars }, { notify: false });
+            writeLocalThemeDraft(themeKey, {
+                baseCss: serverBaseCss,
+                draftCss,
+                baseScalars: serverBaseScalars,
+                draftScalars,
+            });
+            pendingThemeDraftState = {
                 mode: 'draft',
                 themeKey,
                 draftCss,
+                draftScalars: { ...(draftScalars || {}) },
                 serverBaseCss,
+                serverBaseScalars: { ...(serverBaseScalars || {}) },
                 serverBaseHash,
+                serverScalarsBaseHash,
             };
+            applyAllThemeSkinScalarsToDomAndUi();
             applyCustomCSS();
-            renderCustomCssDraftNotice();
+            syncThemeActionControls();
             return;
         }
-        discardActiveThemeCssDraft();
+        discardActiveThemeDraft();
+    });
+
+    $('#customCSSEnabled').on('input', function () {
+        setCustomCssEnabled(!!$(this).prop('checked'));
     });
 
     $('#movingUImode').on('change', function () {
@@ -5602,25 +5846,36 @@ jQuery(() => {
     });
 
     $('#noShadowsmode').on('change', function () {
-        power_user.noShadows = $(this).prop('checked');
+        if (!isThemeSkinEditable()) {
+            $(this).prop('checked', power_user.noShadows);
+            return;
+        }
+        power_user.noShadows = !!$(this).prop('checked');
         applyNoShadows();
-        saveSettingsDebounced();
     });
 
     $('#movingUIreset').on('click', resetMovablePanels);
 
     $('#avatar_style').on('change', function () {
-        const value = $(this).find(':selected').val();
-        power_user.avatar_style = Number(value);
+        const value = Number($(this).find(':selected').val());
+        power_user.avatar_style = value;
         applyAvatarStyle();
-        saveSettingsDebounced();
+    });
+
+    $('#avatar_style_reset_btn').on('click', (e) => {
+        e.preventDefault();
+        resetThemeLayoutOverride('avatar_style');
     });
 
     $('#chat_display').on('change', function () {
-        const value = $(this).find(':selected').val();
-        power_user.chat_display = Number(value);
+        const value = Number($(this).find(':selected').val());
+        power_user.chat_display = value;
         applyChatDisplay();
-        saveSettingsDebounced();
+    });
+
+    $('#chat_display_reset_btn').on('click', (e) => {
+        e.preventDefault();
+        resetThemeLayoutOverride('chat_display');
     });
 
     $('#toastr_position').on('change', function () {
@@ -5678,79 +5933,52 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
-    $('input[name="blur_strength"]').on('input', async function (e) {
+    const colorPickerBlockEl = document.getElementById('color-picker-block');
+    if (colorPickerBlockEl) {
+        const blockReadonlyPickerInteraction = (event) => {
+            if (!isThemeSkinEditable()) {
+                event.preventDefault();
+                event.stopPropagation();
+            }
+        };
+        colorPickerBlockEl.addEventListener('click', blockReadonlyPickerInteraction, true);
+        colorPickerBlockEl.addEventListener('pointerdown', blockReadonlyPickerInteraction, true);
+        colorPickerBlockEl.addEventListener('keydown', blockReadonlyPickerInteraction, true);
+    }
+
+    $('input[name="blur_strength"]').on('input', async function () {
+        if (!isThemeSkinEditable()) {
+            $('#blur_strength, #blur_strength_counter').val(power_user.blur_strength);
+            return;
+        }
         power_user.blur_strength = Number($(this).val());
         $('#blur_strength_counter').val(power_user.blur_strength);
         applyBlurStrength();
-        saveSettingsDebounced();
     });
 
-    $('input[name="shadow_width"]').on('input', async function (e) {
+    $('input[name="shadow_width"]').on('input', async function () {
+        if (!isThemeSkinEditable()) {
+            $('#shadow_width, #shadow_width_counter').val(power_user.shadow_width);
+            return;
+        }
         power_user.shadow_width = Number($(this).val());
         $('#shadow_width_counter').val(power_user.shadow_width);
         applyShadowWidth();
-        saveSettingsDebounced();
     });
 
-    $('#main-text-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.main_text_color = evt.detail.rgba;
-        applyThemeColor('main');
-        saveSettingsDebounced();
-    });
-
-    $('#italics-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.italics_text_color = evt.detail.rgba;
-        applyThemeColor('italics');
-        saveSettingsDebounced();
-    });
-
-    $('#underline-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.underline_text_color = evt.detail.rgba;
-        applyThemeColor('underline');
-        saveSettingsDebounced();
-    });
-
-    $('#quote-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.quote_text_color = evt.detail.rgba;
-        applyThemeColor('quote');
-        saveSettingsDebounced();
-    });
-
-    $('#blur-tint-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.blur_tint_color = evt.detail.rgba;
-        applyThemeColor('blurTint');
-        saveSettingsDebounced();
-    });
-
-    $('#chat-tint-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.chat_tint_color = evt.detail.rgba;
-        applyThemeColor('chatTint');
-        saveSettingsDebounced();
-    });
-
-    $('#user-mes-blur-tint-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.user_mes_blur_tint_color = evt.detail.rgba;
-        applyThemeColor('userMesBlurTint');
-        saveSettingsDebounced();
-    });
-
-    $('#bot-mes-blur-tint-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.bot_mes_blur_tint_color = evt.detail.rgba;
-        applyThemeColor('botMesBlurTint');
-        saveSettingsDebounced();
-    });
-
-    $('#shadow-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.shadow_color = evt.detail.rgba;
-        applyThemeColor('shadow');
-        saveSettingsDebounced();
-    });
-
-    $('#border-color-picker').on('change', (/** @type {ColorPickerEvent} */ evt) => {
-        power_user.border_color = evt.detail.rgba;
-        applyThemeColor('border');
-        saveSettingsDebounced();
-    });
+    for (const def of THEME_COLOR_PICKER_DEFS) {
+        $(def.selector).on('change', (/** @type {ColorPickerEvent} */ evt) => {
+            if (syncingThemeColorPickersDepth > 0) {
+                return;
+            }
+            if (!isThemeSkinEditable()) {
+                syncColorPickerElementAttr(def.selector, power_user[def.key]);
+                return;
+            }
+            power_user[def.key] = evt.detail.rgba;
+            applyThemeColor(def.type);
+        });
+    }
 
     $('#themes').on('change', async function () {
         const $selected = $(this).find(':selected');
@@ -5760,58 +5988,61 @@ jQuery(() => {
         await switchThemeWithRollback(themeSelected, { source });
     });
 
-    initActionableSingleSelect($('#themes'), {
-        searchInputPlaceholder: t`Search...`,
-        deleteButtonTitle: t`Delete a theme`,
-        canDelete: ({ element }) => {
-            const name = element?.dataset?.themeName || '';
-            const source = element?.dataset?.themeSource || '';
-            return source === 'user' && Boolean(name) && themeManager.hasUserTheme(name);
-        },
-        onDelete: async ({ element }) => {
-            const name = element?.dataset?.themeName || '';
-            if (!name) {
-                return;
-            }
-            await deleteThemeInteractive(name);
-        },
-        onBulkDelete: async (items) => {
-            const names = Array.from(new Set(
-                items
-                    .filter((item) => item.element?.dataset?.themeSource === 'user')
-                    .map((item) => item.element?.dataset?.themeName || '')
-                    .filter(Boolean),
-            ));
-            if (!names.length) {
-                return;
-            }
-            await deleteThemesInteractive(names);
-        },
-        bulkDeleteButtonTitle: t`Delete a theme`,
-        onBulkExport: async (items) => {
-            const names = Array.from(new Set(
-                items
-                    .filter((item) => item.element?.dataset?.themeSource === 'user')
-                    .map((item) => item.element?.dataset?.themeName || '')
-                    .filter(Boolean),
-            ));
-            if (!names.length) {
-                return;
-            }
-            try {
-                await exportUserThemesAsZip(names);
-            } catch (error) {
-                console.error('Failed to export themes', error);
-                toastr.error(String(error?.message || error), t`Failed to export themes`);
-            }
-        },
-        bulkExportButtonTitle: t`Export`,
-        selectAllTitle: t`Select all`,
-        selectedLabel: t`Selected`,
-        select2Options: {
-            width: '100%',
-        },
-    });
+    const themesSelectEl = document.getElementById('themes');
+    if (themesSelectEl instanceof HTMLSelectElement) {
+        enhanceLukerSelect(themesSelectEl, {
+            searchPlaceholder: t`Search...`,
+            translate,
+            actions: {
+                deleteButtonTitle: t`Delete a theme`,
+                canDelete: ({ element }) => {
+                    const name = element?.dataset?.themeName || '';
+                    const source = element?.dataset?.themeSource || '';
+                    return source === 'user' && Boolean(name) && themeManager.hasUserTheme(name);
+                },
+                onDelete: async ({ element }) => {
+                    const name = element?.dataset?.themeName || '';
+                    if (!name) {
+                        return;
+                    }
+                    await deleteThemeInteractive(name);
+                },
+                onBulkDelete: async (items) => {
+                    const names = Array.from(new Set(
+                        items
+                            .filter((item) => item.element?.dataset?.themeSource === 'user')
+                            .map((item) => item.element?.dataset?.themeName || '')
+                            .filter(Boolean),
+                    ));
+                    if (!names.length) {
+                        return;
+                    }
+                    await deleteThemesInteractive(names);
+                },
+                bulkDeleteButtonTitle: t`Delete a theme`,
+                onBulkExport: async (items) => {
+                    const names = Array.from(new Set(
+                        items
+                            .filter((item) => item.element?.dataset?.themeSource === 'user')
+                            .map((item) => item.element?.dataset?.themeName || '')
+                            .filter(Boolean),
+                    ));
+                    if (!names.length) {
+                        return;
+                    }
+                    try {
+                        await exportUserThemesAsZip(names);
+                    } catch (error) {
+                        console.error('Failed to export themes', error);
+                        toastr.error(String(error?.message || error), t`Failed to export themes`);
+                    }
+                },
+                bulkExportButtonTitle: t`Export`,
+                selectAllTitle: t`Select all`,
+                selectedLabel: t`Selected`,
+            },
+        });
+    }
 
     $('#movingUIPresets').on('change', async function () {
         console.log('saw MUI preset change');
@@ -5821,6 +6052,17 @@ jQuery(() => {
         saveSettingsDebounced();
     });
 
+    mountThemeRenameButton({
+        title: t`Rename`,
+        onRename: () => {
+            void renameThemeInteractive().catch((err) => {
+                console.error('Failed to rename theme:', err);
+                const errMsg = String(err?.message || err);
+                toastr.error(t`Rename failed: ${errMsg}`);
+            });
+        },
+    });
+    syncThemeActionControls();
     $('#ui-preset-save-button').on('click', () => {
         void deriveTheme({ promptForName: true, suffix: 'Copy' }).catch((err) => {
             console.error('Failed to derive theme:', err);
@@ -6130,7 +6372,7 @@ jQuery(() => {
         const value = !!$(this).prop('checked');
         if (power_user.enableLabMode === true && value === true) {
             //disallow zenSliders while Lab Mode is active
-            toastr.warning('Disable Mad Lab Mode before enabling Zen Sliders');
+            toastr.warning(t`Disable Mad Lab Mode before enabling Zen Sliders`);
             $(this).prop('checked', false).trigger('input');
             return;
         }
@@ -6143,7 +6385,7 @@ jQuery(() => {
         const value = !!$(this).prop('checked');
         if (power_user.enableZenSliders === true && value === true) {
             //disallow Lab Mode if ZenSliders are active
-            toastr.warning('Disable Zen Sliders before enabling Mad Lab Mode');
+            toastr.warning(t`Disable Zen Sliders before enabling Mad Lab Mode`);
             $(this).prop('checked', false).trigger('input');
             return;
         }
@@ -6571,6 +6813,41 @@ jQuery(() => {
     });
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'custom-css',
+        callback: (_, value) => {
+            const state = String(value ?? '').trim().toLowerCase();
+            if (state === 'toggle') {
+                setCustomCssEnabled(power_user.custom_css_enabled === false);
+            } else if (isTrueBoolean(state)) {
+                setCustomCssEnabled(true);
+            } else if (isFalseBoolean(state)) {
+                setCustomCssEnabled(false);
+            }
+            return String(power_user.custom_css_enabled !== false);
+        },
+        returns: 'whether the Custom CSS is applied: true or false',
+        unnamedArgumentList: [
+            SlashCommandArgument.fromProps({
+                description: 'the state to set. Without it, only the current state is returned',
+                typeList: [ARGUMENT_TYPE.STRING],
+                enumProvider: commonEnumProviders.boolean('onOffToggle'),
+            }),
+        ],
+        helpString: `
+            <div>
+                Turns the Custom CSS of the User Settings on or off, or returns whether it is applied. The CSS text itself is kept.
+            </div>
+            <div>
+                <strong>Examples:</strong>
+                <ul>
+                    <li><pre><code class="language-stscript">/custom-css off</code></pre></li>
+                    <li><pre><code class="language-stscript">/custom-css toggle</code></pre></li>
+                    <li><pre><code class="language-stscript">/custom-css | /echo</code></pre></li>
+                </ul>
+            </div>
+        `,
+    }));
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
         name: 'vn',
         callback: toggleWaifu,
         helpString: 'Swaps Visual Novel Mode On/Off',
@@ -6745,11 +7022,11 @@ jQuery(() => {
             }
 
             if (!args.varname) {
-                toastr.error('CSS variable name is required');
+                toastr.error(t`CSS variable name is required`);
                 return;
             }
             if (!args.varname.startsWith('--')) {
-                toastr.error('CSS variable names must start with "--"');
+                toastr.error(t`CSS variable names must start with "--"`);
                 return;
             }
 

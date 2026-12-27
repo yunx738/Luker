@@ -6,7 +6,7 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { applyJsonPatch } from '../storage/repositories/json-patch.js';
 import { tryParse, tryReadFileSync } from '../util.js';
-import { CharacterValidationError } from './errors.js';
+import { CharacterInvalidResourceError, CharacterValidationError } from './errors.js';
 
 export const CHARACTER_STATE_FILE_PREFIX = '.state.';
 export const CHARACTER_STATE_FILE_SUFFIX = '.json';
@@ -38,7 +38,12 @@ export function normalizeCharacterStateNamespace(namespace) {
     if (!raw) {
         return '';
     }
-    return raw.replace(/[^a-z0-9._-]/g, '_').slice(0, 96);
+    const normalized = raw.replace(/[^a-z0-9._-]/g, '_');
+    // downstream-limit(storage): POSIX 255-byte filename budget for `<character>.state.<namespace>.json`
+    if (normalized.length > 96) {
+        throw new CharacterValidationError(`Character state namespace exceeds maximum length of 96 characters (got ${normalized.length}).`);
+    }
+    return normalized;
 }
 
 /**
@@ -77,10 +82,10 @@ export function readCharacterStateSidecar(characterFilePath, namespace) {
     try {
         parsed = JSON.parse(raw);
     } catch (error) {
-        throw new Error(`Character state "${fileName}" contains invalid JSON.`, { cause: error });
+        throw new CharacterInvalidResourceError(`Character state "${fileName}" contains invalid JSON.`, { details: error?.message });
     }
     if (!_.isObjectLike(parsed) || Array.isArray(parsed)) {
-        throw new Error(`Character state "${fileName}" must contain a JSON object.`);
+        throw new CharacterInvalidResourceError(`Character state "${fileName}" must contain a JSON object.`);
     }
     return parsed;
 }
@@ -174,6 +179,23 @@ export function getAllCharacterStateSidecarPaths(characterFilePath) {
 }
 
 /**
+ * Lists all state sidecar namespace names belonging to `characterFilePath`, sorted ascending.
+ * @param {string} characterFilePath
+ * @returns {string[]}
+ */
+export function listCharacterStateSidecarNamespaces(characterFilePath) {
+    if (typeof characterFilePath !== 'string' || !characterFilePath.trim()) {
+        return [];
+    }
+    const parsed = path.parse(characterFilePath);
+    const prefix = `${parsed.name}${CHARACTER_STATE_FILE_PREFIX}`;
+    return getAllCharacterStateSidecarPaths(characterFilePath)
+        .map(sidecarPath => path.basename(sidecarPath).slice(prefix.length, -CHARACTER_STATE_FILE_SUFFIX.length))
+        .filter(Boolean)
+        .sort();
+}
+
+/**
  * Reads all valid JSON object sidecar states belonging to `characterFilePath` for snapshots.
  * @param {string} characterFilePath
  * @returns {Array<{ namespace: string, data: object }>}
@@ -235,23 +257,6 @@ export function renameAllCharacterStateSidecars(sourceCharacterPath, targetChara
 
     fs.mkdirSync(targetParsed.dir, { recursive: true });
     for (const { sourceFilePath, targetFilePath } of renames) {
-        fs.copyFileSync(sourceFilePath, targetFilePath);
-        fs.unlinkSync(sourceFilePath);
-    }
-}
-
-/**
- * Deletes all state sidecar files belonging to `characterFilePath`.
- * @param {string} characterFilePath
- * @returns {void}
- */
-export function deleteAllCharacterStateSidecars(characterFilePath) {
-    const sidecars = getAllCharacterStateSidecarPaths(characterFilePath);
-    for (const sidecarPath of sidecars) {
-        try {
-            fs.unlinkSync(sidecarPath);
-        } catch (error) {
-            console.warn('Failed to delete character state sidecar:', sidecarPath, error);
-        }
+        fs.renameSync(sourceFilePath, targetFilePath);
     }
 }

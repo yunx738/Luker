@@ -5,6 +5,42 @@ import { dispatchLog as console } from '../../logging.js';
 import { pipeResponseBodyToEmit } from '../../response-stream.js';
 import { getConfigValue } from '../../../util.js';
 import { redactError, redactText } from '../../../util/redact.js';
+import { isInvalidUrlError, resolveUpstreamEndpoint } from '../../../util/upstream-endpoint.js';
+import { isAbortError } from '../../../endpoints/backends/model-list-probe-utils.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+
+/**
+ * Resolve and validate an endpoint for sources supporting `reverse_proxy` and `base_url`.
+ *
+ * @param {string} source Provider source identifier.
+ * @param {Record<string, any>} body Request body.
+ * @param {string} defaultUrl Official endpoint URL.
+ * @param {string} secretKey Secret store key.
+ * @param {object} ctx DispatchContext.
+ * @returns {{ mode: 'reverse_proxy' | 'base_url' | 'official', url: string, rawUrl: string, apiKey: string, hasCustomUrl: boolean }}
+ */
+export function resolveProxyCapableEndpoint(source, body, defaultUrl, secretKey, ctx) {
+    let endpoint;
+    try {
+        endpoint = resolveUpstreamEndpoint({
+            source,
+            body,
+            defaultUrl,
+            readSecret: () => (shouldSuppressSavedSecretForCustomHeaders(body) ? '' : ctx.secrets.read(secretKey)),
+        });
+        new URL(endpoint.url);
+    } catch (parseErr) {
+        if (!isInvalidUrlError(parseErr)) {
+            throw parseErr;
+        }
+        const err = /** @type {Error & { status?: number }} */ (
+            new Error(`${source} upstream URL invalid: ${parseErr?.message || parseErr}`)
+        );
+        err.status = 400;
+        throw err;
+    }
+    return endpoint;
+}
 
 /**
  * Resolve Anthropic prompt-caching settings from request body overrides with
@@ -68,6 +104,7 @@ export function emitCapabilityConflict(ctx, conflict, label) {
  *   stream?: boolean,
  *   completeInspection?: boolean,
  *   logResponse?: ((parsed: any) => void) | null,
+ *   transformErrorText?: ((text: string) => string) | null,
  * }} options
  * @returns {Promise<void>}
  */
@@ -76,6 +113,7 @@ export async function relayUpstreamResponse(ctx, resp, {
     stream = false,
     completeInspection = false,
     logResponse = null,
+    transformErrorText = null,
 }) {
     // Synchronize the effective upstream streaming mode before emitting head so
     // runner content-type normalization, job accumulation, and Request Inspector
@@ -97,7 +135,10 @@ export async function relayUpstreamResponse(ctx, resp, {
         } catch (readErr) {
             console.error(`${label} failed to read HTTP ${resp.status} error response body:`, readErr);
         }
-        const safeErrText = redactText(errText);
+        const redactedErrText = redactText(errText);
+        const safeErrText = typeof transformErrorText === 'function'
+            ? transformErrorText(redactedErrText)
+            : redactedErrText;
         console.warn(`${label} returned error: ${resp.status} ${resp.statusText} ${safeErrText}`);
         const msg = `${label} upstream ${resp.status}: ${safeErrText}`;
         ctx.inspection.fail(new Error(msg), resp?.status ?? 502);
@@ -169,22 +210,40 @@ export async function relayUpstreamResponse(ctx, resp, {
  * @param {object} ctx DispatchContext
  * @param {unknown} err
  * @param {string} label
+ * @param {{ transformErrorText?: ((text: string) => string) | null, omitExtraProps?: boolean }} [options]
  */
-export function handleProviderDispatchError(ctx, err, label) {
-    const safeErr = redactError(err);
-    const isAbort = safeErr?.name === 'AbortError' || Boolean(ctx.signal?.aborted);
+export function handleProviderDispatchError(ctx, err, label, { transformErrorText = null, omitExtraProps = false } = {}) {
+    let safeErr = redactError(err);
+    if (typeof transformErrorText === 'function') {
+        const rawMessage = String(safeErr?.message ?? safeErr ?? '');
+        const cleanMessage = transformErrorText(rawMessage);
+        const cleanErr = new Error(cleanMessage);
+        if (typeof safeErr?.code === 'string' && safeErr.code) {
+            cleanErr.code = safeErr.code;
+        }
+        if (Number.isInteger(safeErr?.status)) {
+            cleanErr.status = safeErr.status;
+        }
+        safeErr = cleanErr;
+    }
+    const isAbort = isAbortError(err) || isAbortError(safeErr) || Boolean(ctx.signal?.aborted);
     if (isAbort) {
         try {
             ctx.inspection.abort?.();
         } catch (inspectionErr) {
             console.error(`[${label}] Failed to record aborted request inspection state:`, inspectionErr);
         }
+        ctx.emit.error(new Error(safeErr?.message || 'Cancelled by user'), { code: 'aborted' });
+        return;
+    }
+    try {
+        ctx.inspection.fail(safeErr, Number.isInteger(safeErr?.status) ? safeErr.status : 500);
+    } catch (inspectionErr) {
+        console.error(`[${label}] Failed to record failed request inspection state:`, inspectionErr);
+    }
+    if (omitExtraProps) {
+        console.error(`Error communicating with ${label}:`, safeErr?.message || '', safeErr?.code ?? '');
     } else {
-        try {
-            ctx.inspection.fail(safeErr, 500);
-        } catch (inspectionErr) {
-            console.error(`[${label}] Failed to record failed request inspection state:`, inspectionErr);
-        }
         console.error(`Error communicating with ${label}:`, safeErr);
     }
     ctx.emit.error(safeErr);

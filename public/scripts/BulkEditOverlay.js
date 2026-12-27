@@ -1,20 +1,26 @@
 'use strict';
 
+import { DOMPurify } from '../lib.js';
 import {
     characterGroupOverlay,
     characters,
     event_types,
     eventSource,
-    getCharacters,
+    getCharacterName,
     getRequestHeaders,
     isCharacterFavorite,
     buildAvatarList,
     characterToEntity,
+    printCharacters,
     printCharactersDebounced,
     deleteCharacter,
+    saveSettingsDebounced,
 } from '../script.js';
 
-import { favsToHotswap } from './RossAscends-mods.js';
+import { favsToHotswap, humanizedDateTime } from './RossAscends-mods.js';
+import { CharacterWriteError, duplicateCharacterRequest, mergeCharacterAttributes } from './character/api-client.js';
+import { invalidateCharacterResource } from './character/resource-read.js';
+import { createIdempotencyHeaders } from './lib/idempotency.js';
 import { loader } from './action-loader.js';
 import { convertCharacterToPersona } from './personas.js';
 import { callGenericPopup, POPUP_TYPE } from './popup.js';
@@ -44,20 +50,11 @@ class CharacterContextMenu {
      */
     static duplicate = async (characterId) => {
         const character = CharacterContextMenu.#getCharacter(characterId);
-        const body = { avatar_url: character.avatar };
-
-        const result = await fetch('/api/characters/duplicate', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(body),
+        const { path } = await duplicateCharacterRequest({
+            avatarUrl: character.avatar,
+            getHeaders: getRequestHeaders,
         });
-
-        if (!result.ok) {
-            throw new Error('Character not duplicated');
-        }
-
-        const data = await result.json();
-        await eventSource.emit(event_types.CHARACTER_DUPLICATED, { oldAvatar: body.avatar_url, newAvatar: data.path });
+        await eventSource.emit(event_types.CHARACTER_DUPLICATED, { oldAvatar: character.avatar, newAvatar: path });
     };
 
     /**
@@ -71,27 +68,43 @@ class CharacterContextMenu {
         const character = CharacterContextMenu.#getCharacter(characterId);
         const newFavState = !isCharacterFavorite(character);
 
-        const data = {
-            avatar: character.avatar,
-            data: {
-                extensions: {
-                    fav: newFavState,
+        try {
+            await mergeCharacterAttributes({
+                avatar: character.avatar,
+                data: {
+                    extensions: {
+                        fav: newFavState,
+                    },
                 },
-            },
-        };
-
-        const mergeResponse = await fetch('/api/characters/merge-attributes', {
-            method: 'POST',
-            headers: getRequestHeaders(),
-            body: JSON.stringify(data),
-        });
-
-        if (!mergeResponse.ok) {
-            mergeResponse.json().then(json => toastr.error(`Character not saved. Error: ${json.message}. Field: ${json.error}`));
+                getHeaders: getRequestHeaders,
+            });
+        } catch (err) {
+            if (err instanceof CharacterWriteError) {
+                if (err.isReadOnly) {
+                    toastr.error(t`Storage is currently read-only.`);
+                } else {
+                    toastr.error(`Character not saved. Error: ${err.message}. Field: ${err.field ?? err.code}`);
+                }
+                return;
+            }
+            throw err;
         }
 
+        character.fav = newFavState;
+        if (!character.data || typeof character.data !== 'object') {
+            character.data = {};
+        }
+        if (!character.data.extensions || typeof character.data.extensions !== 'object') {
+            character.data.extensions = {};
+        }
+        character.data.extensions.fav = newFavState;
+
         const element = document.getElementById(`CharID${characterId}`);
-        element.classList.toggle('is_fav');
+        if (element) {
+            element.classList.toggle('is_fav', newFavState);
+        }
+
+        await invalidateCharacterResource(character.avatar);
     };
 
     /**
@@ -109,10 +122,10 @@ class CharacterContextMenu {
      *
      * @param {string|string[]} characterKey
      * @param {boolean} [deleteChats]
-     * @returns {Promise<void>}
+     * @returns {Promise<boolean>}
      */
     static delete = async (characterKey, deleteChats = false) => {
-        await deleteCharacter(characterKey, { deleteChats: deleteChats });
+        return await deleteCharacter(characterKey, { deleteChats: deleteChats });
     };
 
     static #getCharacter = (characterId) => characters[characterId] ?? null;
@@ -331,6 +344,7 @@ class BulkTagPopupHandler {
 
         $('#bulkTagList').empty();
 
+        saveSettingsDebounced();
         printCharactersDebounced();
     }
 
@@ -348,6 +362,7 @@ class BulkTagPopupHandler {
 
         $('#bulkTagList').empty();
 
+        saveSettingsDebounced();
         printCharactersDebounced();
     }
 }
@@ -768,31 +783,166 @@ class BulkEditOverlay {
     };
 
     /**
-     * Concurrently handle character favorite requests.
+     * Batch-updates favorite state for all selected characters in one request
+     * and applies incremental memory + DOM updates without reloading all cards.
      *
      * @returns {Promise<void>}
      */
     handleContextMenuFavorite = async () => {
-        const promises = [];
+        const selectedItems = this.selectedCharacters
+            .map((characterId) => ({ characterId, character: characters[characterId] }))
+            .filter(({ character }) => Boolean(character?.avatar));
 
-        for (const characterId of this.selectedCharacters) {
-            promises.push(CharacterContextMenu.favorite(characterId));
+        if (selectedItems.length === 0) {
+            this.browseState();
+            return;
         }
 
-        await Promise.allSettled(promises);
-        await getCharacters();
-        await favsToHotswap();
-        this.browseState();
+        const targetFav = selectedItems.some(({ character }) => !isCharacterFavorite(character));
+        const avatars = selectedItems.map(({ character }) => character.avatar);
+
+        try {
+            const response = await fetch('/api/characters/batch-favorite', {
+                method: 'POST',
+                headers: createIdempotencyHeaders(getRequestHeaders()),
+                body: JSON.stringify({ avatars, fav: targetFav }),
+            });
+
+            if (!response.ok) {
+                const errJson = await response.json().catch(() => null);
+                if (response.status === 503 || errJson?.error === 'storage_read_only') {
+                    toastr.error(t`Storage is currently read-only.`);
+                } else {
+                    toastr.error(errJson?.error || errJson?.message || t`Failed to update character favorite state.`);
+                }
+                return;
+            }
+
+            const result = await response.json();
+            const updatedSet = new Set(Array.isArray(result?.updated) ? result.updated : []);
+            await Promise.all([...updatedSet].map((avatar) => invalidateCharacterResource(avatar)));
+
+            for (const { characterId, character } of selectedItems) {
+                if (!updatedSet.has(character.avatar)) {
+                    continue;
+                }
+                character.fav = targetFav;
+                if (!character.data || typeof character.data !== 'object') {
+                    character.data = {};
+                }
+                if (!character.data.extensions || typeof character.data.extensions !== 'object') {
+                    character.data.extensions = {};
+                }
+                character.data.extensions.fav = targetFav;
+
+                const element = document.getElementById(`CharID${characterId}`);
+                if (element) {
+                    element.classList.toggle('is_fav', targetFav);
+                    const favInput = element.querySelector('.ch_fav');
+                    if (favInput instanceof HTMLInputElement) {
+                        favInput.value = String(targetFav);
+                    }
+                }
+            }
+
+            for (const failedAvatar of result?.failed || []) {
+                if (failedAvatar) {
+                    toastr.warning(t`Character ${failedAvatar} could not be updated.`);
+                }
+            }
+
+            await favsToHotswap();
+            printCharactersDebounced();
+        } catch (error) {
+            console.error('Failed to batch update favorite state:', error);
+            toastr.error(t`Failed to update character favorite state.`);
+        } finally {
+            this.browseState();
+        }
     };
 
     /**
-     * Concurrently handle character duplicate requests.
+     * Batch-duplicates all selected characters in one request and appends the
+     * returned runtime character records incrementally without reloading all cards.
      *
-     * @returns {Promise<number>}
+     * @returns {Promise<void>}
      */
-    handleContextMenuDuplicate = () => Promise.all(this.selectedCharacters.map(async characterId => CharacterContextMenu.duplicate(characterId)))
-        .then(() => getCharacters())
-        .then(() => this.browseState());
+    handleContextMenuDuplicate = async () => {
+        const selectedItems = this.selectedCharacters
+            .map((characterId) => ({ characterId, character: characters[characterId] }))
+            .filter(({ character }) => Boolean(character?.avatar));
+
+        if (selectedItems.length === 0) {
+            this.browseState();
+            return;
+        }
+
+        const avatars = [...new Set(selectedItems.map(({ character }) => character.avatar))];
+        try {
+            const response = await fetch('/api/characters/batch-duplicate', {
+                method: 'POST',
+                headers: createIdempotencyHeaders(getRequestHeaders()),
+                body: JSON.stringify({ avatars }),
+            });
+
+            if (!response.ok) {
+                const errJson = await response.json().catch(() => null);
+                if (response.status === 503 || errJson?.error === 'storage_read_only') {
+                    toastr.error(t`Storage is currently read-only.`);
+                } else {
+                    toastr.error(errJson?.error || t`Failed to duplicate character`);
+                }
+                return;
+            }
+
+            const result = await response.json();
+            const failedList = Array.isArray(result?.failed) ? result.failed : [];
+            const created = Array.isArray(result?.created) ? result.created : [];
+
+            for (const entry of created) {
+                const charObj = entry?.character && typeof entry.character === 'object' ? entry.character : null;
+                if (!charObj || !charObj.avatar) {
+                    continue;
+                }
+                charObj.name = DOMPurify.sanitize(getCharacterName(charObj));
+                if (!charObj.chat) {
+                    const chatPrefix = DOMPurify.sanitize(String(getCharacterName(charObj) ?? ''), { ALLOWED_TAGS: [] }).trim() || 'Character';
+                    charObj.chat = `${chatPrefix} - ${humanizedDateTime()}`;
+                }
+                charObj.chat = String(charObj.chat);
+                const existingIdx = characters.findIndex((c) => c?.avatar === charObj.avatar);
+                if (existingIdx >= 0) {
+                    characters[existingIdx] = charObj;
+                } else {
+                    characters.push(charObj);
+                }
+
+                const sourceAvatar = entry?.sourceAvatar;
+                if (sourceAvatar) {
+                    await eventSource.emit(event_types.CHARACTER_DUPLICATED, {
+                        oldAvatar: sourceAvatar,
+                        newAvatar: entry?.avatar || charObj.avatar,
+                    });
+                }
+            }
+
+            for (const failedItem of failedList) {
+                const failedAvatar = failedItem?.avatar;
+                if (failedAvatar) {
+                    toastr.warning(t`Character ${failedAvatar} could not be duplicated.`);
+                }
+            }
+
+            if (created.length > 0) {
+                await printCharacters(false);
+            }
+        } catch (error) {
+            console.error('Failed to batch duplicate characters:', error);
+            toastr.error(t`Failed to duplicate character`);
+        } finally {
+            this.browseState();
+        }
+    };
 
     /**
      * Sequentially handle all character-to-persona conversions.
@@ -854,7 +1004,12 @@ class BulkEditOverlay {
                 });
                 const avatarList = characterIds.map(id => characters[id]?.avatar).filter(a => a);
                 return CharacterContextMenu.delete(avatarList, deleteChats)
-                    .then(() => this.browseState())
+                    .then((deleted) => {
+                        if (deleted !== false) {
+                            this.browseState();
+                        }
+                        return deleted;
+                    })
                     .finally(() => loaderHandle.hide());
             });
 

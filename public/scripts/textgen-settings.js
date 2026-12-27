@@ -1,3 +1,4 @@
+import * as scriptModule from '../script.js';
 import {
     abortStatusCheck,
     eventSource,
@@ -28,10 +29,12 @@ import { getActiveManualApiSamplers, loadApiSelectedSamplers, isSamplerManualPri
 import { SECRET_KEYS, writeSecret } from './secrets.js';
 import { getEventSourceStream } from './sse-stream.js';
 import { onLukerResponseMeta } from './ws-delivery.js';
+import { syncLukerSelect } from './lens-shared/select.js';
 import { attachStreamingResponseMeta } from './lib/response-meta-subscription.js';
 import { getCurrentDreamGenModelTokenizer, getCurrentOpenRouterModelTokenizer, loadAphroditeModels, loadDreamGenModels, loadFeatherlessModels, loadGenericModels, loadInfermaticAIModels, loadLlamaCppModels, loadMancerModels, loadOllamaModels, loadOpenRouterModels, loadTabbyModels, loadTogetherAIModels, loadVllmModels, updateOpenRouterProvidersWarning } from './textgen-models.js';
 import { TOKENIZER_SUPPORTED_KEY, getEncodingTokenizerType, getTextTokens, getTokenizerBestMatch, tokenizers } from './tokenizers.js';
 import { AbortReason } from './util/AbortReason.js';
+import { findCanonicalNameInList } from './util/lookup-name.js';
 import { peekPresetSlot, readPresetDocumentSync } from './util/lazy-preset-slots.js';
 import { hydrateOrderedPresetEntries, trackPresetApplication } from './util/preset-hydration.js';
 import { getSortableDelay, onlyUnique, arraysEqual, isObject } from './utils.js';
@@ -369,8 +372,8 @@ export function validateTextGenUrl() {
  * @param {string} type If it's set, ignores active type
  * @returns {string} API URL
  */
-export function getTextGenServer(type = null) {
-    const selectedType = type ?? textgenerationwebui_settings.type;
+export function getTextGenServer(type = null, settings = textgenerationwebui_settings) {
+    const selectedType = type ?? settings.type;
     switch (selectedType) {
         case FEATHERLESS:
             return FEATHERLESS_SERVER;
@@ -385,17 +388,20 @@ export function getTextGenServer(type = null) {
         case OPENROUTER:
             return OPENROUTER_SERVER;
         default:
-            return textgenerationwebui_settings.server_urls[selectedType] ?? '';
+            return settings.server_urls?.[selectedType] ?? '';
     }
 }
 
 let textGenPresetSelectionToken = 0;
 
 export async function ensureTextGenPresetHydrated(name, { signal } = {}) {
-    const presetName = String(name ?? '').trim();
-    if (!presetName) {
+    const rawName = String(name ?? '');
+    if (!rawName.trim()) {
         return null;
     }
+    const presetName = (Array.isArray(textgenerationwebui_preset_names) && textgenerationwebui_preset_names.includes(rawName))
+        ? rawName
+        : (findCanonicalNameInList(textgenerationwebui_preset_names || [], rawName) || rawName);
     const existingIdx = Array.isArray(textgenerationwebui_preset_names)
         ? textgenerationwebui_preset_names.indexOf(presetName)
         : -1;
@@ -497,12 +503,14 @@ function getTokenizerForTokenIds() {
 /**
  * Gets the custom token bans from settings and macros.
  * @param {TextCompletionSettings} settings Text completion settings to use
+ * @param {{ includeMacroBans?: boolean }} [options]
  * @typedef {{banned_tokens: string, banned_strings: string[]}} TokenBanResult
  * @returns {TokenBanResult} String with comma-separated banned token IDs
  */
-function getCustomTokenBans(settings = null) {
+function getCustomTokenBans(settings = null, { includeMacroBans = true } = {}) {
     settings = settings ?? textgenerationwebui_settings;
-    if (!settings.send_banned_tokens || (!settings.banned_tokens && !settings.global_banned_tokens && !textgenerationwebui_banned_in_macros.length)) {
+    const macroBans = includeMacroBans ? textgenerationwebui_banned_in_macros : [];
+    if (!settings.send_banned_tokens || (!settings.banned_tokens && !settings.global_banned_tokens && !macroBans.length)) {
         return {
             banned_tokens: '',
             banned_strings: [],
@@ -515,18 +523,20 @@ function getCustomTokenBans(settings = null) {
     const sequences = []
         .concat(settings.banned_tokens.split('\n'))
         .concat(settings.global_banned_tokens.split('\n'))
-        .concat(textgenerationwebui_banned_in_macros)
+        .concat(macroBans)
         .filter(x => x.length > 0)
         .filter(onlyUnique)
         .map(x => substituteParams(x));
 
     //debug
-    if (textgenerationwebui_banned_in_macros.length) {
+    if (includeMacroBans && textgenerationwebui_banned_in_macros.length) {
         console.log('=== Found banned word sequences in the macros:', textgenerationwebui_banned_in_macros, 'Resulting array of banned sequences (will be used this generation turn):', sequences);
     }
 
     //clean old temporary bans found in macros before, for the next generation turn.
-    textgenerationwebui_banned_in_macros = [];
+    if (includeMacroBans) {
+        textgenerationwebui_banned_in_macros = [];
+    }
 
     for (const line of sequences) {
         // Raw token ids, JSON serialized
@@ -655,6 +665,7 @@ export async function loadTextGenSettings(data, loadedSettings) {
     }
 
     $('#textgen_type').val(textgenerationwebui_settings.type);
+    syncLukerSelect(/** @type {HTMLSelectElement | null} */ (document.getElementById('textgen_type')));
     $('#openrouter_providers_text').val(textgenerationwebui_settings.openrouter_providers).trigger('change');
     $('#openrouter_quantizations_text').val(textgenerationwebui_settings.openrouter_quantizations).trigger('change');
     showSamplerControls(textgenerationwebui_settings.type);
@@ -740,6 +751,7 @@ async function getStatusTextgen() {
     }
 
     try {
+        await scriptModule.flushPendingSettingsSave?.();
         const response = await fetch(url, {
             method: 'POST',
             headers: getRequestHeaders(),
@@ -814,6 +826,7 @@ async function getStatusTextgen() {
                 ? textgenerationwebui_settings.llamacpp_model
                 : undefined;
 
+            await scriptModule.flushPendingSettingsSave?.();
             const response = await fetch('/api/backends/text-completions/props', {
                 method: 'POST',
                 headers: getRequestHeaders(),
@@ -978,7 +991,7 @@ export function initTextGenSettings() {
         saveSettingsDebounced();
     });
 
-    $('#textgen_type').on('change', function () {
+    $('#textgen_type').on('change', function (_e, data) {
         const type = String($(this).val());
         textgenerationwebui_settings.type = type;
 
@@ -1008,7 +1021,7 @@ export function initTextGenSettings() {
 
         $('#main_api').trigger('change');
 
-        if (!SERVER_INPUTS[type] || textgenerationwebui_settings.server_urls[type]) {
+        if (!data?.skipReconnect && (!SERVER_INPUTS[type] || textgenerationwebui_settings.server_urls[type])) {
             $('#api_button_textgenerationwebui').trigger('click');
         }
 
@@ -1144,19 +1157,6 @@ export function initTextGenSettings() {
 
     $('#openrouter_allow_fallbacks_textgenerationwebui').on('input', function () {
         updateOpenRouterProvidersWarning('#openrouter_providers_text');
-    });
-
-    $('#openrouter_quantizations_text').on('change', function () {
-        const selectedQuantizations = $(this).val();
-
-        // Not a multiple select?
-        if (!Array.isArray(selectedQuantizations)) {
-            return;
-        }
-
-        textgenerationwebui_settings.openrouter_quantizations = selectedQuantizations;
-
-        saveSettingsDebounced();
     });
 
     $('#openrouter_quantizations_text').on('change', function () {
@@ -1403,6 +1403,7 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
         };
     }
 
+    await scriptModule.flushPendingSettingsSave?.();
     const response = await withProfileRetry(async () => {
         return await fetch('/api/backends/text-completions/generate', {
             headers: {
@@ -1454,15 +1455,19 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
 
     return async function* streamData() {
         let text = '';
-        /** @type {import('./logprobs.js').TokenLogprobs | null} */
+        /** @type {import('./logprobs.js').TokenLogprobs | import('./logprobs.js').TokenLogprobs[] | null} */
         let logprobs = null;
         const swipes = [];
         const toolCalls = [];
         const state = { reasoning: '', finishReason: null };
+        let completed = false;
         try {
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) return;
+                if (done) {
+                    completed = true;
+                    return;
+                }
                 if (value.data === '[DONE]') continue;
 
                 tryParseStreamingError(response, value.data);
@@ -1479,7 +1484,7 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
                 } else {
                     const newText = data?.choices?.[0]?.text || data?.content || '';
                     text += newText;
-                    logprobs = parseTextgenLogprobs(newText, data.choices?.[0]?.logprobs || data?.completion_probabilities);
+                    logprobs = parseTextgenStreamingLogprobs(newText, data);
                     state.reasoning += data?.choices?.[0]?.reasoning ?? data?.choices?.[0]?.thinking ?? '';
                 }
 
@@ -1493,9 +1498,32 @@ export async function generateTextGenWithStreaming(generate_data, signal, { onLu
                 yield { text, swipes, logprobs, toolCalls, state };
             }
         } finally {
+            if (!completed && reader) {
+                await reader.cancel().catch(() => {});
+            }
+            reader?.releaseLock?.();
             cleanupLukerMeta();
         }
     };
+}
+
+/**
+ * Parses the logprobs of one streamed chunk. Most servers send one token per chunk,
+ * but KoboldCpp sends the logprobs of all tokens in one extra chunk without text.
+ * @param {string} text Text of the chunk
+ * @param {object} data Parsed chunk
+ * @returns {import('./logprobs.js').TokenLogprobs | import('./logprobs.js').TokenLogprobs[] | null} Converted logprobs
+ */
+function parseTextgenStreamingLogprobs(text, data) {
+    const logprobs = data?.choices?.[0]?.logprobs;
+
+    if (Array.isArray(logprobs?.tokens) && Array.isArray(logprobs?.top_logprobs) && (logprobs.tokens.length > 1 || !text)) {
+        return logprobs.tokens
+            .map((token, i) => parseTextgenLogprobs(token, { top_logprobs: [logprobs.top_logprobs[i]] }))
+            .filter(Boolean);
+    }
+
+    return parseTextgenLogprobs(text, logprobs || data?.completion_probabilities);
 }
 
 /**
@@ -1518,6 +1546,7 @@ export function parseTextgenLogprobs(token, logprobs) {
         case APHRODITE:
         case MANCER:
         case INFERMATICAI:
+        case GENERIC:
         case OOBA: {
             /** @type {Record<string, number>[]} */
             const topLogprobs = logprobs.top_logprobs;
@@ -1673,6 +1702,9 @@ export function getTextGenModel(settings = null) {
 }
 
 export function isJsonSchemaSupported() {
+    if (main_api === 'openai') {
+        return true;
+    }
     return [TABBY, LLAMACPP].includes(textgenerationwebui_settings.type) && main_api === 'textgenerationwebui';
 }
 
@@ -1740,13 +1772,17 @@ export function replaceMacrosInList(str) {
  * @param {string} type Request type (impersonate, quiet, continue, etc)
  * @returns {object} Final generation parameters object appropriate for the text completion source
  */
-export function createTextGenGenerationData(settings, model, finalPrompt = null, maxTokens = null, isImpersonate = false, isContinue = false, cfgValues = null, type = 'quiet') {
+export function createTextGenGenerationData(settings, model, finalPrompt = null, maxTokens = null, isImpersonate = false, isContinue = false, cfgValues = null, type = 'quiet', { customStoppingStrings = null } = {}) {
     settings = settings ?? textgenerationwebui_settings;
     model = model ?? getTextGenModel(settings);
 
-    const canMultiSwipe = !isContinue && !isImpersonate && type !== 'quiet';
+    const isQuiet = String(type || '').trim().toLowerCase() === 'quiet';
+    const canMultiSwipe = !isContinue && !isImpersonate && !isQuiet;
     const dynatemp = isDynamicTemperatureSupported(settings);
-    const { banned_tokens, banned_strings } = getCustomTokenBans(settings);
+    const { banned_tokens, banned_strings } = getCustomTokenBans(settings, { includeMacroBans: !isQuiet });
+    const stoppingStrings = Array.isArray(customStoppingStrings)
+        ? customStoppingStrings
+        : (isQuiet ? [] : getStoppingStrings(isImpersonate, isContinue));
     const jsonSchema = isObject(settings.json_schema)
         ? settings.json_schema_allow_empty
             ? settings.json_schema
@@ -1761,8 +1797,8 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
         'logprobs': power_user.request_token_probabilities ? getLogprobsNumber(settings.type) : undefined,
         'temperature': dynatemp ? (settings.min_temp + settings.max_temp) / 2 : settings.temp,
         'top_p': settings.top_p,
-        'typical_p': settings.typical_p,
-        'typical': settings.typical_p,
+        'typical_p': settings.type !== OLLAMA ? settings.typical_p : undefined,
+        'typical': settings.type !== OLLAMA ? settings.typical_p : undefined,
         'sampler_seed': settings.seed >= 0 ? settings.seed : undefined,
         'min_p': settings.min_p,
         'repetition_penalty': settings.rep_pen,
@@ -1792,8 +1828,8 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
         'max_tokens_second': settings.max_tokens_second,
         'sampler_priority': settings.type === OOBA ? settings.sampler_priority : undefined,
         'samplers': settings.type === LLAMACPP ? settings.samplers : undefined,
-        'stopping_strings': getStoppingStrings(isImpersonate, isContinue),
-        'stop': getStoppingStrings(isImpersonate, isContinue),
+        'stopping_strings': stoppingStrings,
+        'stop': stoppingStrings,
         'truncation_length': max_context,
         'ban_eos_token': settings.ban_eos_token,
         'skip_special_tokens': settings.skip_special_tokens,
@@ -1810,7 +1846,7 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
             banned_tokens,
         'banned_strings': banned_strings,
         'api_type': settings.type,
-        'api_server': getTextGenServer(settings.type),
+        'api_server': getTextGenServer(settings.type, settings),
         'sampler_order': settings.type === textgen_types.KOBOLDCPP ? settings.sampler_order : undefined,
         'xtc_threshold': settings.xtc_threshold,
         'xtc_probability': settings.xtc_probability,
@@ -1869,7 +1905,7 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
         'presence_penalty': settings.presence_pen,
         'repetition_penalty': settings.rep_pen,
         'seed': settings.seed >= 0 ? settings.seed : undefined,
-        'stop': getStoppingStrings(isImpersonate, isContinue),
+        'stop': stoppingStrings,
         'temperature': dynatemp ? (settings.min_temp + settings.max_temp) / 2 : settings.temp,
         'temperature_last': settings.temperature_last,
         'top_p': settings.top_p,
@@ -1957,8 +1993,13 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
     }
 
     if (Array.isArray(settings.logit_bias) && settings.logit_bias.length) {
-        const logitBias = BIAS_CACHE.get(BIAS_KEY) || calculateLogitBias(settings);
-        BIAS_CACHE.set(BIAS_KEY, logitBias);
+        let logitBias;
+        if (settings === textgenerationwebui_settings) {
+            logitBias = BIAS_CACHE.get(BIAS_KEY) || calculateLogitBias(settings);
+            BIAS_CACHE.set(BIAS_KEY, logitBias);
+        } else {
+            logitBias = calculateLogitBias(settings);
+        }
         params.logit_bias = logitBias;
     }
 
@@ -1997,9 +2038,9 @@ export function createTextGenGenerationData(settings, model, finalPrompt = null,
     return params;
 }
 
-export async function getTextGenGenerationData(finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type) {
+export async function getTextGenGenerationData(finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type, options = {}) {
     const model = getTextGenModel(textgenerationwebui_settings);
-    const params = createTextGenGenerationData(textgenerationwebui_settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type);
+    const params = createTextGenGenerationData(textgenerationwebui_settings, model, finalPrompt, maxTokens, isImpersonate, isContinue, cfgValues, type, options);
     await eventSource.emit(event_types.TEXT_COMPLETION_SETTINGS_READY, params);
     return params;
 }

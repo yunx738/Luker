@@ -28,10 +28,11 @@ final class LukerRuntimeManager {
     private static let serverPluginsAliasName = "_server-plugins"
     private static let bundleProjectDirName = "nodejs-project"
     private static let prebuiltBundlesDirName = "_prebuilt-bundles"
-    /// Must match PREBUILT_BUNDLE_FILES in src/middleware/webpack-serve.js. If any
-    /// file is missing, the server-side resolver rejects the whole dir and falls
-    /// back to compiling Webpack in-process.
+    /// Must match ASSET_MANIFEST_FILENAME and LEGACY_VENDOR_FILES in
+    /// src/frontend-bundles/prebuilt.js. If any required file is missing or
+    /// manifest validation fails, the server-side resolver throws and startup fails.
     private static let requiredPrebuiltBundles: Set<String> = [
+        "asset-manifest.json",
         "lib.core.bundle.js",
         "lib.optional.bundle.js",
         "codemirror.bundle.js",
@@ -635,21 +636,36 @@ final class LukerRuntimeManager {
             return
         }
 
+        let parent = target.deletingLastPathComponent()
+        try manager.createDirectory(at: parent, withIntermediateDirectories: true)
+        let stagingPrefix = "\(target.lastPathComponent).luker-mig-"
+        if let siblings = try? manager.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil, options: []) {
+            for sibling in siblings {
+                let name = sibling.lastPathComponent
+                if name.hasPrefix(stagingPrefix) && name.hasSuffix(".tmp") {
+                    try? manager.removeItem(at: sibling)
+                }
+            }
+        }
+        if manager.fileExists(atPath: target.path) {
+            try manager.removeItem(at: target)
+        }
         do {
-            try? manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if manager.fileExists(atPath: target.path) {
-                try manager.removeItem(at: target)
-            }
-            do {
-                try manager.moveItem(at: source, to: target)
-                NSLog("[LukerRuntime] Migrated %@ to %@", label, target.path)
-            } catch {
-                try manager.copyItem(at: source, to: target)
-                try manager.removeItem(at: source)
-                NSLog("[LukerRuntime] Copied %@ to %@", label, target.path)
-            }
+            try manager.moveItem(at: source, to: target)
+            NSLog("[LukerRuntime] Migrated %@ to %@", label, target.path)
         } catch {
-            NSLog("[LukerRuntime] Failed to migrate %@: %@", label, String(describing: error))
+            let staging = target.deletingLastPathComponent()
+                .appendingPathComponent("\(target.lastPathComponent).luker-mig-\(UUID().uuidString).tmp")
+            do {
+                try manager.copyItem(at: source, to: staging)
+                try manager.moveItem(at: staging, to: target)
+            } catch let copyError {
+                try? manager.removeItem(at: staging)
+                NSLog("[LukerRuntime] Failed to migrate %@: %@", label, String(describing: copyError))
+                throw copyError
+            }
+            try manager.removeItem(at: source)
+            NSLog("[LukerRuntime] Copied %@ to %@", label, target.path)
         }
     }
 

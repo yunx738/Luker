@@ -1,50 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { Buffer } from 'node:buffer';
-import { ProxyAgent, proxies } from 'proxy-agent';
 
-import { getConfigValue } from '../../util.js';
-import { redactError, redactText } from '../../util/redact.js';
+import { createProxyBoundFetch, createRequestProxyAgent } from '../../request-proxy.js';
+import { redactText } from '../../util/redact.js';
 
-export const MAX_MODEL_LIST_BYTES = 10 * 1024 * 1024; // cap-ok: protects Node.js V8 heap from OOM when reading untrusted or misconfigured model catalog responses
-
-const ENDPOINT_SUFFIXES = [
-    '/chat/completions',
-    '/completions',
-    '/messages',
-    '/responses',
-    '/chat',
-    '/api/embeddings/compute',
-    '/embedding/text',
-    '/embeddings',
-    '/api/embed',
-    '/embed',
-    '/rerank',
-    '/models',
-];
-
-const PROFILE_URL_FIELDS = [
-    'api-url',
-    'base-url',
-    'proxy-url',
-    'reverse-proxy',
-    'custom-url',
-    'responses-url',
-    'azure-base-url',
-    'apiUrl',
-    'baseUrl',
-    'proxyUrl',
-    'reverseProxy',
-    'customUrl',
-    'responsesUrl',
-    'azureBaseUrl',
-    'api_url',
-    'base_url',
-    'proxy_url',
-    'reverse_proxy',
-    'custom_url',
-    'responses_url',
-    'azure_base_url',
-];
+// downstream-limit(transport): cap buffered model catalog response at 10 MiB to prevent Node.js V8 heap OOM on misconfigured or untrusted streams
+export const MAX_MODEL_LIST_BYTES = 10 * 1024 * 1024;
 
 export class ProbeError extends Error {
     /**
@@ -96,6 +57,31 @@ export function isAbortError(error) {
         cursor = cursor.cause;
     }
     return false;
+}
+
+/**
+ * Sleeps for `ms` milliseconds, rejecting immediately with an `AbortError` if
+ * `signal` is already aborted or aborts during the wait.
+ *
+ * @param {number} ms
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<void>}
+ */
+export function abortableDelay(ms, signal) {
+    if (signal?.aborted) {
+        return Promise.reject(createAbortError(signal.reason));
+    }
+    return new Promise((resolve, reject) => {
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(createAbortError(signal.reason));
+        };
+        const timer = setTimeout(() => {
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+        }, ms);
+        signal?.addEventListener?.('abort', onAbort, { once: true });
+    });
 }
 
 /**
@@ -203,18 +189,6 @@ export function parseDraftProbeAuth(request, urlFields = []) {
     }
 
     return { isDraftProbe, draftApiKey, draftNoAuth };
-}
-
-/**
- * Returns the normalized base URL as an alternate guard target whenever
- * non-version-stripping normalization changed the caller's entered URL.
- *
- * @param {string} customUrl
- * @param {string} normalizedUrl
- * @returns {string}
- */
-export function resolveAlternateTargetUrl(customUrl, normalizedUrl) {
-    return customUrl && normalizedUrl && normalizedUrl !== customUrl ? normalizedUrl : '';
 }
 
 function consumeBudgetBytes(budget, byteLength) {
@@ -404,9 +378,6 @@ export async function readJsonWithByteLimit(response, budget = { remaining: MAX_
  */
 export function mapUpstreamHttpStatusToProbeError(status, statusText = '') {
     const safeStatusText = redactText(String(statusText || '')).trim();
-    if (status >= 300 && status < 400) {
-        return new ProbeError(502, 'upstream_redirect', 'Upstream model endpoint attempted an HTTP redirect.', status);
-    }
     if (status === 401 || status === 403) {
         return new ProbeError(502, 'auth_failed', 'Authentication failed at upstream model endpoint.', status);
     }
@@ -422,7 +393,7 @@ export function mapUpstreamHttpStatusToProbeError(status, statusText = '') {
 }
 
 /**
- * Checks redirect / HTTP error status before streaming JSON with the byte budget.
+ * Checks HTTP error status before streaming JSON with the byte budget.
  *
  * @param {any} response
  * @param {{ remaining: number }} budget
@@ -430,10 +401,6 @@ export function mapUpstreamHttpStatusToProbeError(status, statusText = '') {
  * @returns {Promise<any>}
  */
 export async function readProbeJsonResponse(response, budget, signal) {
-    if (response.status >= 300 && response.status < 400) {
-        discardResponseBody(response);
-        throw mapUpstreamHttpStatusToProbeError(response.status, response.statusText);
-    }
     if (!response.ok) {
         discardResponseBody(response);
         throw mapUpstreamHttpStatusToProbeError(response.status, response.statusText);
@@ -442,7 +409,8 @@ export async function readProbeJsonResponse(response, budget, signal) {
 }
 
 /**
- * Creates a transient non-pooled `ProxyAgent` fetch wrapper for one probe call.
+ * Binds a probe fetch implementation to a validated `request-proxy` agent
+ * (supporting normalized HTTP/HTTPS/SOCKS and `pac+` proxy URLs).
  * Validates the proxy URL without echoing the raw string in error messages.
  *
  * @param {Function} baseFetch
@@ -461,206 +429,21 @@ export function createTransientProbeProxyFetch(baseFetch, rawProxyUrl) {
         return { fetchImpl: baseFetch, cleanup: () => {} };
     }
 
-    if (getConfigValue('privateAddressWhitelist.enabled', false, 'boolean') === true) {
-        throw new ProbeError(400, 'proxy_not_allowed', 'Per-request network proxy cannot be used while private address filtering is enabled.');
-    }
-
-    let parsed;
+    let agent;
     try {
-        parsed = new URL(trimmed);
-    } catch {
+        agent = createRequestProxyAgent(trimmed);
+    } catch (error) {
+        const message = String(error?.message || '');
+        if (message.startsWith('Unsupported proxy protocol:')) {
+            throw new ProbeError(400, 'invalid_proxy_url', 'Unsupported network proxy protocol.');
+        }
         throw new ProbeError(400, 'invalid_proxy_url', 'Invalid network proxy URL.');
     }
 
-    const protocol = parsed.protocol.replace(/:$/, '');
-    if (!Object.hasOwn(proxies, protocol)) {
-        throw new ProbeError(400, 'invalid_proxy_url', 'Unsupported network proxy protocol.');
-    }
-
-    const agent = new ProxyAgent({
-        getProxyForUrl: () => trimmed,
-        keepAlive: false,
-    });
-
-    let cleanedUp = false;
-    const cleanup = () => {
-        if (cleanedUp) return;
-        cleanedUp = true;
-        try {
-            agent.destroy();
-        } catch {
-            // Ignore errors on already-closed agents.
-        }
-    };
-
     return {
-        fetchImpl: (url, options = {}) => baseFetch(url, { ...options, agent }),
-        cleanup,
+        fetchImpl: createProxyBoundFetch(/** @type {typeof fetch} */ (baseFetch), agent),
+        cleanup: () => {},
     };
-}
-
-function stripKnownEndpointSuffix(pathname) {
-    for (const suffix of ENDPOINT_SUFFIXES) {
-        if (pathname.endsWith(suffix)) {
-            return pathname.slice(0, -suffix.length).replace(/\/+$/, '');
-        }
-    }
-    return pathname;
-}
-
-function normalizeUrlParts(rawUrl) {
-    if (typeof rawUrl !== 'string') return null;
-    const trimmed = rawUrl.trim();
-    if (!trimmed) return null;
-    let parsed;
-    try {
-        parsed = new URL(trimmed);
-    } catch {
-        return null;
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        return null;
-    }
-    const cleanPath = parsed.pathname.replace(/\/+$/, '');
-    const strippedPath = stripKnownEndpointSuffix(cleanPath);
-    return {
-        origin: parsed.origin,
-        path: cleanPath,
-        strippedPath,
-    };
-}
-
-function isUrlPrefixMatch(targetPath, basePath) {
-    if (basePath === '') return true;
-    return targetPath === basePath || targetPath.startsWith(`${basePath}/`);
-}
-
-function isNormalizedUrlMatch(target, candidate) {
-    if (!target || !candidate) return false;
-    if (target.origin !== candidate.origin) return false;
-    if (candidate.path === '') {
-        return true;
-    }
-    if (candidate.strippedPath === '') {
-        return target.path === candidate.path || target.strippedPath === '';
-    }
-    return isUrlPrefixMatch(target.path, candidate.path)
-        || isUrlPrefixMatch(target.strippedPath, candidate.strippedPath);
-}
-
-function collectSavedProfileUrls(settings) {
-    const urls = [];
-    const containers = [
-        settings?.extension_settings?.connectionManager?.profiles,
-        settings?.extension_settings?.embeddingProfiles,
-        settings?.extension_settings?.rerankProfiles,
-        settings?.embeddingProfiles,
-        settings?.rerankProfiles,
-    ];
-
-    for (const list of containers) {
-        if (!Array.isArray(list)) continue;
-        for (const profile of list) {
-            if (!profile || typeof profile !== 'object') continue;
-            for (const field of PROFILE_URL_FIELDS) {
-                const normalized = normalizeUrlParts(profile[field]);
-                if (normalized) {
-                    urls.push(normalized);
-                }
-            }
-        }
-    }
-
-    const proxyLists = [
-        settings?.oai_settings?.proxies,
-        settings?.proxies,
-    ];
-    for (const list of proxyLists) {
-        if (!Array.isArray(list)) continue;
-        for (const entry of list) {
-            if (!entry || typeof entry !== 'object') continue;
-            const normalized = normalizeUrlParts(entry.url);
-            if (normalized) {
-                urls.push(normalized);
-            }
-        }
-    }
-
-    return urls;
-}
-
-/**
- * Guards saved secrets against exfiltration to arbitrary custom URLs when
- * `allowKeysExposure` is disabled.
- *
- * @param {any} request Express request
- * @param {object} options
- * @param {string} options.targetUrl Effective target URL receiving credentials
- * @param {string} [options.alternateTargetUrl] Optional normalized target URL (only checked when adding a provider base path)
- * @param {string | string[]} [options.officialOrigin] Official provider origin(s)
- * @param {'cc'|'embed'|'rerank'} [options.mode='cc'] Probe mode
- * @returns {Promise<void>}
- */
-export async function assertSavedSecretAllowedForUrl(request, { targetUrl, alternateTargetUrl, officialOrigin, mode = 'cc' } = {}) {
-    assertNoUrlCredentials(targetUrl);
-    if (alternateTargetUrl) {
-        assertNoUrlCredentials(alternateTargetUrl);
-    }
-
-    if (getConfigValue('allowKeysExposure', false, 'boolean') === true) {
-        return;
-    }
-
-    const normalizedTarget = normalizeUrlParts(targetUrl);
-    if (!normalizedTarget) {
-        throw new ProbeError(400, 'invalid_url', 'Target URL is not a valid URL.');
-    }
-    const normalizedTargets = [normalizedTarget];
-    if (alternateTargetUrl) {
-        const normalizedAlternate = normalizeUrlParts(alternateTargetUrl);
-        if (normalizedAlternate) {
-            normalizedTargets.push(normalizedAlternate);
-        }
-    }
-
-    const officialOrigins = Array.isArray(officialOrigin) ? officialOrigin : [officialOrigin];
-    for (const candidate of officialOrigins) {
-        const normalizedOfficial = normalizeUrlParts(candidate);
-        if (normalizedOfficial && normalizedTargets.some(target => isNormalizedUrlMatch(target, normalizedOfficial))) {
-            return;
-        }
-    }
-
-    const handle = String(request?.user?.profile?.handle || request?.user?.handle || '').trim();
-    if (!handle) {
-        throw new ProbeError(500, 'settings_read_failed', 'Unable to identify user handle for settings verification.');
-    }
-
-    let settings;
-    try {
-        // Lazy-load storage registry so pure/mocked unit test graphs for model-list
-        // do not pull in storage engine transitive imports eagerly.
-        const { getSettingsRepo } = await import('../../storage/index.js');
-        settings = await getSettingsRepo().get(handle);
-    } catch (error) {
-        console.error('Failed to read user settings during model probe guard:', redactError(error));
-        throw new ProbeError(500, 'settings_read_failed', 'Failed to read user settings for secret authorization.');
-    }
-
-    if (settings !== null && settings !== undefined && typeof settings !== 'object') {
-        throw new ProbeError(500, 'settings_read_failed', 'User settings document is invalid.');
-    }
-
-    const savedUrls = collectSavedProfileUrls(settings || {});
-    if (savedUrls.some(saved => normalizedTargets.some(target => isNormalizedUrlMatch(target, saved)))) {
-        return;
-    }
-
-    throw new ProbeError(
-        403,
-        'secret_url_mismatch',
-        `Saved ${mode} secret cannot be sent to an unsaved custom URL while allowKeysExposure is disabled.`,
-    );
 }
 
 /**

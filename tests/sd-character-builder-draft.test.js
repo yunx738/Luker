@@ -8,8 +8,26 @@ import {
 import {
     runCharacterBuilderTurn,
 } from '../public/scripts/extensions/stable-diffusion/exploration/dialog-agent.js';
-import { CHARACTER_PROFILES_NAMESPACE, profileVersion } from '../public/scripts/extensions/stable-diffusion/character-archive/store.js';
-import { createSandboxProfileStore } from '../public/scripts/extensions/stable-diffusion/lens/simulation-sandbox.js';
+import {
+    CHARACTER_PROFILES_NAMESPACE,
+    createCharacterProfileStore,
+    profileVersion,
+} from '../public/scripts/extensions/stable-diffusion/character-archive/store.js';
+
+function makeMemoryProfileStore() {
+    const state = new Map();
+    return createCharacterProfileStore({
+        async getGlobalState(ns) {
+            return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+        },
+        async updateGlobalState(ns, updater) {
+            const prev = state.has(ns) ? structuredClone(state.get(ns)) : {};
+            const next = await updater(prev);
+            if (next !== null && next !== undefined) state.set(ns, structuredClone(next));
+            return { ok: true, state: state.has(ns) ? structuredClone(state.get(ns)) : {} };
+        },
+    });
+}
 
 function makeInitialProfile(overrides = {}) {
     return {
@@ -187,7 +205,7 @@ describe('dialog-draft', () => {
         // User removes discarded temp image before confirming.
         draft.edit('referenceImages', [{ path: retainedTemp, label: 'Red Scarf' }]);
 
-        const store = createSandboxProfileStore([]);
+        const store = makeMemoryProfileStore();
         const upsertSpy = jest.spyOn(store, 'upsertProfile');
         const tracker = {
             sessionId: 'sess-2',
@@ -288,7 +306,7 @@ describe('runCharacterBuilderTurn', () => {
     test('uses stage_character_profile without formal upsert and respects sourcePolicy and visualInspection', async () => {
         const draft = createCharacterDraft(null);
         draft.edit('name', 'Manual Seed Name');
-        const store = createSandboxProfileStore([]);
+        const store = makeMemoryProfileStore();
         const upsertSpy = jest.spyOn(store, 'upsertProfile');
 
         const recordedCalls = [];
@@ -396,7 +414,7 @@ describe('runCharacterBuilderTurn', () => {
         expect(recordedCalls[0].taskMessages[0].content).toContain('Manual Seed Name');
 
         // Visual preview injected after generate_image when visualInspection is true.
-        expect(media.preview).toHaveBeenCalledWith('/user/images/_sandbox_tmp/sess-a/gen_1.png');
+        expect(media.preview).toHaveBeenCalledWith('/user/images/_sandbox_tmp/sess-a/gen_1.png', { signal: null });
         const hasPreviewPart = recordedCalls[1].taskMessages.some(
             msg => msg.role === 'user' && Array.isArray(msg.content) && msg.content.some(p => p.type === 'image_url' && p.image_url.url === 'data:image/png;base64,AAAA'),
         );
@@ -411,7 +429,7 @@ describe('runCharacterBuilderTurn', () => {
             messages: [{ role: 'user', content: 'Design a character' }],
             draft: createCharacterDraft(null),
             sourcePolicy: { kind: 'none' },
-            profileStore: createSandboxProfileStore([]),
+            profileStore: makeMemoryProfileStore(),
             media: { generate: jest.fn(), fetchReferenceImage: jest.fn(), preview: jest.fn() },
         })).rejects.toThrow();
         expect(generateTask).not.toHaveBeenCalled();

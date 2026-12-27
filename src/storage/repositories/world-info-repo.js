@@ -1,8 +1,9 @@
 import _ from 'lodash';
 
+import { UnreadableResourceError } from '../errors.js';
 import { assertWritable } from '../read-only-mode.js';
 import { applyJsonPatch } from './json-patch.js';
-import { withWorldDeletion, createWorldIdentityResolver } from '../world-reference-coordination.js';
+import { createWorldIdentityResolver, isCompositeWorldMutationActive, withWorldDeletion } from '../world-reference-coordination.js';
 
 export class WorldInfoRepo {
     constructor({ engine }) { this._engine = engine; }
@@ -32,7 +33,7 @@ export class WorldInfoRepo {
     async delete(handle, name, { expectedVersion, beforeDelete } = {}) {
         assertWritable();
         const remove = resolvedTarget => this._engine.withTransaction(handle, (tx) => tx.deleteResource(this._key(handle, name), { expectedVersion, resolvedTarget }));
-        return expectedVersion !== undefined || beforeDelete
+        return expectedVersion !== undefined || beforeDelete || isCompositeWorldMutationActive(this._engine, handle)
             ? withWorldDeletion(this._engine, handle, name, remove, beforeDelete)
             : remove();
     }
@@ -49,13 +50,24 @@ export class WorldInfoRepo {
         return createWorldIdentityResolver(catalog);
     }
 
-    async patch(handle, name, ops) {
+    async patch(handle, name, ops, { normalize } = {}) {
         assertWritable();
         return this._engine.withTransaction(handle, async (tx) => {
             const key = this._key(handle, name);
-            const existing = await tx.getResource(key);
+            const envelope = await tx.readResource(key);
+            if (envelope.exists && !envelope.valid) {
+                throw new UnreadableResourceError(
+                    'world',
+                    `Cannot patch unreadable world info "${name}" for handle "${handle}"`,
+                    { handle, name },
+                );
+            }
+            const existing = envelope.exists ? envelope.value : null;
             const seed = (_.isObjectLike(existing) && !Array.isArray(existing)) ? existing : { entries: {} };
-            const next = applyJsonPatch(seed, ops, { mutate: true });
+            let next = applyJsonPatch(seed, ops, { mutate: true });
+            if (typeof normalize === 'function') {
+                next = normalize(next);
+            }
             if (!_.isObjectLike(next) || Array.isArray(next)) {
                 throw new Error('World info patch must produce an object root.');
             }
@@ -68,7 +80,8 @@ export class WorldInfoRepo {
     }
 
     async list(handle) {
-        return this._engine.withTransaction(handle, (tx) => tx.listResources({ kind: 'world', handle }));
+        const entries = await this._engine.withTransaction(handle, (tx) => tx.listResources({ kind: 'world', handle }));
+        return entries.sort((a, b) => (a.key.name < b.key.name ? -1 : (a.key.name > b.key.name ? 1 : 0)));
     }
 
     // Convenience: just the canonical names, sorted. Used by buildSettingsResponse

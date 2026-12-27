@@ -1,8 +1,10 @@
 import path from 'node:path';
 
+import { UnreadableResourceError } from '../storage/errors.js';
 import { getChatRepo, getGroupRepo } from '../storage/index.js';
+import { registerSyncHooks } from '../sync/pipeline/sync-hooks.js';
 import { formatBytes } from '../util.js';
-import { normalizeRecentChatSortTime } from './transforms.js';
+import { normalizeChatTimestampMs, normalizeRecentChatSortTime } from './transforms.js';
 
 /**
  * @typedef {{ chats: string, groupChats: string }} ChatOwnerDirectories
@@ -56,15 +58,17 @@ async function getReadyRecentChatIndexState(owner) {
 
 function buildRecentChatIndexRecord(name, info, descriptor, groupTag) {
     const lastMessage = info.lastMessage;
-    const last_mes = lastMessage?.send_date || new Date(info.updatedAt).toISOString();
+    const updatedAtMs = normalizeChatTimestampMs(info.updatedAt);
+    const last_mes = lastMessage?.send_date || new Date(updatedAtMs).toISOString();
     return {
         file_id: name,
         file_name: `${name}.jsonl`,
         file_size: formatBytes(info.byteSize),
         chat_items: info.messageCount,
+        is_empty: info.messageCount === 0,
         mes: lastMessage?.mes || '[The chat is empty]',
         last_mes,
-        sort_time: normalizeRecentChatSortTime(last_mes, info.updatedAt),
+        sort_time: normalizeRecentChatSortTime(last_mes, updatedAtMs),
         ...(descriptor.avatar ? { avatar: descriptor.avatar } : {}),
         ...(groupTag ? { group: groupTag } : {}),
     };
@@ -80,24 +84,20 @@ async function listRecentChatDescriptors(directories, handle) {
     /** @type {RecentChatDescriptor[]} */
     const allChatFiles = [];
 
-    try {
-        const repo = getChatRepo();
-        const entries = await repo.listAll(handle, { orderBy: 'updatedAt' });
-        for (const entry of entries) {
-            if (entry.key.isGroup) {
-                allChatFiles.push({
-                    group: String(entry.key.groupId || entry.key.name),
-                    filePath: path.join(String(directories?.groupChats || ''), `${entry.key.name}.jsonl`),
-                });
-            } else if (entry.key.charDir) {
-                allChatFiles.push({
-                    avatar: `${entry.key.charDir}.png`,
-                    filePath: path.join(String(directories?.chats || ''), entry.key.charDir, `${entry.key.name}.jsonl`),
-                });
-            }
+    const repo = getChatRepo();
+    const entries = await repo.listAll(handle, { orderBy: 'updatedAt' });
+    for (const entry of entries) {
+        if (entry.key.isGroup) {
+            allChatFiles.push({
+                group: String(entry.key.groupId || entry.key.name),
+                filePath: path.join(String(directories?.groupChats || ''), `${entry.key.name}.jsonl`),
+            });
+        } else if (entry.key.charDir) {
+            allChatFiles.push({
+                avatar: `${entry.key.charDir}.png`,
+                filePath: path.join(String(directories?.chats || ''), entry.key.charDir, `${entry.key.name}.jsonl`),
+            });
         }
-    } catch (err) {
-        console.error('listRecentChatDescriptors: ChatRepo.listAll failed', err);
     }
 
     return allChatFiles;
@@ -136,10 +136,19 @@ async function buildRecentChatIndexEntries(owner) {
         const isGroup = !!descriptor.group;
         const charDir = isGroup ? '' : path.basename(parsed.dir);
         const name = parsed.name;
-        const info = await repo.getInfo(handle, charDir, name, {
-            isGroup,
-            groupId: isGroup ? (descriptor.group || name) : undefined,
-        });
+        let info;
+        try {
+            info = await repo.getInfo(handle, charDir, name, {
+                isGroup,
+                groupId: isGroup ? (descriptor.group || name) : undefined,
+            });
+        } catch (error) {
+            if (!(error instanceof UnreadableResourceError)) {
+                throw error;
+            }
+            console.warn(`buildRecentChatIndexEntries: skipping unreadable chat ${charDir || ''}/${name}`, error.message);
+            continue;
+        }
         if (!info) continue;
         const groupTag = isGroup
             ? (await resolveGroupIdForChatId(handle, name)) || descriptor.group
@@ -269,10 +278,20 @@ export async function refreshRecentChatIndexEntry(owner, filePath, overrides = {
     const isGroup = !!descriptor.group;
     const charDir = isGroup ? '' : path.basename(parsed.dir);
     const name = parsed.name;
-    const info = await getChatRepo().getInfo(handle, charDir, name, {
-        isGroup,
-        groupId: isGroup ? name : undefined,
-    });
+    let info;
+    try {
+        info = await getChatRepo().getInfo(handle, charDir, name, {
+            isGroup,
+            groupId: isGroup ? name : undefined,
+        });
+    } catch (error) {
+        if (!(error instanceof UnreadableResourceError)) {
+            throw error;
+        }
+        console.warn(`refreshRecentChatIndexEntry: skipping unreadable chat ${charDir || ''}/${name}`, error.message);
+        state.entries.delete(path.resolve(descriptor.filePath));
+        return;
+    }
 
     if (!info) {
         state.entries.delete(path.resolve(descriptor.filePath));
@@ -307,6 +326,23 @@ export async function invalidateRecentChatIndex(owner) {
     const state = await getReadyRecentChatIndexState(owner);
     if (state) {
         state.entries = null;
+    }
+}
+
+/**
+ * Removes every cached recent-chat index entry belonging to `handle`.
+ * @param {string} handle
+ */
+export function deleteRecentChatIndexForHandle(handle) {
+    const normalized = String(handle || '').trim();
+    if (!normalized) {
+        return;
+    }
+    const prefix = `${normalized}::`;
+    for (const key of recentChatIndexCache.keys()) {
+        if (key.startsWith(prefix)) {
+            recentChatIndexCache.delete(key);
+        }
     }
 }
 
@@ -352,3 +388,65 @@ export function isPathUnderDirectory(candidatePath, directoryPath) {
     const prefix = directoryPath.endsWith(path.sep) ? directoryPath : directoryPath + path.sep;
     return candidatePath.startsWith(prefix);
 }
+
+function directoryRelativePrefix(root, targetDir, fallback) {
+    if (typeof root === 'string' && typeof targetDir === 'string') {
+        const rel = path.relative(root, targetDir).split(path.sep).join('/');
+        if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+            return rel.endsWith('/') ? rel : `${rel}/`;
+        }
+    }
+    return fallback;
+}
+
+function isRecentChatSyncPath(relPath, owner) {
+    if (typeof relPath !== 'string' || !relPath) {
+        return false;
+    }
+    const normalized = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const root = owner?.directories?.root ?? owner?.userRoot;
+    const dirs = owner?.directories;
+    const prefixes = [
+        directoryRelativePrefix(root, dirs?.chats, 'chats/'),
+        directoryRelativePrefix(root, dirs?.groupChats, 'group chats/'),
+        directoryRelativePrefix(root, dirs?.groups, 'groups/'),
+        directoryRelativePrefix(root, dirs?.characters, 'characters/'),
+    ];
+    return prefixes.some((prefix) => normalized.startsWith(prefix));
+}
+
+/** @type {(() => void) | null} */
+let registeredRecentChatSyncHookUnregister = null;
+
+/**
+ * Registers an idempotent `afterReconcile` sync hook that invalidates the
+ * in-memory recent-chat index whenever sync modifies chats, groups, or
+ * characters for a user.
+ * @returns {() => void} Unregister function
+ */
+function registerRecentChatIndexSyncHooks() {
+    if (registeredRecentChatSyncHookUnregister) {
+        return registeredRecentChatSyncHookUnregister;
+    }
+    const unregister = registerSyncHooks({
+        afterReconcile: (owner, report) => {
+            if (!owner?.handle || !report) {
+                return;
+            }
+            const touched = [
+                ...(Array.isArray(report.written) ? report.written : []),
+                ...(Array.isArray(report.deleted) ? report.deleted : []),
+            ];
+            if (touched.some((relPath) => isRecentChatSyncPath(relPath, owner))) {
+                return invalidateRecentChatIndex(owner);
+            }
+        },
+    });
+    registeredRecentChatSyncHookUnregister = () => {
+        unregister();
+        registeredRecentChatSyncHookUnregister = null;
+    };
+    return registeredRecentChatSyncHookUnregister;
+}
+
+registerRecentChatIndexSyncHooks();

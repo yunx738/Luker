@@ -23,7 +23,7 @@ import { orderLocalHead } from '../_lib/merge-roles.js';
 import { withNestedDirs } from '../_lib/nested-dirs.js';
 import { syncService } from '../../../src/sync/sync-service.js';
 import { upsertLanBackend, updateRegistry } from '../../../src/sync/state.js';
-import { PAUSEPOINTS } from '../../../src/sync/pipeline/failpoints.js';
+import { registerSyncHooks } from '../../../src/sync/pipeline/sync-hooks.js';
 import { reviewedChoice, reviewedChoices } from '../_lib/conflict-choices.js';
 
 const oid = content => blobOidOf(Buffer.from(content));
@@ -130,7 +130,7 @@ describe('local sync operations', () => {
         const object = path.join(getShadowPaths({ userRoot: B.userRoot, peerId: 'r2' }).gitDir, 'objects', metadata.slice(0, 2), metadata.slice(2));
         const original = fs.readFileSync(object); fs.writeFileSync(object, 'unreadable preview-source metadata');
         for (const id of ['r1', 'r2']) await upsertLanBackend({ userRoot: B.userRoot, backendId: id, label: id, categories: B.ctx.categories });
-        const owner = { ...B.ctx, userRoot: B.userRoot };
+        const owner = { ...B.ctx, userRoot: B.userRoot, getEngine: () => B.ctx.engine };
         try {
             await syncService.withLocalMutationContexts(owner, ['r1', 'r2'], async contexts => {
                 const pending = await readPendingState(contexts);
@@ -147,7 +147,7 @@ describe('local sync operations', () => {
     test('production read contexts admit a fresh mutation context before ensureShadowRepo', async () => {
         const B = device();
         await upsertLanBackend({ userRoot: B.userRoot, backendId: BACKEND_ID, label: 'remote', categories: B.ctx.categories });
-        const owner = { ...B.ctx, userRoot: B.userRoot };
+        const owner = { ...B.ctx, userRoot: B.userRoot, getEngine: () => B.ctx.engine };
         const context = await syncService.contextFor(owner, BACKEND_ID);
         await syncService.removeBackend(owner, BACKEND_ID);
         await expect(commitLocalEdit(context, async () => null)).rejects.toMatchObject({ code: 'UNKNOWN_BACKEND' });
@@ -159,7 +159,7 @@ describe('local sync operations', () => {
         const B = device();
         await upsertLanBackend({ userRoot: B.userRoot, backendId: BACKEND_ID, label: 'Backend display label', categories: B.ctx.categories });
         await updateRegistry({ userRoot: B.userRoot }, registry => { registry.device.label = 'Old device'; });
-        const ctx = await syncService.contextFor({ ...B.ctx, userRoot: B.userRoot }, BACKEND_ID);
+        const ctx = await syncService.contextFor({ ...B.ctx, userRoot: B.userRoot, getEngine: () => B.ctx.engine }, BACKEND_ID);
         await updateRegistry({ userRoot: B.userRoot }, registry => { registry.device.label = 'Current device'; });
         B.write('worlds/w.json', 'new edit');
         await commitLocalEdit(ctx, async () => null);
@@ -430,7 +430,7 @@ describe('local sync operations', () => {
         const file = path.join(gitdir, 'objects', entry.oid.slice(0, 2), entry.oid.slice(2));
         const bytes = fs.readFileSync(file);
         fs.writeFileSync(file, 'unreadable notice object');
-        const owner = { ...B.ctx, userRoot: B.userRoot };
+        const owner = { ...B.ctx, userRoot: B.userRoot, getEngine: () => B.ctx.engine };
         try {
             const results = await syncService.withLocalMutationContexts(owner, ['r1', 'r2'], contexts => dismissNotices(contexts, ['group chats/kept.jsonl']), { allowPreparationErrors: true });
             expect(results).toEqual([{ path: 'group chats/kept.jsonl', backends: ['r2'], committedBackends: ['r2'], applied: false, errors: { r1: expect.objectContaining({ code: 'PENDING_READ_FAILED' }) } }]);
@@ -518,35 +518,38 @@ describe('local sync operations', () => {
     });
 
     test('admitted undo counts its ref cleanup while maintenance is pending', async () => {
-        expect(PAUSEPOINTS.UNDO_BEFORE_CLEANUP).toBe('undo-before-cleanup');
         const A = device(); A.write('worlds/w.json', 'before'); await runSyncCycle(A.ctx);
         const B = device(); await runSyncCycle(B.ctx);
         A.write('worlds/w.json', 'after'); await runSyncCycle(A.ctx); await runSyncCycle(B.ctx);
         await upsertLanBackend({ userRoot: B.userRoot, backendId: BACKEND_ID, label: 'remote', categories: B.ctx.categories });
-        const owner = { ...B.ctx, userRoot: B.userRoot };
-        const name = PAUSEPOINTS.UNDO_BEFORE_CLEANUP;
-        const dir = path.join(B.userRoot, 'barriers'); fs.mkdirSync(dir);
-        process.env.LUKER_SYNC_PAUSEPOINT = name; process.env.LUKER_SYNC_PAUSE_DIR = dir;
-        fs.writeFileSync(path.join(dir, `${name}.arm`), '');
+        const owner = { ...B.ctx, userRoot: B.userRoot, getEngine: () => B.ctx.engine };
+        let releaseHook;
+        let markReached;
+        const arrived = new Promise(resolve => { markReached = resolve; });
+        const held = new Promise(resolve => { releaseHook = resolve; });
+        const unregister = registerSyncHooks({
+            afterReconcile: async (hookOwner) => {
+                if (hookOwner.userRoot === B.userRoot) {
+                    markReached();
+                    await held;
+                }
+            },
+        });
         try {
-            const arrived = new Promise(resolve => {
-                const watcher = fs.watch(dir);
-                const check = () => { if (fs.existsSync(path.join(dir, `${name}.reached`))) { watcher.close(); resolve(); } };
-                watcher.on('change', check); check();
-            });
             const undo = syncService.withLocalMutationContexts(owner, [BACKEND_ID], contexts => undoLastSync(contexts.get(BACKEND_ID)));
             await arrived;
             let maintained = false;
             const maintenance = syncService.withBackendMaintenance(owner, BACKEND_ID, async () => { maintained = true; });
             expect(maintained).toBe(false);
-            fs.writeFileSync(path.join(dir, `${name}.release`), '');
+            releaseHook();
             expect(await undo).toMatchObject({ committed: true, reverted: ['worlds/w.json'] });
             await maintenance;
+            expect(maintained).toBe(true);
             expect(B.read('worlds/w.json')).toBe('before');
             await expect(syncService.withLocalMutationContexts(owner, [BACKEND_ID], contexts => undoLastSync(contexts.get(BACKEND_ID)))).rejects.toMatchObject({ code: 'NO_BACKUP_TAG' });
         } finally {
-            delete process.env.LUKER_SYNC_PAUSEPOINT; delete process.env.LUKER_SYNC_PAUSE_DIR;
-            fs.writeFileSync(path.join(dir, `${name}.release`), '');
+            releaseHook?.();
+            unregister();
         }
     });
 

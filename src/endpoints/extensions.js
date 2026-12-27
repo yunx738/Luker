@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import express from 'express';
 import * as isomorphicGit from 'isomorphic-git';
 import sanitize from 'sanitize-filename';
-import { CheckRepoActions, default as simpleGit } from 'simple-git';
+import { CheckRepoActions, simpleGit } from 'simple-git';
 
 import { PUBLIC_DIRECTORIES } from '../constants.js';
 import { color, getConfigValue, hasSymbolicLinks, isValidUrl } from '../util.js';
@@ -20,6 +20,12 @@ import {
     shouldUseSystemGit,
 } from '../git/client.js';
 import {
+    getGitRemoteConfig,
+    GitRemoteNotAllowedError,
+    prepareGitRemoteUrl,
+} from '../git/remote-access.js';
+import { isPrivateRequestFilterEnabled } from '../private-request-filter.js';
+import {
     buildCloneUrlCandidates,
     extractHttpStatusCode,
     gitHttpClient as http,
@@ -28,20 +34,55 @@ import {
     shouldTryNextRemoteCandidate,
 } from '../git/http-client.js';
 import { runGatedWrite } from '../sync/in-progress-gate.js';
+import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { assertWritable, isReadOnly } from '../storage/read-only-mode.js';
 import { makeStagingPath, swapDirectoryInto, fingerprintDirectory, isStagingEntryName } from '../sync/staging.js';
 
 const getConfiguredGitBackend = () => getConfigValue('git.backend', 'auto');
 
-/**
- * @type {Partial<import('simple-git').SimpleGitOptions>}
- */
-const OPTIONS = Object.freeze({ timeout: { block: 5 * 60 * 1000 } });
+function createExtensionGit(baseDir) {
+    return simpleGit(createHardenedSimpleGitOptions({ baseDir, config: getGitRemoteConfig() }));
+}
 
 /**
- * @param {string} baseDir
+ * Gets the remote URL of a repository in a form that can be shown: without a user name or access token in it.
+ * @param {string} remoteUrl Remote URL as configured in the repository
+ * @returns {string} Remote URL without credentials
  */
-function createExtensionGit(baseDir) {
-    return simpleGit(createHardenedSimpleGitOptions({ baseDir, ...OPTIONS }));
+function getDisplayRemoteUrl(remoteUrl) {
+    try {
+        const url = new URL(remoteUrl);
+        if (!url.username && !url.password) {
+            return remoteUrl;
+        }
+        url.username = '';
+        url.password = '';
+        return url.toString();
+    } catch {
+        // Not a URL, like the "git@host:owner/repo.git" form
+        return remoteUrl;
+    }
+}
+
+/**
+ * Prepares the origin remote of an extension repository before it is fetched or pulled:
+ * refuses it if the private request filter does not allow it, and updates it to the URL it redirects to.
+ * @param {import('simple-git').SimpleGit} git Git instance of the extension repository
+ * @returns {Promise<void>}
+ */
+async function prepareOriginRemote(git) {
+    if (!isPrivateRequestFilterEnabled()) {
+        return;
+    }
+    const remoteUrl = String(await git.remote(['get-url', 'origin'])).trim();
+    if (!remoteUrl) {
+        return;
+    }
+    const preparedUrl = await prepareGitRemoteUrl(remoteUrl);
+    if (preparedUrl !== remoteUrl) {
+        console.info(`Updating the remote of the extension to ${getDisplayRemoteUrl(preparedUrl)}, where ${getDisplayRemoteUrl(remoteUrl)} redirects to`);
+        await git.remote(['set-url', 'origin', preparedUrl]);
+    }
 }
 
 /**
@@ -215,7 +256,8 @@ async function listServerRefsWithCandidates({ remoteUrl, prefix }) {
 }
 
 async function fetchWithIsomorphicCandidates(extensionPath, options) {
-    const remoteUrl = await getRemoteUrlWithIsomorphic(extensionPath);
+    const rawRemoteUrl = await getRemoteUrlWithIsomorphic(extensionPath);
+    const remoteUrl = rawRemoteUrl ? await prepareGitRemoteUrl(rawRemoteUrl) : '';
     const candidates = remoteUrl ? buildCloneUrlCandidates(remoteUrl) : [''];
     let lastError;
 
@@ -277,9 +319,10 @@ async function checkIfRepoIsUpToDateWithIsomorphic(extensionPath) {
         };
     }
 
+    const preparedRemoteUrl = await prepareGitRemoteUrl(remoteUrl);
     const targetRef = `refs/heads/${currentBranch}`;
     const { refs, resolvedUrl } = await listServerRefsWithCandidates({
-        remoteUrl,
+        remoteUrl: preparedRemoteUrl,
         prefix: targetRef,
     });
     const match = refs.find(ref => ref.ref === targetRef);
@@ -287,8 +330,8 @@ async function checkIfRepoIsUpToDateWithIsomorphic(extensionPath) {
 
     return {
         isUpToDate: !remoteCommitHash || currentCommitHash === remoteCommitHash,
-        remoteUrl,
-        resolvedRemoteUrl: resolvedUrl || remoteUrl,
+        remoteUrl: getDisplayRemoteUrl(preparedRemoteUrl),
+        resolvedRemoteUrl: resolvedUrl || preparedRemoteUrl,
         currentBranchName: currentBranch,
         currentCommitHash,
         remoteCommitHash,
@@ -348,6 +391,13 @@ function hasExtensionGitRepo(extensionPath) {
  * @returns {{ status: number, message: string }}
  */
 function formatExtensionErrorResponse(error) {
+    if (error instanceof GitRemoteNotAllowedError) {
+        return {
+            status: 403,
+            message: error.message,
+        };
+    }
+
     const raw = /** @type {any} */ (error);
     const rawMessage = redactText(raw?.message || String(error || ''));
     const lowerMessage = rawMessage.toLowerCase();
@@ -438,9 +488,10 @@ async function getVersionWithIsomorphic(extensionPath) {
     }
 
     try {
+        const preparedRemoteUrl = await prepareGitRemoteUrl(remoteUrl);
         const targetRef = `refs/heads/${currentBranchName}`;
         const { refs } = await listServerRefsWithCandidates({
-            remoteUrl,
+            remoteUrl: preparedRemoteUrl,
             prefix: targetRef,
         });
         const match = refs.find(ref => ref.ref === targetRef);
@@ -450,17 +501,20 @@ async function getVersionWithIsomorphic(extensionPath) {
             currentBranchName,
             currentCommitHash,
             isUpToDate: !remoteCommitHash || currentCommitHash === remoteCommitHash,
-            remoteUrl,
+            remoteUrl: getDisplayRemoteUrl(preparedRemoteUrl),
             remoteCommitHash,
         };
     } catch (error) {
+        if (error instanceof GitRemoteNotAllowedError) {
+            throw error;
+        }
         console.error(`Failed to query remote refs for extension at ${extensionPath}`, redactError(error));
         return {
             isGitRepo: true,
             currentBranchName,
             currentCommitHash,
             isUpToDate: true,
-            remoteUrl,
+            remoteUrl: getDisplayRemoteUrl(remoteUrl),
             remoteCommitHash: '',
         };
     }
@@ -519,10 +573,11 @@ async function updateWithIsomorphic(extensionPath) {
 }
 
 async function forceUpdateWithIsomorphic(extensionPath) {
-    const remoteUrl = String(await getRemoteUrlWithIsomorphic(extensionPath) || '').trim();
-    if (!remoteUrl) {
+    const rawRemoteUrl = String(await getRemoteUrlWithIsomorphic(extensionPath) || '').trim();
+    if (!rawRemoteUrl) {
         throw createExtensionUpdateConflictError('Cannot determine extension remote URL.');
     }
+    const remoteUrl = await prepareGitRemoteUrl(rawRemoteUrl);
 
     const currentBranch = String(await isomorphicGit.currentBranch({
         fs,
@@ -560,7 +615,7 @@ async function forceUpdateWithIsomorphic(extensionPath) {
 
     return {
         isUpToDate: false,
-        remoteUrl: resolvedCloneUrl || remoteUrl,
+        remoteUrl: getDisplayRemoteUrl(resolvedCloneUrl || remoteUrl),
         currentBranchName: usedBranch,
         currentCommitHash,
         forced: true,
@@ -710,7 +765,7 @@ async function checkIfRepoIsUpToDate(extensionPath) {
     if (!branchName) {
         return {
             isUpToDate: true,
-            remoteUrl,
+            remoteUrl: getDisplayRemoteUrl(remoteUrl),
             remoteCommitHash: '',
         };
     }
@@ -721,7 +776,7 @@ async function checkIfRepoIsUpToDate(extensionPath) {
 
     return {
         isUpToDate: !remoteCommitHash || remoteCommitHash === currentCommitHash,
-        remoteUrl,
+        remoteUrl: getDisplayRemoteUrl(remoteUrl),
         remoteCommitHash,
     };
 }
@@ -752,9 +807,10 @@ router.use(extensionsEnabledFeatureGuard);
  *
  * @returns {void}
  */
-router.post('/install', async (request, response) => {
+router.post('/install', async (request, response, next) => {
     let stagedClonePath = null;
     try {
+        assertWritable();
         const { url, global, branch } = request.body;
 
         if (global && !request.user.profile.admin) {
@@ -776,7 +832,7 @@ router.post('/install', async (request, response) => {
         }
 
         const configuredBackend = getConfiguredGitBackend();
-        const git = createGitClient({ backend: configuredBackend });
+        const git = createGitClient({ backend: configuredBackend, config: getGitRemoteConfig() });
 
         // make sure the third-party directory exists
         if (!fs.existsSync(path.join(request.user.directories.extensions))) {
@@ -821,27 +877,28 @@ router.post('/install', async (request, response) => {
         if (branch) {
             cloneOptions.branch = branch;
         }
+        const cloneUrl = await prepareGitRemoteUrl(parsedUrl.href);
         if (git.backend === GIT_BACKENDS.BUILTIN) {
             const resolvedCloneUrl = await cloneWithIsomorphicRetry({
-                url,
+                url: cloneUrl,
                 extensionPath: clonePath,
                 branch,
             });
-            console.info(`Extension has been cloned with isomorphic-git to ${extensionPath} from ${resolvedCloneUrl} at ${branch || '(default)'} branch`);
+            console.info(`Extension has been cloned with isomorphic-git to ${extensionPath} from ${getDisplayRemoteUrl(resolvedCloneUrl)} at ${branch || '(default)'} branch`);
         } else {
             try {
-                await git.clone(url, clonePath, cloneOptions);
-                console.info(`Extension has been cloned to ${extensionPath} from ${url} at ${branch || '(default)'} branch`);
+                await git.clone(cloneUrl, clonePath, cloneOptions);
+                console.info(`Extension has been cloned to ${extensionPath} from ${getDisplayRemoteUrl(cloneUrl)} at ${branch || '(default)'} branch`);
             } catch (error) {
                 if (!canFallbackToBuiltinGit(configuredBackend, error)) {
                     throw error;
                 }
                 const resolvedCloneUrl = await cloneWithIsomorphicRetry({
-                    url,
+                    url: cloneUrl,
                     extensionPath: clonePath,
                     branch,
                 });
-                console.info(`Extension has been cloned with isomorphic-git to ${extensionPath} from ${resolvedCloneUrl} at ${branch || '(default)'} branch`);
+                console.info(`Extension has been cloned with isomorphic-git to ${extensionPath} from ${getDisplayRemoteUrl(resolvedCloneUrl)} at ${branch || '(default)'} branch`);
             }
         }
 
@@ -872,6 +929,9 @@ router.post('/install', async (request, response) => {
             await fs.promises.rm(stagedClonePath, { recursive: true, force: true })
                 .catch(cleanupError => console.error('Failed to remove extension staging directory', stagedClonePath, cleanupError));
         }
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('Importing extension failed', redactError(error));
         const formatted = formatExtensionErrorResponse(error);
         return response.status(formatted.status).send(formatted.message);
@@ -889,7 +949,7 @@ router.post('/install', async (request, response) => {
  *
  * @returns {void}
  */
-router.post('/update', async (request, response) => {
+router.post('/update', async (request, response, next) => {
     let stagedWorkPath = null;
     const cleanupStagedWorkPath = async () => {
         const pathToRemove = stagedWorkPath;
@@ -899,6 +959,7 @@ router.post('/update', async (request, response) => {
             .catch(cleanupError => console.error('Failed to remove extension staging directory', pathToRemove, cleanupError));
     };
     try {
+        assertWritable();
         if (typeof request.body.extensionName !== 'string') {
             return response.status(400).send('Bad Request: A valid extensionName is required in the request body.');
         }
@@ -1006,6 +1067,7 @@ router.post('/update', async (request, response) => {
                 await cleanupStagedWorkPath();
                 return response.status(422).send('This extension is not a Git repository. Reinstall it from its repository URL to enable updates.');
             }
+            await prepareOriginRemote(git);
             const { isUpToDate, remoteUrl } = await checkIfRepoIsUpToDate(workPath);
             const currentBranch = await git.branch();
             if (!isUpToDate) {
@@ -1036,6 +1098,9 @@ router.post('/update', async (request, response) => {
         // A successful swap consumed the staged copy; on failure it is
         // removed before responding so the client never sees it.
         await cleanupStagedWorkPath();
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         if (error?.code === 'EXTENSION_CHANGED_DURING_UPDATE') {
             return response.status(409).send('The extension changed while it was updating. Retry the update.');
         }
@@ -1051,8 +1116,9 @@ router.post('/update', async (request, response) => {
     }
 });
 
-router.post('/branches', async (request, response) => {
+router.post('/branches', async (request, response, next) => {
     try {
+        assertWritable();
         if (typeof request.body.extensionName !== 'string') {
             return response.status(400).send('Bad Request: A valid extensionName is required in the request body.');
         }
@@ -1087,6 +1153,7 @@ router.post('/branches', async (request, response) => {
 
         try {
             const git = createExtensionGit(extensionPath);
+            await prepareOriginRemote(git);
             const remotes = await git.getRemotes(true);
             const remoteGit = await withResolvedGitProxy(git, remotes[0]?.refs?.fetch || '');
             // Unshallow the repository if it is shallow
@@ -1115,14 +1182,18 @@ router.post('/branches', async (request, response) => {
             return response.send(result);
         }
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('Getting branches failed', redactError(error));
         const formatted = formatExtensionErrorResponse(error);
         return response.status(formatted.status).send(formatted.message);
     }
 });
 
-router.post('/switch', async (request, response) => {
+router.post('/switch', async (request, response, next) => {
     try {
+        assertWritable();
         if (typeof request.body.extensionName !== 'string') {
             return response.status(400).send('Bad Request: A valid extensionName is required in the request body.');
         }
@@ -1216,14 +1287,18 @@ router.post('/switch', async (request, response) => {
             return await runIsomorphicSwitch();
         }
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('Switching branches failed', redactError(error));
         const formatted = formatExtensionErrorResponse(error);
         return response.status(formatted.status).send(formatted.message);
     }
 });
 
-router.post('/move', async (request, response) => {
+router.post('/move', async (request, response, next) => {
     try {
+        assertWritable();
         if (typeof request.body.extensionName !== 'string') {
             return response.status(400).send('Bad Request: A valid extensionName is required in the request body.');
         }
@@ -1264,12 +1339,22 @@ router.post('/move', async (request, response) => {
             return response.status(409).send('Source and destination directories are the same.');
         }
 
-        fs.cpSync(sourcePath, destinationPath, { recursive: true, force: true });
+        const stagingDir = await makeStagingPath(destinationPath, 'extension-move');
+        try {
+            await fs.promises.cp(sourcePath, stagingDir, { recursive: true, force: true });
+            await swapDirectoryInto(stagingDir, destinationPath);
+        } catch (copyErr) {
+            await fs.promises.rm(stagingDir, { recursive: true, force: true });
+            throw copyErr;
+        }
         fs.rmSync(sourcePath, { recursive: true, force: true });
         console.info(`Extension has been moved from ${sourcePath} to ${destinationPath}`);
 
         return response.sendStatus(204);
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('Moving extension failed', error);
         return response.status(500).send('Internal Server Error. Check the server logs for more details.');
     }
@@ -1320,6 +1405,7 @@ router.post('/version', async (request, response) => {
             const currentBranchName = currentBranch.current || '';
             const remotes = await git.getRemotes(true);
             const remoteUrl = remotes[0]?.refs?.fetch || '';
+            const displayRemoteUrl = getDisplayRemoteUrl(remoteUrl);
             console.debug(extensionName, currentBranchName, currentCommitHash);
 
             if (!currentBranchName || !remoteUrl) {
@@ -1328,13 +1414,17 @@ router.post('/version', async (request, response) => {
                     currentBranchName,
                     currentCommitHash,
                     isUpToDate: true,
-                    remoteUrl,
+                    remoteUrl: displayRemoteUrl,
                     remoteCommitHash: '',
                 });
             }
 
             try {
-                const remoteGit = await withResolvedGitProxy(git, remoteUrl);
+                await prepareOriginRemote(git);
+                const updatedRemotes = await git.getRemotes(true);
+                const activeRemoteUrl = updatedRemotes[0]?.refs?.fetch || remoteUrl;
+                const activeDisplayRemoteUrl = getDisplayRemoteUrl(activeRemoteUrl);
+                const remoteGit = await withResolvedGitProxy(git, activeRemoteUrl);
                 const lsRemoteOutput = await remoteGit.listRemote(['origin', `refs/heads/${currentBranchName}`]);
                 const remoteCommitHash = parseLsRemoteSha(lsRemoteOutput);
                 return response.send({
@@ -1342,11 +1432,11 @@ router.post('/version', async (request, response) => {
                     currentBranchName,
                     currentCommitHash,
                     isUpToDate: !remoteCommitHash || remoteCommitHash === currentCommitHash,
-                    remoteUrl,
+                    remoteUrl: activeDisplayRemoteUrl,
                     remoteCommitHash,
                 });
             } catch (remoteError) {
-                if (isGitUnavailableError(remoteError)) {
+                if (remoteError instanceof GitRemoteNotAllowedError || isGitUnavailableError(remoteError)) {
                     throw remoteError;
                 }
                 console.error(`Failed to query remote refs for extension at ${extensionPath}`, redactError(remoteError));
@@ -1354,12 +1444,16 @@ router.post('/version', async (request, response) => {
                     isGitRepo: true,
                     currentBranchName,
                     currentCommitHash,
-                    isUpToDate: true,
-                    remoteUrl,
+                    isUpToDate: false,
+                    remoteError: String(redactError(remoteError)),
+                    remoteUrl: displayRemoteUrl,
                     remoteCommitHash: '',
                 });
             }
         } catch (error) {
+            if (error instanceof GitRemoteNotAllowedError) {
+                throw error;
+            }
             if (canFallbackToBuiltinGit(configuredBackend, error)) {
                 return response.send(await getVersionWithIsomorphic(extensionPath));
             }
@@ -1371,6 +1465,10 @@ router.post('/version', async (request, response) => {
             return response.send({ ...EMPTY_EXTENSION_VERSION });
         }
     } catch (error) {
+        if (error instanceof GitRemoteNotAllowedError) {
+            console.warn('Getting extension version failed', error.reason);
+            return response.status(403).send(error.message);
+        }
         console.error('Getting extension version failed', error);
         return response.status(500).send('Internal Server Error. Check the server logs for more details.');
     }
@@ -1384,8 +1482,9 @@ router.post('/version', async (request, response) => {
  *
  * @returns {void}
  */
-router.post('/delete', async (request, response) => {
+router.post('/delete', async (request, response, next) => {
     try {
+        assertWritable();
         if (typeof request.body.extensionName !== 'string') {
             return response.status(400).send('Bad Request: A valid extensionName is required in the request body.');
         }
@@ -1416,6 +1515,9 @@ router.post('/delete', async (request, response) => {
 
         return response.send(`Extension has been deleted at ${extensionPath}`);
     } catch (error) {
+        if (isForwardedStorageError(error)) {
+            return next(error);
+        }
         console.error('Deleting extension failed', error);
         return response.status(500).send('Internal Server Error. Check the server logs for more details.');
     }
@@ -1426,11 +1528,13 @@ router.post('/delete', async (request, response) => {
  * If the folder is called third-party, search for subfolders instead
  */
 router.get('/discover', function (request, response) {
-    if (!fs.existsSync(path.join(request.user.directories.extensions))) {
+    const includeManifests = request.query.includeManifests === 'true';
+
+    if (!isReadOnly() && !fs.existsSync(path.join(request.user.directories.extensions))) {
         fs.mkdirSync(path.join(request.user.directories.extensions));
     }
 
-    if (!fs.existsSync(PUBLIC_DIRECTORIES.globalExtensions)) {
+    if (!isReadOnly() && !fs.existsSync(PUBLIC_DIRECTORIES.globalExtensions)) {
         fs.mkdirSync(PUBLIC_DIRECTORIES.globalExtensions, { recursive: true });
     }
 
@@ -1465,13 +1569,49 @@ router.get('/discover', function (request, response) {
         return manifestExists;
     };
 
+    /**
+     * Reads and parses an extension's manifest.json from an already-verified folder.
+     * Returns null and logs a warning when the file cannot be read or is not a JSON object.
+     * @param {string} parentDirectory Directory containing extension folders
+     * @param {string} folder Extension folder name
+     * @returns {object | null}
+     */
+    const readInlineManifest = (parentDirectory, folder) => {
+        const manifestPath = path.join(parentDirectory, folder, 'manifest.json');
+        try {
+            const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                console.warn(color.yellow(`Extension manifest "${manifestPath}" is not a JSON object.`));
+                return null;
+            }
+            return parsed;
+        } catch (error) {
+            console.warn(color.yellow(`Failed to parse extension manifest "${manifestPath}": ${error?.message || error}`));
+            return null;
+        }
+    };
+
+    /**
+     * Formats a discovered extension entry, optionally embedding its parsed manifest.
+     * @param {string} parentDirectory Directory containing extension folders
+     * @param {string} folder Extension folder name
+     * @param {'system' | 'local' | 'global'} type Extension source type
+     * @param {string} name Extension identifier exposed to clients
+     * @returns {{ type: string, name: string, manifest?: object | null }}
+     */
+    const toExtensionEntry = (parentDirectory, folder, type, name) => (
+        includeManifests
+            ? { type, name, manifest: readInlineManifest(parentDirectory, folder) }
+            : { type, name }
+    );
+
     // Get all folders in system extensions folder, excluding third-party
     const builtInExtensions = fs
         .readdirSync(PUBLIC_DIRECTORIES.extensions)
         .filter(f => isDirectory(PUBLIC_DIRECTORIES.extensions, f))
         .filter(f => f !== 'third-party')
         .filter(f => hasManifest(PUBLIC_DIRECTORIES.extensions, f))
-        .map(f => ({ type: 'system', name: f }));
+        .map(f => toExtensionEntry(PUBLIC_DIRECTORIES.extensions, f, 'system', f));
 
     // Get all folders in local extensions folder
     const userExtensions = fs
@@ -1479,17 +1619,18 @@ router.get('/discover', function (request, response) {
         .filter(f => !isStagingEntryName(f))
         .filter(f => isDirectory(request.user.directories.extensions, f))
         .filter(f => hasManifest(request.user.directories.extensions, f))
-        .map(f => ({ type: 'local', name: `third-party/${f}` }));
+        .map(f => toExtensionEntry(request.user.directories.extensions, f, 'local', `third-party/${f}`));
 
     // Get all folders in global extensions folder
     // In case of a conflict, the extension will be loaded from the user folder
+    const userExtensionNames = new Set(userExtensions.map(e => e.name));
     const globalExtensions = fs
         .readdirSync(PUBLIC_DIRECTORIES.globalExtensions)
         .filter(f => !isStagingEntryName(f))
         .filter(f => isDirectory(PUBLIC_DIRECTORIES.globalExtensions, f))
         .filter(f => hasManifest(PUBLIC_DIRECTORIES.globalExtensions, f))
-        .map(f => ({ type: 'global', name: `third-party/${f}` }))
-        .filter(f => !userExtensions.some(e => e.name === f.name));
+        .filter(f => !userExtensionNames.has(`third-party/${f}`))
+        .map(f => toExtensionEntry(PUBLIC_DIRECTORIES.globalExtensions, f, 'global', `third-party/${f}`));
 
     // Combine all extensions
     const allExtensions = [...builtInExtensions, ...userExtensions, ...globalExtensions];

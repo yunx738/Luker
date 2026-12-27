@@ -13,8 +13,11 @@
 // switching to MySQL / Postgres — both will start rejecting names that the
 // FS engine has been silently rewriting. The script never mutates anything.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import process from 'node:process';
 import sanitizeFilename from 'sanitize-filename';
+import { serverDirectory } from '../src/server-directory.js';
 
 const MAX_NAME_LEN = 128;
 const SUFFIX_HINTS = ['.json', '.jsonl'];
@@ -58,10 +61,11 @@ function printHelp() {
     console.log(`audit-storage-names — list per-user names that won't survive strict validation
 
 Usage:
-  node scripts/audit-storage-names.js [--handle <handle>]
+  node scripts/audit-storage-names.js [--configPath <path>] [--handle <handle>]
 
-Reports every name in worlds, themes, movingUI, quickReplies, groups, presets,
-and chats that:
+Reports every name in handle, worlds, themes, movingUI, quickReplies,
+globalStates, groups, presets (and preset states), and chats (and chat states)
+that:
   - sanitize-filename would rewrite (slashes, NUL, reserved characters)
   - ends with .json / .jsonl (filename leaking in where a bare name was expected)
   - exceeds ${MAX_NAME_LEN} bytes (MySQL/Postgres VARCHAR(128) limit)
@@ -73,31 +77,83 @@ engine layer or before switching to MySQL / Postgres so you know in advance
 which records will start being rejected.
 
 Options:
-  --handle <handle>  Audit only one user (default: all users)
-  --help, -h         Show this message
+  --configPath <path>  Path to config.yaml (default: <repo>/config.yaml)
+  --handle <handle>    Audit only one user (default: all users)
+  --help, -h           Show this message
 `);
 }
 
 function parseArgs(argv) {
-    const args = { handle: null, help: false };
+    const args = { handle: null, configPath: null, help: false };
+    const readValue = (flag, inlineValue, index) => {
+        if (inlineValue !== undefined) {
+            return { value: inlineValue, nextIndex: index };
+        }
+        const nextArg = argv[index + 1];
+        if (nextArg === undefined || nextArg.startsWith('-')) {
+            throw new Error(`Missing value for ${flag}`);
+        }
+        return { value: nextArg, nextIndex: index + 1 };
+    };
     for (let i = 2; i < argv.length; i++) {
         const arg = argv[i];
-        if (arg === '--help' || arg === '-h') args.help = true;
-        else if (arg === '--handle') args.handle = argv[++i];
-        else throw new Error(`Unknown argument: ${arg}`);
+        if (arg === '--help' || arg === '-h') {
+            args.help = true;
+            continue;
+        }
+        const eqIndex = arg.indexOf('=');
+        const flag = eqIndex >= 0 ? arg.slice(0, eqIndex) : arg;
+        const inlineValue = eqIndex >= 0 ? arg.slice(eqIndex + 1) : undefined;
+        if (flag === '--handle') {
+            const parsed = readValue('--handle', inlineValue, i);
+            i = parsed.nextIndex;
+            args.handle = parsed.value;
+        } else if (flag === '--configPath') {
+            const parsed = readValue('--configPath', inlineValue, i);
+            i = parsed.nextIndex;
+            args.configPath = parsed.value;
+        } else {
+            throw new Error(`Unknown argument: ${arg}`);
+        }
     }
     return args;
 }
 
-async function bootstrap() {
-    const { initConfig } = await import('../src/config-init.js');
-    const { getConfigValue } = await import('../src/util.js');
-    initConfig('./config.yaml');
-    const dataRoot = getConfigValue('dataRoot', './data');
+async function bootstrap(configPathArg) {
+    const resolvedConfigPath = configPathArg
+        ? path.resolve(configPathArg)
+        : path.resolve(serverDirectory, 'config.yaml');
+    if (!fs.existsSync(resolvedConfigPath) || !fs.statSync(resolvedConfigPath).isFile()) {
+        console.error(`Config file not found: ${resolvedConfigPath}`);
+        process.exit(2);
+    }
+
+    const { setConfigFilePath, getConfigValue } = await import('../src/util.js');
+    setConfigFilePath(resolvedConfigPath);
+    const rawDataRoot = getConfigValue('dataRoot', './data');
+    const dataRoot = path.resolve(path.dirname(resolvedConfigPath), rawDataRoot);
+    if (!fs.existsSync(dataRoot) || !fs.statSync(dataRoot).isDirectory()) {
+        console.error(`Data root directory not found: ${dataRoot}`);
+        process.exit(2);
+    }
     globalThis.DATA_ROOT = dataRoot;
-    const { initUserStorage, getAllUserHandles, getUserDirectories } = await import('../src/users.js');
-    await initUserStorage(dataRoot);
-    return { getAllUserHandles, getUserDirectories, getConfigValue };
+
+    const { getAllUserHandles, getUserDirectories } = await import('../src/users.js');
+    const storageDir = path.join(dataRoot, '_storage');
+    if (fs.existsSync(storageDir) && fs.statSync(storageDir).isDirectory()) {
+        const storage = (await import('node-persist')).default;
+        await storage.init({
+            dir: storageDir,
+            ttl: false,
+            expiredInterval: 0,
+        });
+        return { getAllUserHandles, getUserDirectories, getConfigValue };
+    }
+    return {
+        getAllUserHandles: async () => [],
+        getUserDirectories,
+        getConfigValue,
+    };
 }
 
 async function buildLiveEngineAndRepos({ getUserDirectories, getConfigValue }) {
@@ -150,6 +206,8 @@ async function auditHandle(handle, ctx) {
         if (reasons.length) findings.push({ bucket, name, reasons });
     };
 
+    record('handle', handle, classify(handle, ''));
+
     // World — listNames is cheaper than full list and surfaces the same names.
     try {
         const names = await ctx.repos.worldInfo.listNames(handle);
@@ -196,6 +254,13 @@ async function auditHandle(handle, ctx) {
                 const name = entry?.key?.name;
                 if (name) record(`preset/${folder}`, name, classify(name));
             }
+            if (typeof ctx.repos.preset.listStateRecords === 'function') {
+                const stateRecords = await ctx.repos.preset.listStateRecords(handle, apiId);
+                for (const rec of stateRecords) {
+                    if (rec?.name) record(`preset-state/${folder}`, rec.name, classify(rec.name, ''));
+                    if (rec?.namespace) record(`preset-state-ns/${folder}`, rec.namespace, classify(rec.namespace, ''));
+                }
+            }
         } catch (err) {
             console.warn(`[${handle}] preset/${folder} list failed: ${err.message}`);
         }
@@ -209,11 +274,24 @@ async function auditHandle(handle, ctx) {
             if (!key?.name) continue;
             const label = key.isGroup ? `chat/group/${key.groupId || ''}` : `chat/${key.charDir || '(none)'}`;
             record(label, key.name, classify(key.name, '.jsonl'));
+            if (key.isGroup && key.groupId) {
+                record('chat-group-id', key.groupId, classify(key.groupId, ''));
+            }
             if (!key.isGroup && key.charDir) {
                 // charDir is the per-character folder name, also a name we
                 // round-trip through FS / DB. Audit it once per chat row so
                 // we surface dir-level damage too.
                 record('chat-dir', key.charDir, classify(key.charDir, ''));
+            }
+            if (typeof ctx.repos.chat.listStateNamespaces === 'function') {
+                try {
+                    const nsList = await ctx.repos.chat.listStateNamespaces(handle, key);
+                    for (const ns of nsList || []) {
+                        if (ns) record(`chat-state-ns/${label}`, ns, classify(ns, ''));
+                    }
+                } catch (nsErr) {
+                    console.warn(`[${handle}] chat state namespaces failed for ${label}/${key.name}: ${nsErr.message}`);
+                }
             }
         }
     } catch (err) {
@@ -254,7 +332,7 @@ async function main() {
         process.exit(0);
     }
 
-    const { getAllUserHandles, getUserDirectories, getConfigValue } = await bootstrap();
+    const { getAllUserHandles, getUserDirectories, getConfigValue } = await bootstrap(args.configPath);
     const ctx = await buildLiveEngineAndRepos({ getUserDirectories, getConfigValue });
 
     const allHandles = await getAllUserHandles();
@@ -278,6 +356,9 @@ async function main() {
         printHandleReport(handle, findings);
     }
     console.log(`\nDone. ${totalIssues} unique name issue(s) across ${handles.length} handle(s).`);
+    if (ctx.engine?.close) {
+        await ctx.engine.close();
+    }
     process.exit(0);
 }
 

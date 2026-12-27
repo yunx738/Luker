@@ -46,11 +46,15 @@ export function createWorkbenchApi(registry) {
         getSettingsDef: (id) => registry.getSettingsDef(id),
 
         registerWorkspace: (def) => registry.registerWorkspace(def),
-        registerIterateTarget: (def) => registry.registerIterateTarget(def),
         registerAskProvider: (def) => registry.registerAskProvider(def),
         registerSuggestRuleProvider: (def) => registry.registerSuggestRuleProvider(def),
+        /** Registers a runtime tool for the Workbench Agent (`{ name, displayName?, description?, parameters?, exec }`). */
+        registerAgentTool: (spec) => registry.registerAgentTool(spec),
+        /** Removes a previously registered Workbench Agent tool by name. */
+        unregisterAgentTool: (name) => registry.unregisterAgentTool(name),
+        /** Lists metadata of currently registered extension agent tools. */
+        listAgentTools: () => registry.listAgentTools(),
         getWorkspaces: (opts) => registry.getWorkspaces(opts),
-        getIterateTargets: (opts) => registry.getIterateTargets(opts),
         getAskProviders: (opts) => registry.getAskProviders(opts),
         getSuggestRuleProviders: (opts) => registry.getSuggestRuleProviders(opts),
 

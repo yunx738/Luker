@@ -31,15 +31,21 @@ import {
 import {
     destroyGroupedPresetSelect,
     enhanceGroupedPresetSelect,
-    isGroupedPresetSelectActive,
     syncGroupedPresetSelect,
 } from './lens-shared/grouped-preset-select.js';
+import {
+    destroyLukerSelect,
+    enhanceLukerSelect,
+    isLukerSelectActive,
+    syncLukerSelect,
+} from './lens-shared/select.js';
 import {
     openBuiltinPresetViewer,
     openPresetDerivation,
 } from './lens-shared/preset-examples.js';
 import { t, translate } from './i18n.js';
 import { getWorkbenchApi } from './lens-shared/workbench-api.js';
+import { subscribeBindingLifecycle, syncNamedBinding } from './lib/binding-lifecycle.js';
 
 function isAbortLikeError(error, signal) {
     if (signal?.aborted) return true;
@@ -283,6 +289,7 @@ export async function runIsolatedImpersonate({
     const presetNames = getOpenAIPresetNames(context);
 
     const target = resolveImpersonateTargets({
+        context,
         settings: impersonateSettings,
         mainApi,
         connectionProfiles,
@@ -538,15 +545,16 @@ function refreshFormDropdowns(form, context, powerUser) {
     const settings = normalizeImpersonateSettings(powerUser?.impersonate);
     const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
 
-    if (form.apiSelect && form.apiSelect !== activeEl) {
+    if (form.apiSelect && form.apiSelect !== activeEl && !isLukerSelectActive(form.apiSelect)) {
         form.apiSelect.innerHTML = renderConnectionProfileOptions(context, settings.api_preset, {
             emptyLabel: translate('(Current API config)'),
             missingLabel: translate('(missing)'),
             sort: true,
         });
         form.apiSelect.value = settings.api_preset;
+        syncLukerSelect(form.apiSelect);
     }
-    if (form.llmSelect && form.llmSelect !== activeEl && !isGroupedPresetSelectActive(form.llmSelect)) {
+    if (form.llmSelect && form.llmSelect !== activeEl && !isLukerSelectActive(form.llmSelect)) {
         form.llmSelect.innerHTML = renderPluginOpenAIPresetOptions(context, settings.llm_preset, {
             mode: 'root',
             defaultBuiltin: BUILTIN_PRESET_IDS.pluginOnly,
@@ -609,6 +617,12 @@ function bindImpersonateForm(form, { getContextFn, powerUser, saveSettingsDeboun
     }
 
     if (form.apiSelect) {
+        if (typeof HTMLSelectElement !== 'undefined' && form.apiSelect instanceof HTMLSelectElement) {
+            enhanceLukerSelect(form.apiSelect, {
+                searchable: 'auto',
+                translate,
+            });
+        }
         form.apiSelect.addEventListener('change', () => {
             const target = ensureImpersonateSettingsObject(powerUser);
             target.api_preset = String(form.apiSelect.value || '').trim();
@@ -718,6 +732,39 @@ export function syncImpersonateSettingsUi({ context, powerUser }) {
 }
 
 /**
+ * Subscribes impersonate settings to connection-profile and chat-completion
+ * preset rename/delete events so stored references never dangle.
+ *
+ * @param {{ getContextFn?: () => object, context?: object, powerUser: object, saveSettingsDebounced?: () => void, eventSource?: object, eventTypes?: object }} params
+ * @returns {() => void}
+ */
+export function bindImpersonateLifecycleSync({
+    getContextFn = null,
+    context = null,
+    powerUser,
+    saveSettingsDebounced = null,
+    eventSource = null,
+    eventTypes = null,
+}) {
+    const resolveContext = typeof getContextFn === 'function' ? getContextFn : () => context;
+    const commitIfChanged = (mutated) => {
+        if (!mutated) return;
+        saveSettingsDebounced?.();
+        syncAllMountedForms(resolveContext(), powerUser);
+    };
+    return subscribeBindingLifecycle(eventSource, eventTypes, {
+        onChatConnectionRenamed: ({ oldName, newName }) => {
+            const target = powerUser?.impersonate;
+            commitIfChanged(syncNamedBinding(target, 'api_preset', oldName, newName));
+        },
+        onPresetRenamed: ({ oldName, newName }) => {
+            const target = powerUser?.impersonate;
+            commitIfChanged(syncNamedBinding(target, 'llm_preset', oldName, newName));
+        },
+    });
+}
+
+/**
  * Bind the User Settings collapsible `Impersonate` drawer and subscribe to preset/profile refresh events.
  * @param {{ getContextFn?: () => object, context?: object, powerUser: object, saveSettingsDebounced: () => void, eventSource?: object, eventTypes?: object }} params
  */
@@ -750,6 +797,13 @@ export function initImpersonateSettingsUi({
         deriveButton: document.getElementById('impersonate_derive_preset'),
     };
     bindImpersonateForm(form, { getContextFn: resolveContext, powerUser, saveSettingsDebounced });
+    bindImpersonateLifecycleSync({
+        getContextFn: resolveContext,
+        powerUser,
+        saveSettingsDebounced,
+        eventSource,
+        eventTypes,
+    });
 
     const refreshEvents = [
         eventTypes?.APP_READY,
@@ -839,12 +893,14 @@ export async function openImpersonateSettingsPopup({ context, powerUser, saveSet
         allowVerticalScrolling: true,
         leftAlign: true,
         onClosing: () => {
+            destroyLukerSelect(popupForm.apiSelect);
             destroyGroupedPresetSelect(popupForm.llmSelect);
             mountedForms.delete(popupForm);
             return true;
         },
     });
     await popup.show();
+    destroyLukerSelect(popupForm.apiSelect);
     destroyGroupedPresetSelect(popupForm.llmSelect);
     mountedForms.delete(popupForm);
 }

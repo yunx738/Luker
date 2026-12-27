@@ -6,13 +6,16 @@ import { dispatchLog as console } from '../../logging.js';
 // Consumes a DispatchContext (see src/luker-dispatch/context.js) and emits
 // head/chunk/end/error events; never touches Express request/response.
 
-import { SECRET_KEYS } from '../../../endpoints/secrets.js';
-import { convertMistralMessages, getPromptNames } from '../../../prompt-converters.js';
+import { SECRET_KEYS } from '../../../secrets/manager.js';
+import { convertMistralMessages, embedOpenRouterMedia, getPromptNames } from '../../../prompt-converters.js';
 import { resolveEffectiveApiKey } from '../../../request-inspector.js';
+import { shouldSuppressSavedSecretForCustomHeaders } from '../../../additional-parameters.js';
+import { attachDispatchHttpStatus, createDispatchHttpError } from '../../context.js';
 import { applyAdditionalParameters } from './custom-params.js';
 import { normalizeReasoningToken } from './reasoning-params.js';
+import { hoistToolMediaToUserMessages } from './tool-media.js';
 import { handleProviderDispatchError, relayUpstreamResponse } from './upstream-relay.js';
-import { normalizeProviderBaseUrl } from '../../../util/base-url.js';
+import { isInvalidUrlError, resolveUpstreamEndpoint } from '../../../util/upstream-endpoint.js';
 
 const API_MISTRAL = 'https://api.mistral.ai/v1';
 
@@ -28,31 +31,47 @@ export async function dispatchMistralAI(ctx) {
     const body = ctx.body || {};
     ctx.inspection.start();
 
-    // Direct body-supplied password wins (legacy: proxy_password override).
-    const bodyApiKey = typeof body.proxy_password === 'string' ? body.proxy_password : '';
-    const apiKey = bodyApiKey || ctx.secrets.read(SECRET_KEYS.MISTRALAI) || '';
-
-    if (!apiKey && !body.base_url && !body.reverse_proxy) {
-        console.warn('MistralAI API key is missing.');
-        const err = new Error('MistralAI API key is missing');
-        ctx.inspection.fail(err, 400);
-        ctx.emit.error(err);
-        return;
-    }
-
-    let apiUrl;
+    const hasSelfSuppliedAuth = shouldSuppressSavedSecretForCustomHeaders(body);
+    let endpoint;
     try {
-        apiUrl = normalizeProviderBaseUrl('mistral', body.reverse_proxy || body.base_url || API_MISTRAL);
-        new URL(apiUrl);
+        endpoint = resolveUpstreamEndpoint({
+            source: 'mistral',
+            body,
+            defaultUrl: API_MISTRAL,
+            readSecret: () => (hasSelfSuppliedAuth ? '' : ctx.secrets.read(SECRET_KEYS.MISTRALAI)),
+        });
+        new URL(endpoint.url);
     } catch (parseErr) {
-        const err = new Error(`MistralAI upstream URL invalid: ${parseErr?.message || parseErr}`);
+        if (isInvalidUrlError(parseErr)) {
+            const err = createDispatchHttpError(`MistralAI upstream URL invalid: ${parseErr?.message || parseErr}`, 400);
+            ctx.inspection.fail(err, 400);
+            ctx.emit.error(err);
+            return;
+        }
+        const taggedErr = attachDispatchHttpStatus(parseErr, 400);
+        ctx.inspection.fail(taggedErr, taggedErr.status);
+        ctx.emit.error(taggedErr);
+        return;
+    }
+
+    const { url: apiUrl, apiKey, mode: endpointMode } = endpoint;
+
+    if (endpointMode === 'official' && !apiKey && !hasSelfSuppliedAuth) {
+        console.warn('MistralAI API key is missing.');
+        const err = createDispatchHttpError('MistralAI API key is missing', 400);
         ctx.inspection.fail(err, 400);
         ctx.emit.error(err);
         return;
     }
 
     try {
-        const messages = convertMistralMessages(body.messages, getPromptNames({ body }));
+        const isCustomEndpoint = endpointMode !== 'official';
+        const messages = convertMistralMessages(
+            hoistToolMediaToUserMessages(body.messages),
+            getPromptNames({ body }),
+            { isCustomEndpoint },
+        );
+        embedOpenRouterMedia(messages, { audio: true, video: true });
 
         const requestBody = {
             'model': body.model,

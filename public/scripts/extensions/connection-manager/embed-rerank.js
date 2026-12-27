@@ -17,6 +17,13 @@ import { uuidv4, getUniqueName } from '../../utils.js';
 import { t } from '../../i18n.js';
 import { secret_state } from '../../secrets.js';
 import {
+    destroyLukerSelectsIn,
+    enhanceContainerSelects,
+    enhanceLukerSelect,
+    syncLukerSelect,
+} from '../../lens-shared/select.js';
+import { setElementVisible } from '../../lens-shared/deferred-ui-refresh.js';
+import {
     EMBED_MODE,
     RERANK_MODE,
     EMBEDDING_SOURCE_DEFS,
@@ -26,6 +33,7 @@ import {
     listEmbeddingSourceDefs,
     listRerankSourceDefs,
     compactProfile,
+    normalizeEmbedRerankProfile,
 } from './embed-rerank-core.js';
 
 export {
@@ -145,7 +153,8 @@ function buildFormHtml(mode, initial = {}) {
     ).join('');
 
     const title = mode === EMBED_MODE ? t`Embedding Profile` : t`Rerank Profile`;
-    const datalistId = `embed-rerank-models-${escapeHtml(initial.id || 'new')}`;
+    const safeDomId = String(initial.id || 'new').replace(/[^A-Za-z0-9_-]/g, '_');
+    const modelInputId = `embed-rerank-model-${mode}-${safeDomId}`;
     const lateChunking = String(initial['jina-late-chunking'] || '') === 'true';
     const ollamaKeep = String(initial['ollama-keep'] || '') === 'true';
 
@@ -161,22 +170,26 @@ function buildFormHtml(mode, initial = {}) {
                 <span>${escapeHtml(t`Source`)}</span>
                 <select class="text_pole" data-field="source">${sourceOptions}</select>
             </label>
-            <label class="marginTop5" data-row="model">
-                <span>${escapeHtml(t`Model`)}</span>
-                <div class="flex-container gap5">
-                    <input type="text" class="text_pole flex1" data-field="model" list="${datalistId}" value="${escapeHtml(initial.model || '')}" />
-                    <i class="menu_button fa-solid fa-rotate" data-action="fetch-models" title="${escapeHtml(t`Fetch model list`)}"></i>
+            <div class="embed-rerank-field marginTop5" data-row="model">
+                <label for="${modelInputId}">${escapeHtml(t`Model`)}</label>
+                <div class="flex-container gap5 alignItemsCenter">
+                    <input id="${modelInputId}" type="text" class="text_pole flex1" data-field="model" value="${escapeHtml(initial.model || '')}" autocomplete="off" />
+                    <button type="button" class="menu_button embed-rerank-fetch-models" data-action="fetch-models" title="${escapeHtml(t`Fetch model list`)}" aria-label="${escapeHtml(t`Fetch model list`)}">
+                        <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+                    </button>
                 </div>
-                <datalist id="${datalistId}"></datalist>
-            </label>
+                <div class="embed-rerank-model-picker marginTop5" data-role="model-picker-row" hidden>
+                    <select class="text_pole" data-role="model-picker" aria-label="${escapeHtml(t`Available Models`)}"></select>
+                </div>
+            </div>
             <label class="marginTop5" data-row="api-url">
                 <span data-i18n-url-required="${escapeHtml(t`Server URL (required)`)}" data-i18n-url-optional="${escapeHtml(t`URL Override (optional)`)}">${escapeHtml(t`URL Override (optional)`)}</span>
                 <input type="text" class="text_pole" data-field="api-url" value="${escapeHtml(initial['api-url'] || '')}" placeholder="https://" />
-                <small class="marginTop5">${escapeHtml(t`When set, requests are sent to this URL using the API Key below; the saved Secret is ignored.`)}</small>
+                <small class="marginTop5">${escapeHtml(t`When set, requests are sent to this URL using the API Key below — the saved Secret is ignored.`)}</small>
             </label>
             <label class="marginTop5" data-row="proxy-password">
                 <span>${escapeHtml(t`API Key (used with URL Override)`)}</span>
-                <input type="text" class="text_pole" data-field="proxy-password" value="${escapeHtml(initial['proxy-password'] || '')}" autocomplete="off" />
+                <input type="password" class="text_pole" data-field="proxy-password" value="${escapeHtml(initial['proxy-password'] || '')}" autocomplete="off" />
             </label>
             <label class="marginTop5" data-row="secret-id">
                 <span>${escapeHtml(t`Saved Secret`)}</span>
@@ -258,7 +271,7 @@ function readSecretsForKey(secretKey) {
     })).filter(item => item.id);
 }
 
-function refreshSecretSelect($select, sourceDef, currentValue) {
+function refreshSecretSelect($select, sourceDef, currentValue, { allowOrphan = false } = {}) {
     $select.empty();
     if (!sourceDef?.secretKey) {
         $select.append('<option value=""></option>');
@@ -274,10 +287,13 @@ function refreshSecretSelect($select, sourceDef, currentValue) {
         $select.append(`<option value="${escapeHtml(item.id)}"${currentValue === item.id ? ' selected' : ''}>${escapeHtml(labelText)}</option>`);
     }
 
-    if (currentValue && !items.some(i => i.id === currentValue)) {
-        // Persist orphan id so the user doesn't lose their reference
+    if (currentValue && items.some(i => i.id === currentValue)) {
+        $select.val(currentValue);
+    } else if (allowOrphan && currentValue) {
+        // Same-source orphan reference on initial open: preserve so user can inspect or replace it.
         $select.append(`<option value="${escapeHtml(currentValue)}" selected>${escapeHtml(currentValue.slice(0, 12))}…</option>`);
-    } else if (!currentValue) {
+        $select.val(currentValue);
+    } else {
         $select.val('');
     }
 }
@@ -287,10 +303,10 @@ function applySourceVisibility($form, mode, sourceId) {
     if (!def) return;
 
     const showRow = (rowName, show) => {
-        $form.find(`[data-row="${rowName}"]`).toggle(!!show);
+        setElementVisible($form.find(`[data-row="${rowName}"]`), !!show);
     };
 
-    showRow('model', !!def.needsModel || sourceId === 'webllm');
+    showRow('model', !!def.needsModel || !!def.modelOptional || sourceId === 'webllm');
     showRow('api-url', !!def.needsUrl || !!def.urlOptional);
     showRow('proxy-password', !!def.needsUrl || !!def.urlOptional);
     showRow('secret-id', !!def.secretKey);
@@ -347,6 +363,7 @@ function readFormValues($form) {
  */
 export function mountInlineProfileEditor(container, mode, profileId, opts = {}) {
     if (!container) return;
+    destroyLukerSelectsIn(container);
     container.innerHTML = '';
     if (!profileId) return;
 
@@ -359,19 +376,81 @@ export function mountInlineProfileEditor(container, mode, profileId, opts = {}) 
 
     const $sourceSelect = $form.find('[data-field="source"]');
     const $secretSelect = $form.find('[data-field="secret-id"]');
+    const $modelInput = $form.find('[data-field="model"]');
+    const $fetchModelsButton = $form.find('[data-action="fetch-models"]');
+    const $fetchModelsIcon = $fetchModelsButton.find('i');
+    const modelPickerRowEl = /** @type {HTMLElement | null} */ ($form.find('[data-role="model-picker-row"]')[0] || null);
+    const modelPickerEl = /** @type {HTMLSelectElement | null} */ ($form.find('[data-role="model-picker"]')[0] || null);
+    const modelPickerHandle = modelPickerEl
+        ? enhanceLukerSelect(modelPickerEl, {
+            searchable: true,
+            placeholder: t`Select a model`,
+        })
+        : null;
 
-    const onSourceChange = () => {
+    let fetchingModels = false;
+    let fetchSeq = 0;
+
+    const resetFetchUi = () => {
+        fetchingModels = false;
+        $fetchModelsButton.prop('disabled', false);
+        $fetchModelsButton.attr('aria-busy', 'false');
+        $fetchModelsIcon.removeClass('fa-spin');
+    };
+
+    const syncModelPickerSelection = () => {
+        if (!modelPickerEl) return;
+        const currentModel = String($modelInput.val() || '').trim();
+        const hasMatch = Boolean(currentModel)
+            && Array.from(modelPickerEl.options).some(opt => opt.value === currentModel);
+        if (hasMatch) {
+            modelPickerEl.value = currentModel;
+        } else {
+            modelPickerEl.selectedIndex = -1;
+        }
+        syncLukerSelect(modelPickerEl);
+    };
+
+    const clearModelPicker = () => {
+        modelPickerHandle?.close();
+        if (modelPickerEl) {
+            modelPickerEl.textContent = '';
+            modelPickerEl.selectedIndex = -1;
+            syncLukerSelect(modelPickerEl);
+        }
+        if (modelPickerRowEl) {
+            modelPickerRowEl.hidden = true;
+        }
+    };
+
+    let activeSourceId = String(profile.source || '');
+    const syncSourceView = (isSourceSwitch) => {
         const sourceId = String($sourceSelect.val() || '');
+        const sourceChanged = isSourceSwitch && sourceId !== activeSourceId;
+        activeSourceId = sourceId;
         const def = mode === EMBED_MODE ? getEmbeddingSourceDef(sourceId) : getRerankSourceDef(sourceId);
         applySourceVisibility($form, mode, sourceId);
-        refreshSecretSelect($secretSelect, def, profile['secret-id'] || '');
-        const $modelInput = $form.find('[data-field="model"]');
+        if (sourceChanged) {
+            fetchSeq += 1;
+            resetFetchUi();
+            clearModelPicker();
+            // Clear stale cross-source secret reference before saveChanges reads the form.
+            refreshSecretSelect($secretSelect, def, profile['secret-id'] || '', { allowOrphan: false });
+            if (!String($secretSelect.val() || '').trim()) {
+                delete profile['secret-id'];
+            }
+        } else {
+            refreshSecretSelect($secretSelect, def, profile['secret-id'] || '', { allowOrphan: true });
+        }
+        syncLukerSelect(/** @type {HTMLSelectElement | undefined} */ ($secretSelect[0]));
         if (def && !String($modelInput.val() || '').trim() && def.defaultModel) {
             $modelInput.val(def.defaultModel);
         }
+        syncModelPickerSelection();
     };
-    $sourceSelect.on('change', onSourceChange);
-    onSourceChange();
+    $sourceSelect.on('change', () => syncSourceView(true));
+    syncSourceView(false);
+    enhanceContainerSelects(container);
 
     const saveChanges = () => {
         const values = readFormValues($form);
@@ -387,17 +466,11 @@ export function mountInlineProfileEditor(container, mode, profileId, opts = {}) 
             return;
         }
 
-        const next = { mode, name: newName, source: String(values.source || '').trim() };
-        const fields = ['model', 'api-url', 'proxy-password', 'secret-id'];
-        if (mode === EMBED_MODE) {
-            fields.push('jina-late-chunking', 'jina-dimensions', 'jina-task',
-                'ollama-keep', 'siliconflow-endpoint', 'workers-ai-account-id',
-                'vertexai-region', 'vertexai-auth-mode', 'vertexai-express-project-id');
-        }
-        for (const f of fields) {
-            if (Object.hasOwn(values, f)) next[f] = values[f];
-        }
-        compactProfile(next, mode);
+        const next = normalizeEmbedRerankProfile(mode, {
+            ...values,
+            name: newName,
+            source: String(values.source || '').trim(),
+        });
 
         const oldProfile = structuredClone(profile);
         if (!oldProfile.mode) oldProfile.mode = mode;
@@ -414,9 +487,16 @@ export function mountInlineProfileEditor(container, mode, profileId, opts = {}) 
     };
 
     $form.find('[data-field]').on('change', saveChanges);
+    $modelInput.on('input', syncModelPickerSelection);
+    if (modelPickerEl) {
+        modelPickerEl.addEventListener('change', () => {
+            const picked = String(modelPickerEl.value || '').trim();
+            if (!picked) return;
+            $modelInput.val(picked);
+            saveChanges();
+        });
+    }
 
-    const $datalist = $form.find('datalist');
-    const $fetchModelsButton = $form.find('[data-action="fetch-models"]');
     const $testButton = $form.find('[data-action="test-connection"]');
     const $testStatus = $form.find('[data-role="test-status"]');
 
@@ -429,38 +509,68 @@ export function mountInlineProfileEditor(container, mode, profileId, opts = {}) 
     };
 
     const renderModelOptions = (models) => {
-        $datalist.empty();
+        if (!modelPickerEl || !modelPickerRowEl) return 0;
+        modelPickerHandle?.close();
+        modelPickerEl.textContent = '';
         const seen = new Set();
+        let count = 0;
         for (const model of models) {
             const id = String(model?.id || '').trim();
             if (!id || seen.has(id)) continue;
             seen.add(id);
             const option = document.createElement('option');
             option.value = id;
-            if (model?.name && model.name !== id) option.label = String(model.name);
-            $datalist.append(option);
+            const displayName = String(model?.name || '').trim();
+            option.textContent = displayName && displayName !== id
+                ? `${displayName} (${id})`
+                : id;
+            modelPickerEl.appendChild(option);
+            count += 1;
         }
+        if (count === 0) {
+            clearModelPicker();
+            return 0;
+        }
+        const currentModel = String($modelInput.val() || '').trim();
+        if (currentModel && seen.has(currentModel)) {
+            modelPickerEl.value = currentModel;
+        } else {
+            modelPickerEl.selectedIndex = -1;
+        }
+        modelPickerRowEl.hidden = false;
+        enhanceLukerSelect(modelPickerEl, {
+            searchable: true,
+            placeholder: t`Select a fetched model (${count})`,
+        });
+        return count;
     };
 
-    let fetchingModels = false;
     const fetchModels = async () => {
         if (fetchingModels) return;
+        const seq = ++fetchSeq;
         fetchingModels = true;
-        $fetchModelsButton.addClass('fa-spin');
+        $fetchModelsButton.prop('disabled', true);
+        $fetchModelsButton.attr('aria-busy', 'true');
+        $fetchModelsIcon.addClass('fa-spin');
         try {
             const snapshot = currentProfileSnapshot();
             const models = snapshot.source === 'webllm'
                 ? getWebLlmModels()
                 : await EmbeddingService.listModels({ profile: snapshot, mode });
-            renderModelOptions(models);
-            if (models.length === 0) {
+            if (seq !== fetchSeq || !$form[0]?.isConnected) return;
+            const count = renderModelOptions(models);
+            if (count === 0) {
                 toastr.info(t`The source returned no models.`);
+            } else if (modelPickerRowEl && !modelPickerRowEl.closest('[hidden]')) {
+                modelPickerHandle?.open();
             }
         } catch (error) {
+            if (seq !== fetchSeq || !$form[0]?.isConnected) return;
             toastr.error(String(error?.message || error), t`Failed to fetch models`);
         } finally {
-            fetchingModels = false;
-            $fetchModelsButton.removeClass('fa-spin');
+            if (seq === fetchSeq) {
+                resetFetchUi();
+            }
         }
     };
 
@@ -486,7 +596,7 @@ export function mountInlineProfileEditor(container, mode, profileId, opts = {}) 
                 const elapsed = Math.round(performance.now() - started);
                 setTestStatus('success', t`Connection OK — ${vector.length} dimensions in ${elapsed} ms`);
             } else if (snapshot.source === 'koboldcpp') {
-                const dimensions = await testKoboldCppEmbedding(snapshot['api-url']);
+                const dimensions = await testKoboldCppEmbedding(snapshot['api-url'], snapshot['secret-id']);
                 const elapsed = Math.round(performance.now() - started);
                 setTestStatus('success', t`Connection OK — ${dimensions} dimensions in ${elapsed} ms`);
             } else {
@@ -529,14 +639,19 @@ async function testWebLlmEmbedding(modelId) {
     return vector;
 }
 
-async function testKoboldCppEmbedding(server) {
+async function testKoboldCppEmbedding(server, secretId = '') {
     if (!server) {
         throw new Error('KoboldCpp server URL is required.');
     }
+    const trimmedSecretId = String(secretId || '').trim();
     const response = await fetch('/api/backends/kobold/embed', {
         method: 'POST',
         headers: getRequestHeaders(),
-        body: JSON.stringify({ items: ['test'], server }),
+        body: JSON.stringify({
+            items: ['test'],
+            server,
+            ...(trimmedSecretId ? { secret_id: trimmedSecretId } : {}),
+        }),
     });
     if (!response.ok) {
         throw new Error(`KoboldCpp embedding request failed (${response.status}).`);
@@ -682,7 +797,7 @@ export function renderProfileSelect(selectEl, mode, selectedId = '') {
     selectEl.innerHTML = '';
     const noneOption = document.createElement('option');
     noneOption.value = '';
-    noneOption.textContent = '<None>';
+    noneOption.textContent = t`<None>`;
     selectEl.appendChild(noneOption);
 
     const list = mode === EMBED_MODE ? listEmbeddingProfiles() : listRerankProfiles();
@@ -694,6 +809,7 @@ export function renderProfileSelect(selectEl, mode, selectedId = '') {
         selectEl.appendChild(opt);
     }
     selectEl.value = selectedId || '';
+    syncLukerSelect(selectEl);
 }
 
 export const EMBEDDING_MODE_NAME = EMBED_MODE;

@@ -159,6 +159,32 @@ html {
     overflow: clip;
 }
 
+/* The Chromium workaround above promotes the root element to its own
+   compositing layer. Firefox 157+ stops compositing backdrop-filter
+   correctly once that layer exists, so blurred surfaces lose their
+   transparency. Keep the workaround for Chromium/WebKit and opt Firefox
+   out of it. */
+@supports (-moz-appearance: none) {
+    html {
+        -webkit-transform: none;
+    }
+}
+
+/* Override the UA stylesheet's `if(media(overflow-block: paged): avoid;)` rule
+   on table headers and footers so screen style recalcs do not evaluate a
+   functional media query on every pass. */
+thead,
+tfoot {
+    break-inside: auto;
+}
+
+@media print {
+    thead,
+    tfoot {
+        break-inside: avoid;
+    }
+}
+
 body {
     margin: 0;
     padding: 0;
@@ -609,12 +635,30 @@ input[type='checkbox']:focus-visible {
     font-weight: bold;
 }
 
+.mes_text pre,
+.mes_reasoning pre {
+    position: relative;
+    max-width: 100%;
+}
+
 .mes_text pre code,
 .mes_reasoning pre code {
     position: relative;
     display: block;
+    box-sizing: border-box;
     overflow-x: auto;
     padding: 1em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.mes_text pre.code-block-with-actions > code,
+.mes_reasoning pre.code-block-with-actions > code {
+    padding-top: calc(1em + 28px);
+}
+
+.mes_text pre code[data-code-wrap="off"],
+.mes_reasoning pre code[data-code-wrap="off"] {
     white-space: pre;
     overflow-wrap: normal;
 }
@@ -893,6 +937,22 @@ body .panelControlBar {
     flex-direction: column;
     z-index: 30;
     flex-grow: 1;
+}
+
+/* Not an element, so that the chat still contains only messages */
+#chat.chat_opened:not(:has(> .mes))::before {
+    content: attr(data-empty-hint);
+    max-width: 30em;
+    margin: auto;
+    padding: 1em;
+    text-align: center;
+    text-wrap: balance;
+    opacity: 0.7;
+}
+
+.empty_chat_preview {
+    font-style: italic;
+    opacity: 0.7;
 }
 
 #form_sheld {
@@ -1799,7 +1859,7 @@ body.hideAllSwipeButtons :is(.swipe_left, .swipe_right),
 .mes_text,
 .mes_reasoning {
     font-weight: 500;
-    line-height: calc(var(--mainFontSize) + .5rem);
+    line-height: calc(1em + 0.5rem);
     max-width: 100%;
     overflow-wrap: anywhere;
 }
@@ -3354,6 +3414,32 @@ select option:not(:checked) {
 
 select option[disabled]:not(:checked) {
     color: var(--white30a);
+}
+
+.custom_provider_card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    margin: 5px 0;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 10px;
+    background-color: var(--black30a);
+}
+
+.custom_provider_card .custom_provider_origin {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0.85;
+}
+
+select optgroup {
+    /* group headings of the dropdown list: same dark surface as the options, set apart by weight and colour */
+    background-color: var(--black70a);
+    color: var(--golden);
+    font-weight: bold;
+    font-style: normal;
 }
 
 /*#######################################################################*/
@@ -5378,13 +5464,49 @@ a {
     text-decoration: none;
 }
 
-a:hover {
-    filter: brightness(1.25);
+@media (hover: hover) {
+    a:not(:has(img)):hover {
+        filter: brightness(1.25);
+    }
 }
 
-#export_format_popup {
-    display: none;
-    z-index: 9999;
+.character_export_dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    text-align: start;
+}
+
+.character_export_dialog h3 {
+    margin: 0;
+}
+
+.character_export_field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.character_export_field label {
+    font-weight: 600;
+}
+
+.character_export_spec_hint {
+    font-size: 0.9em;
+    opacity: 0.78;
+}
+
+.character_export_skills {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--SmartThemeBorderColor);
+}
+
+.character_export_skills .luker_skill_export_confirm_list {
+    margin: 0;
+    padding-inline-start: 20px;
 }
 
 #rawPromptPopup {
@@ -5652,26 +5774,44 @@ body:not(.caption) .mes_img_caption {
 }
 
 .img_enlarged_holder {
+    position: relative;
     /* Scaling via flex-grow and object-fit only works if we have some kind of base-height set */
+    flex: 1 1 auto;
     min-height: 120px;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    touch-action: none;
 }
 
-.img_enlarged_holder:has(.zoomed) {
-    overflow: auto;
+.img_enlarged_holder.is-panning {
+    cursor: grabbing;
 }
 
 .img_enlarged {
+    display: block;
     object-fit: contain;
     max-width: 100%;
-    height: 100%;
-    cursor: zoom-in
+    max-height: 100%;
+    width: auto;
+    height: auto;
+    transform-origin: center center;
+    will-change: transform;
+    cursor: zoom-in;
+    user-select: none;
+    -webkit-user-drag: none;
+    -webkit-tap-highlight-color: transparent;
 }
 
 .img_enlarged.zoomed {
-    object-fit: cover;
-    width: auto;
-    height: auto;
-    cursor: zoom-out;
+    cursor: grab;
+}
+
+.img_enlarged_holder.is-panning .img_enlarged.zoomed {
+    cursor: grabbing;
 }
 
 .img_enlarged_container {
@@ -5681,45 +5821,54 @@ body:not(.caption) .mes_img_caption {
     padding: 0px;
     height: 100%;
     width: 100%;
+    min-height: 0;
 }
 
 .img_enlarged_container pre code {
     position: relative;
     display: block;
-    overflow-x: auto;
+    box-sizing: border-box;
+    max-height: 25vh;
+    max-height: 25dvh;
+    overflow: auto;
     padding: 1em;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+
+.img_enlarged_container pre.code-block-with-actions > code {
+    padding-top: calc(1em + 28px);
+}
+
+.img_enlarged_container pre code[data-code-wrap="off"] {
     white-space: pre;
     overflow-wrap: normal;
 }
 
 .img_enlarged_container pre {
-    max-height: 25vh;
-    max-height: 25dvh;
+    position: relative;
     flex-shrink: 0;
-    overflow: auto;
+    overflow: hidden;
 }
 
-.popup:has(.img_enlarged.zoomed).large_dialogue_popup {
-    height: 100vh !important;
-    height: 100dvh !important;
-    max-height: 100vh !important;
-    max-height: 100dvh !important;
-    max-width: 100vw !important;
-    max-width: 100dvw !important;
-    padding: 0;
+.popup:has(.img_enlarged_container).large_dialogue_popup {
+    width: min(1100px, calc(100vw - 24px));
+    width: min(1100px, calc(100dvw - 24px));
+    max-width: calc(100vw - 24px) !important;
+    max-width: calc(100dvw - 24px) !important;
 }
 
-.popup:has(.img_enlarged.zoomed).large_dialogue_popup .popup-content {
+.popup:has(.img_enlarged_container).large_dialogue_popup .popup-body {
+    height: 100%;
+}
+
+.popup:has(.img_enlarged_container).large_dialogue_popup .popup-content {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
     margin: 0;
     padding: 0;
-}
-
-.popup:has(.img_enlarged.zoomed).large_dialogue_popup .img_enlarged_container pre {
-    display: none;
-}
-
-.popup:has(.img_enlarged.zoomed).large_dialogue_popup .popup-button-close {
-    display: none !important;
 }
 
 .cropper-container {
@@ -5955,7 +6104,79 @@ body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDra
     opacity: 1;
 }
 
-.code-copy {
+.code-actions {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    z-index: 1;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px;
+    border-radius: 6px;
+    background-color: var(--black50a);
+    border: 1px solid var(--SmartThemeBorderColor);
+    opacity: 0.55;
+    transition: opacity var(--animation-duration-2x);
+}
+
+pre:hover > .code-actions,
+.code-actions:hover,
+.code-actions:focus-within {
+    opacity: 1;
+}
+
+.code-action-btn {
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+    margin: 0;
+    padding: 0;
+    height: 24px;
+    width: 24px;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background-color: transparent;
+    color: var(--white70a);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    line-height: 1;
+    transition: background-color var(--animation-duration-2x), border-color var(--animation-duration-2x), color var(--animation-duration-2x);
+}
+
+.code-action-btn:hover,
+.code-action-btn:focus-visible {
+    background-color: var(--white20a);
+    color: var(--white100);
+}
+
+.code-wrap-toggle.is-active {
+    background-color: var(--white20a);
+    border-color: var(--SmartThemeBorderColor);
+    color: var(--white100);
+}
+
+.code-action-icon {
+    width: 14px;
+    height: 14px;
+    display: block;
+    pointer-events: none;
+}
+
+@media (hover: none) {
+    .code-actions {
+        opacity: 0.8;
+    }
+
+    .code-action-btn {
+        height: 26px;
+        width: 26px;
+    }
+}
+
+.code-copy:not(.code-action-btn) {
     cursor: pointer;
     position: absolute;
     top: 0;
@@ -5969,7 +6190,7 @@ body:has(#character_popup.open) #top-settings-holder:has(.drawer-content.openDra
     justify-content: center;
 }
 
-.code-copy:hover {
+.code-copy:not(.code-action-btn):hover {
     opacity: 0.8;
 }
 
@@ -6084,13 +6305,15 @@ body:not(.movingUI) .drawer-content.maximized {
 
 .fillLeft,
 .fillRight {
+    /* Positive when the Chat Width is 75% or more, which leaves the side panels too narrow to use, so they go fullscreen like on mobile */
+    --fullscreenNavPanels: calc((var(--sheldWidth) - 74.5vw) * 1000);
     width: max(320px, calc((100vw - var(--sheldWidth) - 2px) /2));
-    width: max(320px, calc((100dvw - var(--sheldWidth) - 2px) /2));
+    width: max(320px, calc((100dvw - var(--sheldWidth) - 2px) /2), min(100dvw, var(--fullscreenNavPanels)));
     max-height: calc(100vh - var(--topBarBlockSize));
     max-height: calc(100dvh - var(--topBarBlockSize));
     height: 0;
     position: fixed;
-    top: 0;
+    top: clamp(0px, var(--fullscreenNavPanels), var(--topBarBlockSize));
     margin: 0;
     box-shadow: none;
     overflow: hidden;
@@ -6117,6 +6340,20 @@ body:not(.movingUI) .drawer-content.maximized {
     @starting-style {
         height: 0;
     }
+}
+
+/* Move sliders onto more rows instead of squashing them when the side panel is narrow */
+#left-nav-panel .flexFlowColumn:has(> .neo-range-slider) {
+    min-width: calc(var(--mainFontSize) * 5);
+}
+
+/* Rows of sliders that share one line (Mirostat, DRY, etc.) split it equally and wrap when it gets too narrow */
+#left-nav-panel .flexFlowRow:has(> .flexFlowColumn > .neo-range-slider) {
+    flex-wrap: wrap;
+}
+
+#left-nav-panel .flexFlowRow > .flexFlowColumn:has(> .neo-range-slider) {
+    flex-basis: 0;
 }
 
 /*
@@ -6287,28 +6524,30 @@ body:not(.movingUI) .drawer-content.maximized {
 #openai_api-presets .preset_manager_select_row {
     align-items: center;
     flex-wrap: wrap;
-    row-gap: 6px;
+    gap: 6px;
     min-width: 0;
 }
 
 #openai_api-presets .preset_manager_select_row > select,
-#openai_api-presets .preset_manager_select_row > .select2-container {
-    flex: 1 1 16rem;
-    min-width: min(100%, 16rem);
+#openai_api-presets .preset_manager_select_row > .luker-select {
+    flex: 1 0 100%;
+    min-width: 0;
+    width: 100%;
 }
 
-#openai_api-presets .preset_manager_select_row > .select2-container {
-    width: auto !important;
-}
-
-#openai_api-presets .preset_manager_select_row > .luker-char-bound-preset-badge,
-#openai_api-presets .preset_manager_select_actions {
-    flex: 0 0 auto;
+#openai_api-presets .preset_manager_select_row > .luker-char-bound-preset-badge {
+    flex: 0 1 auto;
+    margin-left: 0;
+    max-width: 100%;
 }
 
 #openai_api-presets .preset_manager_select_actions {
     align-items: center;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
     margin-left: auto;
+    max-width: 100%;
 }
 
 .openai_restorable .right_menu_button img {
@@ -6317,30 +6556,6 @@ body:not(.movingUI) .drawer-content.maximized {
 
 #openai_api-presets {
     flex-direction: column;
-    container-type: inline-size;
-}
-
-@container (max-width: 27rem) {
-    #openai_api-presets .preset_manager_select_row > select,
-    #openai_api-presets .preset_manager_select_row > .select2-container {
-        flex-basis: 100%;
-    }
-
-    #openai_api-presets .preset_manager_select_row > .select2-container {
-        width: 100% !important;
-    }
-
-    #openai_api-presets .preset_manager_select_row > .luker-char-bound-preset-badge {
-        margin-left: 0;
-        max-width: 100%;
-    }
-
-    #openai_api-presets .preset_manager_select_actions {
-        flex: 0 0 100%;
-        flex-wrap: wrap;
-        justify-content: flex-end;
-        margin-left: 0;
-    }
 }
 
 #ReverseProxyWarningMessage {
@@ -7256,4 +7471,27 @@ html[data-theme-luminance="light"] .welcomePanel .welcomeHeaderLogo,
 html[data-theme-luminance="light"] .avatar img[src="img/logo.png"],
 html[data-theme-luminance="light"] .avatar img[src="/img/logo.png"] {
     filter: invert(1);
+}
+
+/* Additional Parameters: visible on the connection panel whenever a source sends fields of its own */
+#customize_additional_parameters.additional_parameters_active {
+    border-color: var(--golden);
+    box-shadow: 0 0 3px var(--golden);
+}
+
+#customize_additional_parameters .additional_parameters_count:not(:empty) {
+    margin-left: 5px;
+    padding: 0 6px;
+    border-radius: 10px;
+    background-color: var(--golden);
+    color: var(--black90a, #000);
+    font-weight: bold;
+    font-size: 0.85em;
+}
+
+.additional_parameters_summary {
+    margin: 5px 0;
+    padding: 2px 8px;
+    border-left: 3px solid var(--golden);
+    font-size: 0.9em;
 }

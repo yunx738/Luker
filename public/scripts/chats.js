@@ -51,7 +51,14 @@ import {
     isSameFile,
     clamp,
 } from './utils.js';
-import { encodeRelativeMediaUrl, resolveAttachmentMedia } from './lib/media-inlining.js';
+import {
+    encodeRelativeMediaUrl,
+    hasBuiltInDocumentExtractor,
+    isBinaryDocumentAttachment,
+    resolveAttachmentDocument,
+    resolveAttachmentMedia,
+    resolvePersistedDocumentMime,
+} from './lib/media-inlining.js';
 import { extension_settings, renderExtensionTemplateAsync, saveMetadataDebounced } from './extensions.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup } from './popup.js';
 import { ScraperManager } from './scrapers.js';
@@ -61,6 +68,9 @@ import { t } from './i18n.js';
 import { humanizedDateTime } from './RossAscends-mods.js';
 import { accountStorage } from './util/AccountStorage.js';
 import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR, SWIPE_DIRECTION } from './constants.js';
+import { createIdempotencyHeaders } from './lib/idempotency.js';
+import { attachImageZoomPan } from './lib/image-zoom-pan.js';
+import { createZoomResetBadge } from './lib/image-lightbox.js';
 
 /**
  * @typedef {Object} FileAttachment
@@ -69,6 +79,8 @@ import { MEDIA_DISPLAY, MEDIA_SOURCE, MEDIA_TYPE, SCROLL_BEHAVIOR, SWIPE_DIRECTI
  * @property {string} name File name
  * @property {number} created Timestamp
  * @property {string} [text] File text
+ * @property {string} [mimeType] Canonical MIME type for preserved binary documents
+ * @property {boolean} [binary] True when persisted file contains original binary bytes
  */
 
 /**
@@ -83,6 +95,68 @@ const ATTACHMENT_SOURCE = {
     CHARACTER: 'character',
     CHAT: 'chat',
 };
+
+const builtInDocumentExtractors = {
+    'application/pdf': extractTextFromPDF,
+    'application/epub+zip': extractTextFromEpub,
+};
+
+/** @type {Map<string, string>} */
+const extractedDocumentTextCache = new Map();
+
+/**
+ * Extracts text on demand from a persisted binary document attachment when a
+ * built-in client-side extractor exists (PDF or EPUB). Returns an empty string
+ * for binary documents without a built-in extractor without reading raw bytes
+ * as UTF-8 text. Caches extracted text in memory per file URL for the session.
+ *
+ * @param {FileAttachment} file
+ * @returns {Promise<string>}
+ */
+export async function extractBinaryDocumentText(file) {
+    if (!file || typeof file !== 'object') {
+        return '';
+    }
+    if (typeof file.text === 'string' && file.text.length > 0) {
+        return file.text;
+    }
+    if (!hasBuiltInDocumentExtractor(file) || !file.url) {
+        return '';
+    }
+    if (extractedDocumentTextCache.has(file.url)) {
+        return extractedDocumentTextCache.get(file.url);
+    }
+
+    const mimeType = resolvePersistedDocumentMime(file);
+    const extractor = builtInDocumentExtractors[mimeType];
+    if (!extractor) {
+        return '';
+    }
+
+    try {
+        const response = await fetch(encodeRelativeMediaUrl(file.url), {
+            method: 'GET',
+            cache: 'force-cache',
+            headers: getRequestHeaders({ omitContentType: true }),
+        });
+
+        if (!response.ok) {
+            const errorText = await response.text();
+            throw new Error(errorText || `HTTP ${response.status}`);
+        }
+
+        const blob = await response.blob();
+        const extractedText = await extractor(blob);
+        extractedDocumentTextCache.set(file.url, extractedText);
+        return extractedText;
+    } catch (error) {
+        const label = file.name || file.url;
+        const reason = error instanceof Error ? error.message : String(error);
+        console.error(`Failed to extract text from attached document (${label}):`, error);
+        toastr.error(t`Failed to extract text from attached document (${label}): ${reason}`, '', { preventDuplicates: true });
+        return '';
+    }
+}
 
 /**
  * @type {Record<string, ConverterFunction>} File converters
@@ -268,37 +342,62 @@ export async function populateFileAttachment(message, inputId = 'file_form_input
                 message.extra.media_index = message.extra.media.length - 1;
                 message.extra.inline_image = true;
             } else {
-                const fileBase64 = await getBase64Async(file);
-                let base64Data = fileBase64.split(',')[1];
-                const uniqueFileName = `${fileNamePrefix}.txt`;
+                const documentInfo = resolveAttachmentDocument(file);
+                if (documentInfo.isDocument) {
+                    const fileBase64 = await getBase64Async(file);
+                    const base64Data = fileBase64.split(',')[1];
+                    const uniqueFileName = `${fileNamePrefix}.${documentInfo.extension}`;
+                    const fileUrl = await uploadFileAttachment(uniqueFileName, base64Data);
 
-                if (isConvertible(file.type)) {
-                    try {
-                        const converter = getConverter(file.type);
-                        const fileText = await converter(file);
-                        base64Data = convertTextToBase64(fileText);
-                    } catch (error) {
-                        toastr.error(String(error), t`Could not convert file`);
-                        console.error('Could not convert file', error);
+                    if (!fileUrl) {
+                        continue;
                     }
+
+                    if (!Array.isArray(message.extra.files)) {
+                        message.extra.files = [];
+                    }
+
+                    message.extra.files.push({
+                        url: fileUrl,
+                        size: file.size,
+                        name: file.name,
+                        created: Date.now(),
+                        mimeType: documentInfo.mimeType,
+                        binary: true,
+                    });
+                } else {
+                    const fileBase64 = await getBase64Async(file);
+                    let base64Data = fileBase64.split(',')[1];
+                    const uniqueFileName = `${fileNamePrefix}.txt`;
+
+                    if (isConvertible(file.type)) {
+                        try {
+                            const converter = getConverter(file.type);
+                            const fileText = await converter(file);
+                            base64Data = convertTextToBase64(fileText);
+                        } catch (error) {
+                            toastr.error(String(error), t`Could not convert file`);
+                            console.error('Could not convert file', error);
+                        }
+                    }
+
+                    const fileUrl = await uploadFileAttachment(uniqueFileName, base64Data);
+
+                    if (!fileUrl) {
+                        continue;
+                    }
+
+                    if (!Array.isArray(message.extra.files)) {
+                        message.extra.files = [];
+                    }
+
+                    message.extra.files.push({
+                        url: fileUrl,
+                        size: file.size,
+                        name: file.name,
+                        created: Date.now(),
+                    });
                 }
-
-                const fileUrl = await uploadFileAttachment(uniqueFileName, base64Data);
-
-                if (!fileUrl) {
-                    continue;
-                }
-
-                if (!Array.isArray(message.extra.files)) {
-                    message.extra.files = [];
-                }
-
-                message.extra.files.push({
-                    url: fileUrl,
-                    size: file.size,
-                    name: file.name,
-                    created: Date.now(),
-                });
             }
         }
     } catch (error) {
@@ -346,7 +445,7 @@ export async function uploadFileAttachment(fileName, base64Data) {
  */
 export async function getFileAttachment(url) {
     try {
-        const result = await fetch(url, {
+        const result = await fetch(encodeRelativeMediaUrl(url), {
             method: 'GET',
             cache: 'force-cache',
             headers: getRequestHeaders(),
@@ -360,17 +459,19 @@ export async function getFileAttachment(url) {
         const text = await result.text();
         return text;
     } catch (error) {
-        toastr.error(error, t`Could not download file`);
+        toastr.error(String(error?.message ?? error), t`Could not download file`);
         console.error('Could not download file', error);
     }
 }
 
 /**
- * Validates file to make sure it is not binary or not image.
+ * Validates an attachment file for chat or Data Bank upload.
  * @param {File} file File object
+ * @param {object} [options]
+ * @param {boolean} [options.allowNativeDocuments=true] Allow whitelisted native binary documents without eager text conversion
  * @returns {Promise<boolean>} True if file is valid, false otherwise.
  */
-async function validateFile(file) {
+export async function validateFile(file, { allowNativeDocuments = true } = {}) {
     const { mediaType } = resolveAttachmentMedia(file);
     if (mediaType) {
         return true;
@@ -379,6 +480,10 @@ async function validateFile(file) {
     if (file.size > fileSizeLimit) {
         toastr.error(t`File is too big. Maximum size is ${humanFileSize(fileSizeLimit)}.`);
         return false;
+    }
+
+    if (allowNativeDocuments && resolveAttachmentDocument(file).isDocument) {
+        return true;
     }
 
     if (!isConvertible(file.type)) {
@@ -401,6 +506,51 @@ export function hasPendingFileAttachment() {
     const fileInput = document.getElementById('file_form_input');
     if (!(fileInput instanceof HTMLInputElement)) return false;
     return fileInput.files.length > 0;
+}
+
+/**
+ * Gets the files waiting in the send form to be attached to the next message.
+ * @returns {File[]} Pending files, in the order they were attached
+ */
+export function getPendingFileAttachments() {
+    const fileInput = document.getElementById('file_form_input');
+    if (!(fileInput instanceof HTMLInputElement)) return [];
+    return Array.from(fileInput.files);
+}
+
+/**
+ * Adds files to the send form, to be attached to the next message, the same way as
+ * choosing, pasting or dropping them. Files already pending are kept; duplicates are skipped.
+ * If any file is not supported, the user is told and the pending files are cleared.
+ * @param {File[]} files Files to attach
+ * @returns {Promise<void>}
+ */
+export async function attachFiles(files) {
+    const fileInput = document.getElementById('file_form_input');
+    if (!(fileInput instanceof HTMLInputElement)) return;
+
+    // Workaround for Firefox: Use a DataTransfer object to indirectly set fileInput.files
+    const dataTransfer = new DataTransfer();
+    for (const file of fileInput.files) {
+        dataTransfer.items.add(file);
+    }
+
+    // Preserve existing non-duplicate files in the input
+    for (const file of files) {
+        if (!Array.from(dataTransfer.files).some(f => isSameFile(f, file))) {
+            dataTransfer.items.add(file);
+        }
+    }
+
+    fileInput.files = dataTransfer.files;
+    await onFileAttach(fileInput.files);
+}
+
+/**
+ * Removes all files waiting in the send form.
+ */
+export function clearPendingFileAttachments() {
+    $('#file_form').trigger('reset');
 }
 
 /**
@@ -555,9 +705,12 @@ function embedMessageFile(messageId, messageBlock) {
  * Appends file content to the message text.
  * @param {ChatMessage} message Message object
  * @param {string} messageText Message text
+ * @param {object} [options]
+ * @param {boolean} [options.inlineNativeFiles=false] True when native binary documents will be attached as wire file parts
+ * @param {boolean} [options.notifyUnextractable=false] Warn user if a binary document cannot be inlined or extracted
  * @returns {Promise<string>} Message text with file content appended.
  */
-export async function appendFileContent(message, messageText) {
+export async function appendFileContent(message, messageText, { inlineNativeFiles = false, notifyUnextractable = false } = {}) {
     if (!message || !message.extra || typeof message.extra !== 'object') {
         return messageText;
     }
@@ -566,11 +719,36 @@ export async function appendFileContent(message, messageText) {
     }
     if (Array.isArray(message.extra?.files) && message.extra.files.length > 0) {
         const fileTexts = [];
+        let skippedUnextractable = false;
         for (const file of message.extra.files) {
+            if (isBinaryDocumentAttachment(file)) {
+                if (inlineNativeFiles) {
+                    continue;
+                }
+                if (hasBuiltInDocumentExtractor(file)) {
+                    const extractedText = await extractBinaryDocumentText(file);
+                    if (extractedText) {
+                        fileTexts.push(extractedText);
+                    }
+                } else {
+                    skippedUnextractable = true;
+                }
+                continue;
+            }
             const fileText = file.text || (await getFileAttachment(file.url));
             if (fileText) {
                 fileTexts.push(fileText);
             }
+        }
+        if (skippedUnextractable && notifyUnextractable) {
+            toastr.warning(
+                t`Attached document was not sent because the current API source does not support native file attachments for this file type.`,
+                '',
+                { preventDuplicates: true },
+            );
+        }
+        if (!fileTexts.length) {
+            return messageText;
         }
         const mergedFileTexts = fileTexts.join('\n\n') + '\n\n';
         message.extra.fileLength = mergedFileTexts.length;
@@ -590,6 +768,93 @@ export function encodeStyleTags(text) {
     return text.replaceAll(styleRegex, (_, match) => {
         return `<custom-style>${encodeURIComponent(match)}</custom-style>`;
     });
+}
+
+/**
+ * Checks if a URL points to a resource outside of this origin.
+ * @param {string} url URL to check
+ * @returns {boolean} True if the URL is external
+ */
+function isExternalUrl(url) {
+    const value = String(url ?? '').trim();
+    if (!value) {
+        return false;
+    }
+
+    try {
+        // Resolve it like the browser would, so that every spelling of a URL is compared the same way
+        const resolved = new URL(value, window.location.href);
+        const networkProtocols = ['http:', 'https:', 'ws:', 'wss:', 'ftp:'];
+        return networkProtocols.includes(resolved.protocol) && resolved.origin !== window.location.origin;
+    } catch {
+        return true;
+    }
+}
+
+/**
+ * Resolves the escapes in a piece of CSS.
+ * @param {string} text CSS text with normalized line breaks
+ * @param {(char: string) => string} [mapEscaped] Called for every character that came from an escape, to replace it
+ * @returns {string} The text with its escapes resolved
+ */
+function unescapeCss(text, mapEscaped = (char) => char) {
+    return text.replace(/\\(?:([0-9a-f]{1,6})[ \t\n]?|([\s\S]))/gi, (_, hex, char) => {
+        if (!hex) return char === '\n' ? '' : mapEscaped(char);
+        const codePoint = parseInt(hex, 16);
+        return mapEscaped(codePoint > 0 && codePoint <= 0x10FFFF ? String.fromCodePoint(codePoint) : '\uFFFD');
+    });
+}
+
+/**
+ * Collects the contents of all strings in a piece of CSS, the way a browser splits it into strings and comments.
+ * @param {string} text CSS text with normalized line breaks
+ * @returns {string[]} String contents, with their escapes still in place
+ */
+function getCssStrings(text) {
+    const strings = [];
+    for (let i = 0; i < text.length; i++) {
+        const char = text[i];
+        if (char === '\\') {
+            i++;
+        } else if (char === '/' && text[i + 1] === '*') {
+            const end = text.indexOf('*/', i + 2);
+            i = end === -1 ? text.length : end + 1;
+        } else if (char === '"' || char === '\'') {
+            let end = i + 1;
+            // A string ends at its quote, at a line break, or with the text
+            while (end < text.length && text[end] !== char && text[end] !== '\n') {
+                end += text[end] === '\\' ? 2 : 1;
+            }
+            strings.push(text.slice(i + 1, end));
+            i = end;
+        }
+    }
+    return strings;
+}
+
+/**
+ * Checks if a CSS value references a resource outside of this origin.
+ * This does not parse CSS. It looks at everything that could be a resource reference, and rather reports one too many:
+ * every url(), and every string, as a string can become a reference through image-set() or var().
+ * @param {string} value CSS declaration value, or the text of a style attribute
+ * @returns {boolean} True if the value contains an external reference
+ */
+export function hasExternalCssReference(value) {
+    const text = String(value ?? '').replace(/\r\n?|\f/g, '\n');
+    const leadingNoise = /^(?:\s|\/\*[\s\S]*?\*\/)*/;
+
+    // url(...) with a quoted or unquoted argument. Escapes are resolved first, as they can be part of the function name.
+    // The start of the argument decides where it points to.
+    // An escaped parenthesis does not end the argument, so it is set aside while the argument is cut out.
+    const escapedParenthesis = '\uE000';
+    for (const match of unescapeCss(text, char => char === ')' ? escapedParenthesis : char).matchAll(/url\(([^)]*)/gi)) {
+        const reference = match[1].replaceAll(escapedParenthesis, ')').replace(leadingNoise, '').replace(/^["']/, '');
+        if (isExternalUrl(reference)) {
+            return true;
+        }
+    }
+
+    return getCssStrings(text).some(string => isExternalUrl(unescapeCss(string)));
 }
 
 /**
@@ -614,7 +879,7 @@ export function decodeStyleTags(text, { prefix } = { prefix: '.mes_text ' }) {
             }
         }
         if (!mediaAllowed && Array.isArray(rule.declarations) && rule.declarations.length > 0) {
-            rule.declarations = rule.declarations.filter(declaration => !declaration.value.includes('://'));
+            rule.declarations = rule.declarations.filter(declaration => !hasExternalCssReference(declaration.value));
         }
     }
 
@@ -986,6 +1251,7 @@ function expandMessageMedia(messageId, mediaIndex) {
     }
 
     const mediaElement = getMediaElement();
+    const isImage = mediaElement.nodeName === 'IMG';
     const mediaHolder = document.createElement('div');
     mediaHolder.classList.add('img_enlarged_holder');
     mediaHolder.append(mediaElement);
@@ -993,11 +1259,23 @@ function expandMessageMedia(messageId, mediaIndex) {
     mediaContainer.classList.add('img_enlarged_container');
     mediaContainer.append(mediaHolder);
 
-    mediaElement.addEventListener('click', event => {
-        const shouldZoom = !mediaElement.classList.contains('zoomed') && mediaElement.nodeName === 'IMG';
-        mediaElement.classList.toggle('zoomed', shouldZoom);
-        event.stopPropagation();
-    });
+    let zoomPan = null;
+    if (isImage) {
+        const zoomBadge = createZoomResetBadge({
+            onReset: () => zoomPan?.reset(),
+            translate: () => t`Reset zoom`,
+        });
+        mediaHolder.append(zoomBadge.el);
+        zoomPan = attachImageZoomPan(mediaHolder, /** @type {HTMLImageElement} */ (mediaElement), {
+            zoomedClass: 'zoomed',
+            stopClickPropagation: true,
+            onChange: (state) => zoomBadge.update(state),
+        });
+    } else {
+        mediaElement.addEventListener('click', event => {
+            event.stopPropagation();
+        });
+    }
 
     if (title.trim().length > 0) {
         const mediaTitlePre = document.createElement('pre');
@@ -1012,11 +1290,23 @@ function expandMessageMedia(messageId, mediaIndex) {
         addCopyToCodeBlocks(mediaContainer);
     }
 
-    const popup = new Popup(mediaContainer, POPUP_TYPE.DISPLAY, '', { large: true, transparent: true });
+    const popup = new Popup(mediaContainer, POPUP_TYPE.DISPLAY, '', {
+        large: true,
+        transparent: true,
+        onClose: () => {
+            zoomPan?.destroy();
+            zoomPan = null;
+        },
+    });
 
-    popup.dlg.style.width = 'unset';
-    popup.dlg.style.height = 'unset';
+    if (!isImage) {
+        popup.dlg.style.width = 'unset';
+        popup.dlg.style.height = 'unset';
+    }
     popup.dlg.addEventListener('click', () => {
+        if (zoomPan?.consumeRecentGesture()) {
+            return;
+        }
         popup.completeCancelled();
     });
 
@@ -1153,7 +1443,7 @@ export async function deleteMediaFromServer(url, silent = false) {
     try {
         const result = await fetch('/api/images/delete', {
             method: 'POST',
-            headers: getRequestHeaders(),
+            headers: createIdempotencyHeaders(getRequestHeaders()),
             body: JSON.stringify({ path: url }),
         });
 
@@ -1196,6 +1486,7 @@ export async function deleteFileFromServer(url, silent = false) {
             return false;
         }
 
+        extractedDocumentTextCache.delete(url);
         await eventSource.emit(event_types.FILE_ATTACHMENT_DELETED, url);
         return true;
     } catch (error) {
@@ -1206,10 +1497,42 @@ export async function deleteFileFromServer(url, silent = false) {
 }
 
 /**
- * Opens file attachment in a modal.
+ * Triggers direct browser download for a persisted file attachment URL.
+ * @param {FileAttachment} attachment
+ */
+function triggerDirectFileDownload(attachment) {
+    const fileUrl = encodeRelativeMediaUrl(attachment?.url);
+    if (!fileUrl) {
+        return;
+    }
+    const a = document.createElement('a');
+    a.href = fileUrl;
+    a.download = attachment.name || '';
+    a.rel = 'noopener noreferrer';
+    a.click();
+}
+
+/**
+ * Opens file attachment in a modal, or opens/downloads original binary documents cleanly.
  * @param {FileAttachment} attachment File attachment
  */
-async function openFilePopup(attachment) {
+export async function openFilePopup(attachment) {
+    if (isBinaryDocumentAttachment(attachment)) {
+        const fileUrl = encodeRelativeMediaUrl(attachment.url);
+        if (!fileUrl) {
+            return;
+        }
+        if (resolvePersistedDocumentMime(attachment) === 'application/pdf') {
+            const opened = window.open(fileUrl, '_blank', 'noopener,noreferrer');
+            if (!opened) {
+                triggerDirectFileDownload(attachment);
+            }
+            return;
+        }
+        triggerDirectFileDownload(attachment);
+        return;
+    }
+
     const fileText = attachment.text || (await getFileAttachment(attachment.url));
 
     const modalTemplate = $('<div><pre><code></code></pre></div>');
@@ -1263,6 +1586,10 @@ async function editAttachment(attachment, source, callback) {
  * @param {FileAttachment} attachment Attachment to download
  */
 async function downloadAttachment(attachment) {
+    if (isBinaryDocumentAttachment(attachment)) {
+        triggerDirectFileDownload(attachment);
+        return;
+    }
     const fileText = attachment.text || (await getFileAttachment(attachment.url));
     const blob = new Blob([fileText], { type: 'text/plain' });
     const url = URL.createObjectURL(blob);
@@ -1385,9 +1712,112 @@ function isAttachmentDisabled(attachment) {
 }
 
 /**
+ * Batch-deletes multiple Data Bank attachments on the server and reconciles local metadata.
+ * @param {Array<{ attachment: FileAttachment, source: string }>} items Selected attachment items
+ * @returns {Promise<{ ok: boolean, deleted: string[], failed: Array<{ path: string, code: string, error: string }> }>}
+ */
+export async function deleteAttachmentsBatch(items) {
+    if (!Array.isArray(items) || items.length === 0) {
+        return { ok: true, deleted: [], failed: [] };
+    }
+
+    const paths = [...new Set(items.map(item => item?.attachment?.url).filter(Boolean))];
+    if (paths.length === 0) {
+        return { ok: true, deleted: [], failed: [] };
+    }
+
+    try {
+        const response = await fetch('/api/files/delete-batch', {
+            method: 'POST',
+            headers: createIdempotencyHeaders(getRequestHeaders()),
+            body: JSON.stringify({ paths }),
+        });
+
+        if (!response.ok) {
+            const rawError = await response.text().catch(() => '');
+            let errorMessage = rawError;
+            try {
+                const parsed = JSON.parse(rawError);
+                if (parsed?.error) errorMessage = parsed.error;
+            } catch {
+                // Plain text error body
+            }
+            const message = errorMessage || response.statusText || `HTTP ${response.status}`;
+            toastr.error(message, t`Could not delete file`);
+            console.error('Could not batch delete attachments:', message);
+            return { ok: false, deleted: [], failed: paths.map(p => ({ path: p, code: 'request_failed', error: message })) };
+        }
+
+        const result = await response.json();
+        const deleted = Array.isArray(result?.deleted) ? result.deleted : [];
+        const failed = Array.isArray(result?.failed) ? result.failed : [];
+        const deletedSet = new Set(deleted);
+
+        if (deletedSet.size > 0) {
+            ensureAttachmentsExist();
+            let globalChanged = false;
+            let chatChanged = false;
+
+            const prevGlobalLen = extension_settings.attachments.length;
+            extension_settings.attachments = extension_settings.attachments.filter(a => !deletedSet.has(a.url));
+            if (extension_settings.attachments.length !== prevGlobalLen) {
+                globalChanged = true;
+            }
+
+            const prevChatLen = chat_metadata.attachments.length;
+            chat_metadata.attachments = chat_metadata.attachments.filter(a => !deletedSet.has(a.url));
+            if (chat_metadata.attachments.length !== prevChatLen) {
+                chatChanged = true;
+            }
+
+            const charAvatar = characters[this_chid]?.avatar;
+            if (charAvatar && Array.isArray(extension_settings.character_attachments?.[charAvatar])) {
+                const prevCharLen = extension_settings.character_attachments[charAvatar].length;
+                extension_settings.character_attachments[charAvatar] = extension_settings.character_attachments[charAvatar].filter(a => !deletedSet.has(a.url));
+                if (extension_settings.character_attachments[charAvatar].length !== prevCharLen) {
+                    globalChanged = true;
+                }
+            }
+
+            if (Array.isArray(extension_settings.disabled_attachments)) {
+                const prevDisabledLen = extension_settings.disabled_attachments.length;
+                extension_settings.disabled_attachments = extension_settings.disabled_attachments.filter(url => !deletedSet.has(url));
+                if (extension_settings.disabled_attachments.length !== prevDisabledLen) {
+                    globalChanged = true;
+                }
+            }
+
+            if (globalChanged) {
+                saveSettingsDebounced();
+            }
+            if (chatChanged) {
+                saveMetadataDebounced();
+            }
+
+            for (const deletedUrl of deleted) {
+                await eventSource.emit(event_types.FILE_ATTACHMENT_DELETED, deletedUrl);
+            }
+        }
+
+        if (failed.length > 0) {
+            const detail = failed.map(entry => `${entry.path}: ${entry.error || entry.code || 'failed'}`).join('\n');
+            toastr.error(detail, t`Could not delete file`);
+            console.error('Some attachments could not be deleted:', failed);
+        }
+
+        return { ok: failed.length === 0, deleted, failed };
+    } catch (error) {
+        const message = String(error?.message || error);
+        toastr.error(message, t`Could not delete file`);
+        console.error('Could not batch delete attachments:', error);
+        return { ok: false, deleted: [], failed: paths.map(p => ({ path: p, code: 'network_error', error: message })) };
+    }
+}
+
+/**
  * Opens the attachment manager.
  */
-async function openAttachmentManager() {
+export async function openAttachmentManager() {
     /**
      * Renders a list of attachments.
      * @param {FileAttachment[]} attachments List of attachments
@@ -1621,19 +2051,29 @@ async function openAttachmentManager() {
 
             const includeDisabled = true;
             const attachments = getDataBankAttachments(includeDisabled);
-            selectedAttachments.forEach(async (checkbox) => {
+            const selectedItems = [];
+            for (const checkbox of selectedAttachments) {
                 const listItem = checkbox.closest('.attachmentListItem');
                 if (!(listItem instanceof HTMLElement)) {
-                    return;
+                    continue;
                 }
                 const url = listItem.dataset.attachmentUrl;
                 const source = listItem.dataset.attachmentSource;
-                const attachment = attachments.find(a => a.url === url);
+                const attachment = getDataBankAttachmentsForSource(source, true).find(a => a.url === url)
+                    ?? attachments.find(a => a.url === url);
                 if (!attachment) {
-                    return;
+                    continue;
                 }
-                await action.perform(attachment, source);
-            });
+                selectedItems.push({ attachment, source });
+            }
+
+            if (typeof action.performBatch === 'function') {
+                await action.performBatch(selectedItems);
+            } else {
+                for (const { attachment, source } of selectedItems) {
+                    await action.perform(attachment, source);
+                }
+            }
 
             document.querySelectorAll('.attachmentListItemCheckbox, .attachmentsBulkEditCheckbox').forEach(checkbox => {
                 if (checkbox instanceof HTMLInputElement) {
@@ -1655,7 +2095,7 @@ async function openAttachmentManager() {
 
     template.find('.bulkActionDelete').on('click', handleBulkAction({
         confirmMessage: 'Are you sure you want to delete the selected attachments?',
-        perform: async (attachment, source) => await deleteAttachment(attachment, source, () => { }, false),
+        performBatch: async (items) => await deleteAttachmentsBatch(items),
     }));
 
     template.find('.bulkActionSelectAll').on('click', () => {
@@ -1745,7 +2185,7 @@ async function runScraper(scraperId, target, callback) {
  * @returns {Promise<string>} Path to the uploaded file
  */
 export async function uploadFileAttachmentToServer(file, target) {
-    const isValid = await validateFile(file);
+    const isValid = await validateFile(file, { allowNativeDocuments: false });
 
     if (!isValid) {
         return;
@@ -1987,6 +2427,32 @@ export function addDOMPurifyHooks() {
                 }
                 break;
             }
+            case 'style': {
+                if (data.attrValue && !isExternalMediaAllowed() && hasExternalCssReference(data.attrValue)) {
+                    console.warn('External media blocked', data.attrValue);
+                    data.keepAttr = false;
+                }
+                break;
+            }
+            case 'background':
+            case 'poster': {
+                if (data.attrValue && !isExternalMediaAllowed() && isExternalUrl(data.attrValue)) {
+                    console.warn('External media blocked', data.attrValue);
+                    data.keepAttr = false;
+                }
+                break;
+            }
+            case 'src':
+            case 'href':
+            case 'xlink:href': {
+                // Elements that load what they point to, other than the media elements that are removed as a whole
+                const loadingElements = ['image', 'feimage', 'use', 'input'];
+                if (data.attrValue && loadingElements.includes(node.nodeName.toLowerCase()) && !isExternalMediaAllowed() && isExternalUrl(data.attrValue)) {
+                    console.warn('External media blocked', data.attrValue);
+                    data.keepAttr = false;
+                }
+                break;
+            }
         }
     });
 
@@ -2046,7 +2512,6 @@ export function addDOMPurifyHooks() {
             case 'EMBED':
             case 'OBJECT':
             case 'IMG': {
-                const isExternalUrl = (url) => (url.indexOf('://') > 0 || url.indexOf('//') === 0) && !url.startsWith(window.location.origin);
                 const src = node.getAttribute('src');
                 const data = node.getAttribute('data');
                 const srcset = node.getAttribute('srcset');
@@ -2348,7 +2813,9 @@ export function initChatUtilities() {
         if (!power_user.click_to_edit) return;
         if (window.getSelection().toString()) return;
         if ($('.edit_textarea').length) return;
-        $(this).closest('.mes').find('.mes_edit').trigger('click');
+        const messageBlock = $(this).closest('.mes');
+        if (messageBlock.hasClass('last_mes') && (document.body.dataset.generating === 'true' || document.body.dataset.swiping === 'true')) return;
+        messageBlock.find('.mes_edit').trigger('click');
         if ($(event.target).closest('.mes_reasoning').length) {
             $('.reasoning_edit_textarea').trigger('focus');
         }
@@ -2442,37 +2909,12 @@ export function initChatUtilities() {
         event.preventDefault();
         event.stopPropagation();
 
-        await handleFileAttach(Array.from(event.clipboardData.files));
+        await attachFiles(Array.from(event.clipboardData.files));
     });
 
     new DragAndDropHandler('#form_sheld', async (files) => {
-        await handleFileAttach(files);
+        await attachFiles(files);
     });
-
-    /**
-     * Common handler for file attachments.
-     * @param {File[]} files Files to attach
-     * @returns {Promise<void>}
-     */
-    async function handleFileAttach(files) {
-        if (!(fileInput instanceof HTMLInputElement)) return;
-
-        // Workaround for Firefox: Use a DataTransfer object to indirectly set fileInput.files
-        const dataTransfer = new DataTransfer();
-        for (const file of fileInput.files) {
-            dataTransfer.items.add(file);
-        }
-
-        // Preserve existing non-duplicate files in the input
-        for (const file of files) {
-            if (!Array.from(dataTransfer.files).some(f => isSameFile(f, file))) {
-                dataTransfer.items.add(file);
-            }
-        }
-
-        fileInput.files = dataTransfer.files;
-        await onFileAttach(fileInput.files);
-    }
 
     eventSource.on(event_types.CHAT_CHANGED, checkForCreatorNotesStyles);
 }

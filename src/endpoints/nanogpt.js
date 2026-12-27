@@ -1,9 +1,10 @@
 import express from 'express';
 import fetch from 'node-fetch';
-import { readSecret, SECRET_KEYS } from './secrets.js';
+import { requireRequestSecret, SECRET_KEYS } from './secrets.js';
+import { NANOGPT_HOST } from '../nanogpt-host.js';
 
 export const router = express.Router();
-const API_NANOGPT = 'https://nano-gpt.com/api';
+const API_NANOGPT = `${NANOGPT_HOST}/api`;
 
 /**
  * Parses a numeric API value, returning 0 for missing or invalid values.
@@ -33,14 +34,9 @@ function normalizeUsage(usage) {
     };
 }
 
-router.post('/credits', async (req, res) => {
+router.post('/credits', requireRequestSecret(SECRET_KEYS.NANOGPT), async (req, res) => {
     try {
-        const key = readSecret(req.user.directories, SECRET_KEYS.NANOGPT);
-
-        if (!key) {
-            console.warn('NanoGPT API key not found');
-            return res.sendStatus(400);
-        }
+        const key = req.resolvedSecret;
 
         const headers = {
             'Accept': 'application/json',

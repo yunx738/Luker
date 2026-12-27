@@ -6,6 +6,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { resolveGitBuildMeta, writeBuildMetaFile } from './build-meta.mjs';
+import {
+    ASSET_MANIFEST_FILENAME,
+    LEGACY_VENDOR_FILES,
+    resolveLatestBundleOutputDir,
+    validateBundleOutputDir,
+} from '../src/frontend-bundles/prebuilt.js';
 
 export const RUNTIME_TREE_VERSION_FILE = '.runtime-tree-version';
 export const PACKAGED_RUNTIME_TREE_VERSION_FILE = 'runtime-tree-version.txt';
@@ -37,31 +43,32 @@ export function isShippableDocMarkdown(relativePath) {
     return !segments.some(seg => EXCLUDED_DOC_DIRS.has(seg) || seg.startsWith('.'));
 }
 
-const PREBUILT_BUNDLES = [
-    'lib.core.bundle.js',
-    'lib.optional.bundle.js',
-    'codemirror.bundle.js',
-];
-
 function resolvePrebuiltBundlesDir(repoRoot) {
     const distRoot = path.join(repoRoot, 'dist');
-    const webpackRoot = path.join(distRoot, '_webpack');
-    if (fs.existsSync(webpackRoot)) {
-        const candidates = fs.readdirSync(webpackRoot, { withFileTypes: true })
-            .filter(entry => entry.isDirectory())
-            .map(entry => path.join(webpackRoot, entry.name, 'output'));
-        const complete = candidates.find(dir =>
-            PREBUILT_BUNDLES.every(bundle => fs.existsSync(path.join(dir, bundle))),
-        );
-        if (complete) {
-            return complete;
+    const prebuiltRoot = path.join(distRoot, '_prebuilt-bundles');
+    if (fs.existsSync(prebuiltRoot)) {
+        const prebuiltValidation = validateBundleOutputDir(prebuiltRoot);
+        if (prebuiltValidation.valid) {
+            return prebuiltRoot;
         }
+        throw new Error(
+            `Invalid prebuilt frontend bundles under ${prebuiltRoot}; expected ${ASSET_MANIFEST_FILENAME}, ${LEGACY_VENDOR_FILES.join(', ')}, and all manifest files. ${prebuiltValidation.error}`,
+        );
     }
-    if (PREBUILT_BUNDLES.every(bundle => fs.existsSync(path.join(distRoot, bundle)))) {
+    const webpackRoot = path.join(distRoot, '_webpack');
+    const { dir, errors } = resolveLatestBundleOutputDir(webpackRoot);
+    if (dir) {
+        return dir;
+    }
+    const rootValidation = validateBundleOutputDir(distRoot);
+    if (rootValidation.valid) {
         return distRoot;
     }
+    if (errors.length === 0) {
+        errors.push(rootValidation.error);
+    }
     throw new Error(
-        `Missing prebuilt webpack bundles under ${distRoot}; expected ${PREBUILT_BUNDLES.join(', ')}`,
+        `Missing valid prebuilt frontend bundles under ${distRoot}; expected ${ASSET_MANIFEST_FILENAME}, ${LEGACY_VENDOR_FILES.join(', ')}, and all manifest files. ${errors.join(' | ')}`,
     );
 }
 
@@ -530,7 +537,7 @@ export function writeDeterministicTar(sourceDir, tarFilePath) {
         const isDir = stat.isDirectory();
         const tarPath = isDir ? `${relPath}/` : relPath;
         const pathBytes = Buffer.byteLength(tarPath, 'utf8');
-        const mtimeSec = Math.floor(stat.mtimeMs / 1000) || 1700000000;
+        const mtimeSec = 1700000000;
         const mode = isDir ? 0o755 : (stat.mode & 0o111 ? 0o755 : 0o644);
         const size = isDir ? 0 : stat.size;
         const typeflag = isDir ? '5' : '0';
@@ -731,8 +738,11 @@ export function stageMobileRuntime({
     const distBundleDir = resolvePrebuiltBundlesDir(repoRoot);
     const prebuiltRoot = path.join(outputDir, '_prebuilt-bundles');
     fs.mkdirSync(prebuiltRoot, { recursive: true });
-    for (const bundleName of PREBUILT_BUNDLES) {
-        copyFileCounted(path.join(distBundleDir, bundleName), path.join(prebuiltRoot, bundleName));
+    for (const entry of fs.readdirSync(distBundleDir, { withFileTypes: true })) {
+        const srcPath = path.join(distBundleDir, entry.name);
+        if (fs.statSync(srcPath).isFile()) {
+            copyFileCounted(srcPath, path.join(prebuiltRoot, entry.name));
+        }
     }
 
     if (bootstrapPath) {

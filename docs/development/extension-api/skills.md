@@ -2,10 +2,10 @@
 
 `context.skills.*` is the JavaScript surface for installing, reading, editing, and packaging skills. Extensions reach for it through `Luker.getContext()`; CardApps reach for the same shape on their `ctx.skills`.
 
-Skills are the [knowledge packs](/features/skills/) the orchestrator uses; this API is the read/write transport that backs the skill manager subpanel, the inline editor, and Workbench's AI iteration skill tools.
+Skills are the [knowledge packs](/advanced/skills/) used by the orchestrator and Workbench **AI Assistant**; this API is the read/write transport that backs the skill manager subpanel, the inline editor, and Workbench skill operations.
 
 ::: tip Read the user-facing docs first
-For the conceptual model — scopes, visibility policy, embed lifecycle — start at [Skills overview](/features/skills/). This page is the API reference.
+For the conceptual model — scopes, visibility policy, embed lifecycle — start at [Skills overview](/advanced/skills/). This page is the API reference.
 :::
 
 ## Accessing the API
@@ -29,7 +29,9 @@ Every skill operation takes a `scope`. Shapes:
 ```ts
 type SkillScope =
   | { kind: 'global' }
-  | { kind: 'preset',    apiId: string, name: string }
+  | { kind: 'workbench' }
+  | { kind: 'preset', name: string }
+  | { kind: 'orch-preset', mode: 'spec' | 'agenda' | 'loop' | 'director', name: string }
   | { kind: 'character', characterFile: string }
 ```
 
@@ -470,8 +472,8 @@ The `ctx.skills` wrapper is intentionally thin — never richer than `getContext
 
 ## Related
 
-- [Skills overview](/features/skills/) — what a skill is, the scopes
-- [Authoring skills](/features/skills/authoring) — frontmatter + body conventions
-- [Skill management](/features/skills/management) — UI surface for the same operations
-- [Orchestrator integration](/features/skills/orchestrator-integration) — how the runtime filters by `skills.visible` / `deny`
+- [Skills overview](/advanced/skills/) — what a skill is, the scopes
+- [Authoring skills](/advanced/skills/authoring) — frontmatter + body conventions
+- [Skill management](/advanced/skills/management) — UI surface for the same operations
+- [Orchestrator integration](/advanced/skills/orchestrator-integration) — how the runtime filters by `skills.visible` / `deny`
 - [Extension API overview](/development/extension-api/) — other namespaces on `context.*`

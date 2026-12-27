@@ -5,6 +5,7 @@
  */
 import { createRunStore, createRunPanel } from '/scripts/run-panel/index.js';
 import { getWorkbenchApi } from '../../lens-shared/workbench-api.js';
+import { openWorkspaceInPopup } from '../../lens-shared/workspace-popup.js';
 
 export const IMAGE_ACTIVITY_MODE = 'image';
 
@@ -223,7 +224,7 @@ export function buildSdDiagnoseDraft(runKey, context) {
         || recorder?.currents?.()?.find(item => `${item.source || 'sd'}:${item.runId}` === runKey || item.runId === runKey)
         || null;
     if (!raw) {
-        return `Diagnose image generation run ${runKey}. Call sd_read_run with run_key "${runKey}", along with sd_list_presets and sd_list_characters as needed, and identify why the run failed or produced unexpected results.`;
+        return `Diagnose image generation run ${runKey}. Inspect /runtime/requests/index.jsonl and /settings/extensions/sd.json (plus /settings/extensions/sd_character_profiles.json if character references are involved) to identify why the run failed or produced unexpected results.`;
     }
     const roundSummaries = (raw.rounds || []).map(round => {
         const errors = (round.sections || [])
@@ -232,7 +233,7 @@ export function buildSdDiagnoseDraft(runKey, context) {
             .join('; ');
         return errors ? `${round.label} (${round.status}): ${errors}` : `${round.label} (${round.status})`;
     }).join('\n');
-    return `Diagnose image generation run ${runKey} (status: ${raw.status}).\n${roundSummaries}\nInspect the trace via sd_read_run (run_key: "${runKey}") and check sd_list_presets / sd_list_characters to explain the root cause and propose a fix.`;
+    return `Diagnose image generation run ${runKey} (status: ${raw.status}).\n${roundSummaries}\nInspect /runtime/requests/index.jsonl and /settings/extensions/sd.json to explain the root cause and propose a fix.`;
 }
 
 export function attachImageActivityDock(store, context = globalThis.Luker?.getContext?.()) {
@@ -256,12 +257,35 @@ export function attachImageActivityDock(store, context = globalThis.Luker?.getCo
             };
         },
         onInspect: (runKey) => {
-            void getWorkbenchApi(context)?.open?.({ ws: 'sd', subview: 'run', runKey });
+            const wb = getWorkbenchApi(context);
+            if (typeof wb?.open === 'function') {
+                void wb.open({ ws: 'sd', subview: 'run', runKey });
+                return;
+            }
+            void import('./lens/index.js')
+                .then(({ getSdWorkspace }) => {
+                    const workspace = getSdWorkspace?.();
+                    if (workspace) {
+                        openWorkspaceInPopup(workspace, {
+                            opts: { subview: 'run', runKey },
+                            title: workspace.title || 'Image Generation',
+                        });
+                    }
+                })
+                .catch((err) => {
+                    console.error('[sd/activity] failed to open run inspector popup:', err);
+                    globalThis.toastr?.error?.(String(err?.message || err));
+                });
         },
-        onDiagnose: (runKey) => {
-            const draft = buildSdDiagnoseDraft(runKey, context);
-            void getWorkbenchApi(context)?.open?.({ page: 'ai', ws: 'sd', draft });
-        },
+        canDiagnose: () => Boolean(getWorkbenchApi(context)?.open),
+        onDiagnose: getWorkbenchApi(context)?.open
+            ? (runKey) => {
+                const wb = getWorkbenchApi(context);
+                if (typeof wb?.open !== 'function') return;
+                const draft = buildSdDiagnoseDraft(runKey, context);
+                void wb.open({ page: 'ask', ws: 'sd', draft });
+            }
+            : null,
     });
     return true;
 }

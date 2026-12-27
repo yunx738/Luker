@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { h, clear, copyText, put } from '../../../../lens-shared/util.js';
+import { isPageForeground } from '../../../../lib/system-notification.js';
+import { destroyLukerSelectsIn, isLukerSelectActive, syncLukerSelect } from '../../../../lens-shared/select.js';
 import { requireStoredPrompt } from '../../../../lib/prompt-values.js';
 import {
     button,
@@ -29,7 +31,7 @@ import {
     formatCharacterProfileForAgent,
 } from '../../character-archive/store.js';
 import { filterReplayReferences, resolveCharacterReferenceMode } from '../../capabilities.js';
-import { resolveIllustrationLlmPreset } from '../../preset-ref.js';
+import { resolveSdTaskAi } from '../../preset-ref.js';
 import { defaultLoadVisualPreviewDataUrl } from '../../exploration/agent.js';
 import { makeIllustrationId } from '../../illustration/presets.js';
 import { getPresetById, selectPreset } from '../../illustration/settings.js';
@@ -190,11 +192,41 @@ export function createStudioView(app) {
         ]);
     }
 
-    async function ensureSessionLoaded() {
+    function hasBackgroundNotifier() {
+        return typeof app.hasBackgroundNotifier === 'function'
+            ? Boolean(app.hasBackgroundNotifier())
+            : typeof app.notifyBackgroundResult === 'function';
+    }
+
+    function isSessionInView(targetSessionId) {
+        return Boolean(
+            el.isConnected
+            && app.isHostOpen?.() !== false
+            && targetSessionId
+            && session?.id === targetSessionId,
+        );
+    }
+
+    async function ensureSessionLoaded(opts = {}) {
+        const requestedSessionId = String(opts?.sessionId || '').trim();
         await Promise.all([refreshLists(), refreshCapabilities()]);
         if (destroyed) return;
         const ill = getIllSettings();
         const nextGlobalPresetId = String(ill?.currentPresetId || '');
+        if (requestedSessionId && !busy && (!session || session.id !== requestedSessionId)) {
+            const ctx = getCtx();
+            if (typeof ctx?.getGlobalState === 'function') {
+                const loaded = await createStudioSessionStore(ctx).getSession(requestedSessionId);
+                if (destroyed) return;
+                if (loaded) {
+                    session = loaded;
+                    if (session.presetId && !getPresetById(ill, session.presetId)) {
+                        session.presetId = nextGlobalPresetId;
+                    }
+                    selectedImageId = session.images.at(-1)?.id || '';
+                }
+            }
+        }
         if (!session) {
             if (sessions.length > 0) {
                 session = JSON.parse(JSON.stringify(sessions[0]));
@@ -213,6 +245,9 @@ export function createStudioView(app) {
         }
         lastSyncedGlobalPresetId = nextGlobalPresetId;
         paint();
+        if (session?.id && isSessionInView(session.id)) {
+            app.dismissBackgroundNotification?.(`sd-studio:${session.id}`);
+        }
     }
 
     async function saveCurrentSession(target = session) {
@@ -252,14 +287,16 @@ export function createStudioView(app) {
     }
 
     function syncPresetSelectInPlace(selectEl, ill, preferredId) {
+        const backing = selectEl?.select || selectEl;
         const items = resolvePresetSelectOptions(ill);
         const resolved = items.some(opt => opt.value === preferredId) ? preferredId : items[0].value;
-        clear(selectEl);
+        clear(backing);
         for (const opt of items) {
-            selectEl.appendChild(h('option', { value: opt.value, text: opt.label }));
+            backing.appendChild(h('option', { value: opt.value, text: opt.label }));
         }
-        selectEl.value = resolved;
-        selectEl.disabled = busy;
+        backing.value = resolved;
+        backing.disabled = busy;
+        syncLukerSelect(backing, resolved);
     }
 
     async function onSnapshot() {
@@ -280,9 +317,20 @@ export function createStudioView(app) {
 
         if (busy || !session) return;
 
+        if (isLukerSelectActive(el)) {
+            const sendBtn = el.querySelector('[data-sd-role="studio-send"]');
+            if (sendBtn) sendBtn.disabled = busy;
+            return;
+        }
+
         const active = el.ownerDocument?.activeElement || document.activeElement;
         const isFocusedInside = Boolean(active && el.contains(active));
         if (isFocusedInside) {
+            if (isLukerSelectActive(el, { includeFocus: true })) {
+                const sendBtn = el.querySelector('[data-sd-role="studio-send"]');
+                if (sendBtn) sendBtn.disabled = busy;
+                return;
+            }
             const activeTag = String(active.tagName || '').toUpperCase();
             if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') {
                 const presetSelect = el.querySelector('[data-sd-role="studio-preset"]');
@@ -578,6 +626,11 @@ export function createStudioView(app) {
         let appendedUserMessage = false;
         let persistedThisTurn = false;
         let uploadedAttachmentPaths = [];
+        let generatedCount = 0;
+        let failedImageCount = 0;
+        let lastImageError = '';
+        let lastReplyText = '';
+        let runOutcome = null;
         const advancePersistCheckpoint = () => {
             persistedThisTurn = true;
             checkpointMessageCount = turnSession.messages.length;
@@ -666,11 +719,12 @@ export function createStudioView(app) {
                     signal: abortController.signal,
                 });
 
+                const resolvedAi = resolveSdTaskAi(ctx, preset.llm?.apiPresetName, preset.llm?.llmPresetName);
                 while (true) {
                     const response = await requestToolTurn(ctx, { toolCallRetryMax: 1 }, {
                         taskMessages,
-                        apiPresetName: preset.llm?.apiPresetName || '',
-                        llmPresetName: resolveIllustrationLlmPreset(preset, ctx),
+                        apiPresetName: resolvedAi.apiPresetName,
+                        llmPresetName: resolvedAi.llmPresetName,
                         tools,
                         substituteMacros: true,
                         abortSignal: abortController.signal,
@@ -680,6 +734,7 @@ export function createStudioView(app) {
                     const assistantText = String(response?.assistantText || '');
 
                     if (calls.length === 0) {
+                        if (assistantText) lastReplyText = assistantText;
                         if (assistantText || turnSession.messages.at(-1)?.role === 'user') {
                             appendStudioAssistantTurn(turnSession, {
                                 text: assistantText,
@@ -749,8 +804,25 @@ export function createStudioView(app) {
                         responsesOutputItems: response?.responsesOutputItems,
                     });
 
-                    if (roundImages.length > 0 && session === turnSession) {
-                        selectedImageId = roundImages.at(-1).id;
+                    if (roundImages.length > 0) {
+                        const readyImages = roundImages.filter(img => img?.status === 'ready');
+                        const failedImages = roundImages.filter(img => img?.status === 'failed');
+                        generatedCount += readyImages.length;
+                        failedImageCount += failedImages.length;
+                        const latestErr = failedImages.at(-1)?.error;
+                        if (latestErr) {
+                            lastImageError = String(latestErr);
+                        }
+                        if (assistantText) {
+                            lastReplyText = assistantText;
+                        } else if (readyImages[0]?.prompt) {
+                            lastReplyText = readyImages[0].prompt;
+                        }
+                        if (session === turnSession) {
+                            selectedImageId = roundImages.at(-1).id;
+                        }
+                    } else if (assistantText) {
+                        lastReplyText = assistantText;
                     }
 
                     taskMessages.push(assistantMessage, ...toolMessages);
@@ -787,9 +859,40 @@ export function createStudioView(app) {
                 }
 
                 await persistTurnSessionOrThrow();
+                if (!destroyed && !abortController?.signal?.aborted) {
+                    if (generatedCount === 0 && failedImageCount > 0) {
+                        runOutcome = {
+                            error: true,
+                            statusText: i18n('Image Studio request failed'),
+                            previewText: lastImageError,
+                        };
+                    } else {
+                        runOutcome = {
+                            error: false,
+                            statusText: generatedCount > 0
+                                ? i18nFormat('Image Studio generated ${0} image(s)', generatedCount)
+                                : i18n('Image Studio reply is ready'),
+                            previewText: lastReplyText,
+                        };
+                    }
+                }
             } catch (err) {
-                if (!abortController?.signal?.aborted) {
-                    app.toast(`${i18n('Studio request failed')}: ${String(err?.message || err)}`, { error: true });
+                const wasAborted = destroyed || Boolean(abortController?.signal?.aborted);
+                if (!wasAborted) {
+                    const errMsg = String(err?.message || err);
+                    const inViewNow = isSessionInView(turnSession.id);
+                    const foregroundNow = isPageForeground(el.ownerDocument || globalThis.document);
+                    const canNotifyBg = hasBackgroundNotifier();
+                    if (!canNotifyBg || inViewNow) {
+                        app.toast(`${i18n('Studio request failed')}: ${errMsg}`, { error: true });
+                    }
+                    if (canNotifyBg && (!inViewNow || !foregroundNow)) {
+                        runOutcome = {
+                            error: true,
+                            statusText: i18n('Image Studio request failed'),
+                            previewText: errMsg,
+                        };
+                    }
                 }
                 let persistFailed = Boolean(err?.__studioPersistFailed);
                 if (appendedUserMessage && !persistFailed) {
@@ -830,16 +933,36 @@ export function createStudioView(app) {
             } finally {
                 busy = false;
                 abortController = null;
-                if (session === turnSession) {
+                if (!destroyed && session === turnSession) {
                     paint();
+                }
+                if (!destroyed && runOutcome && turnSession?.id) {
+                    const targetId = turnSession.id;
+                    app.notifyBackgroundResult?.({
+                        id: `sd-studio:${targetId}`,
+                        kind: 'studio',
+                        title: i18n('Image Studio'),
+                        statusText: runOutcome.statusText,
+                        previewText: runOutcome.previewText,
+                        error: runOutcome.error,
+                        inView: isSessionInView(targetId),
+                        tag: `luker-workbench-studio-${targetId}`,
+                        onOpen: () => app.openStudioSession?.(targetId),
+                    });
                 }
             }
         });
     }
 
     async function regenerateGalleryImage(image) {
-        if (busy || !image?.prompt) return;
+        if (busy || !image?.prompt || !session) return;
+        const targetSession = session;
+        const targetSessionId = String(targetSession.id || '');
         const ctx = getCtx();
+        busy = true;
+        abortController = new AbortController();
+        paint();
+        let regenOutcome = null;
         await runWithStudioActivity(ctx, async () => {
             try {
                 const imageBackend = resolveImageBackend();
@@ -873,13 +996,13 @@ export function createStudioView(app) {
                 };
 
                 if (image.sourceImageId) {
-                    const resolvedSource = resolveGalleryOrManagedPath(image.sourceImageId, session);
+                    const resolvedSource = resolveGalleryOrManagedPath(image.sourceImageId, targetSession);
                     if (resolvedSource) {
                         pushUniqueRef({ imagePath: resolvedSource, role: 'source' });
                     }
                 }
                 for (const charToken of Array.isArray(image.characterImageIds) ? image.characterImageIds : []) {
-                    const resolvedChar = resolveGalleryOrManagedPath(charToken, session);
+                    const resolvedChar = resolveGalleryOrManagedPath(charToken, targetSession);
                     if (resolvedChar) {
                         pushUniqueRef({ imagePath: resolvedChar, role: 'character' });
                     }
@@ -934,7 +1057,11 @@ export function createStudioView(app) {
                     aspectRatio: image.aspectRatio || undefined,
                     references: finalRefs.length > 0 ? finalRefs : undefined,
                     loras,
+                    signal: abortController.signal,
                 });
+                if (destroyed || abortController?.signal?.aborted) {
+                    return;
+                }
                 const allowSource = !freshCapabilities || Boolean(freshCapabilities.supportsSourceImage);
                 const allowCharacter = !freshCapabilities || Boolean(freshCapabilities.supportsCharacterReference);
                 const record = {
@@ -952,12 +1079,55 @@ export function createStudioView(app) {
                     error: '',
                     createdAt: Date.now(),
                 };
-                session.images.push(record);
-                selectedImageId = record.id;
-                await persistCurrentSession();
-                paint();
+                targetSession.images.push(record);
+                if (session === targetSession) {
+                    selectedImageId = record.id;
+                }
+                await persistCurrentSession(targetSession);
+                if (!destroyed && !abortController?.signal?.aborted) {
+                    regenOutcome = {
+                        error: false,
+                        statusText: i18n('Image Studio finished regenerating image'),
+                        previewText: image.prompt,
+                    };
+                }
             } catch (err) {
-                app.toast(String(err?.message || err), { error: true });
+                const wasAborted = destroyed || Boolean(abortController?.signal?.aborted);
+                if (!wasAborted) {
+                    const errMsg = String(err?.message || err);
+                    const inViewNow = isSessionInView(targetSessionId);
+                    const foregroundNow = isPageForeground(el.ownerDocument || globalThis.document);
+                    const canNotifyBg = hasBackgroundNotifier();
+                    if (!canNotifyBg || inViewNow) {
+                        app.toast(errMsg, { error: true });
+                    }
+                    if (canNotifyBg && (!inViewNow || !foregroundNow)) {
+                        regenOutcome = {
+                            error: true,
+                            statusText: i18n('Image Studio request failed'),
+                            previewText: errMsg,
+                        };
+                    }
+                }
+            } finally {
+                busy = false;
+                abortController = null;
+                if (!destroyed && session === targetSession) {
+                    paint();
+                }
+                if (!destroyed && regenOutcome && targetSessionId) {
+                    app.notifyBackgroundResult?.({
+                        id: `sd-studio:${targetSessionId}`,
+                        kind: 'studio',
+                        title: i18n('Image Studio'),
+                        statusText: regenOutcome.statusText,
+                        previewText: regenOutcome.previewText,
+                        error: regenOutcome.error,
+                        inView: isSessionInView(targetSessionId),
+                        tag: `luker-workbench-studio-${targetSessionId}`,
+                        onOpen: () => app.openStudioSession?.(targetSessionId),
+                    });
+                }
             }
         });
     }
@@ -984,6 +1154,9 @@ export function createStudioView(app) {
                         session = loaded;
                         selectedImageId = session.images.at(-1)?.id || '';
                         paint();
+                        if (isSessionInView(loaded.id)) {
+                            app.dismissBackgroundNotification?.(`sd-studio:${loaded.id}`);
+                        }
                     }
                 },
             },
@@ -1034,9 +1207,12 @@ export function createStudioView(app) {
                     app.toast(String(err?.message || err), { error: true });
                 }
             },
-            { ariaLabel: i18n('Prompt preset'), disabled: busy },
+            {
+                ariaLabel: i18n('Prompt preset'),
+                disabled: busy,
+                dataset: { sdRole: 'studio-preset' },
+            },
         );
-        presetSelect.dataset.sdRole = 'studio-preset';
 
         const toolbarItems = [
             h('div', { class: 'sdlens-studio-preset-field' },
@@ -1206,14 +1382,15 @@ export function createStudioView(app) {
     }
 
     function paint() {
+        destroyLukerSelectsIn(el);
         clear(el);
         put(el, renderSessionsPane(), renderCenterPane(), renderGalleryPane());
     }
 
     return {
         el,
-        show() {
-            void ensureSessionLoaded();
+        show(opts = {}) {
+            void ensureSessionLoaded(opts);
         },
         onSnapshot() {
             return onSnapshot();
@@ -1221,6 +1398,7 @@ export function createStudioView(app) {
         destroy() {
             destroyed = true;
             snapshotSyncSeq++;
+            destroyLukerSelectsIn(el);
             attachmentTray.destroy();
             abortController?.abort('Studio closed');
         },
