@@ -24,7 +24,11 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed interface lag during frequent UI and settings updates while Workbench or confirmation dialogs are open.
 - Added file attachment support in AI Assistant alongside images, persisting uploaded files per session with branch copying and session cleanup, mounting them read-only in the virtual filesystem for on-demand inspection, and sending supported document files natively when enabled.
 - Added in-app completion notices with one-click session jump-back and optional background system notifications gated by User Settings Generation Complete Notification for AI Assistant and Image Studio.
-- Added automatic cross-platform page performance monitoring with a centered alert dialog for event blocking, sustained long frames, abnormal page node growth, critical memory pressure, and recovered renderer exits, routing directly into a new AI Assistant investigation session with read-only diagnostics, confirmation before edits, and post-fix verification.
+- Added automatic cross-platform page performance monitoring with a centered alert dialog for event blocking, sustained long frames, critical memory pressure, and recovered renderer exits, routing directly into a new AI Assistant investigation session with read-only diagnostics, confirmation before edits, and post-fix verification.
+- Refined the built-in AI Assistant prompt to deliver clearer user-facing explanations using visible interface labels while keeping internal implementation details on demand.
+- Persisted intermediate tool execution progress and undo diffs incrementally during AI Assistant, Image Studio, and CardApp Studio runs so follow-up messages continue from saved steps after errors or disconnects.
+- Added conversation export and import for AI Assistant, Image Studio, and CardApp Studio, exporting text-only sessions as JSON and bundling attached files or generated studio images as self-contained ZIP archives.
+- Expanded AI Assistant's virtual filesystem and live interface sync to cover user and built-in themes, custom CSS, cross-character and group chat histories, editable chat logs, floor-state commit logs, character creation and deletion with Trash-backed undo, CardApp workspace files, atomic world book renaming, fonts, backgrounds, avatars, sprites, runtime source views, and administrator server configuration.
 
 ### CardApp Studio
 
@@ -83,6 +87,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed Docker container upgrades retaining stale Git build metadata and reporting outdated commits.
 - Blocked HTTP access to dot-prefixed hidden files and directories inside third-party extensions.
 - Restricted unauthenticated static access in multi-user mode to login page assets and unified third-party extension serving behind login authentication.
+- Added offline LaTeX math rendering across chat messages and AI Assistant, and upgraded AI Assistant to full Markdown rendering with nested formatting, syntax-highlighted code blocks, blockquotes, and tables.
+- Derived in-memory budgets for Request Inspector, console log capture, delivery task replay, shared character card caches, JSON and SQLite document caches, idempotency snapshots, ComfyUI object info, and world list metadata from the effective process memory ceiling, merged duplicate backend console log buffers into a single store, and defaulted `requestInspector.byteBudgetBytes` and `performance.memoryCacheCapacity` to `auto`.
+- Deferred automatic chat backup loading and serialization until the throttle interval fires, skipped writes identical to the latest backup, raised the default `backups.chat.throttleInterval` to `600000` ms, and stopped chat state updates from triggering full chat backups.
+- Switched SQLite, MySQL, and PostgreSQL storage for chats, settings, and World Info to incremental record storage that reads and writes only changed messages, setting sections, or world entries, with automatic database upgrades and legacy backup restore support.
+- Merged built-in head stylesheets into immutable bundles, deferred collapsed settings drawer selector enhancement alongside Workbench, TTS provider, and Image Generation studio module loading, and optimized long-chat progressive rendering, off-screen message isolation, and over-budget streaming frame throttling.
+- Deferred loading of heavy backend dependencies and low-frequency routes until first use, bundled mobile server code with per-target runtime pruning, moved mobile bootstrap logging to asynchronous writes with V8 compile caching, and skipped compression on non-immutable direct loopback responses.
+- Added a cross-platform C++20 native core linked into mobile builds with embedded SQLite, SIMD JSONL chat parsing and search, native PNG, JPEG, and WebP image processing with character card chunk handling, native BPE and SentencePiece tokenization, and native S3 sync verification and Git object reads, defaulting fresh mobile installs to SQLite storage.
 
 ### Connections & Models
 
@@ -133,6 +144,10 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed character-bound preset states using storage-incompatible keys and leaving orphaned records when presets or characters are renamed or deleted.
 - Fixed lazy-loaded presets issuing repeated synchronous requests and non-OpenAI background preloading desynchronizing preset dropdown values or restoring deleted presets.
 
+### Regex
+
+- Added a live performance warning in the Regex Editor when Alter Chat Display and Alter Outgoing Prompt are checked together on overlapping message types, advising users to rewrite messages directly unless the original text must be preserved.
+
 ### Themes
 
 - Added All, Assistant, and User reading tabs under User Settings → Appearance & Reading → Reading & Appearance for per-role reading font and typography overrides, strengthened chat reading override precedence, and fixed base line height compression when enlarging reading font size.
@@ -169,6 +184,7 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed LAN sync failing to resolve local network interfaces when VPN or virtual tunnel routes override default routing, closing temporary outbound listeners prematurely, and marking unaccepted pending pairings as failed during scheduled sync runs.
 - Fixed large user backups and chat exports exhausting renderer memory and crashing the page during in-page buffering.
 - Fixed S3 sync status polling and background sync cycles repeatedly re-verifying the entire local sync repository on the main thread and freezing the desktop interface.
+- Redesigned sync conflict resolution to show the current-version card only when a file was edited after the conflict or partially merged, order this device's version first with explicit local, remote, or cloud labels and timestamps, allow full device names to wrap, show the default device name on the Sync page, add source legends to line diffs, and provide bulk selection controls.
 
 ### Extension API
 

@@ -2,6 +2,7 @@ import { jest } from '@jest/globals';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { Bash, InMemoryFs } from 'just-bash';
 
@@ -32,6 +33,9 @@ import { clearCapturedLogs, installLogCapture } from '../../src/log-capture.js';
 import { startInspection, completeInspection, cleanupExpiredEntries } from '../../src/request-inspector.js';
 import { attachChatPersistence } from '../../src/luker-dispatch/chat-persistence.js';
 import { createDeliveryTask, failDeliveryTask } from '../../src/ws-delivery/task-store.js';
+import { sweepExpiredTrashEntries } from '../../src/trash/service.js';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
 function cloneJsonFromTest(value) {
     return JSON.parse(JSON.stringify(value));
@@ -59,12 +63,17 @@ function makeOwnerDirs(rootDir, handle) {
         quickReplies: path.join(userRoot, 'QuickReplies'),
         quickreplies: path.join(userRoot, 'QuickReplies'),
         comfyWorkflows: path.join(userRoot, 'user', 'workflows'),
+        fonts: path.join(userRoot, 'user', 'fonts'),
+        backgrounds: path.join(userRoot, 'backgrounds'),
+        avatars: path.join(userRoot, 'User Avatars'),
         movingUI: path.join(userRoot, 'movingUI'),
         backups: path.join(userRoot, 'backups'),
         extensions: path.join(userRoot, 'extensions'),
         skills: path.join(userRoot, 'skills'),
         cardApps: path.join(userRoot, 'card-apps'),
         thumbnailsAvatar: path.join(userRoot, 'thumbnails', 'avatar'),
+        thumbnailsBg: path.join(userRoot, 'thumbnails', 'bg'),
+        thumbnailsPersona: path.join(userRoot, 'thumbnails', 'persona'),
     };
     for (const dirPath of Object.values(dirs)) {
         fs.mkdirSync(dirPath, { recursive: true });
@@ -507,10 +516,10 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
         const liveChat = await getChat(owner, { isGroup: false, avatarUrl: avatarName, fileName: 'chat-1' });
         expect(liveChat.header.chat_metadata.variables.gold).toBe(25);
 
-        // floors.jsonl is RO
+        // floors.jsonl is RW and rejects malformed NDJSON lines with EINVAL
         const jsonl = await vfs.readFile('/chat/floors.jsonl');
         expect(jsonl.trim().split('\n')).toHaveLength(2);
-        await expect(vfs.writeFile('/chat/floors.jsonl', '')).rejects.toThrow(/EROFS/);
+        await expect(vfs.writeFile('/chat/floors.jsonl', '{bad json\n')).rejects.toThrow(/EINVAL/);
 
         // floors/0.json edit
         const floor0 = JSON.parse(await vfs.readFile('/chat/floors/0.json'));
@@ -784,13 +793,15 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
         expect(await vfs.readFile('/runtime/code/scripts/app.js')).toContain('export const ok = true');
         await expect(vfs.writeFile('/runtime/code/scripts/app.js', 'hack')).rejects.toThrow(/EROFS/);
 
-        // Admin can read /runtime/logs/server.log; non-admin in multi-user mode gets EACCES
+        // Admin can list and read /runtime/logs/server.log; non-admin in multi-user mode neither lists nor reads it
+        expect(await vfs.readdir('/runtime/logs')).toContain('server.log');
         expect(await vfs.readFile('/runtime/logs/server.log')).toContain('vfs-test-server-log-line');
 
         const nonAdminVfs = createVfs({
             owner: { ...owner, isAdmin: false },
             enableUserAccounts: true,
         });
+        expect(await nonAdminVfs.readdir('/runtime/logs')).toEqual(['frontend.log']);
         await expect(nonAdminVfs.readFile('/runtime/logs/server.log')).rejects.toThrow(/EACCES/);
     });
 
@@ -1677,7 +1688,7 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
         expect(JSON.parse(await selfVfs.readFile('/preset/state/openai/SelfMove/tracker.json'))).toEqual({ step: 3 });
         expect(await selfVfs.readFile('/skills/preset/SelfMove/self-skill/SKILL.md')).toContain('Keep on self move');
 
-        // 2. Moving virtual symlinks, read-only files, non-removable files, or non-tail floors fails BEFORE writing dest
+        // 2. Moving virtual symlinks, read-only files, non-removable files, or floors under active generation fails BEFORE writing dest
         ledger.beginTurn(owner, { sessionId: 'sess-mv', turnId: 'turn-ro-mv' });
         const roMvVfs = createVfs({
             turnLedger: ledger,
@@ -1695,7 +1706,6 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
         await expect(roMvVfs.mv('/env.json', '/preset/openai/LeakedEnv.json')).rejects.toThrow(/EROFS/);
         await expect(roMvVfs.mv('/preset/current.json', '/preset/openai/SelfMove.json')).rejects.toThrow(/EROFS/);
         await expect(roMvVfs.mv('/character/current/card.json', '/scratch/leaked-card.json')).rejects.toThrow(/EROFS/);
-        await expect(roMvVfs.mv('/chat/floors/0.json', '/scratch/leaked-floor0.json')).rejects.toThrow(/EINVAL/);
 
         const activeGenReq = {
             user: { profile: { handle: owner.handle }, directories: owner.directories },
@@ -1717,7 +1727,6 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
 
         expect(await roMvVfs.exists('/preset/openai/LeakedEnv.json')).toBe(false);
         expect(await roMvVfs.exists('/scratch/leaked-card.json')).toBe(false);
-        expect(await roMvVfs.exists('/scratch/leaked-floor0.json')).toBe(false);
         expect(await roMvVfs.exists('/scratch/leaked-busy-tail.json')).toBe(false);
         const roMvFin = await ledger.finalizeTurn(owner, { sessionId: 'sess-mv', turnId: 'turn-ro-mv' });
         expect(roMvFin.changes).toEqual([]);
@@ -2217,5 +2226,529 @@ describe.each(['fs', 'sqlite'])('src/ai/vfs LukerVfs (%s engine)', (storageMode)
         } finally {
             await saveSettings(owner, baselineSettings, { syncGate: false });
         }
+    });
+
+    test('themes VFS supports read-only builtins, cp -r copy, split custom.css editing, active switching, mv rename, rm, and TurnLedger revert', async () => {
+        const baselineSettings = structuredClone(await getSettings(owner));
+        const ledger = createTurnLedgerManager();
+        const events = [];
+        try {
+            const vfs = createVfs();
+            const builtinNames = await vfs.readdir('/themes/builtin');
+            expect(builtinNames).toContain('Lens');
+
+            const lensJson = JSON.parse(await vfs.readFile('/themes/builtin/Lens/theme.json'));
+            expect(lensJson.name).toBe('Lens');
+            expect(lensJson.custom_css).toBeUndefined();
+            const lensCss = await vfs.readFile('/themes/builtin/Lens/custom.css');
+            expect(lensCss.length).toBeGreaterThan(20);
+
+            await expect(vfs.writeFile('/themes/builtin/Lens/custom.css', 'body{}')).rejects.toThrow(/EROFS/);
+
+            // Copy built-in Lens to a user theme, edit CSS, activate, and rename inside a tracked turn
+            ledger.beginTurn(owner, { sessionId: 'sess-themes', turnId: 'turn-themes-1' });
+            const tVfs = createVfs({
+                turnLedger: ledger,
+                turnId: 'turn-themes-1',
+                onMutated: (ev) => { events.push(ev); },
+            });
+
+            await tVfs.cp('/themes/builtin/Lens', '/themes/user/MyLens', { recursive: true });
+            expect(await tVfs.readdir('/themes/user')).toContain('MyLens');
+            const copiedCss = await tVfs.readFile('/themes/user/MyLens/custom.css');
+            expect(copiedCss).toBe(lensCss);
+
+            await tVfs.writeFile('/themes/user/MyLens/custom.css', `${copiedCss}\n/* custom-accent */`);
+            await tVfs.writeFile('/themes/active.json', JSON.stringify({ name: 'MyLens', source: 'user' }));
+            const activeAfter = JSON.parse(await tVfs.readFile('/themes/active.json'));
+            expect(activeAfter).toEqual({ name: 'MyLens', source: 'user' });
+
+            await tVfs.mv('/themes/user/MyLens', '/themes/user/MyLensRenamed');
+            expect(await tVfs.exists('/themes/user/MyLens/theme.json')).toBe(false);
+            expect(await tVfs.exists('/themes/user/MyLensRenamed/custom.css')).toBe(true);
+            const activeAfterRename = JSON.parse(await tVfs.readFile('/themes/active.json'));
+            expect(activeAfterRename.name).toBe('MyLensRenamed');
+
+            expect(events.some(e => e.domain === 'theme' && e.action === 'activate')).toBe(true);
+            expect(events.some(e => e.domain === 'theme' && e.action === 'rename')).toBe(true);
+
+            await ledger.finalizeTurn(owner, { sessionId: 'sess-themes', turnId: 'turn-themes-1' });
+            const rev = await ledger.revertTurn(owner, {
+                turnId: 'turn-themes-1',
+                readResourceState: (r) => tVfs.readResourceState(r),
+                preflightResourceState: (p) => tVfs.preflightResourceState(p),
+                applyResourceState: (p) => tVfs.applyResourceState(p),
+            });
+            expect(rev.ok).toBe(true);
+            expect(await tVfs.exists('/themes/user/MyLensRenamed/theme.json')).toBe(false);
+            expect(await tVfs.exists('/themes/user/MyLens/theme.json')).toBe(false);
+
+            // Also verify delete + revert restores both theme.json and custom.css cleanly
+            await vfs.cp('/themes/builtin/Lens', '/themes/user/ToDeleteTheme', { recursive: true });
+            await vfs.writeFile('/themes/user/ToDeleteTheme/custom.css', '/* survive-revert */');
+
+            ledger.beginTurn(owner, { sessionId: 'sess-themes', turnId: 'turn-themes-del' });
+            const delVfs = createVfs({ turnLedger: ledger, turnId: 'turn-themes-del' });
+            await delVfs.rm('/themes/user/ToDeleteTheme', { recursive: true });
+            expect(await delVfs.exists('/themes/user/ToDeleteTheme/theme.json')).toBe(false);
+            await ledger.finalizeTurn(owner, { sessionId: 'sess-themes', turnId: 'turn-themes-del' });
+            const revDel = await ledger.revertTurn(owner, {
+                turnId: 'turn-themes-del',
+                readResourceState: (r) => delVfs.readResourceState(r),
+                preflightResourceState: (p) => delVfs.preflightResourceState(p),
+                applyResourceState: (p) => delVfs.applyResourceState(p),
+            });
+            expect(revDel.ok).toBe(true);
+            expect(await delVfs.readFile('/themes/user/ToDeleteTheme/custom.css')).toBe('/* survive-revert */');
+            await vfs.rm('/themes/user/ToDeleteTheme', { recursive: true });
+        } finally {
+            await saveSettings(owner, baselineSettings, { syncGate: false });
+        }
+    });
+
+    test('runtime code public/server mounts and /admin/config.yaml enforce admin gating, safety validation, and TurnLedger revert', async () => {
+        const tmpConfig = path.join(tempRoot, 'test-config.yaml');
+        const initialYaml = 'listen: false\nwhitelistMode: true\nprotocol:\n  ipv4: true\n  ipv6: false\n';
+        fs.writeFileSync(tmpConfig, initialYaml, 'utf8');
+
+        // Non-admin in multi-user mode: public code allowed, server code & /admin denied
+        const nonAdminVfs = createVfs({
+            owner: { ...owner, isAdmin: false },
+            enableUserAccounts: true,
+            configPath: tmpConfig,
+        });
+        expect(await nonAdminVfs.readdir('/')).not.toContain('admin');
+        expect(await nonAdminVfs.readdir('/runtime/code')).toEqual(['public', 'scripts', 'user-extensions']);
+        expect(await nonAdminVfs.readdir('/runtime/code/public')).toEqual(expect.arrayContaining(['css', 'script.js', 'style.css']));
+        expect(await nonAdminVfs.readFile('/runtime/code/public/style.css')).toContain(':root');
+        await expect(nonAdminVfs.readdir('/runtime/code/server')).rejects.toThrow(/EACCES/);
+        await expect(nonAdminVfs.readFile('/runtime/code/server/util.js')).rejects.toThrow(/EACCES/);
+        await expect(nonAdminVfs.readFile('/admin/config.yaml')).rejects.toThrow(/EACCES/);
+        await expect(nonAdminVfs.writeFile('/admin/config.yaml', initialYaml)).rejects.toThrow(/EACCES/);
+
+        // Admin in multi-user mode: full read on server code, validated read/write + Undo on config.yaml
+        const ledger = createTurnLedgerManager();
+        ledger.beginTurn(owner, { sessionId: 'sess-admin', turnId: 'turn-admin-1' });
+        const adminVfs = createVfs({
+            owner: { ...owner, isAdmin: true },
+            enableUserAccounts: true,
+            configPath: tmpConfig,
+            turnLedger: ledger,
+            turnId: 'turn-admin-1',
+        });
+        expect(await adminVfs.readdir('/')).toContain('admin');
+        expect(await adminVfs.readdir('/runtime/code')).toContain('server');
+        expect(await adminVfs.readFile('/runtime/code/server/config-safety.js')).toContain('validateConfigSafety');
+        expect(await adminVfs.readFile('/admin/config.yaml')).toBe(initialYaml);
+
+        // Safety validator blocks unsafe config (listen: true with all auth disabled)
+        const unsafeYaml = 'listen: true\nwhitelistMode: false\nbasicAuthMode: false\nenableUserAccounts: false\n';
+        await expect(adminVfs.writeFile('/admin/config.yaml', unsafeYaml)).rejects.toThrow(/EINVAL/);
+        expect(fs.readFileSync(tmpConfig, 'utf8')).toBe(initialYaml);
+
+        // Safe update succeeds and reverts cleanly
+        const updatedYaml = 'listen: false\nwhitelistMode: true\nport: 8123\nprotocol:\n  ipv4: true\n  ipv6: false\n';
+        await adminVfs.writeFile('/admin/config.yaml', updatedYaml);
+        expect(fs.readFileSync(tmpConfig, 'utf8')).toBe(updatedYaml);
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-admin', turnId: 'turn-admin-1' });
+
+        const rev = await ledger.revertTurn(owner, {
+            turnId: 'turn-admin-1',
+            readResourceState: (r) => adminVfs.readResourceState(r),
+            preflightResourceState: (p) => adminVfs.preflightResourceState(p),
+            applyResourceState: (p) => adminVfs.applyResourceState(p),
+        });
+        expect(rev.ok).toBe(true);
+        expect(fs.readFileSync(tmpConfig, 'utf8')).toBe(initialYaml);
+    });
+
+    test('headless /chats and /groups mounts support cross-chat edits, writable floors.jsonl, middle-floor deletion, floor-state-logs editing, and TurnLedger revert', async () => {
+        const ledger = createTurnLedgerManager();
+        // Headless VFS (no activeTabContext!)
+        const headlessVfs = createVfs({ activeTabContext: null });
+
+        // 1. /groups CRUD + TurnLedger revert
+        ledger.beginTurn(owner, { sessionId: 'sess-p2', turnId: 'turn-groups-1' });
+        const gVfs = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-groups-1' });
+        const createdGroup = await gVfs.writeFile('/groups/by-id/new.json', JSON.stringify({
+            name: 'Headless Party',
+            members: [avatarName],
+        }));
+        const groupId = createdGroup.id;
+        expect(await gVfs.readdir('/groups/by-id')).toContain(`${groupId}.json`);
+        const catalog = JSON.parse(await gVfs.readFile('/groups/catalog.json'));
+        expect(catalog.some(g => g.id === groupId && g.name === 'Headless Party')).toBe(true);
+
+        // Create a group chat under /chats/by-group/<groupId>/<chat>
+        const gChatBase = `/chats/by-group/${groupId}/party-chat-1`;
+        await gVfs.writeFile(`${gChatBase}/floors.jsonl`, [
+            JSON.stringify({ name: 'Alice', is_user: false, mes: 'Welcome to the party.' }),
+            JSON.stringify({ name: 'User', is_user: true, mes: 'Let us begin.' }),
+            JSON.stringify({ name: 'Alice', is_user: false, mes: 'Onward!' }),
+        ].join('\n') + '\n');
+        expect(await gVfs.readdir(`/chats/by-group/${groupId}`)).toContain('party-chat-1');
+        expect(JSON.parse(await gVfs.readFile(`${gChatBase}/floors/1.json`)).mes).toBe('Let us begin.');
+
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p2', turnId: 'turn-groups-1' });
+
+        // 2. Solo multi-chat headless access, writable floors.jsonl, middle-floor rm, floor-state-logs surgery, and full Undo
+        const soloChatBase = `/chats/by-character/${avatarName}/headless-branch`;
+        await headlessVfs.writeFile(`${soloChatBase}/floors.jsonl`, [
+            JSON.stringify({ name: 'Alice', is_user: false, mes: 'Floor Zero' }),
+            JSON.stringify({ name: 'User', is_user: true, mes: 'Floor One (middle)' }),
+            JSON.stringify({ name: 'Alice', is_user: false, mes: 'Floor Two' }),
+        ].join('\n') + '\n');
+        await headlessVfs.writeFile(`${soloChatBase}/floor-state/stats.json`, JSON.stringify({ hp: 100, gold: 10 }));
+
+        // Verify floor-state-logs exposes raw commits[] and allows surgical correction
+        const rawLog = JSON.parse(await headlessVfs.readFile(`${soloChatBase}/floor-state-logs/stats.json`));
+        expect(Array.isArray(rawLog.commits)).toBe(true);
+        expect(rawLog.commits.length).toBeGreaterThan(0);
+
+        ledger.beginTurn(owner, { sessionId: 'sess-p2', turnId: 'turn-chat-surgery' });
+        const sVfs = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-chat-surgery' });
+
+        // Delete middle floor #1
+        await sVfs.rm(`${soloChatBase}/floors/1.json`);
+        const afterMidDelete = (await sVfs.readFile(`${soloChatBase}/floors.jsonl`)).trim().split('\n').map(l => JSON.parse(l));
+        expect(afterMidDelete.map(m => m.mes)).toEqual(['Floor Zero', 'Floor Two']);
+
+        // Rewrite floors.jsonl directly (replace text + append)
+        await sVfs.writeFile(`${soloChatBase}/floors.jsonl`, [
+            JSON.stringify({ index: 0, name: 'Alice', is_user: false, mes: 'Floor Zero Edited' }),
+            JSON.stringify({ index: 1, name: 'Alice', is_user: false, mes: 'Floor Two' }),
+            JSON.stringify({ index: 2, name: 'User', is_user: true, mes: 'Floor Three Added' }),
+        ].join('\n') + '\n');
+        const floor0 = JSON.parse(await sVfs.readFile(`${soloChatBase}/floors/0.json`));
+        expect(floor0.mes).toBe('Floor Zero Edited');
+        expect(floor0.index).toBeUndefined();
+
+        // Directly patch raw floor-state-logs commits[]
+        const editedLog = {
+            version: rawLog.version,
+            commits: [
+                { floor: 0, swipeId: 0, patches: [{ op: 'replace', path: '', value: { hp: 77, gold: 999 } }] },
+            ],
+        };
+        await sVfs.writeFile(`${soloChatBase}/floor-state-logs/stats.json`, JSON.stringify(editedLog));
+        expect(JSON.parse(await sVfs.readFile(`${soloChatBase}/floor-state/stats.json`))).toEqual({ hp: 77, gold: 999 });
+
+        // Write per-chat memory-graph node headlessly
+        await sVfs.writeFile(`${soloChatBase}/memory-graph/nodes/n_1.json`, JSON.stringify({
+            id: 'n_1',
+            type: 'fact',
+            title: 'Headless Memory',
+            content: 'Stored without any browser tab',
+            seqFrom: 1,
+            seqTo: 1,
+        }));
+        expect(JSON.parse(await sVfs.readFile(`${soloChatBase}/memory-graph/overview.json`)).nodeCount).toBe(1);
+
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p2', turnId: 'turn-chat-surgery' });
+        const revSurgery = await ledger.revertTurn(owner, {
+            turnId: 'turn-chat-surgery',
+            readResourceState: (r) => sVfs.readResourceState(r),
+            preflightResourceState: (p) => sVfs.preflightResourceState(p),
+            applyResourceState: (p) => sVfs.applyResourceState(p),
+        });
+        expect(revSurgery.ok).toBe(true);
+
+        const restoredFloors = (await headlessVfs.readFile(`${soloChatBase}/floors.jsonl`)).trim().split('\n').map(l => JSON.parse(l));
+        expect(restoredFloors.map(m => m.mes)).toEqual(['Floor Zero', 'Floor One (middle)', 'Floor Two']);
+        expect(JSON.parse(await headlessVfs.readFile(`${soloChatBase}/floor-state/stats.json`))).toEqual({ hp: 100, gold: 10 });
+
+        // 3. Atomic chat mv rename within same character
+        await headlessVfs.mv(`${soloChatBase}`, `/chats/by-character/${avatarName}/headless-renamed`);
+        expect(await headlessVfs.readdir(`/chats/by-character/${avatarName}`)).toContain('headless-renamed');
+        expect(await headlessVfs.readdir(`/chats/by-character/${avatarName}`)).not.toContain('headless-branch');
+
+        // Cleanup group created in step 1
+        await headlessVfs.rm(`/groups/by-id/${groupId}.json`);
+        expect(await headlessVfs.exists(`/groups/by-id/${groupId}.json`)).toBe(false);
+    });
+
+    test('character lifecycle (create, CardApp tree, mv rename, Trash-backed rm & pinned Undo), worldbook mv rename, and remaining /settings slices', async () => {
+        const ledger = createTurnLedgerManager();
+
+        // 1. Create a new character via /character/by-avatar/new/card.json + CardApp files + TurnLedger Undo revert-delete
+        ledger.beginTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-char-create' });
+        const vfsCreate = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-char-create' });
+
+        const created = await vfsCreate.writeFile('/character/by-avatar/new/card.json', JSON.stringify({
+            name: 'NewHero',
+            description: 'Born from VFS',
+            data: {
+                name: 'NewHero',
+                description: 'Born from VFS',
+                extensions: { card_app: { enabled: true, entry: 'index.html' } },
+            },
+        }));
+        const createdAv = created.avatar;
+        expect(createdAv).toMatch(/\.png$/);
+        expect(await vfsCreate.exists(`/character/by-avatar/${createdAv}/card.json`)).toBe(true);
+
+        // CardApp text & binary CRUD, mkdir, mv, and .git rejection
+        await vfsCreate.mkdir(`/character/by-avatar/${createdAv}/card-app/components`, { recursive: true });
+        await vfsCreate.writeFile(`/character/by-avatar/${createdAv}/card-app/index.html`, '<h1>Hello CardApp</h1>');
+        await vfsCreate.writeFile(`/character/by-avatar/${createdAv}/card-app/components/panel.js`, 'export const x = 1;');
+        const binBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]);
+        await vfsCreate.writeFile(`/character/by-avatar/${createdAv}/card-app/icon.png`, binBytes);
+        await expect(
+            vfsCreate.writeFile(`/character/by-avatar/${createdAv}/card-app/.git/config`, 'bad'),
+        ).rejects.toThrow(/EINVAL/);
+
+        expect(await vfsCreate.readFile(`/character/by-avatar/${createdAv}/card-app/index.html`)).toBe('<h1>Hello CardApp</h1>');
+        expect(Array.from(await vfsCreate.readFileBuffer(`/character/by-avatar/${createdAv}/card-app/icon.png`))).toEqual(Array.from(binBytes));
+        await vfsCreate.mv(
+            `/character/by-avatar/${createdAv}/card-app/components/panel.js`,
+            `/character/by-avatar/${createdAv}/card-app/components/hud.js`,
+        );
+        expect(await vfsCreate.exists(`/character/by-avatar/${createdAv}/card-app/components/hud.js`)).toBe(true);
+        expect(await vfsCreate.exists(`/character/by-avatar/${createdAv}/card-app/components/panel.js`)).toBe(false);
+
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-char-create' });
+
+        // Undo character creation + CardApp files cleanly removes them
+        const revCreate = await ledger.revertTurn(owner, {
+            turnId: 'turn-char-create',
+            readResourceState: (r) => vfsCreate.readResourceState(r),
+            preflightResourceState: (p) => vfsCreate.preflightResourceState(p),
+            applyResourceState: (p) => vfsCreate.applyResourceState(p),
+        });
+        expect(revCreate.ok).toBe(true);
+        expect(await vfsCreate.exists(`/character/by-avatar/${createdAv}/card.json`)).toBe(false);
+
+        // 2. Explicit character create + atomic mv rename + Trash-backed delete (character, chat, group) pinned across TTL sweep + TurnLedger restore
+        const headless = createVfs({ activeTabContext: null });
+        await headless.writeFile('/character/by-avatar/BetaHero.png/card.json', JSON.stringify({
+            name: 'BetaHero',
+            data: { name: 'BetaHero', description: 'Ready to move' },
+        }));
+        await headless.writeFile('/character/by-avatar/BetaHero.png/card-app/app.js', 'console.log("beta");');
+        await headless.writeFile('/chats/by-character/BetaHero.png/beta-chat/floors.jsonl', JSON.stringify({
+            name: 'BetaHero',
+            is_user: false,
+            mes: 'Hi from Beta!',
+        }) + '\n');
+
+        await headless.mv('/character/by-avatar/BetaHero.png', '/character/by-avatar/GammaHero.png');
+        expect(await headless.exists('/character/by-avatar/BetaHero.png')).toBe(false);
+        expect(await headless.exists('/character/by-avatar/GammaHero.png/card.json')).toBe(true);
+        expect(await headless.readFile('/character/by-avatar/GammaHero.png/card-app/app.js')).toBe('console.log("beta");');
+        expect(await headless.readdir('/chats/by-character/GammaHero.png')).toContain('beta-chat');
+
+        // Also prepare a chat & a group for Trash-backed deletion
+        await headless.writeFile(`/chats/by-character/${avatarName}/trash-me-chat/floors.jsonl`, JSON.stringify({
+            name: 'Alice',
+            is_user: false,
+            mes: 'Keep me in trash!',
+        }) + '\n');
+        const createdGroup = await headless.writeFile('/groups/by-id/new.json', JSON.stringify({
+            name: 'Trashable Group',
+            members: [avatarName],
+        }));
+        const trashGroupId = createdGroup.id;
+
+        ledger.beginTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-trash-del' });
+        const vfsDel = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-trash-del' });
+        await expect(vfsDel.rm('/character/by-avatar/GammaHero.png')).rejects.toThrow(/EISDIR/);
+        await vfsDel.rm('/character/by-avatar/GammaHero.png', { recursive: true });
+        await vfsDel.rm(`/chats/by-character/${avatarName}/trash-me-chat`, { recursive: true });
+        await vfsDel.rm(`/groups/by-id/${trashGroupId}.json`);
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-trash-del' });
+
+        expect(await headless.exists('/character/by-avatar/GammaHero.png')).toBe(false);
+        expect(await headless.exists(`/chats/by-character/${avatarName}/trash-me-chat`)).toBe(false);
+        expect(await headless.exists(`/groups/by-id/${trashGroupId}.json`)).toBe(false);
+
+        // Pinned Trash entries survive far-future TTL sweep!
+        const sweepRes = await sweepExpiredTrashEntries(tempRoot, { now: () => Date.now() + 24 * 60 * 60 * 1000 });
+        expect(sweepRes.removed).toBe(0);
+
+        // TurnLedger Undo restores character (+ CardApp + chats), solo chat, and group atomically
+        const revDel = await ledger.revertTurn(owner, {
+            turnId: 'turn-trash-del',
+            readResourceState: (r) => vfsDel.readResourceState(r),
+            preflightResourceState: (p) => vfsDel.preflightResourceState(p),
+            applyResourceState: (p) => vfsDel.applyResourceState(p),
+        });
+        expect(revDel.ok).toBe(true);
+        expect(await headless.exists('/character/by-avatar/GammaHero.png/card.json')).toBe(true);
+        expect(await headless.readFile('/character/by-avatar/GammaHero.png/card-app/app.js')).toBe('console.log("beta");');
+        expect(await headless.readdir('/chats/by-character/GammaHero.png')).toContain('beta-chat');
+        expect(JSON.parse(await headless.readFile(`/chats/by-character/${avatarName}/trash-me-chat/floors/0.json`)).mes).toBe('Keep me in trash!');
+        expect(JSON.parse(await headless.readFile(`/groups/by-id/${trashGroupId}.json`)).name).toBe('Trashable Group');
+
+        // 3. Worldbook atomic mv rename (cascades bound card + globalSelect) + TurnLedger Undo
+        await saveWorldInfo(owner, 'OldLore', { entries: { 0: { uid: 0, key: ['dragon'], content: 'Fire', disable: false } } });
+        const gammaCard = JSON.parse(await headless.readFile('/character/by-avatar/GammaHero.png/card.json'));
+        gammaCard.data.extensions = { ...(gammaCard.data.extensions || {}), world: 'OldLore' };
+        await headless.writeFile('/character/by-avatar/GammaHero.png/card.json', JSON.stringify(gammaCard));
+        await headless.writeFile('/settings/world_info_global_select.json', JSON.stringify(['OldLore']));
+
+        ledger.beginTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-wb-mv' });
+        const vfsWb = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-wb-mv' });
+        await vfsWb.mv('/worldbooks/all/OldLore', '/worldbooks/all/NewLore');
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-wb-mv' });
+
+        expect(await headless.exists('/worldbooks/all/OldLore')).toBe(false);
+        expect(await headless.exists('/worldbooks/all/NewLore/entries/0.json')).toBe(true);
+        expect(JSON.parse(await headless.readFile('/character/by-avatar/GammaHero.png/card.json')).data.extensions.world).toBe('NewLore');
+        expect(JSON.parse(await headless.readFile('/settings/world_info_global_select.json'))).toEqual(['NewLore']);
+
+        const revWb = await ledger.revertTurn(owner, {
+            turnId: 'turn-wb-mv',
+            readResourceState: (r) => vfsWb.readResourceState(r),
+            preflightResourceState: (p) => vfsWb.preflightResourceState(p),
+            applyResourceState: (p) => vfsWb.applyResourceState(p),
+        });
+        expect(revWb.ok).toBe(true);
+        expect(await headless.exists('/worldbooks/all/OldLore/entries/0.json')).toBe(true);
+        expect(await headless.exists('/worldbooks/all/NewLore')).toBe(false);
+        expect(JSON.parse(await headless.readFile('/character/by-avatar/GammaHero.png/card.json')).data.extensions.world).toBe('OldLore');
+        expect(JSON.parse(await headless.readFile('/settings/world_info_global_select.json'))).toEqual(['OldLore']);
+
+        // 4. Remaining /settings/ slices: world_info.json, tags.json, persona.json, generation.json, moving_ui/<name>.json + Undo
+        const settingsList = await headless.readdir('/settings');
+        for (const expected of ['world_info.json', 'tags.json', 'persona.json', 'generation.json', 'moving_ui']) {
+            expect(settingsList).toContain(expected);
+        }
+
+        ledger.beginTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-settings-p3' });
+        const vfsSet = createVfs({ activeTabContext: null, turnLedger: ledger, turnId: 'turn-settings-p3' });
+
+        await vfsSet.writeFile('/settings/world_info.json', JSON.stringify({ world_info_depth: 7, world_info_budget: 33 }));
+        // Nested world_info.globalSelect must stay intact
+        expect(JSON.parse(await vfsSet.readFile('/settings/world_info_global_select.json'))).toEqual(['OldLore']);
+        expect(JSON.parse(await vfsSet.readFile('/settings/world_info.json')).world_info_depth).toBe(7);
+
+        await vfsSet.writeFile('/settings/tags.json', JSON.stringify({
+            tags: [{ id: 't1', name: 'Sci-Fi' }],
+            tag_map: { [avatarName]: ['t1'] },
+        }));
+        expect(JSON.parse(await vfsSet.readFile('/settings/tags.json')).tags[0].name).toBe('Sci-Fi');
+
+        await vfsSet.writeFile('/settings/persona.json', JSON.stringify({
+            user_avatar: 'hero.png',
+            personas: { 'hero.png': 'Commander' },
+            persona_descriptions: { 'hero.png': { description: 'Starship captain', position: 0 } },
+            default_persona: 'hero.png',
+        }));
+        const personaAfter = JSON.parse(await vfsSet.readFile('/settings/persona.json'));
+        expect(personaAfter.user_avatar).toBe('hero.png');
+        expect(personaAfter.personas['hero.png']).toBe('Commander');
+
+        await vfsSet.writeFile('/settings/generation.json', JSON.stringify({ amount_gen: 512, max_context: 8192 }));
+        expect(JSON.parse(await vfsSet.readFile('/settings/generation.json')).amount_gen).toBe(512);
+
+        await vfsSet.writeFile('/settings/moving_ui/Compact.json', JSON.stringify({ sheld: { width: '60vw' } }));
+        expect(await vfsSet.readdir('/settings/moving_ui')).toContain('Compact.json');
+        expect(JSON.parse(await vfsSet.readFile('/settings/moving_ui/Compact.json')).sheld.width).toBe('60vw');
+
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p3', turnId: 'turn-settings-p3' });
+        const revSet = await ledger.revertTurn(owner, {
+            turnId: 'turn-settings-p3',
+            readResourceState: (r) => vfsSet.readResourceState(r),
+            preflightResourceState: (p) => vfsSet.preflightResourceState(p),
+            applyResourceState: (p) => vfsSet.applyResourceState(p),
+        });
+        expect(revSet.ok).toBe(true);
+        expect(await headless.exists('/settings/moving_ui/Compact.json')).toBe(false);
+        expect(JSON.parse(await headless.readFile('/settings/tags.json')).tags).toEqual([]);
+        expect(JSON.parse(await headless.readFile('/settings/persona.json')).user_avatar).toBe('');
+    });
+
+    test('/assets/{fonts,backgrounds,avatars,sprites} binary VFS with bash cp from /attachments and character avatar.png swap preserving V2 metadata', async () => {
+        const ledger = createTurnLedgerManager();
+
+        // Prepare realistic attachment files on disk (a WOFF2-header font + a real PNG image from default avatar)
+        const fontAttachmentPath = path.join(fixturesRoot, 'DreamSerif.woff2');
+        const fakeWoff2 = Buffer.from([0x77, 0x4f, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+        fs.writeFileSync(fontAttachmentPath, fakeWoff2);
+
+        const portraitAttachmentPath = path.join(fixturesRoot, 'portrait.png');
+        const defaultAvatarPng = fs.readFileSync(path.join(REPO_ROOT, 'public', 'img', 'ai4.png'));
+        fs.writeFileSync(portraitAttachmentPath, defaultAvatarPng);
+
+        const attachments = [
+            { virtualName: 'DreamSerif.woff2', realTarget: fontAttachmentPath, size: fakeWoff2.length },
+            { virtualName: 'portrait.png', realTarget: portraitAttachmentPath, size: defaultAvatarPng.length },
+        ];
+
+        // Seed character custom description so we verify avatar.png swap preserves embedded V2 metadata
+        const baseVfs = createVfs({ activeTabContext: null, attachments });
+        const cardBefore = JSON.parse(await baseVfs.readFile(`/character/by-avatar/${avatarName}/card.json`));
+        cardBefore.data.description = 'Preserve this exact V2 description across avatar swap';
+        await baseVfs.writeFile(`/character/by-avatar/${avatarName}/card.json`, JSON.stringify(cardBefore));
+
+        ledger.beginTurn(owner, { sessionId: 'sess-p4', turnId: 'turn-assets-1' });
+        const vfs = createVfs({ activeTabContext: null, attachments, turnLedger: ledger, turnId: 'turn-assets-1' });
+        const bash = new Bash({ fs: vfs });
+
+        // 1. Natural bash `cp` from /attachments to /assets/fonts/ invokes uploadFont & populates catalog.json
+        const cpFont = await bash.exec('cp /attachments/DreamSerif.woff2 /assets/fonts/DreamSerif.woff2');
+        expect(cpFont.exitCode).toBe(0);
+
+        const fontCatalog = JSON.parse(await vfs.readFile('/assets/fonts/catalog.json'));
+        expect(fontCatalog).toHaveLength(1);
+        expect(fontCatalog[0].name).toBe('DreamSerif');
+        expect(fontCatalog[0].format).toBe('woff2');
+        expect(fontCatalog[0].family).toMatch(/^LukerFont_f_/);
+        const fontFile = fontCatalog[0].file;
+        expect(await vfs.readdir('/assets/fonts')).toContain(fontFile);
+
+        // Invalid binary rejected by uploadFont magic-byte check
+        await expect(vfs.writeFile('/assets/fonts/Bad.woff2', Buffer.from('not-a-font'))).rejects.toThrow();
+
+        // Font display rename via mv
+        await vfs.mv(`/assets/fonts/${fontFile}`, '/assets/fonts/DreamSerifRenamed');
+        const renamedCatalog = JSON.parse(await vfs.readFile('/assets/fonts/catalog.json'));
+        expect(renamedCatalog[0].name).toBe('DreamSerifRenamed');
+
+        // 2. Backgrounds (with subfolder), avatars, and sprites binary CRUD + mv
+        await vfs.mkdir('/assets/backgrounds/scifi', { recursive: true });
+        const cpBg = await bash.exec('cp /attachments/portrait.png /assets/backgrounds/scifi/bridge.png');
+        expect(cpBg.exitCode).toBe(0);
+        expect(await vfs.readdir('/assets/backgrounds/scifi')).toContain('bridge.png');
+        await vfs.mv('/assets/backgrounds/scifi/bridge.png', '/assets/backgrounds/scifi/deck.png');
+        expect(await vfs.exists('/assets/backgrounds/scifi/deck.png')).toBe(true);
+        expect(await vfs.exists('/assets/backgrounds/scifi/bridge.png')).toBe(false);
+
+        const cpUserAv = await bash.exec('cp /attachments/portrait.png /assets/avatars/player.png');
+        expect(cpUserAv.exitCode).toBe(0);
+        expect(await vfs.readdir('/assets/avatars')).toContain('player.png');
+
+        await vfs.mkdir('/assets/sprites/Alice', { recursive: true });
+        const cpSprite = await bash.exec('cp /attachments/portrait.png /assets/sprites/Alice/joy.png');
+        expect(cpSprite.exitCode).toBe(0);
+        expect(await vfs.readdir('/assets/sprites')).toContain('Alice');
+        // Character card PNGs in characters/ root must never leak into /assets/sprites listing
+        expect(await vfs.readdir('/assets/sprites')).not.toContain(avatarName);
+        expect(await vfs.readdir('/assets/sprites/Alice')).toContain('joy.png');
+
+        // 3. Character avatar.png binary swap via bash cp preserves embedded V2 character JSON
+        const cpCharAv = await bash.exec(`cp /attachments/portrait.png /character/by-avatar/${avatarName}/avatar.png`);
+        expect(cpCharAv.exitCode).toBe(0);
+        const cardAfterSwap = JSON.parse(await vfs.readFile(`/character/by-avatar/${avatarName}/card.json`));
+        expect(cardAfterSwap.data.description).toBe('Preserve this exact V2 description across avatar swap');
+        const swappedBuf = await vfs.readFileBuffer(`/character/by-avatar/${avatarName}/avatar.png`);
+        expect(swappedBuf.byteLength).toBeGreaterThan(0);
+
+        await ledger.finalizeTurn(owner, { sessionId: 'sess-p4', turnId: 'turn-assets-1' });
+
+        // 4. TurnLedger Undo cleans up uploaded font, background, avatar, sprite, and restores original avatar PNG
+        const revAssets = await ledger.revertTurn(owner, {
+            turnId: 'turn-assets-1',
+            readResourceState: (r) => vfs.readResourceState(r),
+            preflightResourceState: (p) => vfs.preflightResourceState(p),
+            applyResourceState: (p) => vfs.applyResourceState(p),
+        });
+        expect(revAssets.ok).toBe(true);
+        expect(JSON.parse(await baseVfs.readFile('/assets/fonts/catalog.json'))).toEqual([]);
+        expect(await baseVfs.exists('/assets/backgrounds/scifi/deck.png')).toBe(false);
+        expect(await baseVfs.exists('/assets/avatars/player.png')).toBe(false);
+        expect(await baseVfs.exists('/assets/sprites/Alice/joy.png')).toBe(false);
+        expect(JSON.parse(await baseVfs.readFile(`/character/by-avatar/${avatarName}/card.json`)).data.description)
+            .toBe('Preserve this exact V2 description across avatar swap');
     });
 });

@@ -523,6 +523,10 @@ import {
     formatCharacterAvatar as formatCharacterAvatarImpl,
 } from './scripts/messages/renderer.js';
 import {
+    extractMathPlaceholders,
+    restoreMathPlaceholders,
+} from './scripts/lib/markdown-renderer.js';
+import {
     clearPerSwipeExtraFields,
     createSwipeController,
     ensureSwipes as ensureSwipesImpl,
@@ -1345,10 +1349,10 @@ async function runFirstLoadInit() {
         {
             name: 'enhanceHighFrequencyPanelSelects',
             run: () => {
-                enhanceContainerSelects(document.getElementById('user-settings-block'), {
+                registerDeferredDrawerSelects('user-settings-block', {
                     options: { translate },
                 });
-                enhanceContainerSelects(document.getElementById('rm_api_block'), {
+                registerDeferredDrawerSelects('rm_api_block', {
                     excludeSelector: '#featherless_model',
                     options: { translate },
                 });
@@ -2246,6 +2250,8 @@ const messageRenderer = createMessageRenderer({
     get regex_placement() { return regex_placement; },
     get getRegexedString() { return getRegexedString; },
     fixMarkdown,
+    extractMathPlaceholders,
+    restoreMathPlaceholders,
     canUseNegativeLookbehind,
     escapeHtml,
     escapeRegex,
@@ -6432,6 +6438,9 @@ export async function displayPastChats(hightlightNames = []) {
 }
 
 export function selectRightMenuWithAnimation(selectedMenuId) {
+    if (selectedMenuId) {
+        ensureDrawerSelectsEnhanced(selectedMenuId);
+    }
     const displayModes = {
         'rm_group_chats_block': 'flex',
         'rm_api_block': 'grid',
@@ -6892,6 +6901,71 @@ function doDrawerOpenClick() {
 }
 
 /**
+ * Deferred select-enhancement registry for top-level settings drawers that start collapsed.
+ * Each drawer is enhanced once on its first reveal (synchronously on click/programmatic open,
+ * or via a one-shot class observer if revealed by direct DOM class mutation).
+ * @type {Map<string, { config: object, observer: MutationObserver | null }>}
+ */
+const deferredDrawerSelectRegistry = new Map();
+
+function isDrawerRevealed(drawerEl) {
+    if (!(drawerEl instanceof HTMLElement)) {
+        return false;
+    }
+    return drawerEl.classList.contains('openDrawer') || !drawerEl.classList.contains('closedDrawer');
+}
+
+function ensureDrawerSelectsEnhanced(drawerOrId) {
+    const id = typeof drawerOrId === 'string'
+        ? drawerOrId.replace(/^#/, '')
+        : drawerOrId?.id;
+    if (!id) {
+        return false;
+    }
+    const entry = deferredDrawerSelectRegistry.get(id);
+    if (!entry) {
+        return false;
+    }
+    deferredDrawerSelectRegistry.delete(id);
+    entry.observer?.disconnect();
+    const targetEl = (drawerOrId instanceof HTMLElement && drawerOrId.id === id)
+        ? drawerOrId
+        : document.getElementById(id);
+    if (!targetEl) {
+        return false;
+    }
+    enhanceContainerSelects(targetEl, entry.config);
+    return true;
+}
+
+function registerDeferredDrawerSelects(id, config) {
+    const drawerEl = document.getElementById(id);
+    if (!drawerEl) {
+        return;
+    }
+    const existing = deferredDrawerSelectRegistry.get(id);
+    if (existing) {
+        existing.observer?.disconnect();
+        deferredDrawerSelectRegistry.delete(id);
+    }
+    if (isDrawerRevealed(drawerEl)) {
+        enhanceContainerSelects(drawerEl, config);
+        return;
+    }
+    const entry = { config, observer: null };
+    if (typeof MutationObserver === 'function') {
+        const observer = new MutationObserver(() => {
+            if (isDrawerRevealed(drawerEl)) {
+                ensureDrawerSelectsEnhanced(drawerEl);
+            }
+        });
+        observer.observe(drawerEl, { attributes: true, attributeFilter: ['class'] });
+        entry.observer = observer;
+    }
+    deferredDrawerSelectRegistry.set(id, entry);
+}
+
+/**
  * Event handler to open or close a navbar drawer when a navbar icon is clicked.
  * Handles click events on .drawer-toggle elements.
  * @returns {Promise<void>}
@@ -6903,6 +6977,7 @@ export async function doNavbarIconClick() {
     const targetDrawerID = $(this).parent().find('.drawer-content').attr('id');
 
     if (!drawerWasOpenAlready) {
+        ensureDrawerSelectsEnhanced(targetDrawerID);
         const { drawers: openDrawers, icons: openIcons } = collectClosableOpenDrawersAndIcons({ isMobileDevice: isMobile() });
         for (const iconEl of openIcons) {
             $(iconEl).toggleClass('closedIcon openIcon');

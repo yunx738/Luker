@@ -48,10 +48,18 @@ describe('ai-bridge targeted live cache rehydration', () => {
             invalidateWorldInfoListResourceReads: jest.fn(),
             reconcileServerSettingsDelta: jest.fn(),
             invalidateCharacterResource: jest.fn(async () => {}),
+            refreshCharacterList: jest.fn(async () => {}),
             refreshCharacter: jest.fn(async () => {}),
             refreshCharacterBoundPreset: jest.fn(async () => {}),
             refreshPreset: jest.fn(async () => {}),
             renamePreset: jest.fn(async () => {}),
+            refreshTheme: jest.fn(async () => {}),
+            refreshPowerUserUi: jest.fn(async () => {}),
+            refreshWorldInfoSettingsUi: jest.fn(async () => {}),
+            refreshOpenAiSettingsUi: jest.fn(async () => {}),
+            refreshFonts: jest.fn(async () => {}),
+            refreshBackgrounds: jest.fn(async () => {}),
+            refreshAvatars: jest.fn(async () => {}),
             worldInfoCache,
             updateWorldInfoList: jest.fn(async () => {}),
             getOpenWorldInfoEditorBook: jest.fn(() => 'LoreBookA'),
@@ -64,6 +72,7 @@ describe('ai-bridge targeted live cache rehydration', () => {
             emitEvent: jest.fn(async () => {}),
             eventTypes: {
                 SETTINGS_UPDATED: 'settings_updated',
+                WORLDINFO_SETTINGS_UPDATED: 'worldinfo_settings_updated',
                 PRESET_CHANGED: 'preset_changed',
                 PRESET_RENAMED: 'preset_renamed',
                 PRESET_DELETED: 'preset_deleted',
@@ -659,6 +668,45 @@ describe('ai-bridge targeted live cache rehydration', () => {
         expect(deps.worldInfoCache.has('LoreBookA')).toBe(true);
     });
 
+    test('rehydrates theme activation/edit, admin_config, WI/OpenAI settings deltas, comfy workflows, and skills without page reload', async () => {
+        const sdApi = { refreshComfyWorkflows: jest.fn(async () => {}) };
+        const wbApi = { notify: jest.fn() };
+        const deps = makeDeps({
+            getExtensionApi: jest.fn((name) => {
+                if (name === 'sd') return sdApi;
+                if (name === 'workbench') return wbApi;
+                return null;
+            }),
+        });
+        const themeDelta = [{ op: 'replace', path: '/power_user/theme', value: 'MyTheme' }];
+        const wiDelta = [{ op: 'replace', path: '/world_info_settings/world_info_depth', value: 6 }];
+        const oaiDelta = [{ op: 'replace', path: '/oai_settings/temp_openai', value: 0.9 }];
+
+        const out = await rehydrateMutations([
+            { domain: 'theme', target: { name: 'MyTheme', source: 'user' }, action: 'activate', settingsDelta: { operations: themeDelta } },
+            { domain: 'settings', target: 'world_info', action: 'write', settingsDelta: { operations: wiDelta } },
+            { domain: 'settings', target: 'chat_completion', action: 'write', settingsDelta: { operations: oaiDelta } },
+            { domain: 'comfy_workflow', target: 'flux', action: 'write' },
+            { domain: 'skill', target: 'workbench/demo/SKILL.md', action: 'write' },
+            { domain: 'admin_config', target: 'config.yaml', action: 'write' },
+        ], deps);
+
+        expect(out.errors).toEqual([]);
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/themes/');
+        expect(deps.refreshTheme).toHaveBeenCalledWith({
+            action: 'activate',
+            name: 'MyTheme',
+            newName: '',
+            source: 'user',
+        });
+        expect(deps.refreshPowerUserUi).not.toHaveBeenCalled();
+        expect(deps.refreshWorldInfoSettingsUi).toHaveBeenCalledWith(wiDelta);
+        expect(deps.emitEvent).toHaveBeenCalledWith('worldinfo_settings_updated');
+        expect(deps.refreshOpenAiSettingsUi).toHaveBeenCalledWith(oaiDelta);
+        expect(sdApi.refreshComfyWorkflows).toHaveBeenCalledTimes(1);
+        expect(wbApi.notify).toHaveBeenCalledTimes(1);
+    });
+
     test('rehydrates memory_graph store reload and incremental vector sync', async () => {
         const deps = makeDeps();
 
@@ -762,6 +810,56 @@ describe('ai-bridge targeted live cache rehydration', () => {
             body: { temperature: 1.4, max_tokens: 2048 },
         });
         expect(emitEvent).toHaveBeenCalledWith('character_edited', { detail: { avatar: 'Alice.png' } });
+    });
+
+    test('rehydrates card_app, character lifecycle (create/rename/delete), worldbook rename, and moving_ui', async () => {
+        const cardAppApi = {
+            isActive: jest.fn(() => true),
+            getCharId: jest.fn(() => 'Alice'),
+            reloadCardApp: jest.fn(async () => {}),
+        };
+        const deps = makeDeps({
+            getExtensionApi: jest.fn((name) => (name === 'card-app' ? cardAppApi : null)),
+            getOpenWorldInfoEditorBook: jest.fn(() => 'NewBook'),
+        });
+
+        const out = await rehydrateMutations([
+            { domain: 'card_app', target: { avatar: 'Alice.png', charId: 'Alice', path: 'index.html' }, action: 'write' },
+            { domain: 'character', target: { avatar: 'Old.png', newAvatar: 'New.png' }, action: 'rename' },
+            { domain: 'worldbook', target: { name: 'LoreBookA', newName: 'NewBook' }, action: 'rename' },
+            { domain: 'moving_ui', target: 'Compact', action: 'write' },
+        ], deps);
+
+        expect(out.errors).toEqual([]);
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/card-apps/');
+        expect(cardAppApi.reloadCardApp).toHaveBeenCalledTimes(1);
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/characters/');
+        expect(deps.invalidateCharacterResource).toHaveBeenCalledWith('Old.png');
+        expect(deps.invalidateCharacterResource).toHaveBeenCalledWith('New.png');
+        expect(deps.refreshCharacterList).toHaveBeenCalledTimes(1);
+        expect(deps.invalidateWorldInfoResourceReads).toHaveBeenCalledWith('LoreBookA');
+        expect(deps.invalidateWorldInfoResourceReads).toHaveBeenCalledWith('NewBook');
+        expect(deps.reloadWorldInfoEditor).toHaveBeenCalledWith('NewBook', false);
+        expect(deps.emitEvent).toHaveBeenCalledWith('settings_updated');
+    });
+
+    test('rehydrates fonts, backgrounds, avatars, and sprites asset mutations', async () => {
+        const deps = makeDeps();
+        const out = await rehydrateMutations([
+            { domain: 'fonts', target: 'f_abc123', action: 'create' },
+            { domain: 'backgrounds', target: 'scifi/deck.png', action: 'create' },
+            { domain: 'avatars', target: 'player.png', action: 'create' },
+            { domain: 'sprites', target: 'Alice', action: 'create' },
+        ], deps);
+
+        expect(out.errors).toEqual([]);
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/fonts/');
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/backgrounds/');
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/avatars/');
+        expect(deps.invalidateResourceReadsByPrefix).toHaveBeenCalledWith('/api/sprites/');
+        expect(deps.refreshFonts).toHaveBeenCalledTimes(1);
+        expect(deps.refreshBackgrounds).toHaveBeenCalledTimes(1);
+        expect(deps.refreshAvatars).toHaveBeenCalledTimes(1);
     });
 });
 

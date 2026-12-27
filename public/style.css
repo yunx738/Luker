@@ -153,6 +153,10 @@ html {
     -webkit-transform: translateZ(0);
     -webkit-backface-visibility: hidden;
     -webkit-perspective: 1000;
+    /* Keep root at full viewport width so transient position: fixed toggles
+       on mobile resize do not shrink-to-fit the transformed containing block
+       to 0px and clip fixed/scroll descendants out of view. */
+    width: 100%;
     /* Keep root viewport non-scrollable so programmatic scrollIntoView/focus
        cannot shift fixed overlays off-screen when body has overflow: hidden. */
     overflow: hidden;
@@ -661,6 +665,15 @@ input[type='checkbox']:focus-visible {
 .mes_reasoning pre code[data-code-wrap="off"] {
     white-space: pre;
     overflow-wrap: normal;
+}
+
+.mes_text .katex-display,
+.mes_reasoning .katex-display {
+    overflow-x: auto;
+    overflow-y: hidden;
+    max-width: 100%;
+    margin: 0.6em 0;
+    padding: 0.2em 0;
 }
 
 .mes_text img:not(.mes_img),
@@ -1530,6 +1543,26 @@ body .panelControlBar {
     width: 100%;
     color: var(--SmartThemeBodyColor);
     position: relative;
+}
+
+/* Prevent column flex shrinking from collapsing off-screen messages whose
+ * content-visibility: auto applies size containment (min-height: auto -> 0). */
+#chat > .mes {
+    flex-shrink: 0;
+}
+
+/* Defer off-screen layout and paint for historical chat messages while keeping
+ * the active tail, animated swipes, search targets, editors, and open action
+ * menus uncontained. */
+#chat > .mes:where(:not(.last_mes):not(.slide):not(.chat_tools_match_active)) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 180px;
+}
+
+#chat > .mes:has(.edit_textarea),
+#chat > .mes:has(.reasoning_edit_textarea),
+#chat > .mes:has(.extraMesButtons.visible) {
+    content-visibility: visible;
 }
 
 #chat .mes.selected {

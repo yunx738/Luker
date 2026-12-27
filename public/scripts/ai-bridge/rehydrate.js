@@ -437,6 +437,38 @@ async function resolveRuntimeDeps(overrides = {}) {
         return scriptMod;
     };
 
+    let powerUserMod = null;
+    const ensurePowerUserMod = async () => {
+        if (!powerUserMod) {
+            powerUserMod = await import('../power-user.js');
+        }
+        return powerUserMod;
+    };
+
+    let fontLibraryMod = null;
+    const ensureFontLibraryMod = async () => {
+        if (!fontLibraryMod) {
+            fontLibraryMod = await import('../font-library.js');
+        }
+        return fontLibraryMod;
+    };
+
+    let backgroundsMod = null;
+    const ensureBackgroundsMod = async () => {
+        if (!backgroundsMod) {
+            backgroundsMod = await import('../backgrounds.js');
+        }
+        return backgroundsMod;
+    };
+
+    let personasMod = null;
+    const ensurePersonasMod = async () => {
+        if (!personasMod) {
+            personasMod = await import('../personas.js');
+        }
+        return personasMod;
+    };
+
     const getOpenaiMod = async () => overrides.openaiMod || (await ensureOpenaiMod());
 
     const selectSelectedCharacter = overrides.selectSelectedCharacter || (async (chid, options = { switchMenu: false }) => {
@@ -495,6 +527,11 @@ async function resolveRuntimeDeps(overrides = {}) {
         reconcileServerSettingsDelta: overrides.reconcileServerSettingsDelta
             || ((ops) => ctx?.reconcileServerSettingsDelta?.(ops)),
         invalidateCharacterResource: overrides.invalidateCharacterResource || invalidateCharacterResource,
+        refreshCharacterList: overrides.refreshCharacterList || (async () => {
+            if (typeof ctx?.getCharacters === 'function') {
+                await ctx.getCharacters();
+            }
+        }),
         refreshCharacter: overrides.refreshCharacter || (async (avatar) => {
             if (!avatar || typeof ctx?.getOneCharacter !== 'function') return;
             const selected = ctx?.presets?.getSelected?.('openai');
@@ -685,6 +722,35 @@ async function resolveRuntimeDeps(overrides = {}) {
             const mod = await ensureWorldInfoMod();
             mod.reloadEditor?.(bookName, loadIfNotSelected);
         }),
+        refreshWorldInfoSettingsUi: overrides.refreshWorldInfoSettingsUi || (async (ops = []) => {
+            const mod = await ensureWorldInfoMod();
+            mod.rehydrateWorldInfoSettingsFromDelta?.(ops);
+            await mod.updateWorldInfoList?.();
+        }),
+        refreshTheme: overrides.refreshTheme || (async (info) => {
+            const mod = await ensurePowerUserMod();
+            await mod.rehydrateThemeFromServer?.(info);
+        }),
+        refreshPowerUserUi: overrides.refreshPowerUserUi || (async (ops = []) => {
+            const mod = await ensurePowerUserMod();
+            await mod.rehydratePowerUserFromSettingsDelta?.(ops);
+        }),
+        refreshOpenAiSettingsUi: overrides.refreshOpenAiSettingsUi || (async () => {
+            const mod = await ensureOpenaiMod();
+            mod.syncOpenAiSettingsControlsFromMemory?.();
+        }),
+        refreshFonts: overrides.refreshFonts || (async () => {
+            const mod = await ensureFontLibraryMod();
+            await mod.refreshUserFonts?.();
+        }),
+        refreshBackgrounds: overrides.refreshBackgrounds || (async () => {
+            const mod = await ensureBackgroundsMod();
+            await mod.getBackgrounds?.();
+        }),
+        refreshAvatars: overrides.refreshAvatars || (async () => {
+            const mod = await ensurePersonasMod();
+            await mod.getUserAvatars?.(true);
+        }),
         invalidateFloorStateCache: overrides.invalidateFloorStateCache || invalidateFloorStateCache,
         isGenerationInFlight: overrides.isGenerationInFlight
             || (() => Boolean(
@@ -730,9 +796,12 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
     const errors = [];
 
     let shouldEmitSettingsUpdated = false;
+    let shouldEmitWorldInfoSettingsUpdated = false;
     let shouldRefreshRegexPanel = false;
     let shouldReloadCurrentChat = false;
     let reloadCurrentChatKey = '';
+    const touchedSettingsDeltaOps = [];
+    let sawThemeMutation = false;
     const editedCharacterAvatars = new Set();
     const presetEventsToEmit = new Map();
     const presetRenamedEventsToEmit = new Map();
@@ -753,6 +822,7 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
             if (typeof deps.reconcileServerSettingsDelta === 'function') {
                 deps.reconcileServerSettingsDelta(deltaOps);
             }
+            touchedSettingsDeltaOps.push(...deltaOps);
             shouldEmitSettingsUpdated = true;
         }
     };
@@ -772,8 +842,11 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
                 case 'regex_global': {
                     deps.invalidateResourceReadsByPrefix('/api/settings/');
                     const deltaOps = extractDeltaOps(mutation.settingsDelta);
-                    if (deltaOps.length > 0 && typeof deps.reconcileServerSettingsDelta === 'function') {
-                        deps.reconcileServerSettingsDelta(deltaOps);
+                    if (deltaOps.length > 0) {
+                        if (typeof deps.reconcileServerSettingsDelta === 'function') {
+                            deps.reconcileServerSettingsDelta(deltaOps);
+                        }
+                        touchedSettingsDeltaOps.push(...deltaOps);
                     }
                     shouldEmitSettingsUpdated = true;
                     if (
@@ -784,6 +857,31 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
                     ) {
                         shouldRefreshRegexPanel = true;
                     }
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'theme': {
+                    deps.invalidateResourceReadsByPrefix('/api/themes/');
+                    applyEmbeddedSettingsDelta(mutation);
+                    sawThemeMutation = true;
+                    const themeTarget = target && typeof target === 'object'
+                        ? {
+                            action: action || 'write',
+                            name: String(target.name || '').trim(),
+                            newName: String(target.newName || '').trim(),
+                            source: target.source ? String(target.source).trim() : undefined,
+                        }
+                        : {
+                            action: action || 'write',
+                            name: typeof target === 'string' ? target.trim() : '',
+                        };
+                    await deps.refreshTheme?.(themeTarget);
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'admin_config': {
                     applied.push(domain);
                     break;
                 }
@@ -811,12 +909,40 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
 
                 case 'comfy_workflow': {
                     deps.invalidateResourceReadsByPrefix('/api/sd/');
+                    const sdApi = deps.getExtensionApi?.('sd');
+                    if (sdApi && typeof sdApi.refreshComfyWorkflows === 'function') {
+                        await sdApi.refreshComfyWorkflows();
+                    }
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'moving_ui': {
+                    deps.invalidateResourceReadsByPrefix('/api/settings/');
+                    shouldEmitSettingsUpdated = true;
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'card_app': {
+                    deps.invalidateResourceReadsByPrefix('/api/card-apps/');
+                    const cardAppApi = deps.getExtensionApi?.('card-app');
+                    const targetCharId = target && typeof target === 'object'
+                        ? String(target.charId || '').trim()
+                        : '';
+                    if (cardAppApi && typeof cardAppApi.reloadCardApp === 'function' && cardAppApi.isActive?.()) {
+                        const activeCharId = String(cardAppApi.getCharId?.() || '').trim();
+                        if (!targetCharId || !activeCharId || activeCharId === targetCharId) {
+                            await cardAppApi.reloadCardApp();
+                        }
+                    }
                     applied.push(domain);
                     break;
                 }
 
                 case 'group': {
                     deps.invalidateResourceReadsByPrefix('/api/groups/');
+                    applyEmbeddedSettingsDelta(mutation);
                     if (typeof deps.refreshGroups === 'function') {
                         await deps.refreshGroups();
                     }
@@ -825,8 +951,29 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
                 }
 
                 case 'character': {
+                    applyEmbeddedSettingsDelta(mutation);
                     const avatar = normalizeTargetAvatar(target);
-                    if (avatar) {
+                    const newAvatar = target && typeof target === 'object'
+                        ? String(target.newAvatar || '').trim()
+                        : '';
+                    if (action === 'create' || action === 'delete' || action === 'rename' || avatar === '*') {
+                        deps.invalidateResourceReadsByPrefix('/api/characters/');
+                        if (avatar && avatar !== '*') {
+                            await deps.invalidateCharacterResource(avatar);
+                        }
+                        if (newAvatar) {
+                            await deps.invalidateCharacterResource(newAvatar);
+                        }
+                        if (typeof deps.refreshCharacterList === 'function') {
+                            await deps.refreshCharacterList();
+                        }
+                        if (action === 'rename' && newAvatar) {
+                            editedCharacterAvatars.add(newAvatar);
+                        } else if (action === 'create' && avatar && avatar !== '*') {
+                            editedCharacterAvatars.add(avatar);
+                        }
+                        shouldRefreshRegexPanel = true;
+                    } else if (avatar) {
                         await deps.invalidateCharacterResource(avatar);
                         await deps.refreshCharacter(avatar);
                         editedCharacterAvatars.add(avatar);
@@ -938,15 +1085,27 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
 
                 case 'worldbook': {
                     const bookName = normalizeTargetBookName(target);
+                    const newBookName = target && typeof target === 'object'
+                        ? String(target.newName || '').trim()
+                        : '';
                     if (bookName) {
                         deps.invalidateWorldInfoResourceReads(bookName);
+                    }
+                    if (newBookName) {
+                        deps.invalidateWorldInfoResourceReads(newBookName);
                     }
                     deps.invalidateWorldInfoListResourceReads();
                     applyEmbeddedSettingsDelta(mutation);
                     await deps.evictWorldInfoCache(bookName);
+                    if (newBookName) {
+                        await deps.evictWorldInfoCache(newBookName);
+                    }
                     sawWorldbookMutation = true;
                     if (bookName) {
                         worldbooksToRefresh.add(bookName);
+                    }
+                    if (newBookName) {
+                        worldbooksToRefresh.add(newBookName);
                     }
                     applied.push(domain);
                     break;
@@ -973,6 +1132,9 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
                             }, deps, depsOverride);
                         }
                     } else if (domain === 'chat') {
+                        if (action === 'create' || action === 'rename' || action === 'delete') {
+                            deps.invalidateResourceReadsByPrefix('/api/chats/');
+                        }
                         deps.invalidateFloorStateCache(null);
                         if (isMatchingChat) {
                             if (deps.isGenerationInFlight()) {
@@ -1033,6 +1195,34 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
                 case 'skill':
                 case 'skills': {
                     deps.invalidateResourceReadsByPrefix('/api/skills/');
+                    deps.getExtensionApi?.('workbench')?.notify?.();
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'fonts': {
+                    deps.invalidateResourceReadsByPrefix('/api/fonts/');
+                    await deps.refreshFonts?.();
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'backgrounds': {
+                    deps.invalidateResourceReadsByPrefix('/api/backgrounds/');
+                    await deps.refreshBackgrounds?.();
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'avatars': {
+                    deps.invalidateResourceReadsByPrefix('/api/avatars/');
+                    await deps.refreshAvatars?.();
+                    applied.push(domain);
+                    break;
+                }
+
+                case 'sprites': {
+                    deps.invalidateResourceReadsByPrefix('/api/sprites/');
                     applied.push(domain);
                     break;
                 }
@@ -1092,6 +1282,66 @@ export async function rehydrateMutations(mutations, depsOverride = {}) {
             const message = err instanceof Error ? err.message : String(err);
             console.error('[ai-bridge/rehydrate] refreshRegexPanel failed:', err);
             errors.push({ domain: 'regex', error: message });
+        }
+    }
+
+    if (touchedSettingsDeltaOps.length > 0) {
+        const powerUserOps = touchedSettingsDeltaOps.filter((op) => {
+            const p = String(op?.path || '');
+            return p === '/power_user' || p.startsWith('/power_user/');
+        });
+        if (powerUserOps.length > 0 && !sawThemeMutation && typeof deps.refreshPowerUserUi === 'function') {
+            try {
+                await deps.refreshPowerUserUi(powerUserOps);
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                console.error('[ai-bridge/rehydrate] PowerUser UI refresh failed:', err);
+                errors.push({ domain: 'settings', error: message });
+            }
+        }
+
+        const worldInfoOps = touchedSettingsDeltaOps.filter((op) => {
+            const p = String(op?.path || '');
+            return p === '/world_info_settings'
+                || p.startsWith('/world_info_settings/')
+                || p === '/world_info'
+                || p.startsWith('/world_info/');
+        });
+        if (worldInfoOps.length > 0) {
+            shouldEmitWorldInfoSettingsUpdated = true;
+            if (typeof deps.refreshWorldInfoSettingsUi === 'function') {
+                try {
+                    await deps.refreshWorldInfoSettingsUi(worldInfoOps);
+                } catch (err) {
+                    const message = err instanceof Error ? err.message : String(err);
+                    console.error('[ai-bridge/rehydrate] WorldInfo settings UI refresh failed:', err);
+                    errors.push({ domain: 'settings', error: message });
+                }
+            }
+        }
+
+        const openAiOps = touchedSettingsDeltaOps.filter((op) => {
+            const p = String(op?.path || '');
+            return p === '/oai_settings' || p.startsWith('/oai_settings/') || p === '/main_api';
+        });
+        if (openAiOps.length > 0 && typeof deps.refreshOpenAiSettingsUi === 'function') {
+            try {
+                await deps.refreshOpenAiSettingsUi(openAiOps);
+            } catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                console.error('[ai-bridge/rehydrate] OpenAI settings UI refresh failed:', err);
+                errors.push({ domain: 'settings', error: message });
+            }
+        }
+    }
+
+    if (shouldEmitWorldInfoSettingsUpdated && deps.eventTypes?.WORLDINFO_SETTINGS_UPDATED) {
+        try {
+            await deps.emitEvent(deps.eventTypes.WORLDINFO_SETTINGS_UPDATED);
+        } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            console.error('[ai-bridge/rehydrate] WORLDINFO_SETTINGS_UPDATED emit failed:', err);
+            errors.push({ domain: 'settings', error: message });
         }
     }
 

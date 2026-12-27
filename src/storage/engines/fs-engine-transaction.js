@@ -18,11 +18,23 @@ import { assertConfinedPath } from '../path-confinement.js';
 import { assertDistinctFsDestinations } from '../path-identity.js';
 import { ConflictError, InvalidArgumentError, NotFoundError, UnreadableResourceError } from '../errors.js';
 import { chatHeaderWithIntegrity, normalizeChatTimestampMs, parseChatJson } from './chat-record.js';
+import {
+    SETTINGS_EXT_SECTION,
+    SETTINGS_ROOT_SECTION,
+    assembleSettingsDocument,
+    assembleWorldDocument,
+    extractChatMessageGenId,
+    extractChatMessageLukerGenId,
+    isPlainObject,
+    splitSettingsDocument,
+    splitWorldDocument,
+} from './doc-partition.js';
 import { STAGING_PREFIX } from '../../sync/staging.js';
 import { invalidateCurrentJsonFile, readCurrentJsonFileEntry, readSingletonJsonFileEntry, readSingletonJsonFile } from './current-json-file.js';
 import { jsonTypeOf } from './json-value.js';
-import { HAS_WASM } from '../../runtime-capabilities.js';
 import { ByteBoundedLruMap } from '../../util/byte-budget.js';
+import { computeServerMemoryBudgets } from '../../util/memory-budget.js';
+import { getNativeJsonEngine, mapNativeJsonlError } from '../../chats/jsonl-native.js';
 
 export class FsTransaction {
     constructor({ directoriesByHandle }) {
@@ -153,7 +165,7 @@ function registerChatHandler(tx) {
             throw new Error(`Cannot inspect chat entry at ${file}: ${error.code}`);
         }
     };
-    const readOwned = (key, file) => {
+    const readOwnedBytes = (key, file) => {
         const entry = statEntry(key, file);
         if (entry === null) return null;
         if (!entry.isFile()) throw new Error(`Unsafe chat entry at ${file}: expected a regular file without symbolic links`);
@@ -163,12 +175,17 @@ function registerChatHandler(tx) {
             const stat = fs.fstatSync(fd);
             if (!stat.isFile()) throw new Error('nonregular entry');
             const bytes = fs.readFileSync(fd);
-            return { raw: bytes.toString('utf8'), bytes, stat };
+            return { bytes, stat };
         } catch (error) {
             throw new Error(`Cannot read owned chat entry at ${file}: ${error.code ?? 'nonregular entry'}`);
         } finally {
             if (fd !== undefined) fs.closeSync(fd);
         }
+    };
+    const readOwned = (key, file) => {
+        const owned = readOwnedBytes(key, file);
+        if (owned === null) return null;
+        return { raw: owned.bytes.toString('utf8'), bytes: owned.bytes, stat: owned.stat };
     };
     // Publish a complete owned file without replacing a late-arriving entry.
     const createOnly = (key, file, content, updatedAt, { requireEmptyState = false } = {}) => {
@@ -501,6 +518,266 @@ function registerChatHandler(tx) {
             return listNamespaces(key);
         },
     });
+
+    const invokeNativeJsonl = (filePath, fn) => {
+        try {
+            return fn();
+        } catch (error) {
+            const mapped = mapNativeJsonlError(error, filePath);
+            if (mapped) throw mapped;
+            throw error;
+        }
+    };
+
+    tx.getChatHeader = (key) => {
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return null;
+            const inspected = invokeNativeJsonl(filePath, () => nativeJson.inspectJsonlBuffer(owned.bytes));
+            const header = parseChatJson(inspected.headerJson, `${filePath} line 1`);
+            return {
+                key,
+                header,
+                integrity: header.chat_metadata?.integrity ?? '',
+                messageCount: inspected.messageCount,
+                bodyBytes: inspected.bodyBytes,
+                updatedAt: normalizeChatTimestampMs(Math.floor(owned.stat.mtimeMs)),
+                createdAt: normalizeChatTimestampMs(Math.floor(owned.stat.birthtimeMs || owned.stat.ctimeMs)),
+            };
+        }
+        const selected = readParent(key);
+        if (!selected) return null;
+        const { record } = selected;
+        let bodyBytes = 0;
+        for (const msg of record.body) {
+            bodyBytes += Buffer.byteLength(JSON.stringify(msg), 'utf8');
+        }
+        return {
+            key,
+            header: record.header,
+            integrity: record.integrity,
+            messageCount: record.body.length,
+            bodyBytes,
+            updatedAt: record.updatedAt,
+            createdAt: record.createdAt,
+        };
+    };
+
+    tx.getChatInfo = (key) => {
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return null;
+            const inspected = invokeNativeJsonl(filePath, () => nativeJson.inspectJsonlBuffer(owned.bytes));
+            const header = parseChatJson(inspected.headerJson, `${filePath} line 1`);
+            const lastMessage = inspected.lastMessageJson !== null
+                ? parseChatJson(inspected.lastMessageJson, `${filePath} line ${inspected.messageCount + 1}`)
+                : null;
+            return {
+                key,
+                header,
+                integrity: header.chat_metadata?.integrity ?? '',
+                messageCount: inspected.messageCount,
+                byteSize: inspected.serializedBytes,
+                lastMessage,
+                updatedAt: normalizeChatTimestampMs(Math.floor(owned.stat.mtimeMs)),
+                createdAt: normalizeChatTimestampMs(Math.floor(owned.stat.birthtimeMs || owned.stat.ctimeMs)),
+            };
+        }
+        const selected = readParent(key);
+        if (!selected) return null;
+        const { record } = selected;
+        const body = Array.isArray(record.body) ? record.body : [];
+        const headerLine = record.header ? JSON.stringify(record.header) : '';
+        const bodyLines = body.map((m) => JSON.stringify(m)).join('\n');
+        const serialized = bodyLines ? `${headerLine}\n${bodyLines}` : headerLine;
+        return {
+            key,
+            header: record.header,
+            integrity: record.integrity,
+            messageCount: body.length,
+            byteSize: Buffer.byteLength(serialized, 'utf8'),
+            lastMessage: body.length > 0 ? body[body.length - 1] : null,
+            updatedAt: record.updatedAt,
+            createdAt: record.createdAt,
+        };
+    };
+
+    tx.getChatMessagesBySeq = (key, seqs) => {
+        const out = new Map();
+        if (!Array.isArray(seqs) || seqs.length === 0) return out;
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return out;
+            const validSeqs = seqs.filter((n) => Number.isInteger(n) && n >= 0);
+            const items = invokeNativeJsonl(filePath, () => nativeJson.readJsonlBySeqBuffer(owned.bytes, validSeqs));
+            const bySeq = new Map();
+            for (const item of items) {
+                bySeq.set(item.seq, item.json);
+            }
+            for (const seq of validSeqs) {
+                const rawJson = bySeq.get(seq);
+                if (rawJson !== undefined && !out.has(seq)) {
+                    out.set(seq, parseChatJson(rawJson, `${filePath} line ${seq + 2}`));
+                }
+            }
+            return out;
+        }
+        const selected = readParent(key);
+        if (!selected) return out;
+        const body = selected.record.body;
+        for (const seq of seqs) {
+            if (Number.isInteger(seq) && seq >= 0 && seq < body.length) {
+                out.set(seq, body[seq]);
+            }
+        }
+        return out;
+    };
+
+    tx.getChatMessagesRange = (key, fromSeq = 0) => {
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return [];
+            const start = Math.max(0, Number(fromSeq) || 0);
+            const rawLines = invokeNativeJsonl(filePath, () => nativeJson.readJsonlRangeBuffer(owned.bytes, start));
+            const out = new Array(rawLines.length);
+            for (let i = 0; i < rawLines.length; i++) {
+                const seq = start + i;
+                out[i] = { seq, doc: parseChatJson(rawLines[i], `${filePath} line ${seq + 2}`) };
+            }
+            return out;
+        }
+        const selected = readParent(key);
+        if (!selected) return [];
+        const body = selected.record.body;
+        const start = Math.max(0, Number(fromSeq) || 0);
+        const out = [];
+        for (let seq = start; seq < body.length; seq++) {
+            out.push({ seq, doc: body[seq] });
+        }
+        return out;
+    };
+
+    tx.getLastChatMessage = (key) => {
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return null;
+            const inspected = invokeNativeJsonl(filePath, () => nativeJson.inspectJsonlBuffer(owned.bytes));
+            if (inspected.messageCount === 0 || inspected.lastMessageJson === null) {
+                return null;
+            }
+            const seq = inspected.messageCount - 1;
+            return {
+                seq,
+                doc: parseChatJson(inspected.lastMessageJson, `${filePath} line ${seq + 2}`),
+            };
+        }
+        const selected = readParent(key);
+        if (!selected || selected.record.body.length === 0) return null;
+        const seq = selected.record.body.length - 1;
+        return { seq, doc: selected.record.body[seq] };
+    };
+
+    tx.findChatMessagesByGenIds = (key, { genIds = [], lukerGenIds = [] } = {}) => {
+        const matchedGenIds = new Set();
+        const matchedLukerGenIds = new Set();
+        if (genIds.length === 0 && lukerGenIds.length === 0) {
+            return { matchedGenIds, matchedLukerGenIds };
+        }
+        const nativeJson = getNativeJsonEngine();
+        if (nativeJson) {
+            const filePath = chatFilePath(key);
+            const owned = readOwnedBytes(key, filePath);
+            if (!owned) return { matchedGenIds, matchedLukerGenIds };
+            const wantGen = genIds.filter((s) => typeof s === 'string' && s.length > 0);
+            const wantLuker = lukerGenIds.filter((s) => typeof s === 'string' && s.length > 0);
+            const res = invokeNativeJsonl(filePath, () => nativeJson.findGenIdsBuffer(owned.bytes, wantGen, wantLuker));
+            for (const gid of res.matchedGenIds) matchedGenIds.add(gid);
+            for (const lgid of res.matchedLukerGenIds) matchedLukerGenIds.add(lgid);
+            return { matchedGenIds, matchedLukerGenIds };
+        }
+        const selected = readParent(key);
+        if (!selected) return { matchedGenIds, matchedLukerGenIds };
+        const wantGen = new Set(genIds);
+        const wantLuker = new Set(lukerGenIds);
+        for (const msg of selected.record.body) {
+            if (wantGen.size > 0) {
+                const gid = extractChatMessageGenId(msg);
+                if (gid && wantGen.has(gid)) matchedGenIds.add(gid);
+            }
+            if (wantLuker.size > 0) {
+                const lgid = extractChatMessageLukerGenId(msg);
+                if (lgid && wantLuker.has(lgid)) matchedLukerGenIds.add(lgid);
+            }
+        }
+        return { matchedGenIds, matchedLukerGenIds };
+    };
+
+    const assertFsExpectedIntegrity = (selected, expectedIntegrity) => {
+        if (expectedIntegrity !== null && expectedIntegrity !== undefined
+            && selected.record.integrity !== expectedIntegrity) {
+            throw new ConflictError('integrity_mismatch', {
+                expected: expectedIntegrity,
+                actual: selected.record.integrity,
+            });
+        }
+    };
+
+    tx.appendChatMessages = (key, { header, integrity, messages, updatedAt, expectedIntegrity = null }) => {
+        const selected = readParent(key);
+        if (!selected) throw new NotFoundError('chat', key);
+        assertFsExpectedIntegrity(selected, expectedIntegrity);
+        const nextBody = selected.record.body.concat(messages);
+        tx._handlers.get('chat').put(key, {
+            header,
+            body: nextBody,
+            integrity,
+            updatedAt,
+            createdAt: selected.record.createdAt,
+        });
+    };
+
+    tx.updateChatHeader = (key, { header, integrity, updatedAt, expectedIntegrity = null }) => {
+        const selected = readParent(key);
+        if (!selected) throw new NotFoundError('chat', key);
+        assertFsExpectedIntegrity(selected, expectedIntegrity);
+        tx._handlers.get('chat').put(key, {
+            header,
+            body: selected.record.body,
+            integrity,
+            updatedAt,
+            createdAt: selected.record.createdAt,
+        });
+    };
+
+    tx.applyChatMessageMutations = (key, { header, integrity, updatedAt, upserts = [], deleteFromSeq = null, expectedIntegrity = null }) => {
+        const selected = readParent(key);
+        if (!selected) throw new NotFoundError('chat', key);
+        assertFsExpectedIntegrity(selected, expectedIntegrity);
+        const nextBody = selected.record.body.slice();
+        if (deleteFromSeq !== null && deleteFromSeq >= 0 && deleteFromSeq < nextBody.length) {
+            nextBody.length = deleteFromSeq;
+        }
+        for (const { seq, doc } of upserts) {
+            nextBody[seq] = doc;
+        }
+        tx._handlers.get('chat').put(key, {
+            header,
+            body: nextBody,
+            integrity,
+            updatedAt,
+            createdAt: selected.record.createdAt,
+        });
+    };
 }
 
 const SETTINGS_PRETTY_PRINT_MAX_CHARS = 256 * 1024;
@@ -582,6 +859,57 @@ function registerSettingsHandler(tx) {
     });
     tx.getResourceField = (key, segments) => tx._h('settings', 'getResourceField').getResourceField(key, segments);
     tx.getResourceFieldType = (key, segments) => tx._h('settings', 'getResourceFieldType').getResourceFieldType(key, segments);
+    tx.hasSettingsResource = (handle) => fs.existsSync(filePath({ handle }));
+    tx.getSettingsEntries = (handle, { rootKeys = [], extKeys = [], loadAllExt = false } = {}) => {
+        const doc = tx._handlers.get('settings').get({ handle });
+        if (doc == null) {
+            return { exists: false, rows: [], hasOtherExtKeys: false };
+        }
+        const allRows = splitSettingsDocument(doc);
+        const rootSet = new Set(rootKeys);
+        const extSet = new Set(extKeys);
+        const rows = [];
+        let hasOtherExtKeys = false;
+        for (const row of allRows) {
+            if (row.section === SETTINGS_ROOT_SECTION) {
+                if (rootSet.has(row.entryKey)) {
+                    rows.push({ section: row.section, entryKey: row.entryKey, doc: JSON.parse(row.docJson) });
+                }
+            } else if (row.section === SETTINGS_EXT_SECTION) {
+                if (loadAllExt || extSet.has(row.entryKey)) {
+                    rows.push({ section: row.section, entryKey: row.entryKey, doc: JSON.parse(row.docJson) });
+                } else {
+                    hasOtherExtKeys = true;
+                }
+            }
+        }
+        return { exists: true, rows, hasOtherExtKeys };
+    };
+    tx.patchSettingsEntries = (handle, { upserts = [], deletes = [], deleteAllExtSection = false } = {}) => {
+        const existing = tx._handlers.get('settings').get({ handle });
+        if (existing == null) throw new NotFoundError('settings', { handle });
+        const rowMap = new Map();
+        for (const row of splitSettingsDocument(existing)) {
+            rowMap.set(`${row.section}\0${row.entryKey}`, { section: row.section, entryKey: row.entryKey, doc: JSON.parse(row.docJson) });
+        }
+        if (deleteAllExtSection) {
+            for (const mapKey of [...rowMap.keys()]) {
+                if (mapKey.startsWith(`${SETTINGS_EXT_SECTION}\0`)) rowMap.delete(mapKey);
+            }
+        }
+        for (const del of deletes) {
+            rowMap.delete(`${del.section}\0${del.entryKey}`);
+        }
+        for (const up of upserts) {
+            rowMap.set(`${up.section}\0${up.entryKey}`, {
+                section: up.section,
+                entryKey: up.entryKey,
+                doc: JSON.parse(up.docJson),
+            });
+        }
+        const nextDoc = assembleSettingsDocument([...rowMap.values()]);
+        tx._handlers.get('settings').put({ handle }, { doc: nextDoc });
+    };
 }
 
 function registerPresetHandler(tx) {
@@ -679,13 +1007,11 @@ function registerPresetHandler(tx) {
     });
 }
 
-// World metadata entries retain arbitrary `extensions` blobs per file; bound
-// total retained bytes so large world libraries on mobile (~300-500 MB heap
-// ceiling) or multi-account servers cannot grow this cache without limit.
-const IS_TIGHT_MEMORY_RUNTIME = process.platform === 'android' || !HAS_WASM;
-const WORLD_LIST_META_CACHE_BYTES = IS_TIGHT_MEMORY_RUNTIME
-    ? 4 * 1024 * 1024
-    : 16 * 1024 * 1024;
+// World metadata entries retain arbitrary `extensions` blobs per file; scale
+// total retained bytes from the effective process memory ceiling so large
+// world libraries on constrained containers or mobile runtimes cannot grow
+// this cache without limit.
+const WORLD_LIST_META_CACHE_BYTES = computeServerMemoryBudgets().worldListMetaCacheBytes;
 const worldListMetaCache = new ByteBoundedLruMap(WORLD_LIST_META_CACHE_BYTES);
 
 function worldStatFingerprint(stat) {
@@ -917,6 +1243,45 @@ function registerWorldInfoHandler(tx) {
     tx.getWorldInfoVersion = async (key) => {
         const filename = resolveCanonicalFilename(key);
         return filename ? getFileVersion(path.join(worldsDir(key.handle), filename)) : null;
+    };
+    tx.getWorldMeta = async (key) => {
+        const envelope = tx._handlers.get('world').read(key);
+        if (!envelope.exists) return { exists: false };
+        if (!envelope.valid) return { exists: true, valid: false, canonical: envelope.canonical };
+        const split = splitWorldDocument(envelope.value);
+        return { exists: true, valid: true, canonical: envelope.canonical, metaDoc: split.metaObj };
+    };
+    tx.getWorldEntries = async (key, canonical, entryKeys) => {
+        const existing = tx._handlers.get('world').get({ handle: key.handle, name: canonical });
+        if (!existing || !isPlainObject(existing.entries)) return [];
+        const out = [];
+        for (const entryKey of entryKeys) {
+            if (Object.hasOwn(existing.entries, entryKey)) {
+                out.push({ entryKey, doc: existing.entries[entryKey] });
+            }
+        }
+        return out;
+    };
+    tx.patchWorldEntries = async (key, canonical, { metaDoc = null, upserts = [], deletes = [], replaceAllEntries = false } = {}) => {
+        const targetName = canonical ?? String(key.name || '').trim();
+        const existing = canonical ? tx._handlers.get('world').get({ handle: key.handle, name: canonical }) : null;
+        const split = existing ? splitWorldDocument(existing) : { metaObj: {}, entries: [] };
+        const nextMeta = metaDoc !== null ? metaDoc : split.metaObj;
+        const entryMap = new Map();
+        if (!replaceAllEntries) {
+            for (const row of split.entries) {
+                entryMap.set(row.entryKey, JSON.parse(row.docJson));
+            }
+            for (const delKey of deletes) {
+                entryMap.delete(delKey);
+            }
+        }
+        for (const up of upserts) {
+            entryMap.set(up.entryKey, JSON.parse(up.docJson));
+        }
+        const entryRows = [...entryMap.entries()].map(([entryKey, doc]) => ({ entryKey, doc }));
+        const nextDoc = assembleWorldDocument(nextMeta, entryRows);
+        return tx._handlers.get('world').put({ handle: key.handle, name: targetName }, { doc: nextDoc });
     };
 }
 

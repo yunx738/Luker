@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterAll, beforeAll, describe, expect, jest, test } from '@jest/globals';
+import express from 'express';
 import request from 'supertest';
 
 import { managedLanListener } from '../../src/lan-listener.js';
@@ -12,8 +13,14 @@ import { StorageReadOnlyError } from '../../src/storage/errors.js';
 import { enforceUserQuotaMiddleware, initUserStorage, requireLoginMiddleware } from '../../src/users.js';
 import { getConfigFilePath, setConfigFilePath } from '../../src/util/config.js';
 import { createServerApp } from '../../src/server/create-app.js';
+import { createLazyRouter } from '../../src/server/lazy-router.js';
 import {
-    backendLogBuffer,
+    isDirectLoopbackRequest,
+    isLoopbackAddress,
+    shouldCompressResponse,
+} from '../../src/server/compression-filter.js';
+import { clearCapturedLogs, getCapturedLogsForExport } from '../../src/log-capture.js';
+import {
     configureDiagnosticReports,
     installConsoleCapture,
 } from '../../src/server/diagnostics.js';
@@ -156,7 +163,7 @@ describe('server app factory and lifecycle', () => {
         }
     });
 
-    test('installConsoleCapture is idempotent, does not double-prefix output, and retains >500 entries within byte budget', () => {
+    test('installConsoleCapture is idempotent, does not double-prefix output, and captures once into unified log buffer', () => {
         const origLog = console.log;
         const origWarn = console.warn;
         const origError = console.error;
@@ -164,11 +171,11 @@ describe('server app factory and lifecycle', () => {
         console.log = (...args) => { rawCalls.push(args); };
         console.warn = () => {};
         console.error = () => {};
-        const startLen = backendLogBuffer.length;
         const sentinel = `capture-idempotency-${Date.now()}`;
         const burstPrefix = `burst-retention-${Date.now()}-`;
 
         try {
+            clearCapturedLogs();
             installConsoleCapture();
             installConsoleCapture();
             console.log(sentinel);
@@ -178,17 +185,24 @@ describe('server app factory and lifecycle', () => {
             expect(rawCalls[0][0]).toMatch(/^\[\d{4}-\d{2}-\d{2}T.*Z\]$/);
             expect(rawCalls[0][1]).toBe(sentinel);
 
-            const matching = backendLogBuffer.slice(startLen).filter(entry => entry.message.includes(sentinel));
+            const afterSentinel = getCapturedLogsForExport();
+            const matching = afterSentinel.filter(entry => entry.message.includes(sentinel));
             expect(matching).toHaveLength(1);
+            expect(matching[0]).toMatchObject({
+                level: 'log',
+                message: sentinel,
+            });
+            expect(matching[0].ts).toMatch(/^\d{4}-\d{2}-\d{2}T.*Z$/);
 
             for (let i = 0; i < 600; i++) {
                 console.log(`${burstPrefix}${i}`);
             }
-            const burstEntries = backendLogBuffer.filter(entry => entry.message.startsWith(burstPrefix));
+            const burstEntries = getCapturedLogsForExport().filter(entry => entry.message.startsWith(burstPrefix));
             expect(burstEntries).toHaveLength(600);
             expect(burstEntries[0].message).toBe(`${burstPrefix}0`);
             expect(burstEntries[599].message).toBe(`${burstPrefix}599`);
         } finally {
+            clearCapturedLogs();
             console.log = origLog;
             console.warn = origWarn;
             console.error = origError;
@@ -396,6 +410,151 @@ describe('server app factory and lifecycle', () => {
                 .get('/api/test/storage-ro')
                 .expect(503);
             expect(res.body.error).toBe('storage_read_only');
+        } finally {
+            factory.dispose();
+        }
+    });
+
+    test('createLazyRouter defers loading, coalesces concurrent requests, and clears cache on failure', async () => {
+        let attempts = 0;
+        let markSecondLoadStarted;
+        const secondLoadStarted = new Promise((resolve) => { markSecondLoadStarted = resolve; });
+        let releaseSecondLoad;
+        const app = express();
+        const lazy = createLazyRouter(async () => {
+            attempts += 1;
+            if (attempts === 1) {
+                throw new Error('simulated module load failure');
+            }
+            if (attempts === 2) {
+                markSecondLoadStarted();
+                await new Promise((resolve) => { releaseSecondLoad = resolve; });
+            }
+            const inner = express.Router();
+            inner.get('/ping', (_req, res) => res.json({ ok: true, attempts }));
+            inner.post('/readonly', (_req, _res, next) => next(new StorageReadOnlyError()));
+            return { router: inner };
+        });
+
+        app.use('/api/lazy', lazy);
+        app.use(storageErrorHandler);
+        app.use((err, _req, res, _next) => {
+            res.status(500).json({ error: err.message });
+        });
+
+        // Unmatched prefix never triggers loader.
+        expect(attempts).toBe(0);
+
+        // First load fails: error propagates through Express error handler and cache clears.
+        const failed = await request(app).get('/api/lazy/ping').expect(500);
+        expect(failed.body.error).toBe('simulated module load failure');
+        expect(attempts).toBe(1);
+
+        // Concurrent requests share one loader invocation.
+        const both = Promise.all([
+            request(app).get('/api/lazy/ping').expect(200),
+            request(app).get('/api/lazy/ping').expect(200),
+        ]);
+        await secondLoadStarted;
+        expect(attempts).toBe(2);
+        releaseSecondLoad();
+
+        const [resA, resB] = await both;
+        expect(resA.body).toEqual({ ok: true, attempts: 2 });
+        expect(resB.body).toEqual({ ok: true, attempts: 2 });
+
+        // Subsequent requests hit cached router directly and forward typed storage errors.
+        const roRes = await request(app).post('/api/lazy/readonly').expect(503);
+        expect(roRes.body.error).toBe('storage_read_only');
+        expect(attempts).toBe(2);
+    });
+
+    test('shouldCompressResponse skips direct loopback and streaming responses while compressing proxied and remote traffic', () => {
+        expect(isLoopbackAddress('127.0.0.1')).toBe(true);
+        expect(isLoopbackAddress('::1')).toBe(true);
+        expect(isLoopbackAddress('::ffff:127.0.0.1')).toBe(true);
+        expect(isLoopbackAddress('::FFFF:127.0.0.1')).toBe(true);
+        expect(isLoopbackAddress('192.168.1.25')).toBe(false);
+        expect(isLoopbackAddress(undefined)).toBe(false);
+
+        const makeRes = (contentType = 'application/json', cacheControl = undefined) => ({
+            getHeader: (name) => {
+                const lower = String(name).toLowerCase();
+                if (lower === 'content-type') return contentType;
+                if (lower === 'cache-control') return cacheControl;
+                return undefined;
+            },
+        });
+        const allowBase = () => true;
+
+        for (const remoteAddress of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+            const directReq = { socket: { remoteAddress }, headers: {} };
+            expect(isDirectLoopbackRequest(directReq)).toBe(true);
+            expect(shouldCompressResponse(directReq, makeRes(), allowBase)).toBe(false);
+            expect(
+                shouldCompressResponse(
+                    directReq,
+                    makeRes('application/javascript', 'public, max-age=31536000, immutable'),
+                    allowBase,
+                ),
+            ).toBe(true);
+
+            const proxiedReq = { socket: { remoteAddress }, headers: { 'x-forwarded-for': '203.0.113.10' } };
+            expect(isDirectLoopbackRequest(proxiedReq)).toBe(false);
+            expect(shouldCompressResponse(proxiedReq, makeRes(), allowBase)).toBe(true);
+
+            const proxiedArrayReq = { socket: { remoteAddress }, headers: { 'x-forwarded-for': ['203.0.113.10'] } };
+            expect(isDirectLoopbackRequest(proxiedArrayReq)).toBe(false);
+            expect(shouldCompressResponse(proxiedArrayReq, makeRes(), allowBase)).toBe(true);
+        }
+
+        const remoteReq = { socket: { remoteAddress: '192.168.1.25' }, headers: {} };
+        expect(isDirectLoopbackRequest(remoteReq)).toBe(false);
+        expect(shouldCompressResponse(remoteReq, makeRes('application/json'), allowBase)).toBe(true);
+        expect(shouldCompressResponse(remoteReq, makeRes('text/event-stream; charset=utf-8'), allowBase)).toBe(false);
+        expect(shouldCompressResponse(remoteReq, makeRes('application/x-ndjson'), allowBase)).toBe(false);
+    });
+
+    test('createServerApp skips gzip on direct loopback requests and compresses when X-Forwarded-For is present', async () => {
+        const payload = { ok: true, text: 'compressible-payload-'.repeat(256) };
+        const factory = await createServerApp({
+            cliArgs: makeMinimalCliArgs(tempDataRoot),
+            dataRoot: tempDataRoot,
+            configureLanListener: false,
+            mountPrivateEndpoints: true,
+            setupPrivateEndpointsImpl: (app) => {
+                app.get('/api/test/compressible', (_req, res) => {
+                    res.json(payload);
+                });
+                app.get('/api/test/sse', (_req, res) => {
+                    res.setHeader('Content-Type', 'text/event-stream');
+                    res.send(`data: ${'stream-'.repeat(256)}\n\n`);
+                });
+            },
+        });
+
+        try {
+            const directRes = await request(factory.app)
+                .get('/api/test/compressible')
+                .set('Accept-Encoding', 'gzip')
+                .expect(200);
+            expect(directRes.headers['content-encoding']).toBeUndefined();
+            expect(directRes.body).toEqual(payload);
+
+            const proxiedRes = await request(factory.app)
+                .get('/api/test/compressible')
+                .set('Accept-Encoding', 'gzip')
+                .set('X-Forwarded-For', '203.0.113.10')
+                .expect(200);
+            expect(proxiedRes.headers['content-encoding']).toBe('gzip');
+            expect(proxiedRes.body).toEqual(payload);
+
+            const sseRes = await request(factory.app)
+                .get('/api/test/sse')
+                .set('Accept-Encoding', 'gzip')
+                .set('X-Forwarded-For', '203.0.113.10')
+                .expect(200);
+            expect(sseRes.headers['content-encoding']).toBeUndefined();
         } finally {
             factory.dispose();
         }

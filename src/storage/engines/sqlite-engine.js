@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
-import Database from 'better-sqlite3';
+import { loadSqliteDatabaseConstructor } from './sqlite-driver.js';
 import { pipeline } from 'node:stream/promises';
 import { SqliteTransaction } from './sqlite-engine-transaction.js';
 import { EPOCH_SECONDS_LOWER_BOUND, EPOCH_SECONDS_UPPER_BOUND } from './chat-record.js';
@@ -28,7 +28,12 @@ const SQLITE_PAYLOAD_ERROR_PREFIXES = Object.freeze([
     'SQLITE_SCHEMA',
 ]);
 
-import { USER_TABLES as SQLITE_USER_TABLES, isTableSelected, namedDocBucketCondition } from './user-tables.js';
+import {
+    LEGACY_V1_V2_USER_TABLES,
+    USER_TABLES as SQLITE_USER_TABLES,
+    isTableSelected,
+    namedDocBucketCondition,
+} from './user-tables.js';
 import { hasAnyEngineCategory, isFullEngineCategories, normalizeEngineCategories } from '../migration/selection-mapping.js';
 import { buildUserStorageUsage } from './storage-usage.js';
 export { SQLITE_USER_TABLES };
@@ -93,6 +98,7 @@ export async function assertValidSqliteFile(filePath) {
     let db;
     let cleanupError = null;
     try {
+        const Database = loadSqliteDatabaseConstructor();
         db = new Database(filePath, { readonly: true, fileMustExist: true });
         const rows = db.pragma('integrity_check');
         const ok = rows.length === 1 && rows[0].integrity_check === 'ok';
@@ -116,21 +122,28 @@ export async function assertValidSqliteFile(filePath) {
             }
         }
         const present = new Set(tableObjects.map((r) => r.name));
-        const missing = SQLITE_USER_TABLES.filter((t) => !present.has(t));
+        const expectedTables = version < 3 ? LEGACY_V1_V2_USER_TABLES : SQLITE_USER_TABLES;
+        const missing = expectedTables.filter((t) => !present.has(t));
         if (missing.length > 0) {
             throw new RestoreDumpInvalidError(`not a Luker SQLite database: missing tables ${missing.join(', ')}`);
         }
+        if (version < 3) {
+            const prematureTables = SQLITE_USER_TABLES.filter((t) => !expectedTables.includes(t) && present.has(t));
+            if (prematureTables.length > 0) {
+                throw new RestoreDumpInvalidError(`SQLite schema version ${version} already contains migrated table(s): ${prematureTables.join(', ')}`);
+            }
+        }
 
-        const expectedDb = new Database(':memory:');
+        const expectedDb = new (loadSqliteDatabaseConstructor())(':memory:');
         let expectedLatestDb = null;
         try {
             const targetVersion = Math.max(1, version);
             initSchema(expectedDb, { targetVersion });
             const pendingAddedCols = new Map();
             if (version < CURRENT_SCHEMA_VERSION) {
-                expectedLatestDb = new Database(':memory:');
+                expectedLatestDb = new (loadSqliteDatabaseConstructor())(':memory:');
                 initSchema(expectedLatestDb);
-                for (const table of SQLITE_USER_TABLES) {
+                for (const table of expectedTables) {
                     const baseNames = new Set(expectedDb.pragma(`table_xinfo(${quoteSqliteIdent(table)})`).map(c => c.name));
                     const added = new Set(
                         expectedLatestDb.pragma(`table_xinfo(${quoteSqliteIdent(table)})`)
@@ -140,7 +153,7 @@ export async function assertValidSqliteFile(filePath) {
                     if (added.size > 0) pendingAddedCols.set(table, added);
                 }
             }
-            for (const table of SQLITE_USER_TABLES) {
+            for (const table of expectedTables) {
                 validateRequiredColumns(db, expectedDb, table, { version, pendingAddedCols });
             }
             const fkViolations = db.pragma('foreign_key_check');
@@ -193,6 +206,7 @@ function normalizeLegacySqliteChatTimestamps(db) {
 }
 
 export function rewriteSqliteHandle(filePath, handle) {
+    const Database = loadSqliteDatabaseConstructor();
     const db = new Database(filePath, { fileMustExist: true });
     try {
         db.pragma('journal_mode = DELETE');
@@ -346,6 +360,7 @@ export class SqliteEngine {
             throw new TypeError('SqliteEngine requires { directoriesByHandle: (handle) => dirs }');
         }
         this.kind = 'sqlite';
+        this._Database = loadSqliteDatabaseConstructor();
         this._directoriesByHandle = directoriesByHandle;
         this._dbs = new Map();
         // Per-handle async tail. `withTransaction` chains onto the previous
@@ -400,6 +415,7 @@ export class SqliteEngine {
         const root = this._directoriesByHandle(handle).root;
         fs.mkdirSync(root, { recursive: true });
         const dbPath = path.join(root, 'luker-storage.sqlite');
+        const Database = this._Database;
         const db = new Database(dbPath);
         db.pragma('journal_mode = WAL');
         db.pragma('synchronous = NORMAL');
@@ -526,6 +542,7 @@ export class SqliteEngine {
             const cats = normalizeEngineCategories(categories);
             let tmpDb;
             try {
+                const Database = this._Database;
                 tmpDb = new Database(tmpPath, { fileMustExist: true });
                 tmpDb.pragma('foreign_keys = ON');
                 tmpDb.transaction(() => {
@@ -664,6 +681,7 @@ export class SqliteEngine {
     _applySelectiveSqliteRestore(handle, tmpPath, { categories = null, mode = 'overwrite' } = {}) {
         const cats = categories == null ? null : normalizeEngineCategories(categories);
         const liveDb = this._dbFor(handle);
+        const Database = this._Database;
         const srcDb = new Database(tmpPath, { readonly: true, fileMustExist: true });
         try {
             liveDb.exec('BEGIN IMMEDIATE');
@@ -680,8 +698,17 @@ export class SqliteEngine {
                         ).run(handle);
                     }
                 }
-                // Parent-before-child order satisfies chat_states -> chats FK on insert.
+                // Parent-before-child order satisfies child -> parent FKs on insert.
                 const insertOrder = [...SQLITE_USER_TABLES].reverse();
+                const clearMergedChatMessages = liveDb.prepare(
+                    'DELETE FROM chat_messages WHERE handle = ? AND char_dir = ? AND name = ? AND is_group = ? AND group_id = ?',
+                );
+                const clearMergedSettingsEntries = liveDb.prepare(
+                    'DELETE FROM settings_entries WHERE handle = ?',
+                );
+                const clearMergedWorldEntries = liveDb.prepare(
+                    'DELETE FROM world_entries WHERE handle = ? AND world_name = ?',
+                );
                 for (const table of insertOrder) {
                     if (cats != null && !isTableSelected(table, cats)) continue;
                     // Exclude hidden/generated columns (such as chats.integrity).
@@ -718,6 +745,17 @@ export class SqliteEngine {
                     }
                     const writeStmt = liveDb.prepare(writeSql);
                     for (const row of selectStmt.iterate(handle)) {
+                        if (mode === 'merge') {
+                            // Clear stale normalized child rows belonging to an overwritten
+                            // parent without cascading into unrelated sidecars (chat_states).
+                            if (table === 'chats') {
+                                clearMergedChatMessages.run(row.handle, row.char_dir, row.name, row.is_group, row.group_id);
+                            } else if (table === 'settings') {
+                                clearMergedSettingsEntries.run(row.handle);
+                            } else if (table === 'worlds') {
+                                clearMergedWorldEntries.run(row.handle, row.name);
+                            }
+                        }
                         writeStmt.run(...cols.map((col) => row[col]));
                     }
                 }
@@ -782,7 +820,7 @@ export class SqliteEngine {
             try {
                 const chatRows = db.prepare(
                     `SELECT char_dir, is_group, COUNT(*) AS chat_count,
-                            COALESCE(SUM(octet_length(doc)), 0) AS doc_bytes,
+                            COALESCE(SUM(octet_length(header_doc) + body_bytes), 0) AS doc_bytes,
                             MAX(updated_at) AS max_updated_at
                      FROM chats WHERE handle = ?
                      GROUP BY char_dir, is_group`,
@@ -795,10 +833,11 @@ export class SqliteEngine {
                 ).all(handle);
                 const worldRow = db.prepare(
                     `SELECT COUNT(*) AS cnt,
-                            COALESCE(SUM(octet_length(doc)), 0) AS doc_bytes,
+                            COALESCE(SUM(octet_length(meta_doc)), 0)
+                              + COALESCE((SELECT SUM(octet_length(doc)) FROM world_entries WHERE handle = ?), 0) AS doc_bytes,
                             MAX(updated_at) AS max_updated_at
                      FROM worlds WHERE handle = ?`,
-                ).get(handle);
+                ).get(handle, handle);
                 const presetRows = db.prepare(
                     `SELECT dir_key, COUNT(*) AS cnt,
                             COALESCE(SUM(octet_length(doc)), 0) AS doc_bytes,
@@ -826,8 +865,10 @@ export class SqliteEngine {
                      FROM groups_table WHERE handle = ?`,
                 ).get(handle);
                 const settingsRow = db.prepare(
-                    'SELECT octet_length(doc) AS doc_bytes, updated_at FROM settings WHERE handle = ?',
-                ).get(handle) ?? null;
+                    `SELECT COALESCE((SELECT SUM(octet_length(doc)) FROM settings_entries WHERE handle = ?), 0) AS doc_bytes,
+                            updated_at
+                     FROM settings WHERE handle = ?`,
+                ).get(handle, handle) ?? null;
                 const statsRow = db.prepare(
                     'SELECT octet_length(doc) AS doc_bytes, updated_at FROM stats WHERE handle = ?',
                 ).get(handle) ?? null;

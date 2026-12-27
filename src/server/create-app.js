@@ -46,8 +46,10 @@ import { readRegistry } from '../sync/state.js';
 import { isPrivateSyncPermitted } from '../sync/net-guard.js';
 import { router as storageHealthRouter } from '../endpoints/storage-health.js';
 import { createRendererCaptureRouter } from '../endpoints/renderer-capture.js';
-import { backendLogBuffer, createDebugExportHandler, createInFlightTracker } from './diagnostics.js';
+import { createDebugExportHandler, createInFlightTracker } from './diagnostics.js';
+import { shouldCompressResponse } from './compression-filter.js';
 import { mountTokenizerAssets } from './tokenizer-assets.js';
+import { mountKatexAssets } from './katex-assets.js';
 import {
     createPreAuthPublicAssetsMiddleware,
     createProtectedPublicStaticMiddleware,
@@ -99,13 +101,7 @@ export async function createServerApp({
         next();
     });
     app.use(compression({
-        filter: (req, res) => {
-            const contentType = String(res.getHeader('Content-Type') || '');
-            if (contentType.includes('text/event-stream') || contentType.includes('application/x-ndjson')) {
-                return false;
-            }
-            return compression.filter(req, res);
-        },
+        filter: shouldCompressResponse,
     }));
     app.use(responseTime());
 
@@ -298,6 +294,7 @@ export async function createServerApp({
     app.use(resolvedWebpackMiddleware);
     app.use(createProtectedPublicStaticMiddleware(resolvedPublicRoot));
     mountTokenizerAssets(app);
+    mountKatexAssets(app);
 
     // Replay/coalesce idempotent retries right after auth so completed writes still
     // return cached responses even if the user subsequently hits quota limits,
@@ -332,7 +329,6 @@ export async function createServerApp({
         isAdmin: isRequestAdmin,
         getInspectorBufferForHandle,
         serverDirectory,
-        logBuffer: backendLogBuffer,
     }));
 
     if (cliArgs.enableCorsProxy) {

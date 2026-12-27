@@ -1728,6 +1728,9 @@ export function createImageGenerationService() {
             registerFunctionTool();
             return { names: state.names, includeWeight: state.includeWeight };
         },
+        async refreshComfyWorkflows() {
+            await loadComfyWorkflows();
+        },
         listPresets() {
             const bucket = requireGenerationPresetBucket();
             return bucket.presets.map(preset => ({

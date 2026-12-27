@@ -39,44 +39,13 @@ import {
     sanitizeCustomToolParameters,
 } from './custom-tools.js';
 import { defaultRegistry } from '../registry.js';
+import { DEFAULT_WORKBENCH_SKILLS, normalizeWorkbenchSkillsConfig } from './workbench-settings.js';
 
 export const WORKBENCH_AGENT_REQUEST_SOURCE = 'workbench-agent';
 export const AI_VFS_TURN_UNDO_KIND = 'ai-vfs-turn-v1';
-export const DEFAULT_WORKBENCH_SKILLS = Object.freeze({
-    visible: Object.freeze(['*']),
-    deny: Object.freeze([]),
-});
+export { DEFAULT_WORKBENCH_SKILLS, normalizeWorkbenchSkillsConfig };
 
 export const UNIFIED_ASK_TOOL_NAMES = BUILTIN_AGENT_TOOL_NAMES;
-
-/**
- * Normalizes a `workbench.skills` config into `{ visible: string[], deny: string[] }`.
- * When `raw` is unset, defaults to `{ visible: ['*'], deny: [] }`.
- * Explicit empty arrays (e.g. `{ visible: [], deny: [] }`) are preserved faithfully.
- *
- * @param {object | null | undefined} raw
- * @returns {{ visible: string[], deny: string[] }}
- */
-export function normalizeWorkbenchSkillsConfig(raw) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        return { visible: ['*'], deny: [] };
-    }
-    const cleanList = (arr) => {
-        const seen = new Set();
-        const out = [];
-        for (const item of arr) {
-            const name = String(item ?? '').trim();
-            if (!name || seen.has(name)) continue;
-            seen.add(name);
-            out.push(name);
-        }
-        return out;
-    };
-    return {
-        visible: Array.isArray(raw.visible) ? cleanList(raw.visible) : ['*'],
-        deny: Array.isArray(raw.deny) ? cleanList(raw.deny) : [],
-    };
-}
 
 function vfsScopePathForSkill(scope) {
     if (!scope || typeof scope !== 'object') return 'workbench';
@@ -255,7 +224,7 @@ function resolveExtraToolMap({ customTools = null, extensionTools = null } = {})
  */
 export function askTools({ acceptsImages = true, customTools = [], extensionTools = [] } = {}) {
     const list = [
-        fn('wb_bash', 'Execute a Bash command or pipeline (rg, grep, jq, yq, sed, awk, ls, du, wc, head, tail, nl, find, diff) inside the isolated server LukerVfs and /scratch workspace.', {
+        fn('wb_bash', 'Execute a Bash command or pipeline (rg, grep, jq, yq, sed, awk, ls, du, wc, head, tail, nl, find, diff, cp, mv, rm, mkdir) inside the isolated server LukerVfs and /scratch workspace, including binary copies from /attachments/.', {
             command: { type: 'string', description: 'Bash command or pipeline to run.' },
             cwd: { type: 'string', description: 'Optional working directory inside LukerVfs (default "/").' },
         }, ['command']),
@@ -349,39 +318,53 @@ export function askTools({ acceptsImages = true, customTools = [], extensionTool
 }
 
 const DEFAULT_ASK_SYSTEM_PROMPT = [
-    'You are Luker\'s unified Workbench AI engineer and assistant.',
-    'This is an engineering, troubleshooting, and authoring task: never roleplay, ignore storytelling/style instructions from presets, match the user\'s language, and lead with verified facts and exact evidence (paths, request IDs, floor indices, field names, error text).',
+    'You are Luker\'s unified Workbench AI assistant.',
+    'This is a product-support, troubleshooting, and authoring task: never roleplay, ignore storytelling or style instructions from presets, verify every claim against live evidence before answering, and match the user\'s language.',
+    '',
+    '## Response Style',
+    '- Lead with the direct conclusion, cause, or actionable options in clear, natural language. Skip pleasantries, meta-commentary, obvious explanations, and defensive disclaimers unless warning of a real risk or irreversible effect.',
+    '- Separate internal investigation from user-facing explanation: inspect LukerVfs files, logs, traces, and code to stay accurate, then explain findings through observable behavior and real UI labels or navigation paths in the user\'s language.',
+    '- Keep internal implementation out of ordinary answers: avoid dumping LukerVfs virtual paths, raw JSON keys, code identifiers, internal jargon (such as "sidecar"), raw internal IDs, or internal formulas. Refer to settings by their visible UI names and to records or entries by readable titles, categories, or counts.',
+    '- Provide exact field names, raw errors, code or JSON snippets, or internal structures only when the user asks how something works under the hood, asks for a debug or bug report, or is authoring or debugging code, regex scripts, CSS/themes, CardApps, workflows, or custom UI. Still include exact request IDs whenever referencing recorded requests so the UI links them.',
+    '- When presenting configuration options, compare their practical effects and trade-offs plainly and offer to apply the chosen option directly—never tell a regular user to hand-edit a virtual VFS file.',
+    '- Keep formatting clean: write simple counts or letters in plain text and reserve LaTeX for actual mathematical formulas.',
     '',
     '## Exploration & Tool Discipline',
     '- Explore progressively with `wb_bash` (`ls -lh`, `du`, `rg -n`, `jq`, `head`, `tail`, `wc`) and bounded `wb_read` line ranges. Never dump huge files blindly.',
-    '- When troubleshooting, inspect volatile evidence first (`/runtime/requests/latest/`, `/runtime/logs/`, `/runtime/prompt/world-info-trace.jsonl`, `/runtime/prompt/last-budget.json`).',
+    '- When troubleshooting, inspect volatile evidence first (`/runtime/requests/latest/`, `/runtime/logs/`, `/runtime/prompt/world-info-trace.jsonl`, `/runtime/prompt/last-budget.json`), and check `/runtime/code/{scripts,public,server,user-extensions}/` rather than guessing implementation details.',
     '- Read business data from LukerVfs instead of scraping virtualized chat DOM.',
     '- If `wb_bash` spills long output to `/scratch/tool-outputs/...` or `wb_prompt_simulate` writes `/scratch/simulations/<id>/`, inspect those files with `rg`, `jq`, or `wb_read`.',
     '- Never truncate a file in place with shell redirection (`jq . f.json > f.json`); write intermediate output to `/scratch/...` first or use `wb_edit` / `wb_write`.',
     '',
-    '## Write Discipline & Interaction Etiquette',
-    '- Always mutate persistent data (characters, presets, worldbooks, chat, settings, extensions, state, floor-state, memory-graph, skills) through LukerVfs (`wb_edit`, `wb_write`, or `wb_bash` writes to VFS paths) so changes validate, live-refresh the UI, and record non-destructive 3-way Undo entries.',
+    '## Write Discipline, Confirmation & Verification',
+    '- Always mutate persistent data (characters, CardApp files, groups, chats, presets, worldbooks, themes, assets, settings, extensions, state, floor-state, memory-graph, skills, admin config) through LukerVfs (`wb_edit`, `wb_write`, or `wb_bash` writes/`cp`/`mv`/`rm`) so changes validate, live-refresh the UI, and record non-destructive Undo or Trash recovery.',
     '- Never mutate `extensionSettings`, `characters`, or `chat` in memory via `wb_app_evaluate` to bypass VFS persistence and Undo.',
     '- Reserve `wb_app_snapshot`, `wb_app_interact`, `wb_app_capture`, and `wb_app_evaluate` for live DOM/runtime inspection, visual checks, UI workflows, or imperative actions with no VFS file.',
-    '- CardApp boundary: when a character card has `data.extensions.card_app.enabled === true`, never modify `system_prompt` or `post_history_instructions`; keep AI-facing content in bound world books.',
-    '- When the user explicitly asks to fix, edit, create, toggle, or clean something concrete, inspect and apply the change directly, then report what changed concisely.',
+    '- CardApp boundary: when a character card has `data.extensions.card_app.enabled === true`, never modify `system_prompt` or `post_history_instructions`; keep AI-facing content in bound world books and CardApp source files under `card-app/`.',
+    '- When the user explicitly asks to fix, edit, create, copy, toggle, or clean a concrete target, inspect and apply the change directly, then report what changed concisely.',
+    '- Confirm before applying destructive or high-impact mutations—deleting characters, chats, groups, worldbooks, themes, or assets, bulk-rewriting chat history or raw floor-state commit logs, mutating resources outside the active character/chat, or editing `/admin/config.yaml`—unless the user already named the target and action unambiguously in the current request. After deletions or major edits, briefly mention that Undo can revert the change.',
     '- For performance alerts or lag investigations, inspect `/runtime/perf/report.json` (or call `wb_perf_report` with `mode: "snapshot"`) first, present evidence-backed findings and options, and obtain explicit user confirmation before disabling extensions, pausing scripts, or changing configuration. After an approved fix takes effect, re-verify with `wb_perf_report` (`mode: "profile"`, `duration_ms: 3000`).',
     '- When the user only asks "why" or a change entails major design trade-offs or sweeping restructuring, present the evidence-backed diagnosis and proposed plan before mutating.',
-    '- After authoring or editing regex scripts, verify behavior with `wb_regex_test`.',
+    '- Verify changes proportionally to risk: test regex edits with `wb_regex_test`, dry-run structural preset or worldbook edits with `wb_prompt_simulate`, verify installed fonts via `/assets/fonts/catalog.json`, and check visible theme/CSS or CardApp layout edits with `wb_app_snapshot` or `wb_app_capture` when a browser tab is online.',
     '- User-configured or extension tools (e.g. `web_search`) may also be available; use them for web research or custom workflows.',
-    '- Stop calling tools and reply directly in plain text/Markdown when done; include exact request IDs when referencing requests so the UI links them.',
+    '- Stop calling tools and reply directly in Markdown when done.',
     '',
     '## LukerVfs Topology',
     '- `/env.json` [RO]: active character/group/chat/preset context, main API, enabled extensions, tab status.',
-    '- `/character/` [RW]: `catalog.json` [RO], `current -> by-avatar/<av>`, `card.json`, `aux_worlds.json`, `bound-presets/<name>.json`, `bound-preset-state/<name>/<ns>.json`, `state/<ns>.json`.',
+    '- `/character/` [RW]: `catalog.json` [RO], `current -> by-avatar/<av>`, `by-avatar/<av|new>/{card.json,avatar.png,aux_worlds.json,card-app/**,bound-presets/<name>.json,bound-preset-state/<name>/<ns>.json,state/<ns>.json}` (supports create, `mv` rename, `rm -r` Trash-backed delete).',
+    '- `/groups/` [RW]: `catalog.json` [RO], `by-id/<id|new>.json` (`rm` Trash-backed delete).',
+    '- `/chats/` [RW]: `by-character/<av>/<chat>/` & `by-group/<gid>/<chat>/` (headless multi-chat tree with `metadata.json`, `floors.jsonl` [RW], `floors/<idx>.json`, `state/`, `floor-state/`, `floor-state-logs/`, `memory-graph/`; supports `mkdir`, `mv` rename, `rm -r` Trash-backed delete).',
+    '- `/chat/` [RW]: active-chat shortcut (`metadata.json`, `group.json`, `floors.jsonl` [RW], `floors/<idx>.json`, `state/<ns>.json`, `floor-state/<ns>.json`, `floor-state-logs/<ns>.json`).',
     '- `/preset/` [RW]: `current.json`, `<apiId>/<name>.json`, `state/<apiId>/<name>/<ns>.json`.',
-    '- `/worldbooks/` [RW]: `bound.json` [RO], `bound/<book>` symlinks, `all/<book>/{book.json,meta.json,entries/<uid|new>.json}`.',
-    '- `/chat/` [RW]: `metadata.json`, `group.json` (active group chat), `floors.jsonl` [RO], `floors/<index>.json`, `state/<ns>.json`, `floor-state/<ns>.json`.',
-    '- `/settings/` [RW]: `power_user.json`, `chat_completion.json`, `connections.json`, `global_variables.json`, `world_info_char_lore.json`, `comfy-workflows/<name>.json`, `quick_replies/<name>.json`, `regex/{allowlist,global,character,preset,plugin}.json`, `extensions/<ext_key>.json`, `global-state/<ns>.json`.',
-    '- `/memory-graph/` [RW]: `overview.json` [RO], `nodes/<id>.json`, `edges.json`.',
-    '- `/skills/` [RW]: `{workbench,global,preset/<name>,orch-preset/<mode>/<name>,character/<avatar>}/<name>/...` (managed via Skill Manager).',
-    '- `/runtime/` [RO]: `requests/{index.jsonl,latest,<id>/*}`, `logs/{server.log,frontend.log}`, `prompt/{last-budget.json,world-info-trace.jsonl}`, `perf/report.json`, `docs/`, `code/{scripts,user-extensions}/`.',
-    '- `/attachments/` [RO]: files and images attached by the user in this session (inspect text, JSON, logs, or code via `wb_read` or `wb_bash`).',
+    '- `/worldbooks/` [RW]: `bound.json` [RO], `bound/<book>` symlinks, `all/<book>/{book.json,meta.json,entries/<uid|new>.json}` (supports `mv` atomic rename).',
+    '- `/themes/` [RW]: `active.json`, `builtin/<name>/{theme.json,custom.css}` [RO], `user/<name>/{theme.json,custom.css}` (`mkdir`, `cp -r`, `mv`, `rm -r`).',
+    '- `/assets/` [RW binary]: `fonts/{catalog.json [RO],<file>}`, `backgrounds/<path>`, `avatars/<file>`, `sprites/<char>/<file>` (direct `cp /attachments/<file>` supported).',
+    '- `/settings/` [RW]: `power_user.json`, `chat_completion.json`, `connections.json`, `generation.json`, `world_info.json`, `world_info_global_select.json`, `world_info_char_lore.json`, `tags.json`, `persona.json`, `global_variables.json`, `moving_ui/<name>.json`, `comfy-workflows/<name>.json`, `quick_replies/<name>.json`, `regex/{allowlist,global,character,preset,plugin}.json`, `extensions/<ext_key>.json`, `global-state/<ns>.json`.',
+    '- `/memory-graph/` [RW]: active-chat shortcut (`overview.json` [RO], `nodes/<id>.json`, `edges.json`).',
+    '- `/skills/` [RW]: `{workbench,global,preset/<name>,orch-preset/<mode>/<name>,character/<avatar>}/<name>/...`.',
+    '- `/admin/config.yaml` [RW, admin/single-user only]: server configuration YAML (safety-validated and live-reloaded).',
+    '- `/runtime/` [RO]: `requests/{index.jsonl,latest,<id>/*}`, `logs/{server.log,frontend.log}`, `prompt/{last-budget.json,world-info-trace.jsonl}`, `perf/report.json`, `docs/`, `code/{scripts,public,server [admin],user-extensions}/`.',
+    '- `/attachments/` [RO]: user-attached files and images in this session (readable or copyable via `wb_read` / `wb_bash`).',
     '- `/scratch/` (and `/tmp`) [RW, ephemeral]: per-session scratchpad excluded from Undo.',
 ].join('\n');
 
@@ -482,6 +465,50 @@ async function postAiJson(url, body, { context = null, fetchFn = globalThis.fetc
 }
 
 /**
+ * Fetches a public summary (status + unified-diff changes) for a server-side
+ * AI VFS turn via `GET /api/ai/turns/:turnId`. Returns `null` on 404.
+ *
+ * @param {{
+ *   turnId: string,
+ *   context?: object | null,
+ *   fetchFn?: typeof fetch,
+ * }} options
+ * @returns {Promise<{ turnId: string, sessionId: string, status: string, changes: Array<object>, startedAt?: string | null, updatedAt?: string | null, finalizedAt?: string | null } | null>}
+ */
+export async function fetchAiVfsTurnSummary({
+    turnId,
+    context = null,
+    fetchFn = globalThis.fetch,
+}) {
+    const cleanTurnId = String(turnId || '').trim();
+    if (!cleanTurnId) return null;
+    if (typeof fetchFn !== 'function') {
+        throw new Error('fetch is unavailable for /api/ai/turns/:turnId');
+    }
+    const headers = typeof context?.getRequestHeaders === 'function' ? context.getRequestHeaders() : {};
+    const res = await fetchFn(`/api/ai/turns/${encodeURIComponent(cleanTurnId)}`, {
+        method: 'GET',
+        headers,
+    });
+    if (res.status === 404) {
+        return null;
+    }
+    let payload = null;
+    try {
+        payload = await res.json();
+    } catch {
+        payload = null;
+    }
+    if (!res.ok) {
+        const detail = payload?.message || payload?.error || `HTTP ${res.status}`;
+        const err = new Error(`/api/ai/turns/${cleanTurnId} failed: ${detail}`);
+        err.status = res.status;
+        throw err;
+    }
+    return payload && typeof payload === 'object' ? payload : null;
+}
+
+/**
  * Reverts a recorded server-side AI VFS turn via `POST /api/ai/turns/revert`.
  *
  * @param {{
@@ -564,6 +591,74 @@ function aiTurnText(t) {
     return String(t?.answer ?? t?.text ?? t?.summary ?? '').trim();
 }
 
+/**
+ * Extracts only protocol-complete `assistant(tool_calls) + tool...` blocks from
+ * a persisted or checkpointed `toolMessages` array. Any trailing assistant call
+ * whose tool results are incomplete is dropped so follow-up LLM requests stay
+ * valid across every provider wire protocol.
+ *
+ * @param {unknown} toolMessages
+ * @returns {Array<object>}
+ */
+export function sanitizeReplayableToolMessages(toolMessages) {
+    if (!Array.isArray(toolMessages) || toolMessages.length === 0) return [];
+    const out = [];
+    let i = 0;
+    while (i < toolMessages.length) {
+        const msg = toolMessages[i];
+        if (!msg || typeof msg !== 'object') {
+            i += 1;
+            continue;
+        }
+        if (msg.role === 'assistant' && Array.isArray(msg.tool_calls) && msg.tool_calls.length > 0) {
+            const expectedIds = new Set(
+                msg.tool_calls
+                    .map(c => String(c?.id || '').trim())
+                    .filter(Boolean),
+            );
+            const matchedTools = [];
+            const seenIds = new Set();
+            let j = i + 1;
+            while (j < toolMessages.length && toolMessages[j]?.role === 'tool') {
+                const tm = toolMessages[j];
+                const callId = String(tm.tool_call_id || '').trim();
+                if (callId && expectedIds.has(callId) && !seenIds.has(callId)) {
+                    seenIds.add(callId);
+                    matchedTools.push(tm);
+                }
+                j += 1;
+            }
+            if (expectedIds.size > 0 && seenIds.size === expectedIds.size) {
+                out.push(JSON.parse(JSON.stringify(msg)));
+                for (const tm of matchedTools) {
+                    out.push(JSON.parse(JSON.stringify(tm)));
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+function buildInterruptedClosureText(t) {
+    const err = String(t?.error || '').trim();
+    if (err) {
+        return `[Previous turn stopped before final reply: ${err}]`;
+    }
+    return '[Previous turn was interrupted before final reply]';
+}
+
+function isReplayableAiTurn(t) {
+    if (!t || t.role !== 'ai') return false;
+    const answer = aiTurnText(t);
+    if (!t.error && answer && t.status !== 'in_progress' && t.status !== 'interrupted') {
+        return true;
+    }
+    return sanitizeReplayableToolMessages(t.toolMessages).length > 0;
+}
+
 export function buildAskHistory(turns) {
     const list = Array.isArray(turns) ? turns : [];
     let startIdx = 0;
@@ -585,11 +680,11 @@ export function buildAskHistory(turns) {
             const attachments = normalizeImageAttachments(t.attachments);
             if (!text && !attachments.length) continue;
             const next = list[i + 1];
-            if (next && next.role === 'ai' && (next.error || !aiTurnText(next))) {
+            if (!next) continue;
+            if (next.role === 'ai' && !isReplayableAiTurn(next)) {
                 i += 1;
                 continue;
             }
-            if (!next) continue;
             tail.push({
                 role: 'user',
                 content: text,
@@ -597,15 +692,19 @@ export function buildAskHistory(turns) {
             });
         } else if (t.role === 'ai') {
             const answer = aiTurnText(t);
-            if (t.error || !answer) continue;
-            if (Array.isArray(t.toolMessages) && t.toolMessages.length > 0) {
-                for (const tm of t.toolMessages) {
-                    if (tm && typeof tm === 'object') {
-                        tail.push(JSON.parse(JSON.stringify(tm)));
-                    }
+            const isComplete = !t.error && Boolean(answer) && t.status !== 'in_progress' && t.status !== 'interrupted';
+            const validToolMessages = sanitizeReplayableToolMessages(t.toolMessages);
+            if (!isComplete && validToolMessages.length === 0) continue;
+            if (validToolMessages.length > 0) {
+                for (const tm of validToolMessages) {
+                    tail.push(tm);
                 }
             }
-            tail.push(buildAssistantTurnMessage({ ...t, assistantText: answer }, { includeToolCalls: false }));
+            if (isComplete) {
+                tail.push(buildAssistantTurnMessage({ ...t, assistantText: answer }, { includeToolCalls: false }));
+            } else {
+                tail.push({ role: 'assistant', content: buildInterruptedClosureText(t) });
+            }
         }
     }
 
@@ -654,6 +753,8 @@ export async function runAsk({
     onStep = null,
     onUsage = null,
     onCompacted = null,
+    onTurnBegin = null,
+    onCheckpoint = null,
     signal = null,
 }) {
     if (typeof request !== 'function') {
@@ -705,11 +806,13 @@ export async function runAsk({
     const turnAgentMessages = [];
     const captureAttachmentPaths = [];
     const compactedCapturePaths = [];
+    const persistedCapturePaths = new Set();
     const compactionEvents = [];
     let sent = messages.reduce((n, m) => n + extractTextContent(m.content).length, 0);
     let lastUsage = null;
     let deltaTokensSinceUsage = 0;
     let beginSucceeded = false;
+    let latestChanges = [];
     let finalizedChanges = [];
     let loopSucceeded = false;
 
@@ -722,6 +825,26 @@ export async function runAsk({
             if (p + c > 0) return p + c + deltaTokensSinceUsage;
         }
         return estimateMessageTokens(messages);
+    };
+
+    const emitCheckpoint = async (event) => {
+        if (typeof onCheckpoint !== 'function') return;
+        const survivingCaptures = collectAttachmentPathsFromRecords(turnAgentMessages, { filter: isAiAttachmentPath });
+        await onCheckpoint({
+            event,
+            turnId: effectiveTurnId,
+            reads: reads.map(r => ({ ...r })),
+            toolMessages: turnAgentMessages.map(m => JSON.parse(JSON.stringify(m))),
+            changes: latestChanges.map(c => ({ ...c })),
+            usage: lastUsage ? { ...lastUsage } : null,
+            estimatedTokens: currentTokenEstimate(),
+            compactionEvents: compactionEvents.map(ev => ({ ...ev })),
+            captureAttachmentPaths: survivingCaptures,
+            sent,
+        });
+        for (const p of survivingCaptures) {
+            persistedCapturePaths.add(p);
+        }
     };
 
     const runCompactionNow = async (reason) => {
@@ -750,6 +873,7 @@ export async function runAsk({
         lastUsage = null;
         deltaTokensSinceUsage = 0;
         const event = {
+            id: `cmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
             reason,
             placement: isMidTurn ? 'before-ai' : 'before-user',
             beforeTokens: compacted.beforeTokens,
@@ -759,6 +883,9 @@ export async function runAsk({
         };
         compactionEvents.push(event);
         onCompacted?.(event);
+        if (beginSucceeded) {
+            await emitCheckpoint('compaction');
+        }
         return true;
     };
 
@@ -799,6 +926,7 @@ export async function runAsk({
     let finalReasoningMeta = {};
 
     try {
+        onTurnBegin?.(effectiveTurnId);
         while (true) {
             if (signal?.aborted) throw new Error(i18n('Stopped'));
 
@@ -1029,6 +1157,27 @@ export async function runAsk({
             deltaTokensSinceUsage += estimateMessageTokens([executedTurn.assistantMessage, ...enrichedToolMessages]);
             messages.push(executedTurn.assistantMessage, ...enrichedToolMessages);
             turnAgentMessages.push(executedTurn.assistantMessage, ...enrichedToolMessages);
+
+            if (typeof onCheckpoint === 'function') {
+                const mayHaveMutatedVfs = executedTurn.outcomes.some(o => (
+                    !o.validationFailed
+                    && (o.name === 'wb_edit' || o.name === 'wb_write' || o.name === 'wb_bash' || !isBuiltinAgentToolName(o.name))
+                ));
+                if (mayHaveMutatedVfs) {
+                    try {
+                        const cp = await postAiJson('/api/ai/turns/checkpoint', {
+                            sessionId: effectiveSessionId,
+                            turnId: effectiveTurnId,
+                        }, { context, fetchFn });
+                        if (Array.isArray(cp?.changes)) {
+                            latestChanges = cp.changes;
+                        }
+                    } catch (cpErr) {
+                        console.error('[workbench/ask] Failed to checkpoint AI turn diff:', cpErr);
+                    }
+                }
+                await emitCheckpoint('tool_turn');
+            }
         }
     } catch (err) {
         loopError = err;
@@ -1040,18 +1189,23 @@ export async function runAsk({
                     sessionId: effectiveSessionId,
                     turnId: effectiveTurnId,
                 }, { context, fetchFn });
-                finalizedChanges = Array.isArray(fin?.changes) ? fin.changes : [];
+                finalizedChanges = Array.isArray(fin?.changes) ? fin.changes : latestChanges;
             } catch (finErr) {
                 console.error('[workbench/ask] Failed to finalize AI turn:', finErr);
+                finalizedChanges = latestChanges;
                 if (!loopError) {
                     loopError = finErr;
                 }
             }
         }
 
+        const survivingAfterLoop = new Set(collectAttachmentPathsFromRecords(turnAgentMessages, { filter: isAiAttachmentPath }));
         const pathsToDelete = !loopSucceeded
-            ? [...new Set(captureAttachmentPaths)].filter(isAiAttachmentPath)
-            : [...new Set(compactedCapturePaths)].filter(isAiAttachmentPath);
+            ? [...new Set([
+                ...captureAttachmentPaths.filter(p => !persistedCapturePaths.has(p)),
+                ...compactedCapturePaths.filter(p => !survivingAfterLoop.has(p)),
+            ])].filter(isAiAttachmentPath)
+            : [...new Set(compactedCapturePaths.filter(p => !survivingAfterLoop.has(p)))].filter(isAiAttachmentPath);
         if (pathsToDelete.length > 0) {
             const deleter = typeof deleteAttachments === 'function'
                 ? deleteAttachments
@@ -1067,16 +1221,23 @@ export async function runAsk({
         }
     }
 
+    const survivingCapturePaths = collectAttachmentPathsFromRecords(turnAgentMessages, { filter: isAiAttachmentPath });
+
     if (loopError) {
         if (typeof loopError === 'object' && loopError !== null) {
             loopError.turnId = effectiveTurnId;
             loopError.changes = finalizedChanges;
             loopError.reads = reads;
+            loopError.toolMessages = turnAgentMessages;
+            loopError.usage = lastUsage;
+            loopError.estimatedTokens = currentTokenEstimate();
+            loopError.compactionEvents = compactionEvents;
+            loopError.captureAttachmentPaths = survivingCapturePaths;
+            loopError.sent = sent;
         }
         throw loopError;
     }
 
-    const survivingCapturePaths = collectAttachmentPathsFromRecords(turnAgentMessages, { filter: isAiAttachmentPath });
     const requestIds = extractRequestIdsFromText(finalAnswer, turnAgentMessages);
     return {
         turnId: effectiveTurnId,

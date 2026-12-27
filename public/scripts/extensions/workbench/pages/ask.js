@@ -23,9 +23,12 @@ import { renderMarkdown } from '../ui/markdown.js';
 import {
     AI_VFS_TURN_UNDO_KIND,
     buildAskHistory,
+    fetchAiVfsTurnSummary,
+    readLabel,
     readsSummary,
     revertAiVfsTurn,
     runAsk,
+    sanitizeReplayableToolMessages,
 } from '../model/ask.js';
 import {
     DEFAULT_CONTEXT_BUDGET,
@@ -53,6 +56,13 @@ import {
     rewriteAttachmentsWithCopyMap,
     uploadChatAttachments,
 } from '../../../lib/chat-attachments-store.js';
+import {
+    CHAT_ARCHIVE_KINDS,
+    buildArchiveFilenameStem,
+    buildChatSessionExport,
+    importChatSessionArchive,
+    triggerBlobDownload,
+} from '../../../lens-shared/chat-session-archive.js';
 
 const CHIP_KEYS = [
     'Why was this reply written this way',
@@ -112,6 +122,120 @@ function isHiddenUserTurn(t) {
 
 function aiDisplayText(t) {
     return String(t?.answer ?? t?.text ?? t?.summary ?? '');
+}
+
+function mergeTurnWithCheckpoints(baseTurns, {
+    turnId = '',
+    aiTurn = null,
+    compactionEvents = [],
+    anchorUserAt = 0,
+} = {}) {
+    const next = Array.isArray(baseTurns) ? baseTurns.slice() : [];
+    const preEvents = [];
+    const midEvents = [];
+    if (Array.isArray(compactionEvents)) {
+        for (const ev of compactionEvents) {
+            if (!ev || !String(ev.summaryText || '').trim()) continue;
+            if (ev.placement === 'before-ai') midEvents.push(ev);
+            else preEvents.push(ev);
+        }
+    }
+
+    const toCompactionTurn = (ev) => ({
+        role: 'compaction',
+        ...(ev.id ? { compactionId: ev.id } : {}),
+        reason: ev.reason || 'auto',
+        placement: ev.placement || 'before-user',
+        beforeTokens: ev.beforeTokens,
+        afterTokens: ev.afterTokens,
+        summaryText: ev.summaryText,
+        at: ev.at || Date.now(),
+    });
+
+    const hasCompaction = (ev) => next.some(t => (
+        t?.role === 'compaction'
+        && (
+            (ev.id && t.compactionId === ev.id)
+            || (t.at === ev.at && t.summaryText === ev.summaryText && t.placement === (ev.placement || 'before-user'))
+        )
+    ));
+
+    const findAnchorUserIdx = () => {
+        if (anchorUserAt) {
+            for (let idx = next.length - 1; idx >= 0; idx -= 1) {
+                if (next[idx]?.role === 'user' && next[idx].at === anchorUserAt) return idx;
+            }
+        }
+        for (let idx = next.length - 1; idx >= 0; idx -= 1) {
+            if (next[idx]?.role === 'user') return idx;
+        }
+        return -1;
+    };
+
+    const newPre = preEvents.filter(ev => !hasCompaction(ev)).map(toCompactionTurn);
+    if (newPre.length > 0) {
+        const userIdx = findAnchorUserIdx();
+        if (userIdx >= 0) next.splice(userIdx, 0, ...newPre);
+        else next.push(...newPre);
+    }
+
+    let existingAiIdx = -1;
+    if (turnId) {
+        for (let idx = next.length - 1; idx >= 0; idx -= 1) {
+            if (next[idx]?.role === 'ai' && next[idx].turnId === turnId) {
+                existingAiIdx = idx;
+                break;
+            }
+        }
+    }
+
+    const newMid = midEvents.filter(ev => !hasCompaction(ev)).map(toCompactionTurn);
+    if (newMid.length > 0) {
+        if (existingAiIdx >= 0) {
+            next.splice(existingAiIdx, 0, ...newMid);
+            existingAiIdx += newMid.length;
+        } else {
+            next.push(...newMid);
+        }
+    }
+
+    if (aiTurn) {
+        if (existingAiIdx >= 0) {
+            next[existingAiIdx] = aiTurn;
+        } else {
+            next.push(aiTurn);
+        }
+    }
+
+    return next;
+}
+
+function summarizeToolTraceSteps(toolMessages) {
+    const valid = sanitizeReplayableToolMessages(toolMessages);
+    if (!valid.length) return [];
+    const resultsById = new Map();
+    for (const m of valid) {
+        if (m.role === 'tool' && m.tool_call_id) {
+            const raw = typeof m.content === 'string'
+                ? m.content
+                : (Array.isArray(m.content) ? m.content.map(p => (p?.type === 'text' ? p.text : '[Attachment]')).join(' ') : JSON.stringify(m.content ?? ''));
+            resultsById.set(m.tool_call_id, raw);
+        }
+    }
+    const steps = [];
+    for (const m of valid) {
+        if (m.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue;
+        for (const call of m.tool_calls) {
+            const name = String(call?.function?.name || call?.name || '').trim();
+            if (!name) continue;
+            const argsText = typeof call?.function?.arguments === 'string'
+                ? call.function.arguments
+                : JSON.stringify(call?.function?.arguments ?? {});
+            const resultText = resultsById.get(call.id) || '';
+            steps.push({ name, argsText, resultText });
+        }
+    }
+    return steps;
 }
 
 function renderUnifiedDiffPre(diffText) {
@@ -239,7 +363,20 @@ export function createAskPage(app) {
     const pendingSessions = new Set();
     let sideOpen = false;
     let deleting = false;
+    let archiving = false;
     let compacting = false;
+    const importFileInput = h('input', {
+        type: 'file',
+        accept: '.json,.zip,application/json,application/zip',
+        hidden: true,
+        dataset: { wbAskImportFile: 'true' },
+        onChange: (ev) => {
+            const file = ev.target?.files?.[0];
+            if (ev.target) ev.target.value = '';
+            if (file) void handleImportAskFile(file);
+        },
+    });
+    el.appendChild(importFileInput);
     let counts = null;
     let undoingKey = '';
     let historySelectControl = null;
@@ -683,6 +820,7 @@ export function createAskPage(app) {
             Boolean(store),
             compacting,
             deleting,
+            archiving,
             stats.usedTokens,
             stats.threshold,
             stats.pct,
@@ -716,6 +854,23 @@ export function createAskPage(app) {
             )
             : null;
 
+        const canExport = Boolean(store && !archiving && (session?.id || recent.length > 0));
+        const exportBtn = store ? iconButton('download', i18n('Export chat history'), () => { void handleExportAskClick(); }, {
+            className: 'wb-chat-export',
+            size: 15,
+            disabled: !canExport,
+        }) : null;
+        if (exportBtn) exportBtn.dataset.wbAskExport = 'true';
+
+        const importBtn = store ? iconButton('upload', i18n('Import chat history'), () => {
+            if (!archiving) importFileInput.click();
+        }, {
+            className: 'wb-chat-import',
+            size: 15,
+            disabled: archiving,
+        }) : null;
+        if (importBtn) importBtn.dataset.wbAskImport = 'true';
+
         put(chatHead,
             iconButton('list', i18n('Workspace context'), () => { sideOpen = true; paintSide(); }, { className: 'wb-src-toggle' }),
             h('span', { class: 'wb-chat-title', text: translate('AI Assistant', 'wb_ai_assistant') }),
@@ -723,6 +878,8 @@ export function createAskPage(app) {
             compactBtn,
             h('span', { class: 'wb-spacer' }),
             recent.length ? historyMenu(recent) : null,
+            exportBtn,
+            importBtn,
             session?.id && store ? iconButton('trash', i18n('Delete conversation'), () => { void deleteCurrentSession(); }, {
                 className: 'wb-chat-del',
                 size: 15,
@@ -738,6 +895,154 @@ export function createAskPage(app) {
                 paintBody({ scroll: 'bottom' });
                 input.focus({ preventScroll: true });
             }, { iconName: 'plus', className: 'is-ghost wb-chat-new', title: i18n('New conversation') }));
+    }
+
+    function chooseExportScope(allCount) {
+        const host = app.layer || el;
+        return new Promise((resolve) => {
+            let settled = false;
+            const close = (choice) => {
+                if (settled) return;
+                settled = true;
+                document.removeEventListener('keydown', onKey, true);
+                backdrop.remove();
+                resolve(choice);
+            };
+            const onKey = (ev) => {
+                if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    close('');
+                }
+            };
+            const dlg = h('div', {
+                class: 'lw-dialog',
+                role: 'dialog',
+                'aria-modal': 'true',
+                dataset: { wbAskExportDialog: 'true' },
+            },
+            h('div', { class: 'lw-dialog-title', text: i18n('Export chat history') }),
+            h('p', { class: 'lw-dialog-msg', text: i18n('Choose whether to export only the active conversation or every conversation in this list.') }),
+            h('div', { class: 'lw-dialog-acts' },
+                button(i18n('Cancel'), () => close(''), { className: 'is-ghost' }),
+                button(i18nFormat('Export all (${0})', allCount), () => close('all'), { className: 'is-ghost' }),
+                button(i18n('Export current'), () => close('current'), { className: 'is-primary' })));
+            const backdrop = h('div', {
+                class: 'lw-dialog-backdrop',
+                dataset: { fromWorkbench: 'true' },
+                onClick: (ev) => { if (ev.target === backdrop) close(''); },
+            }, dlg);
+            backdrop.__lwDismiss = () => close('');
+            host.appendChild(backdrop);
+            document.addEventListener('keydown', onKey, true);
+        });
+    }
+
+    async function handleExportAskClick() {
+        if (!store || archiving) return;
+        const hasCurrent = Boolean(session?.id);
+        const total = recentSessions.length;
+        let mode = '';
+        if (hasCurrent && total > 1) {
+            mode = await chooseExportScope(total);
+            if (!mode) return;
+        } else if (hasCurrent) {
+            mode = 'current';
+        } else if (total > 0) {
+            mode = 'all';
+        } else {
+            return;
+        }
+
+        archiving = true;
+        paintHead();
+        try {
+            const fullSessions = [];
+            if (mode === 'current') {
+                const loaded = await store.get(session.id, scopeOf(session));
+                fullSessions.push(loaded || session);
+            } else {
+                for (const item of recentSessions) {
+                    const loaded = await store.get(item.id, scopeOf(item));
+                    if (loaded) fullSessions.push(loaded);
+                }
+            }
+            if (fullSessions.length === 0) {
+                app.toast(i18n('No conversations available to export.'), { warn: true });
+                return;
+            }
+            const titleHint = fullSessions.length === 1 ? fullSessions[0].title : '';
+            const baseFilename = buildArchiveFilenameStem('luker-workbench-ask', titleHint);
+            const result = await buildChatSessionExport({
+                kind: CHAT_ARCHIVE_KINDS.WORKBENCH_ASK,
+                sessions: fullSessions,
+                baseFilename,
+                context: getCtx(),
+            });
+            triggerBlobDownload(result.blob, result.filename);
+            app.toast(i18nFormat('Exported ${0} conversation(s) (${1})', result.sessionCount, result.format.toUpperCase()));
+            for (const warn of result.warnings) {
+                app.toast(warn, { warn: true });
+            }
+        } catch (err) {
+            app.toast(i18nFormat('Could not export chat history: ${0}', err?.message || err), { error: true });
+        } finally {
+            archiving = false;
+            paintHead();
+        }
+    }
+
+    async function handleImportAskFile(file) {
+        if (!store || !file || archiving) return;
+        archiving = true;
+        paintHead();
+        let importedArchive = null;
+        const createdIds = [];
+        const targetScope = currentScope();
+        try {
+            importedArchive = await importChatSessionArchive({
+                file,
+                expectedKind: CHAT_ARCHIVE_KINDS.WORKBENCH_ASK,
+                context: getCtx(),
+            });
+            let firstCreated = null;
+            for (const rawSess of importedArchive.sessions) {
+                const rest = { ...rawSess };
+                delete rest.id;
+                const created = await store.create({
+                    ...rest,
+                    kind: 'ask',
+                    title: String(rest.title || '').trim() || i18n('Imported conversation'),
+                    turns: Array.isArray(rest.turns) ? rest.turns : [],
+                    imported: true,
+                }, targetScope);
+                createdIds.push(created.id);
+                sessionScopes.set(created.id, { kind: 'ask', scopeOpts: targetScope });
+                if (!firstCreated) firstCreated = created;
+            }
+            await refreshRecent();
+            if (firstCreated) {
+                selectionVersion++;
+                pendingSessionId = '';
+                pinnedForeignSessionId = '';
+                pinnedFromContextKey = '';
+                session = firstCreated;
+            }
+            paintHead();
+            paintBody({ scroll: 'bottom' });
+            app.toast(i18nFormat('Imported ${0} conversation(s)', createdIds.length));
+            for (const warn of importedArchive.warnings) {
+                app.toast(warn, { warn: true });
+            }
+        } catch (err) {
+            if (importedArchive && createdIds.length === 0) {
+                await importedArchive.rollback();
+            }
+            app.toast(i18nFormat('Could not import chat history: ${0}', err?.message || err), { error: true });
+        } finally {
+            archiving = false;
+            paintHead();
+        }
     }
 
     async function deleteCurrentSession() {
@@ -816,6 +1121,7 @@ export function createAskPage(app) {
                     if (session?.id && isVisible()) app.dismissBackgroundNotification?.(`ask:${session.id}`);
                     paintHead();
                     paintBody({ scroll: 'bottom' });
+                    if (loaded) void reconcileInterruptedTurns(loaded, targetScope);
                 } catch (err) {
                     if (version === selectionVersion) app.toast(String(err?.message || err), { error: true });
                 }
@@ -860,7 +1166,8 @@ export function createAskPage(app) {
         if (t?.role === 'user') {
             return `user:${index}:${t.at || ''}:${String(t.text || '')}:${JSON.stringify(t.attachments || [])}`;
         }
-        return `ai:${index}:${String(t?.turnId || '')}:${String(t?.historyId || '')}:${t?.at || ''}:${String(t?.error || '')}:${aiDisplayText(t)}:${readsSummary(t?.reads)}:${JSON.stringify(t?.requestIds || [])}:${JSON.stringify(t?.changes || [])}`;
+        const traceLen = Array.isArray(t?.toolMessages) ? t.toolMessages.length : 0;
+        return `ai:${index}:${String(t?.turnId || '')}:${String(t?.status || '')}:${String(t?.historyId || '')}:${t?.at || ''}:${String(t?.error || '')}:${aiDisplayText(t)}:${readsSummary(t?.reads)}:${traceLen}:${JSON.stringify(t?.requestIds || [])}:${JSON.stringify(t?.changes || [])}`;
     }
 
     function syncActionButtonsDisabled(actsNode, busy) {
@@ -911,6 +1218,14 @@ export function createAskPage(app) {
         const nextEntries = [];
         turns.forEach((t, i) => {
             if (t?.role === 'user' && isHiddenUserTurn(t)) return;
+            if (
+                t?.role === 'ai'
+                && t.status === 'in_progress'
+                && run
+                && ((run.turnId && t.turnId === run.turnId) || i === turns.length - 1)
+            ) {
+                return;
+            }
             const role = t?.role === 'compaction' ? 'compaction' : (t?.role === 'user' ? 'user' : 'ai');
             const diffState = role === 'ai' ? getDiffCardState(t) : null;
             nextEntries.push({
@@ -1174,8 +1489,9 @@ export function createAskPage(app) {
         const key = histId || turnId;
         const histList = app.history?.list?.() || [];
         const histEntry = histId ? histList.find(e => e?.id === histId) || null : null;
+        const isImported = Boolean(t.imported || session?.imported);
         const isUndone = Boolean(histEntry?.undone || (turnId && localUndoneTurnIds.has(turnId)));
-        const canUndo = !isUndone && Boolean((histId && app.history?.canUndo?.(histId)) || turnId);
+        const canUndo = !isImported && !isUndone && Boolean((histId && app.history?.canUndo?.(histId)) || turnId);
         const isUndoing = Boolean(key && (undoingKey === key || (histId && app.history?.isUndoing?.(histId))));
         const errState = key ? diffCardErrors.get(key) : null;
         const sig = `${isUndone ? 1 : 0}:${canUndo ? 1 : 0}:${isUndoing ? 1 : 0}:${errState ? `${errState.message}|${JSON.stringify(errState.conflicts || [])}` : ''}`;
@@ -1408,6 +1724,24 @@ export function createAskPage(app) {
         ]);
     }
 
+    function renderSavedToolTrace(t) {
+        const steps = summarizeToolTraceSteps(t?.toolMessages);
+        if (!steps.length) return null;
+        return h('details', { class: 'wb-saved-trace' },
+            h('summary', {
+                class: 'wb-saved-trace-sum',
+                text: i18nFormat('Saved intermediate progress (${0} step(s))', steps.length),
+            }),
+            h('div', { class: 'wb-saved-trace-list' }, steps.map((step, idx) => h('div', { class: 'wb-saved-trace-item' },
+                h('div', { class: 'wb-saved-trace-head', text: `${idx + 1}. ${readLabel(step.name)} (${step.name})` }),
+                step.argsText && step.argsText !== '{}'
+                    ? h('pre', { class: 'wb-saved-trace-pre', text: step.argsText })
+                    : null,
+                step.resultText
+                    ? h('pre', { class: 'wb-saved-trace-pre is-result', text: step.resultText })
+                    : null))));
+    }
+
     function answerBlock(t, i, busy, last) {
         const reads = readsSummary(t.reads);
         const actsNode = buildAnswerActions(t, i, busy, last);
@@ -1427,10 +1761,33 @@ export function createAskPage(app) {
             app.toast(i18n('Request ID copied'));
         };
 
+        const isInterrupted = !t.error && (t.status === 'in_progress' || t.status === 'interrupted') && !aiDisplayText(t).trim();
+        const savedStepsCount = summarizeToolTraceSteps(t.toolMessages).length;
+        const showSavedTrace = Boolean((t.error || isInterrupted) && savedStepsCount > 0);
+        const interruptedNode = isInterrupted
+            ? h('div', { class: 'wb-msg-interrupted' },
+                icon('alert', { size: 13 }),
+                h('span', {
+                    text: savedStepsCount > 0
+                        ? i18nFormat('Interrupted before final reply — ${0} step(s) were saved. Send another message to continue.', savedStepsCount)
+                        : i18n('Interrupted before final reply. Send another message or regenerate to retry.'),
+                }))
+            : null;
+        const errorContinuationHint = t.error && savedStepsCount > 0
+            ? h('div', {
+                class: 'wb-msg-trace-hint',
+                text: i18nFormat('${0} intermediate step(s) saved — your next message will continue from here.', savedStepsCount),
+            })
+            : null;
+        const traceNode = showSavedTrace ? renderSavedToolTrace(t) : null;
         const diffNode = renderDiffCard(t);
         const node = h('div', { class: 'wb-msg-ai' },
             reads ? h('div', { class: 'wb-reads' }, icon('eye', { size: 12 }), h('span', { text: i18nFormat('Used ${0}', reads) })) : null,
-            t.error ? h('div', { class: 'wb-msg-error', text: t.error }) : renderMarkdown(aiDisplayText(t)),
+            t.error
+                ? h('div', { class: 'wb-msg-error', text: t.error })
+                : (interruptedNode || renderMarkdown(aiDisplayText(t))),
+            errorContinuationHint,
+            traceNode,
             reqIds.length ? h('div', { class: 'wb-req-links' },
                 reqIds.map(id => h('button', {
                     type: 'button',
@@ -1495,6 +1852,7 @@ export function createAskPage(app) {
         let turnPersisted = false;
         let aiTurnSaved = false;
         let capturedPathsToGuard = [];
+        const persistedCheckpointCaptures = new Set();
         let completionNotice = null;
         const ctx = getCtx();
         try {
@@ -1549,6 +1907,7 @@ export function createAskPage(app) {
             };
 
             const priorTurns = Array.isArray(started.turns) ? started.turns : [];
+            const userTurnAt = Date.now();
             const saved = await saveTo({
                 turns: [
                     ...priorTurns,
@@ -1557,7 +1916,7 @@ export function createAskPage(app) {
                         text: question,
                         ...(hideSeedFromUi ? { hiddenFromUi: true } : {}),
                         ...(attachments.length ? { attachments } : {}),
-                        at: Date.now(),
+                        at: userTurnAt,
                     },
                 ],
             });
@@ -1573,7 +1932,7 @@ export function createAskPage(app) {
 
             runId = `ask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
             controller = new AbortController();
-            const run = { runId, sessionId: ownerId, abort: controller, steps: [], estimatedTokens: 0 };
+            const run = { runId, sessionId: ownerId, turnId: '', abort: controller, steps: [], estimatedTokens: 0 };
             activeRuns.set(runId, run);
             pendingSessions.delete(ownerId);
             if (session?.id === ownerId) {
@@ -1584,8 +1943,48 @@ export function createAskPage(app) {
             const budget = getBudgetConfig();
             const history = buildAskHistory(priorTurns);
             const customPrompt = String(app.settings?.()?.ask?.systemPrompt || '');
-            let preUserCompactionTurns = [];
-            let midTurnCompactionTurns = [];
+            const aiTurnStartedAt = Date.now();
+            let checkpointQueue = Promise.resolve();
+            const persistCheckpoint = (cp) => {
+                if (cp?.turnId) run.turnId = cp.turnId;
+                const task = checkpointQueue.then(async () => {
+                    const current = await store.get(ownerId, ownerScope);
+                    if (!current) return;
+                    const inProgressTurn = {
+                        role: 'ai',
+                        turnId: cp.turnId,
+                        status: 'in_progress',
+                        answer: '',
+                        reads: Array.isArray(cp.reads) ? cp.reads : [],
+                        toolMessages: Array.isArray(cp.toolMessages) ? cp.toolMessages : [],
+                        ...(Array.isArray(cp.changes) && cp.changes.length ? { changes: cp.changes } : {}),
+                        ...(cp.usage ? { usage: cp.usage } : {}),
+                        ...(Number.isFinite(cp.estimatedTokens) ? { estimatedTokens: cp.estimatedTokens } : {}),
+                        ...(Number.isFinite(cp.sent) ? { sent: cp.sent } : {}),
+                        at: aiTurnStartedAt,
+                        updatedAt: Date.now(),
+                    };
+                    const nextTurns = mergeTurnWithCheckpoints(current.turns, {
+                        turnId: cp.turnId,
+                        aiTurn: inProgressTurn,
+                        compactionEvents: cp.compactionEvents,
+                        anchorUserAt: userTurnAt,
+                    });
+                    const updated = await saveTo({ turns: nextTurns });
+                    if (updated && Array.isArray(cp.captureAttachmentPaths)) {
+                        for (const p of cp.captureAttachmentPaths) {
+                            persistedCheckpointCaptures.add(p);
+                        }
+                    }
+                });
+                checkpointQueue = task.catch((cpErr) => {
+                    console.error('[workbench/ask] Incremental checkpoint save failed:', cpErr);
+                });
+                return task;
+            };
+
+            let finalCompactionEvents = [];
+            let finalTurnId = '';
             let turn;
             try {
                 const result = await withActivityLease({
@@ -1623,32 +2022,21 @@ export function createAskPage(app) {
                         run.estimatedTokens = Number(info?.estimatedTokens) || 0;
                         if (session?.id === ownerId) paintHead();
                     },
+                    onTurnBegin: (tid) => {
+                        run.turnId = tid;
+                    },
+                    onCheckpoint: (cp) => persistCheckpoint(cp),
                 }));
 
+                finalTurnId = result.turnId || run.turnId;
                 capturedPathsToGuard = Array.isArray(result.captureAttachmentPaths) ? result.captureAttachmentPaths : [];
-                if (Array.isArray(result.compactionEvents) && result.compactionEvents.length > 0) {
-                    for (const ev of result.compactionEvents) {
-                        const cTurn = {
-                            role: 'compaction',
-                            reason: ev.reason || 'auto',
-                            placement: ev.placement || 'before-user',
-                            beforeTokens: ev.beforeTokens,
-                            afterTokens: ev.afterTokens,
-                            summaryText: ev.summaryText,
-                            at: ev.at || Date.now(),
-                        };
-                        if (ev.placement === 'before-ai') {
-                            midTurnCompactionTurns.push(cTurn);
-                        } else {
-                            preUserCompactionTurns.push(cTurn);
-                        }
-                    }
-                }
+                finalCompactionEvents = Array.isArray(result.compactionEvents) ? result.compactionEvents : [];
 
                 const historyId = recordTurnChangesToHistory(result.turnId, result.changes);
                 turn = {
                     role: 'ai',
                     turnId: result.turnId,
+                    status: 'completed',
                     answer: result.answer,
                     ...(result.reasoning ? { reasoning: result.reasoning } : {}),
                     ...(result.signature ? { signature: result.signature } : {}),
@@ -1665,7 +2053,8 @@ export function createAskPage(app) {
                     usage: result.usage,
                     estimatedTokens: result.estimatedTokens,
                     sent: result.sent,
-                    at: Date.now(),
+                    at: aiTurnStartedAt,
+                    updatedAt: Date.now(),
                 };
                 if (!controller.signal.aborted) {
                     completionNotice = {
@@ -1679,19 +2068,29 @@ export function createAskPage(app) {
                     };
                 }
             } catch (err) {
+                finalTurnId = err?.turnId || run.turnId || '';
                 const partialChanges = Array.isArray(err?.changes) ? err.changes : [];
-                const historyId = partialChanges.length > 0 && err?.turnId
-                    ? recordTurnChangesToHistory(err.turnId, partialChanges)
+                const partialToolMessages = Array.isArray(err?.toolMessages) ? err.toolMessages : [];
+                finalCompactionEvents = Array.isArray(err?.compactionEvents) ? err.compactionEvents : [];
+                capturedPathsToGuard = Array.isArray(err?.captureAttachmentPaths) ? err.captureAttachmentPaths : [];
+                const historyId = partialChanges.length > 0 && finalTurnId
+                    ? recordTurnChangesToHistory(finalTurnId, partialChanges)
                     : '';
                 turn = {
                     role: 'ai',
-                    ...(err?.turnId ? { turnId: err.turnId } : {}),
+                    ...(finalTurnId ? { turnId: finalTurnId } : {}),
+                    status: controller.signal.aborted ? 'stopped' : 'error',
                     answer: '',
                     error: controller.signal.aborted ? i18n('Stopped.') : i18nFormat('Could not ask: ${0}', err?.message || err),
                     ...(partialChanges.length ? { changes: partialChanges } : {}),
                     ...(historyId ? { historyId } : {}),
                     reads: Array.isArray(err?.reads) ? err.reads : run.steps.slice(),
-                    at: Date.now(),
+                    ...(partialToolMessages.length ? { toolMessages: partialToolMessages } : {}),
+                    ...(err?.usage ? { usage: err.usage } : {}),
+                    ...(Number.isFinite(err?.estimatedTokens) ? { estimatedTokens: err.estimatedTokens } : {}),
+                    ...(Number.isFinite(err?.sent) ? { sent: err.sent } : {}),
+                    at: aiTurnStartedAt,
+                    updatedAt: Date.now(),
                 };
                 if (!controller.signal.aborted) {
                     completionNotice = {
@@ -1706,24 +2105,15 @@ export function createAskPage(app) {
                 }
             }
 
+            await checkpointQueue;
             const finished = await store.get(ownerId, ownerScope);
             if (finished) {
-                const baseTurns = Array.isArray(finished.turns) ? finished.turns.slice() : [];
-                if (preUserCompactionTurns.length > 0) {
-                    let lastUserIdx = -1;
-                    for (let idx = baseTurns.length - 1; idx >= 0; idx -= 1) {
-                        if (baseTurns[idx]?.role === 'user') {
-                            lastUserIdx = idx;
-                            break;
-                        }
-                    }
-                    if (lastUserIdx >= 0) {
-                        baseTurns.splice(lastUserIdx, 0, ...preUserCompactionTurns);
-                    } else {
-                        baseTurns.push(...preUserCompactionTurns);
-                    }
-                }
-                const nextTurns = [...baseTurns, ...midTurnCompactionTurns, turn];
+                const nextTurns = mergeTurnWithCheckpoints(finished.turns, {
+                    turnId: finalTurnId,
+                    aiTurn: turn,
+                    compactionEvents: finalCompactionEvents,
+                    anchorUserAt: userTurnAt,
+                });
                 const updated = await saveTo({ turns: nextTurns });
                 if (updated) aiTurnSaved = true;
             }
@@ -1766,7 +2156,7 @@ export function createAskPage(app) {
                 }
             }
             if (!aiTurnSaved && capturedPathsToGuard.length > 0) {
-                const orphanCaptures = capturedPathsToGuard.filter(isAiAttachmentPath);
+                const orphanCaptures = capturedPathsToGuard.filter(p => isAiAttachmentPath(p) && !persistedCheckpointCaptures.has(p));
                 if (orphanCaptures.length > 0) {
                     try {
                         await deleteChatAttachments(ctx, orphanCaptures);
@@ -1842,6 +2232,56 @@ export function createAskPage(app) {
         paintHead();
         await refreshRecent();
         if (activeScopeKey === nextKey) paintHead();
+    }
+
+    async function reconcileInterruptedTurns(loadedSession, sOpts) {
+        if (!store || !loadedSession?.id || !Array.isArray(loadedSession.turns)) return;
+        const activeRun = activeRunForSession(loadedSession.id);
+        const candidates = loadedSession.turns
+            .map((t, idx) => ({ t, idx }))
+            .filter(({ t }) => (
+                t?.role === 'ai'
+                && t.status === 'in_progress'
+                && (!activeRun || (activeRun.turnId && activeRun.turnId !== t.turnId))
+            ));
+        if (!candidates.length) return;
+
+        const targetId = loadedSession.id;
+        let changed = false;
+        const reconciledTurns = loadedSession.turns.map(t => (t && typeof t === 'object' ? { ...t } : t));
+        for (const { idx } of candidates) {
+            const turnCopy = reconciledTurns[idx];
+            if (!turnCopy) continue;
+            if (turnCopy.turnId && !loadedSession.imported && !turnCopy.imported && typeof globalThis.fetch === 'function') {
+                try {
+                    const summary = await fetchAiVfsTurnSummary({ turnId: turnCopy.turnId, context: getCtx() });
+                    if (summary && Array.isArray(summary.changes) && summary.changes.length > 0) {
+                        turnCopy.changes = summary.changes;
+                        if (!turnCopy.historyId) {
+                            const historyId = recordTurnChangesToHistory(turnCopy.turnId, summary.changes);
+                            if (historyId) turnCopy.historyId = historyId;
+                        }
+                    }
+                } catch (err) {
+                    console.error(`[workbench/ask] Failed to reconcile interrupted turn "${turnCopy.turnId}":`, err);
+                    continue;
+                }
+            }
+            turnCopy.status = 'interrupted';
+            changed = true;
+        }
+        if (!changed) return;
+        if (activeRunForSession(targetId)) return;
+        try {
+            const updated = await store.update(targetId, { turns: reconciledTurns }, sOpts);
+            if (updated && session?.id === targetId) {
+                session = updated;
+                paintHead();
+                paintBody({ scroll: 'preserve' });
+            }
+        } catch (err) {
+            console.error('[workbench/ask] Failed to persist reconciled interrupted turns:', err);
+        }
     }
 
     async function loadSessionAcrossContext(requestedId) {
@@ -1920,6 +2360,7 @@ export function createAskPage(app) {
                         pinnedForeignSessionId = loaded.id;
                         pinnedFromContextKey = liveKeyAfterLoad;
                     }
+                    void reconcileInterruptedTurns(loaded, scopeOf(loaded));
                 } else {
                     selectionVersion++;
                     session = null;

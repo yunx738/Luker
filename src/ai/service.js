@@ -13,14 +13,17 @@ import { InvalidArgumentError } from '../storage/errors.js';
 import { executeVfsBash } from './bash-runner.js';
 import { editVfsFile, readVfsLines, writeVfsFile } from './file-ops.js';
 import { computeBashExecutionLimits } from './memory-limits.js';
+import { registerDefaultAiService } from './default-service-registry.js';
 import { defaultAiPageBridgeHub } from './page-bridge.js';
+import { cleanupStaleScratchDirs } from './scratch-cleanup.js';
 import { createTurnLedgerManager } from './turn-ledger.js';
 import { createLukerVfs } from './vfs/index.js';
 import { normalizeSessionAttachments, toPublicAttachmentManifest } from './vfs/mounts/attachments-mount.js';
 import { cloneJson, normalizeVfsOwner } from './vfs/path-utils.js';
 
+export { cleanupStaleScratchDirs };
+
 const SCRATCH_ROOT_PREFIX = 'luker-ai-scratch-';
-const SCRATCH_ROOT_PATTERN = /^luker-ai-scratch-(\d+)-/;
 /** @type {Set<string>} */
 const ownedScratchRoots = new Set();
 let processExitHookInstalled = false;
@@ -45,49 +48,6 @@ function registerOwnedScratchRoot(rootPath) {
             ownedScratchRoots.clear();
         });
     }
-}
-
-function isPidAlive(pid) {
-    if (!Number.isInteger(pid) || pid <= 0) return false;
-    try {
-        process.kill(pid, 0);
-        return true;
-    } catch (err) {
-        return err?.code === 'EPERM';
-    }
-}
-
-/**
- * Remove orphaned `luker-ai-scratch-<pid>-*` directories left behind by prior
- * processes that terminated abnormally (e.g. SIGKILL / OOMKill). Live PIDs and
- * the current process are left untouched.
- *
- * @param {string} [baseDir]
- * @returns {number} Number of stale scratch root directories removed
- */
-export function cleanupStaleScratchDirs(baseDir = os.tmpdir()) {
-    let entries;
-    try {
-        entries = fs.readdirSync(baseDir, { withFileTypes: true });
-    } catch (err) {
-        if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return 0;
-        throw err;
-    }
-    let removed = 0;
-    for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const match = SCRATCH_ROOT_PATTERN.exec(entry.name);
-        if (!match) continue;
-        const pid = Number(match[1]);
-        if (pid === process.pid || isPidAlive(pid)) continue;
-        try {
-            fs.rmSync(path.join(baseDir, entry.name), { recursive: true, force: true });
-            removed += 1;
-        } catch (err) {
-            console.error(`[ai-service] Failed to remove stale scratch dir "${entry.name}":`, err?.message || err);
-        }
-    }
-    return removed;
 }
 
 function assertOwner(owner) {
@@ -163,7 +123,9 @@ function mayModifySettingsDoc(mutation) {
     if (mutation?.settingsChanged === true) return true;
     const domain = String(mutation?.domain || '').trim().toLowerCase();
     const action = String(mutation?.action || '').trim().toLowerCase();
-    return (domain === 'worldbook' || domain === 'preset') && action === 'delete';
+    return ((domain === 'worldbook' || domain === 'preset' || domain === 'theme' || domain === 'character') && (action === 'delete' || action === 'rename'))
+        || (domain === 'group' && action === 'delete')
+        || (domain === 'theme' && action === 'activate');
 }
 
 function normalizeMutationForBroadcast(raw) {
@@ -244,24 +206,27 @@ function coalesceMutations(rawMutations, settingsDeltaOps) {
         const domainLower = String(ev.domain || '').trim().toLowerCase();
 
         if (domainLower === 'worldbook') {
+            const isRename = ev.action === 'rename' && ev.target && typeof ev.target === 'object' && ev.target.newName;
             const bookName = typeof ev.target === 'string' ? ev.target : String(ev.target?.name || ev.target?.book || '');
-            const key = `worldbook:${bookName}`;
+            const key = isRename ? `worldbook:rename:${bookName}->${ev.target.newName}` : `worldbook:${bookName}`;
             const existingIdx = indexByKey.get(key);
-            const deltaPayload = ev.action === 'delete' && Array.isArray(settingsDeltaOps) && settingsDeltaOps.length > 0 && settingsIndex === -1
+            const deltaPayload = (ev.action === 'delete' || ev.action === 'rename' || ev.settingsChanged === true)
+                && Array.isArray(settingsDeltaOps) && settingsDeltaOps.length > 0 && settingsIndex === -1
                 ? { settingsDelta: { operations: settingsDeltaOps } }
                 : {};
+            const finalTarget = isRename ? { name: bookName, newName: String(ev.target.newName) } : bookName;
             if (existingIdx === undefined) {
                 indexByKey.set(key, out.length);
                 out.push({
                     domain: 'worldbook',
-                    target: bookName,
+                    target: finalTarget,
                     action: ev.action || 'write',
                     ...deltaPayload,
                 });
             } else {
                 out[existingIdx] = {
                     domain: 'worldbook',
-                    target: bookName,
+                    target: finalTarget,
                     action: ev.action || out[existingIdx].action,
                     ...deltaPayload,
                 };
@@ -317,7 +282,12 @@ function coalesceMutations(rawMutations, settingsDeltaOps) {
 
         const key = `${domainLower}:${stableTargetKey(ev.target)}`;
         const existingIdx = indexByKey.get(key);
-        const extraDelta = domainLower === 'preset' && ev.action === 'delete' && Array.isArray(settingsDeltaOps) && settingsDeltaOps.length > 0 && settingsIndex === -1
+        const carriesSettingsDelta = (
+            ev.settingsChanged === true
+            || (domainLower === 'preset' && ev.action === 'delete')
+            || (domainLower === 'theme' && (ev.action === 'delete' || ev.action === 'rename' || ev.action === 'activate'))
+        );
+        const extraDelta = carriesSettingsDelta && Array.isArray(settingsDeltaOps) && settingsDeltaOps.length > 0 && settingsIndex === -1
             ? { settingsDelta: { operations: settingsDeltaOps } }
             : {};
         const finalEv = { ...ev, ...extraDelta };
@@ -573,6 +543,19 @@ export function createAiService({
         try {
             return await vfs.withReadCacheScope(() => fn(vfs, scratchFs));
         } finally {
+            if (
+                trackMutations
+                && mutations.length > 0
+                && turnId
+                && typeof turnLedger?.checkpointTurn === 'function'
+                && (typeof turnLedger.hasActiveTurn !== 'function' || turnLedger.hasActiveTurn(resolvedOwner, turnId))
+            ) {
+                try {
+                    await turnLedger.checkpointTurn(resolvedOwner, { sessionId, turnId });
+                } catch (cpErr) {
+                    console.error('[ai-service] Failed to persist incremental turn checkpoint:', cpErr?.message || cpErr);
+                }
+            }
             if (hasTurnOp && typeof turnLedger?.endTurnOperation === 'function') {
                 turnLedger.endTurnOperation(owner.handle, turnId, {
                     isTabConnected: (tid) => Boolean(pageBridgeHub.getTabContext(owner.handle, tid)),
@@ -610,6 +593,16 @@ export function createAiService({
             ...begun,
             attachments: toPublicAttachmentManifest(mounted),
         };
+    }
+
+    async function checkpointTurn(owner, { sessionId, turnId } = {}) {
+        assertOwner(owner);
+        return await turnLedger.checkpointTurn(normalizeVfsOwner(owner), { sessionId, turnId });
+    }
+
+    async function getTurnSummary(owner, { turnId } = {}) {
+        assertOwner(owner);
+        return await turnLedger.getTurnSummary(normalizeVfsOwner(owner), turnId);
     }
 
     async function finalizeTurn(owner, { sessionId, turnId } = {}) {
@@ -699,6 +692,8 @@ export function createAiService({
 
     return {
         beginTurn,
+        checkpointTurn,
+        getTurnSummary,
         finalizeTurn,
         revertTurn,
         execBash,
@@ -715,3 +710,4 @@ export function createAiService({
 }
 
 export const defaultAiService = createAiService();
+registerDefaultAiService(defaultAiService);
