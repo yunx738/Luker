@@ -50,6 +50,7 @@ third-party/my-plugin/
 | `version` | string | Version number |
 | `homePage` | string | Project homepage URL |
 | `auto_update` | boolean | Whether auto-update is supported |
+| `skills` | `string \| string[]` | Optional relative skill directory path(s) containing `SKILL.md` projected read-only into `/skills/extensions/<extId>/<skillName>/` when the plugin is enabled |
 
 ### index.js
 
@@ -189,7 +190,13 @@ Luker's event listeners execute **serially** in the following priority order (ea
 |-------|----------------|--------------------|
 | `CHAT_CHANGED` | Chat switch completed | `(chatId)` |
 | `CHAT_CREATED` | New chat created | `(chatId)` |
+| `CHAT_TRASHED` | Chat moved to short-term trash pending undo | `(chatId)` |
+| `CHAT_RESTORED` | Chat restored from short-term trash via undo | `(chatId)` |
+| `CHAT_DELETED` | Chat permanently deleted | `(chatId)` |
 | `GROUP_CHAT_CREATED` | Group chat created | `(chatId)` |
+| `GROUP_CHAT_TRASHED` | Group chat moved to short-term trash pending undo | `(chatId)` |
+| `GROUP_CHAT_RESTORED` | Group chat restored from short-term trash via undo | `(chatId)` |
+| `GROUP_CHAT_DELETED` | Group chat permanently deleted | `(chatId)` |
 | `CHAT_BRANCH_CREATED` | Chat branch or checkpoint created | `(payload)` — see below |
 
 ### Message Events
@@ -275,6 +282,8 @@ The second argument `type` of `MESSAGE_RECEIVED` indicates the source of the mes
     avatar_url?: string,
     file_name?: string,
   },
+  sourceIntegrity?: string,       // Source chat integrity UUID when available
+  branchIntegrity?: string,       // Newly minted branch or checkpoint integrity UUID when available
 }
 ```
 
@@ -462,6 +471,48 @@ if (myPluginApi) {
 }
 ```
 
+## AI & VFS Integration
+
+Plugins can make their persisted state schemas and runtime APIs discoverable to Workbench **AI Assistant**, `luker-cli`, and MCP clients without adding core-side adapters:
+
+### Declaring Plugin Skills in `manifest.json`
+
+Add a `skills` field pointing to one or more subdirectories inside your plugin that contain a standard `SKILL.md` file (and optional reference documents):
+
+```json
+{
+  "display_name": "My Plugin",
+  "js": "index.js",
+  "skills": ["ai"]
+}
+```
+
+- Paths must be relative to the plugin directory; path traversal (`..`), absolute paths, hidden dot-directories, and symlinks escaping the plugin root are rejected.
+- Only enabled plugins are projected into the virtual filesystem under `/skills/extensions/<extId>/<skillName>/**` (read-only) and summarized in `/skills/index.json`.
+- Document your plugin's persisted state namespaces (for example `/chat/state/<ns>.json`, `/settings/extensions/<id>.json`, or `/chat/floor-state/<ns>.json`) and any browser runtime methods exposed via `registerExtensionApi('<id>', ...)` inside `SKILL.md` so agents can inspect or invoke them accurately.
+
+### Live Rehydration via `VFS_MUTATED`
+
+When **AI Assistant**, `luker-cli`, or an MCP client writes persistent data through the server virtual filesystem, the browser Page Bridge applies core updates and emits `context.eventTypes.VFS_MUTATED` with `{ mutations, applied }`. Subscribe to this event to refresh plugin-owned in-memory caches or open panels without requiring a page reload:
+
+```js
+const context = Luker.getContext();
+
+context.eventSource.on(context.eventTypes.VFS_MUTATED, async ({ mutations = [] }) => {
+  const touchedMySettings = mutations.some((m) => (
+    (m.domain === 'ext_settings' && (m.target === 'my-plugin' || m.target?.key === 'my-plugin'))
+    || (m.domain === 'settings' && m.settingsDelta?.operations?.some((op) => String(op?.path || '').startsWith('/extension_settings/my-plugin')))
+  ));
+  const touchedMyState = mutations.some((m) => (
+    (m.domain === 'chat_state' || m.domain === 'floor_state')
+    && (m.target === 'my-plugin' || m.target?.namespace === 'my-plugin')
+  ));
+  if (touchedMySettings || touchedMyState) {
+    await refreshMyPluginUi();
+  }
+});
+```
+
 ## Debugging Tips
 
 ### Browser Developer Tools
@@ -491,6 +542,7 @@ During development, you can trigger a reload by disabling/enabling the plugin th
 ## Related Pages
 
 - [Server Plugin Development](/development/server-plugin) — Server-side plugin development guide (filesystem, API proxy, credential storage)
+- [CLI & MCP Server](/advanced/workbench/cli-and-mcp) — Using `luker-cli` and MCP clients with LukerVfs and extension skills
 - [Extension API Reference](/development/extension-api/) — Complete API list with detailed parameter descriptions
 - [Card Developer Guide](/development/card-developers) — Character card extension fields and CardApp development
 - [Contributing](/development/contributing) — How to submit code to Luker

@@ -17,11 +17,6 @@ const setGlobalWorldInfoSelection = __ctx.worldInfoEntry.setGlobalSelection;
 const world_info_position = __ctx.constants.wiPosition;
 // Register the Layer-1 session API at module load.
 import './api.js';
-// Publishes memory-graph's read + write tools into the orchestrator's
-// Layer-2 extension registry so any orchestration mode (loop / spec /
-// agenda / director) can dispatch them. Silent no-op when orchestrator
-// isn't loaded — memory-graph stays independently functional.
-import { registerMemoryGraphOrchestrationTools } from './orchestrator-tools.js';
 import { i18n, i18nFormat } from './i18n.js';
 import {
     DEFAULT_PER_TYPE_INSTRUCTIONS,
@@ -93,7 +88,7 @@ import {
 import { buildToolSchemaMap } from '../../lib/tool-call-validation.js';
 import { getConnectionProfileNames, getOpenAIPresetNames } from '../../lens-shared/preset-selectors.js';
 import { migrateLegacyPluginIterationAi } from '../../lens-shared/model/workbench-ai-migration.js';
-import { runRagRecall, hasRecallableNodes } from './retriever.js';
+import { runRagRecall, hasRecallableNodes, normalizeScoreThreshold } from './retriever.js';
 import {
     getVectorConfigFromSettings,
     getRerankProfileFromSettings,
@@ -579,6 +574,10 @@ export function ensureSettings() {
     extension_settings[MODULE_NAME].ragDefaultPerTypeK = Math.max(
         0,
         Math.floor(Number.isFinite(ragDefaultPerTypeKRaw) ? ragDefaultPerTypeKRaw : defaultSettings.ragDefaultPerTypeK),
+    );
+    extension_settings[MODULE_NAME].ragScoreThreshold = normalizeScoreThreshold(
+        extension_settings[MODULE_NAME].ragScoreThreshold,
+        defaultSettings.ragScoreThreshold,
     );
     extension_settings[MODULE_NAME].nodeTypeSchema = normalizeNodeTypeSchema(extension_settings[MODULE_NAME].nodeTypeSchema);
 
@@ -1322,9 +1321,14 @@ async function appendPersistedDiffEntry(context, chatKey, beforeStore, afterStor
     return commitMemoryStoreDiffByChatKey(context, chatKey, beforeStore, afterStore, seq, { floor });
 }
 
-export async function ensureMemoryStoreLoaded(context, { force = false } = {}) {
+export async function ensureMemoryStoreLoaded(context, { force = false, skipMigration = false } = {}) {
     const target = buildMemoryTargetFromContext(context);
     if (!target) {
+        return null;
+    }
+
+    const chat = Array.isArray(context?.chat) ? context.chat : [];
+    if (chat.length === 0) {
         return null;
     }
 
@@ -1342,15 +1346,17 @@ export async function ensureMemoryStoreLoaded(context, { force = false } = {}) {
         // Schema migration runs at init/CHAT_CHANGED for current target.
         // Bring the target up to v2 before reading so loadMemoryStoreByTarget
         // always sees the current shape.
-        try {
-            await migrateLegacyMemoryGraphState(
-                context,
-                target,
-                isExtractableAssistantMessage,
-                applyMemoryLogEntryToStore,
-            );
-        } catch (error) {
-            console.warn(`[${MODULE_NAME}] Legacy schema migration failed for target`, { target, error });
+        if (!skipMigration) {
+            try {
+                await migrateLegacyMemoryGraphState(
+                    context,
+                    target,
+                    isExtractableAssistantMessage,
+                    applyMemoryLogEntryToStore,
+                );
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] Legacy schema migration failed for target`, { target, error });
+            }
         }
 
         const loaded = await loadMemoryStoreByTarget(context, target);
@@ -1575,10 +1581,11 @@ export async function reloadActiveStore(contextOverride = null) {
  * @returns {Promise<{ skipped: boolean, reason?: string }>}
  */
 export async function syncVectorsForMutation(mutation = {}, contextOverride = null) {
+    const forceFullSync = mutation?.syncVectors === true;
     const hasExplicitArrays = mutation
         && typeof mutation === 'object'
         && (Array.isArray(mutation.upsertedNodeIds) || Array.isArray(mutation.deletedNodeIds));
-    if (hasExplicitArrays) {
+    if (!forceFullSync && hasExplicitArrays) {
         const upsertedCount = Array.isArray(mutation.upsertedNodeIds) ? mutation.upsertedNodeIds.length : 0;
         const deletedCount = Array.isArray(mutation.deletedNodeIds) ? mutation.deletedNodeIds.length : 0;
         if (upsertedCount === 0 && deletedCount === 0) {
@@ -8443,9 +8450,11 @@ async function collectRecallSelection(context, store, payload, settings, {
         const alwaysInjectSet = new Set(alwaysInjectNodes.map(n => n?.id).filter(Boolean));
         const excludeNodeIds = new Set(alwaysInjectSet);
 
+        const ragScoreThreshold = normalizeScoreThreshold(settings.ragScoreThreshold, defaultSettings.ragScoreThreshold);
         const ragResult = await runRagRecall(store, queryText, chatKey, settings, {
             maxResults: Number(settings.hybridMaxResults) || 15,
             vectorTopK: Number(settings.vectorTopK) || 20,
+            scoreThreshold: ragScoreThreshold,
             useRerank,
             rerankProfile,
             rewrittenQuery,
@@ -8514,6 +8523,7 @@ async function collectRecallSelection(context, store, payload, settings, {
                     },
                     vector: {
                         topKRequested: Number(settings.vectorTopK) || 20,
+                        scoreThreshold: ragScoreThreshold,
                         hits: ragResult.meta?.vectorHits ?? 0,
                         excludedBeforeBucketing: ragResult.meta?.excludedHits ?? 0,
                     },
@@ -9736,6 +9746,10 @@ const MEMORY_SETTING_RULES = {
         read: (v) => Math.max(0, Math.floor(Number.isFinite(Number(v)) ? Number(v) : defaultSettings.ragDefaultPerTypeK)),
         recall: true,
     },
+    ragScoreThreshold: {
+        read: (v) => normalizeScoreThreshold(v, defaultSettings.ragScoreThreshold),
+        recall: true,
+    },
     embeddingProfileId: { read: (v) => String(v || ''), recall: true },
     rerankProfileId: { read: (v) => String(v || ''), recall: true },
     ragUseRerank: { read: Boolean, recall: true },
@@ -10246,6 +10260,7 @@ export async function runRecallDebug(context, query = '') {
         const ragResult = await runRagRecall(store, queryText, chatKey, effectiveSettings, {
             maxResults: Number(effectiveSettings.hybridMaxResults) || 15,
             vectorTopK: Number(effectiveSettings.vectorTopK) || 20,
+            scoreThreshold: normalizeScoreThreshold(effectiveSettings.ragScoreThreshold, defaultSettings.ragScoreThreshold),
             useRerank,
             rerankProfile,
             rewrittenQuery,
@@ -11052,24 +11067,45 @@ jQuery(async () => {
         },
         onPresetRenamed: ({ oldName, newName }) => commitMemoryBindingSync(MEMORY_PRESET_KEYS, oldName, newName),
     });
-    void ensureMemoryStoreLoaded(context).catch(() => {});
-    void syncPersistentProjectionForCurrentChat();
-    // memory-graph publishes its 15 read/write tools into the
-    // orchestrator's Layer-2 registry so any of the four orchestration
-    // modes can dispatch them. Fire-and-forget — when the orchestrator
-    // extension isn't loaded the call is a silent no-op.
-    void registerMemoryGraphOrchestrationTools();
+    // Publish memory-graph's read/write tools into the orchestrator's Layer-2
+    // registry on demand — loads `orchestrator-tools.js` (~50 KB) when
+    // orchestrator is enabled globally, toggled on, or explicitly prepares
+    // tools for any global/per-character run or workspace view.
+    let orchToolsPromise = null;
+    const ensureOrchestratorToolsRegistered = () => {
+        if (!orchToolsPromise) {
+            orchToolsPromise = import('./orchestrator-tools.js')
+                .then(({ registerMemoryGraphOrchestrationTools }) => registerMemoryGraphOrchestrationTools())
+                .catch((err) => {
+                    orchToolsPromise = null;
+                    console.error(`[${MODULE_NAME}] Failed to load orchestrator tools:`, err);
+                });
+        }
+        return orchToolsPromise;
+    };
+    const maybeRegisterOrchestratorTools = () => {
+        const orchSettings = getContext()?.extensionSettings?.orchestrator;
+        if (!orchSettings?.enabled) return;
+        return ensureOrchestratorToolsRegistered();
+    };
+    void maybeRegisterOrchestratorTools();
+    context.eventSource.on('luker.orchestrator.prepare-tools', ensureOrchestratorToolsRegistered);
+    context.eventSource.on('luker.orchestrator.config-changed', maybeRegisterOrchestratorTools);
+    if (context.eventTypes?.APP_READY) {
+        context.eventSource.on(context.eventTypes.APP_READY, maybeRegisterOrchestratorTools);
+    }
 
     // ORDER MATTERS for the migration path. Floor-state's log is the only
     // persisted source of truth; if a legacy chat (v8 opLog inside the main
     // namespace) reaches `fs.get()` before our schema migration has hoisted
-    // the opLog into the log namespace, replay sees an empty log and recall
-    // observes a wiped store until the next write rebuilds.
+    // the opLog into the log namespace, replay sees an empty log and
+    // floor-state's legacy cleanup drops the main namespace payload.
     //
     // We therefore: (a) subscribe memory-graph's CHAT_CHANGED handler BEFORE
-    // mounting floor-state — its `migrateLegacyMemoryGraphState` call runs
-    // early on every chat switch; (b) run an explicit migration for the
-    // initial chat before mounting the singleton.
+    // mounting floor-state — running migration once, then refreshing the
+    // cached store from floor-state and syncing the persistent projection;
+    // (b) run the initial startup migration/mount/load sequence once in order
+    // below, deferring whenever `context.chat` is still empty.
     context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
         const recallRunToken = Number(activeRecallRunToken || 0);
         if (recallRunToken > 0) {
@@ -11093,23 +11129,45 @@ jQuery(async () => {
         syncGenerationVisibleHistoryRuntimeRegexScripts();
         const runtimeContext = getContext();
         const newTarget = buildMemoryTargetFromContext(runtimeContext);
-        const newChatKey = getChatKey(runtimeContext);
+        const newChatKey = getChatKey(runtimeContext, newTarget);
+        evictInactiveMemoryCaches({
+            activeChatKey: newChatKey,
+            memoryStoreCache,
+            memoryStoreTargets,
+            rollbackHistoryCache,
+            memoryLoadTasks,
+            extractionTimers,
+            scheduledExtractionSingleFlightStates,
+            clearCachedMeta,
+        });
+        let migrationFailed = false;
+        let migrationDeferred = false;
         if (newTarget && newChatKey && newChatKey !== 'invalid_target') {
             memoryStoreTargets.set(newChatKey, newTarget);
             try {
-                await migrateLegacyMemoryGraphState(
+                const migrationResult = await migrateLegacyMemoryGraphState(
                     runtimeContext,
                     newTarget,
                     isExtractableAssistantMessage,
                     applyMemoryLogEntryToStore,
                 );
+                migrationDeferred = Boolean(migrationResult?.deferred);
             } catch (error) {
+                migrationFailed = true;
                 console.error(`[${MODULE_NAME}] Schema migration failed on CHAT_CHANGED`, { target: newTarget, error });
             }
+            if (!migrationFailed && !migrationDeferred) {
+                try {
+                    await refreshMemoryStoreCacheFromFloorState(runtimeContext, newChatKey);
+                } catch (error) {
+                    console.warn(`[${MODULE_NAME}] Failed to refresh memory store cache on CHAT_CHANGED`, error);
+                }
+            }
+            refreshUiStats();
         }
-        void ensureMemoryStoreLoaded(runtimeContext).catch((error) => {
-            console.error(`[${MODULE_NAME}] Failed to load memory store on CHAT_CHANGED`, error);
-        });
+        if (!migrationFailed) {
+            void syncPersistentProjectionForCurrentChat();
+        }
     });
 
     if (context.eventTypes.CHAT_DELETED) {
@@ -11148,34 +11206,59 @@ jQuery(async () => {
         });
     }
 
-    // Mount the floor-state singleton AFTER subscribing the migration
-    // handler. The initial migration writes the log for the current chat,
-    // so the singleton's first `fs.get()` replays against the migrated log.
-    // From this point onward, our CHAT_CHANGED handler runs after core's
-    // settleChatChanged on every switch, and is followed by the cache-refresh
-    // handler below.
+    // Mount the floor-state singleton AFTER subscribing the CHAT_CHANGED
+    // handler. If a chat is already populated on startup, run its schema
+    // migration once before mounting floor-state, then load the store and
+    // sync its persistent projection. When no chat is open or a chat is still
+    // loading (`chat.length === 0`), defer migration/load until CHAT_CHANGED
+    // fires with loaded messages.
     void (async () => {
-        const initialChatKey = getChatKey(context);
-        if (initialChatKey && initialChatKey !== 'invalid_target') {
-            const initialTarget = buildMemoryTargetFromContext(context);
+        const initialContext = getContext();
+        const initialChatLoaded = Array.isArray(initialContext?.chat) && initialContext.chat.length > 0;
+        const initialChatKey = getChatKey(initialContext);
+        let initialMigrationCompleted = false;
+        if (initialChatLoaded && initialChatKey && initialChatKey !== 'invalid_target') {
+            const initialTarget = buildMemoryTargetFromContext(initialContext);
             if (initialTarget) {
                 memoryStoreTargets.set(initialChatKey, initialTarget);
                 try {
-                    await migrateLegacyMemoryGraphState(
-                        context,
+                    const migrationResult = await migrateLegacyMemoryGraphState(
+                        initialContext,
                         initialTarget,
                         isExtractableAssistantMessage,
                         applyMemoryLogEntryToStore,
                     );
+                    initialMigrationCompleted = !migrationResult?.deferred;
                 } catch (error) {
                     console.warn(`[${MODULE_NAME}] Initial schema migration failed`, { target: initialTarget, error });
                 }
             }
         }
         try {
-            await getFloorStateInstance(context);
+            await getFloorStateInstance(initialContext);
         } catch (error) {
             console.warn(`[${MODULE_NAME}] Failed to mount floor-state singleton`, error);
+        }
+        const runtimeContext = getContext();
+        const currentChatKey = getChatKey(runtimeContext);
+        const hasLoadedChat = Array.isArray(runtimeContext?.chat) && runtimeContext.chat.length > 0;
+        if (hasLoadedChat && currentChatKey && currentChatKey !== 'invalid_target') {
+            const skipMigration = initialMigrationCompleted && currentChatKey === initialChatKey;
+            try {
+                await ensureMemoryStoreLoaded(runtimeContext, { skipMigration });
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] Failed to load initial memory store`, error);
+            }
+            await syncPersistentProjectionForCurrentChat(runtimeContext);
+        } else {
+            try {
+                await syncMemoryLorebookActivation(
+                    runtimeContext,
+                    getEffectiveSettings(runtimeContext, getSettings()),
+                );
+            } catch (error) {
+                console.warn(`[${MODULE_NAME}] Failed to sync lorebook activation on startup`, error);
+            }
         }
     })();
 
@@ -11263,33 +11346,4 @@ jQuery(async () => {
             scheduleMutationInvalidation(fromSeq, 'refresh', fromChatIndex);
         });
     }
-    context.eventSource.on(context.eventTypes.CHAT_CHANGED, async () => {
-        // The pre-fs-mount CHAT_CHANGED handler at the top of jQuery init
-        // already runs migration; this listener fires after both that one
-        // and core's settleChatChanged (which drives floor-state
-        // instances), so by now fs.get() reflects the new chat. Our job
-        // here is to refresh the runtime store cache and trigger UI
-        // updates.
-        const runtimeContext = getContext();
-        const newChatKey = getChatKey(runtimeContext);
-        evictInactiveMemoryCaches({
-            activeChatKey: newChatKey,
-            memoryStoreCache,
-            memoryStoreTargets,
-            rollbackHistoryCache,
-            memoryLoadTasks,
-            extractionTimers,
-            scheduledExtractionSingleFlightStates,
-            clearCachedMeta,
-        });
-        if (newChatKey && newChatKey !== 'invalid_target') {
-            try {
-                await refreshMemoryStoreCacheFromFloorState(runtimeContext, newChatKey);
-            } catch (error) {
-                console.warn(`[${MODULE_NAME}] Failed to refresh memory store cache on CHAT_CHANGED`, error);
-            }
-            refreshUiStats();
-        }
-        void syncPersistentProjectionForCurrentChat();
-    });
 });

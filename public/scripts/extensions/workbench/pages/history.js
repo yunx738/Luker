@@ -6,6 +6,7 @@
 //   - In Simple mode, offers a standalone "Restore recommended setup" button with
 //     confirmation dialog that applies the recommended setup as an undoable entry.
 
+import { BACKUP_STATE_NAMESPACE } from '../model/config-backups.js';
 import { i18n, i18nFormat, translate } from '../i18n.js';
 import { h, put, clear, relativeTime } from '../../../lens-shared/util.js';
 import {
@@ -18,6 +19,8 @@ import {
 const NAME_KEYS = {
     simple: 'Quick Setup',
     ask: 'AI Assistant',
+    cli: 'CLI',
+    mcp: 'MCP',
     'preset-pack': 'Preset Packs',
     memory: 'Memory graph config',
     memory_graph: 'Memory graph content',
@@ -32,6 +35,8 @@ const NAME_KEYS = {
 const TONE_FALLBACK = {
     simple: 'other',
     ask: 'other',
+    cli: 'other',
+    mcp: 'other',
     'preset-pack': 'other',
     memory_graph: 'memory',
     'search-tools': 'other',
@@ -160,20 +165,20 @@ export function createHistoryPage(app) {
     }
 
     async function handleRestoreBackup(snap) {
-        if (!snap || !app.backups || backupBusy) return;
-        const host = app.layer || el.closest?.('.wbench') || document.body;
-        const confirmed = await confirmDialog(host, {
-            title: i18n('Restore config snapshot'),
-            message: i18n('Restore settings from this snapshot in place? A safety snapshot of your current configuration will be created first, and your local API keys, endpoints, and connection profiles are preserved.'),
-            okLabel: i18n('Restore'),
-            cancelLabel: i18n('Cancel'),
-        });
-        if (!confirmed) return;
-
+        if (!snap || !app.backups || backupBusy || undoingId || resettingRecommended || app.isWriteBusy?.()) return;
         backupBusy = `restore:${snap.id}`;
         backupsError = '';
         safePaint();
         try {
+            const host = app.layer || el.closest?.('.wbench') || document.body;
+            const confirmed = await confirmDialog(host, {
+                title: i18n('Restore config snapshot'),
+                message: i18n('Restore settings from this snapshot in place? A safety snapshot of your current configuration will be created first, and your local API keys, endpoints, and connection profiles are preserved.'),
+                okLabel: i18n('Restore'),
+                cancelLabel: i18n('Cancel'),
+            });
+            if (!confirmed) return;
+
             const runExclusive = typeof app.runExclusiveWrite === 'function'
                 ? app.runExclusiveWrite.bind(app)
                 : async (fn) => ({ busy: false, value: await fn() });
@@ -196,6 +201,8 @@ export function createHistoryPage(app) {
 
     async function handleExportBackup(snap) {
         if (!snap || !app.backups || backupBusy) return;
+        backupBusy = `export:${snap.id}`;
+        safePaint();
         try {
             const json = await app.backups.exportJson(snap.id);
             const ts = String(snap.createdAt || '').replace(/[:.]/g, '-').slice(0, 19) || snap.id;
@@ -203,6 +210,9 @@ export function createHistoryPage(app) {
             app.toast?.(i18n('Backup snapshot exported'));
         } catch (err) {
             app.toast?.(i18nFormat('Could not export backup: ${0}', err?.message || err), { error: true });
+        } finally {
+            backupBusy = '';
+            safePaint();
         }
     }
 
@@ -230,8 +240,9 @@ export function createHistoryPage(app) {
         }
     }
 
-    function renderBackupsSection() {
+    function renderBackupsSection(writeBusy = false) {
         if (!app.backups) return null;
+        const backupLocked = Boolean(backupBusy || undoingId || resettingRecommended || writeBusy);
 
         const fileInput = h('input', {
             type: 'file',
@@ -247,7 +258,7 @@ export function createHistoryPage(app) {
             ghost: true,
             small: true,
             iconName: 'upload',
-            disabled: Boolean(backupBusy),
+            disabled: backupLocked,
         });
         importBtn.dataset.wbBackupImport = 'true';
 
@@ -265,10 +276,10 @@ export function createHistoryPage(app) {
                 }
             },
         });
-        const saveBtn = button(i18n('Save snapshot'), () => { void handleCreateManualBackup(); }, {
+        const saveBtn = button(i18n('Save snapshot'), () => handleCreateManualBackup(), {
             primary: true,
             small: true,
-            disabled: Boolean(backupBusy),
+            disabled: backupLocked,
         });
         saveBtn.dataset.wbBackupCreate = 'true';
 
@@ -293,28 +304,28 @@ export function createHistoryPage(app) {
                         ...backupList.map((snap) => {
                             const isArmed = armedBackupDeleteId === snap.id;
                             const triggerText = i18n(TRIGGER_LABELS[snap.trigger] || 'Manual');
-                            const restoreBtn = button(i18n('Restore'), () => { void handleRestoreBackup(snap); }, {
+                            const restoreBtn = button(i18n('Restore'), () => handleRestoreBackup(snap), {
                                 primary: true,
                                 small: true,
-                                disabled: Boolean(backupBusy),
+                                disabled: backupLocked,
                             });
                             restoreBtn.dataset.wbBackupRestore = snap.id;
 
-                            const exportBtn = button(i18n('Export'), () => { void handleExportBackup(snap); }, {
+                            const exportBtn = button(i18n('Export'), () => handleExportBackup(snap), {
                                 ghost: true,
                                 small: true,
-                                disabled: Boolean(backupBusy),
+                                disabled: backupLocked,
                             });
                             exportBtn.dataset.wbBackupExport = snap.id;
 
                             const delBtn = button(
                                 isArmed ? i18n('Confirm delete') : i18n('Delete'),
-                                () => { void handleDeleteBackup(snap.id); },
+                                () => handleDeleteBackup(snap.id),
                                 {
                                     small: true,
                                     ghost: !isArmed,
                                     danger: isArmed,
-                                    disabled: Boolean(backupBusy),
+                                    disabled: backupLocked,
                                     className: isArmed ? 'is-danger' : '',
                                 },
                             );
@@ -364,19 +375,19 @@ export function createHistoryPage(app) {
     }
 
     async function handleRestoreRecommended() {
-        if (resettingRecommended || typeof app.restoreRecommended !== 'function') return;
-        const host = app.layer || el.closest?.('.wbench') || document.body;
-        const confirmed = await confirmDialog(host, {
-            title: i18n('Restore recommended setup'),
-            message: i18n('Switch to "Long story memory" (balanced Memory Graph) and turn other helpers back to Off? Your previous configuration is saved in Change history and can be undone.'),
-            okLabel: i18n('Confirm'),
-            cancelLabel: i18n('Cancel'),
-        });
-        if (!confirmed) return;
-
+        if (resettingRecommended || undoingId || backupBusy || app.isWriteBusy?.() || typeof app.restoreRecommended !== 'function') return;
         resettingRecommended = true;
         safePaint();
         try {
+            const host = app.layer || el.closest?.('.wbench') || document.body;
+            const confirmed = await confirmDialog(host, {
+                title: i18n('Restore recommended setup'),
+                message: i18n('Switch to "Long story memory" (balanced Memory Graph) and turn other helpers back to Off? Your previous configuration is saved in Change history and can be undone.'),
+                okLabel: i18n('Confirm'),
+                cancelLabel: i18n('Cancel'),
+            });
+            if (!confirmed) return;
+
             const res = await app.restoreRecommended();
             if (res === null) {
                 app.toast?.(i18n('Another change is in progress — please wait a moment'), { warn: true });
@@ -409,35 +420,60 @@ export function createHistoryPage(app) {
         }
         const list = allRecords.filter(e => !filter || e.ws === filter);
         const storageErr = app.history.getStorageError?.();
+        const turnsErr = app.history.getTurnsError?.();
+        const loadingTurns = Boolean(app.history.isLoadingTurns?.());
         const isSimple = (app.uiMode?.() || 'advanced') === 'simple';
+
+        const writeBusy = Boolean(app.isWriteBusy?.());
+        const actionLocked = Boolean(undoingId || resettingRecommended || backupBusy || writeBusy);
+
+        const refreshHistoryBtn = typeof app.history.refresh === 'function'
+            ? button(
+                i18n('Refresh'),
+                () => { void app.history.refresh(); },
+                {
+                    small: true,
+                    ghost: true,
+                    disabled: loadingTurns,
+                },
+            )
+            : null;
+        if (refreshHistoryBtn) refreshHistoryBtn.dataset.action = 'refresh-history';
 
         const recommendedBtn = isSimple && typeof app.restoreRecommended === 'function'
             ? button(
                 i18n('Restore recommended setup'),
-                () => { void handleRestoreRecommended(); },
+                () => handleRestoreRecommended(),
                 {
                     iconName: 'undo',
                     small: true,
                     ghost: true,
-                    disabled: resettingRecommended || Boolean(undoingId),
+                    disabled: actionLocked,
                 },
             )
             : null;
         if (recommendedBtn) recommendedBtn.dataset.action = 'restore-recommended';
 
+        const toolbarButtons = [refreshHistoryBtn, recommendedBtn].filter(Boolean);
+
         put(
             el,
-            renderBackupsSection(),
+            renderBackupsSection(writeBusy),
             h('section', { class: 'wb-hist-sec', dataset: { historySection: 'changes' } },
                 h('div', { class: 'wb-bk-head wb-hist-head' },
                     h('div', { class: 'wb-title-with-help' },
                         h('h2', { class: 'wb-h2', text: i18n('Change history') }),
                         helpButton(i18n('Change history'), () => [
-                            i18n('Everything applied from the workbench (quick setups, AI edits, Q&A fixes, or rule suggestions).'),
+                            i18n('Changes applied from the workbench, AI Assistant, CLI, or MCP are stored on your server and synced across devices.'),
                             i18n('Supported entries can be undone even after reloading the page.'),
                         ])),
-                    recommendedBtn ? h('div', { class: 'wb-bk-toolbar' }, recommendedBtn) : null),
+                    toolbarButtons.length ? h('div', { class: 'wb-bk-toolbar' }, ...toolbarButtons) : null),
                 storageErr ? h('p', { class: 'wb-msg-error', text: storageErr.message }) : null,
+                turnsErr
+                    ? h('div', { class: 'wb-pp-alert is-error', dataset: { wbTurnsError: 'true' } },
+                        h('span', { text: i18nFormat('Could not load server transaction history: ${0}', turnsErr.message) }),
+                        button(i18n('Retry'), () => { void app.history.refresh?.(); }, { ghost: true, small: true }))
+                    : null,
                 h('div', { class: 'wb-filters' },
                     [['', i18n('All')], ...filterEntries].map(([k, n]) => h('button', {
                         type: 'button',
@@ -448,27 +484,36 @@ export function createHistoryPage(app) {
                 !list.length
                     ? h('p', {
                         class: 'wb-note',
-                        text: filter
-                            ? i18n('No changes for this workbench yet.')
-                            : i18n('No changes yet. Changes applied in AI Assistant or through a suggestion button are recorded here.'),
+                        text: loadingTurns
+                            ? i18n('Loading change history…')
+                            : (filter
+                                ? i18n('No changes for this workbench yet.')
+                                : i18n('No changes yet. Changes applied via Quick Setup, AI Assistant, CLI, or MCP appear here.')),
                     })
                     : (() => {
                         const toneOf = (ws) => (app.workspaces?.() || []).find(w => w.id === ws)?.tone || TONE_FALLBACK[ws] || ws;
                         return h('div', { class: 'wb-hist' }, list.map(e => h('div', {
                             class: `wb-hist-item ${e.undone ? 'is-undone' : ''}`,
                             style: { '--tone': `var(--wb-t-${toneOf(e.ws)})` },
+                            dataset: {
+                                histId: e.id,
+                                ...(e.turnId ? { turnId: e.turnId } : {}),
+                            },
                         },
                         h('span', { class: 'wb-hist-dot', 'aria-hidden': 'true' }),
                         h('div', { class: 'wb-hist-card' },
                             h('div', { class: 'wb-hist-top' },
-                                h('div', { class: 'wb-hist-title', text: e.title }),
+                                h('div', { class: 'wb-hist-title' },
+                                    h('span', { text: e.title }),
+                                    e.turnStatus === 'in_progress' ? pillTag(i18n('In progress')) : null,
+                                    e.turnStatus === 'partially_reverted' ? pillTag(i18n('Partially reverted')) : null),
                                 e.undone
                                     ? h('span', { class: 'wb-note', text: i18n('Undone') })
-                                    : (app.history.canUndo(e.id) || undoingId === e.id
+                                    : (app.history.canUndo(e.id) || undoingId === e.id || app.history.isUndoing?.(e.id)
                                         ? button(translate('Undo', 'wb_undo'), () => undo(e), {
                                             iconName: 'undo',
                                             className: 'is-ghost is-sm',
-                                            disabled: Boolean(undoingId),
+                                            disabled: actionLocked || Boolean(app.history.isUndoing?.(e.id)),
                                         })
                                         : null)),
                             h('div', {
@@ -505,7 +550,7 @@ export function createHistoryPage(app) {
     }
 
     async function undoById(id) {
-        if (!id || undoingId) return;
+        if (!id || undoingId || resettingRecommended || backupBusy || app.isWriteBusy?.()) return;
         undoingId = id;
         safePaint();
         try {
@@ -542,12 +587,34 @@ export function createHistoryPage(app) {
     const unsubBackups = app.backups?.subscribe?.(() => {
         if (el.isConnected && !backupBusy) void refreshBackups();
     }) || (() => {});
+    const unsubWriteBusy = app.subscribeWriteBusy?.(() => {
+        safePaint();
+    }) || (() => {});
+
+    const liveCtxForVfs = app.source?.getContext?.() ?? globalThis.Luker?.getContext?.() ?? globalThis.lukerContext ?? null;
+    const vfsEventName = liveCtxForVfs?.eventTypes?.VFS_MUTATED;
+    const onVfsMutated = (payload) => {
+        if (!el.isConnected || backupBusy) return;
+        const mutations = Array.isArray(payload?.mutations) ? payload.mutations : [];
+        const touchedBackups = mutations.some((m) => {
+            const domain = String(m?.domain || '').trim().toLowerCase();
+            return (domain === 'global_state' && String(m?.target || '').trim() === BACKUP_STATE_NAMESPACE)
+                || (domain === 'settings' && String(m?.target || '').trim() === `global-state:${BACKUP_STATE_NAMESPACE}`);
+        });
+        if (touchedBackups) {
+            void refreshBackups();
+        }
+    };
+    if (liveCtxForVfs?.eventSource && vfsEventName) {
+        liveCtxForVfs.eventSource.on(vfsEventName, onVfsMutated);
+    }
 
     return {
         el,
         show() {
             paint();
             void refreshBackups();
+            void app.history.refresh?.();
         },
         onRegistryUpdate: () => { if (el.isConnected) paint(); },
         onUiModeChange: () => { if (el.isConnected) paint(); },
@@ -555,6 +622,11 @@ export function createHistoryPage(app) {
         destroy() {
             unsubHistory();
             unsubBackups();
+            unsubWriteBusy();
+            if (liveCtxForVfs?.eventSource && vfsEventName) {
+                liveCtxForVfs.eventSource.removeListener?.(vfsEventName, onVfsMutated)
+                    ?? liveCtxForVfs.eventSource.off?.(vfsEventName, onVfsMutated);
+            }
         },
     };
 }

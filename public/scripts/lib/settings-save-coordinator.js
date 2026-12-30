@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import {
+    applyCommittedSnapshotOperations as defaultApplyCommittedSnapshotOperations,
+    cloneJsonStructureSharingPrimitives,
+    compare,
+} from '../util/fast-json-patch.js';
+import { buildObjectPatchOperations as defaultBuildObjectPatchOperations } from './object-patch-worker.js';
+
 /**
- * Pure serialized settings persistence coordinator and first-run completion
- * rollback helper extracted from `public/script.js`.
+ * Single-flight coalesced settings persistence coordinator, delta reconciliation,
+ * live mirror patcher, and first-run completion rollback helper extracted
+ * from `public/script.js`.
  */
-
-import { createPatchTestOperation, fingerprintJsonValue, JSON_FINGERPRINT_UNDEFINED } from './json-fingerprint.js';
-import { diffNormalizedJsonValue } from './object-patch-diff.js';
-
-import { applyCommittedSnapshotOperations as defaultApplyCommittedSnapshotOperations } from '../util/fast-json-patch.js';
 
 const UNSAFE_PATCH_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 const VALID_PATCH_OPS = new Set(['add', 'replace', 'remove', 'test']);
@@ -68,15 +71,7 @@ function cloneDeltaValue(value) {
     if (!isObjectLike(value)) {
         return value;
     }
-    if (typeof structuredClone === 'function') {
-        try {
-            return structuredClone(value);
-        } catch {
-            // Fall through to JSON normalization for non-cloneable shapes.
-        }
-    }
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? undefined : JSON.parse(serialized);
+    return cloneJsonStructureSharingPrimitives(value);
 }
 
 function parseSafeJsonPointer(pointer) {
@@ -515,323 +510,18 @@ export function applySettingsDeltaToLiveMirrors(operations, targets = {}) {
     return prepareSettingsDeltaToLiveMirrors(operations, targets).commit();
 }
 
-function parseNormalizedSettingsObject(serialized) {
-    if (typeof serialized !== 'string' || !serialized) {
-        return {};
-    }
-    const parsed = JSON.parse(serialized);
-    return isPlainObject(parsed) ? parsed : {};
-}
-
-const ARRAY_MUTATING_METHODS = new Set([
-    'copyWithin', 'fill', 'pop', 'push', 'reverse', 'shift', 'sort', 'splice', 'unshift',
-]);
-
-/**
- * Returns a lightweight copy-on-write Proxy over a plain JSON snapshot tree so
- * callers holding a persisted view (such as exported `settings`) can read it
- * with zero full-tree cloning while any write detaches only the mutated path
- * and leaves the underlying snapshot intact.
- *
- * @template T
- * @param {T} target
- * @param {((copy: any) => void) | null} [onDetach]
- * @returns {T}
- */
-export function createCopyOnWriteView(target, onDetach = null) {
-    if (target === null || typeof target !== 'object') {
-        return target;
-    }
-
-    let detached = null;
-    const childViews = new Map();
-    const ownedKeys = new Set();
-
-    function ensureDetached() {
-        if (detached !== null) {
-            return detached;
-        }
-        detached = Array.isArray(target) ? target.slice() : { ...target };
-        if (typeof onDetach === 'function') {
-            onDetach(detached);
-        }
-        return detached;
-    }
-
-    return new Proxy(target, {
-        get(_t, prop) {
-            const source = detached ?? target;
-            if (Array.isArray(source) && typeof prop === 'string' && ARRAY_MUTATING_METHODS.has(prop)) {
-                return (...args) => {
-                    const copy = ensureDetached();
-                    childViews.clear();
-                    ownedKeys.clear();
-                    return Array.prototype[prop].apply(copy, args);
-                };
-            }
-            const value = Reflect.get(source, prop, source);
-            if (ownedKeys.has(prop) || value === null || typeof value !== 'object') {
-                return value;
-            }
-            if (!Object.hasOwn(source, prop)) {
-                return value;
-            }
-            let childView = childViews.get(prop);
-            if (!childView) {
-                childView = createCopyOnWriteView(value, (childCopy) => {
-                    if (childViews.get(prop) !== childView) {
-                        return;
-                    }
-                    const parentCopy = ensureDetached();
-                    parentCopy[prop] = childCopy;
-                });
-                childViews.set(prop, childView);
-            }
-            return childView;
-        },
-        set(_t, prop, value) {
-            const copy = ensureDetached();
-            ownedKeys.add(prop);
-            childViews.delete(prop);
-            return Reflect.set(copy, prop, value, copy);
-        },
-        deleteProperty(_t, prop) {
-            const copy = ensureDetached();
-            ownedKeys.delete(prop);
-            childViews.delete(prop);
-            return Reflect.deleteProperty(copy, prop);
-        },
-        defineProperty(_t, prop, descriptor) {
-            const copy = ensureDetached();
-            ownedKeys.add(prop);
-            childViews.delete(prop);
-            return Reflect.defineProperty(copy, prop, descriptor);
-        },
-        has(_t, prop) {
-            return Reflect.has(detached ?? target, prop);
-        },
-        ownKeys() {
-            return Reflect.ownKeys(detached ?? target);
-        },
-        getOwnPropertyDescriptor(_t, prop) {
-            return Reflect.getOwnPropertyDescriptor(detached ?? target, prop);
-        },
-    });
-}
-
-// Incremental settings diff & structural-sharing builder. Walks up to 4 levels
-// deep, tracks compact 128-bit leaf fingerprints instead of full leaf JSON
-// strings, reuses unchanged subtrees directly from the previous snapshot, and
-// avoids building full-tree JSON strings unless a full /api/settings/save is
-// actually needed.
-const SETTINGS_DIFF_DEPTH = 4;
-const SETTINGS_MAX_PATCH_OPERATIONS = 4000;
 const SETTINGS_KEEPALIVE_MAX_BYTES = 48 * 1024;
-const SMALL_BASELINE_VERIFY_MAX_CHARS = 65536;
-const defaultBuildObjectPatchOperations = () => [];
 const utf8Encoder = new TextEncoder();
 
 function canUseKeepaliveForBody(body) {
-    if (typeof body === 'string') {
-        if (body.length > SETTINGS_KEEPALIVE_MAX_BYTES) {
-            return false;
-        }
-        if (body.length * 3 <= SETTINGS_KEEPALIVE_MAX_BYTES) {
-            return true;
-        }
-        return utf8Encoder.encode(body).byteLength <= SETTINGS_KEEPALIVE_MAX_BYTES;
+    if (body.length > SETTINGS_KEEPALIVE_MAX_BYTES) {
+        return false;
     }
-    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
-        return body.byteLength <= SETTINGS_KEEPALIVE_MAX_BYTES;
-    }
-    return false;
+    return body.length * 3 <= SETTINGS_KEEPALIVE_MAX_BYTES
+        || utf8Encoder.encode(body).byteLength <= SETTINGS_KEEPALIVE_MAX_BYTES;
 }
 
-function escapeSettingsPointerSegment(segment) {
-    return String(segment).replace(/~/g, '~0').replace(/\//g, '~1');
-}
-
-function prefixPatchOperations(operations, prefix) {
-    if (!prefix) {
-        return operations;
-    }
-    return operations.map(operation => {
-        const next = { ...operation, path: prefix + operation.path };
-        if (typeof operation.from === 'string') {
-            next.from = prefix + operation.from;
-        }
-        return next;
-    });
-}
-
-function normalizeJsonLeaf(value) {
-    if (value === null || typeof value === 'boolean' || typeof value === 'string') {
-        return value;
-    }
-    if (typeof value === 'number') {
-        return Number.isFinite(value) ? (Object.is(value, -0) ? 0 : value) : null;
-    }
-    const serialized = JSON.stringify(value);
-    return serialized === undefined ? undefined : JSON.parse(serialized);
-}
-
-function isIdenticalJsonPrimitive(value, prev) {
-    if (value === null || typeof value === 'boolean' || typeof value === 'string') {
-        return value === prev;
-    }
-    if (typeof value === 'number' && Number.isFinite(value)) {
-        return value === prev;
-    }
-    return false;
-}
-
-function buildSettingsNode(value, prev, prevEntry, hasPrev, depth, diffLeaf) {
-    if (depth > 0 && isPlainObject(value) && typeof value.toJSON !== 'function') {
-        const canReuse = hasPrev && isPlainObject(prev);
-        const prevMap = prevEntry instanceof Map ? prevEntry : null;
-        const entry = new Map();
-        const out = {};
-        const removes = [];
-        const ops = [];
-        let hasChanges = false;
-        let overflowed = false;
-
-        for (const key of Object.keys(value)) {
-            const childHasPrev = canReuse && Object.hasOwn(prev, key);
-            const childPrevEntry = (childHasPrev && prevMap && prevMap.has(key))
-                ? prevMap.get(key)
-                : undefined;
-            const child = buildSettingsNode(
-                value[key],
-                childHasPrev ? prev[key] : undefined,
-                childPrevEntry,
-                childHasPrev,
-                depth - 1,
-                diffLeaf,
-            );
-            if (child.omitted) {
-                continue;
-            }
-            entry.set(key, child.entry);
-            out[key] = child.value;
-            if (!canReuse) {
-                continue;
-            }
-            const path = '/' + escapeSettingsPointerSegment(key);
-            if (!childHasPrev) {
-                hasChanges = true;
-                if (!overflowed) {
-                    ops.push({ op: 'add', path, value: child.value });
-                    if (ops.length > SETTINGS_MAX_PATCH_OPERATIONS) {
-                        overflowed = true;
-                    }
-                }
-            } else {
-                if (child.hasChanges) {
-                    hasChanges = true;
-                }
-                if (child.overflowed) {
-                    overflowed = true;
-                } else if (!overflowed && child.ops.length > 0) {
-                    ops.push(...prefixPatchOperations(child.ops, path));
-                    if (ops.length > SETTINGS_MAX_PATCH_OPERATIONS) {
-                        overflowed = true;
-                    }
-                }
-            }
-        }
-
-        if (canReuse) {
-            for (const key of Object.keys(prev)) {
-                if (!Object.hasOwn(out, key)) {
-                    hasChanges = true;
-                    if (!overflowed) {
-                        const path = '/' + escapeSettingsPointerSegment(key);
-                        removes.push(createPatchTestOperation(path, prev[key]), { op: 'remove', path });
-                        if (removes.length + ops.length > SETTINGS_MAX_PATCH_OPERATIONS) {
-                            overflowed = true;
-                        }
-                    }
-                }
-            }
-            if (!hasChanges && !overflowed && ops.length === 0 && removes.length === 0) {
-                return {
-                    value: prev,
-                    entry: prevMap ?? entry,
-                    ops: [],
-                    hasChanges: false,
-                    overflowed: false,
-                    omitted: false,
-                };
-            }
-            return {
-                value: out,
-                entry,
-                ops: overflowed ? [] : removes.concat(ops),
-                hasChanges,
-                overflowed,
-                omitted: false,
-            };
-        }
-
-        if (hasPrev) {
-            const leafDiff = diffLeaf(prev, out);
-            const changed = leafDiff.overflowed
-                || leafDiff.operations.length > 0
-                || fingerprintJsonValue(prev) !== fingerprintJsonValue(out);
-            return {
-                value: out,
-                entry,
-                ops: leafDiff.overflowed ? [] : leafDiff.operations,
-                hasChanges: changed,
-                overflowed: leafDiff.overflowed,
-                omitted: false,
-            };
-        }
-
-        return {
-            value: out,
-            entry,
-            ops: [],
-            hasChanges: false,
-            overflowed: false,
-            omitted: false,
-        };
-    }
-
-    if (hasPrev && isIdenticalJsonPrimitive(value, prev)) {
-        const fp = typeof prevEntry === 'string' ? prevEntry : fingerprintJsonValue(prev);
-        return { value: prev, entry: fp, ops: [], hasChanges: false, overflowed: false, omitted: false };
-    }
-
-    const nextFp = fingerprintJsonValue(value);
-    if (nextFp === JSON_FINGERPRINT_UNDEFINED) {
-        return { value: undefined, entry: undefined, ops: [], hasChanges: false, overflowed: false, omitted: true };
-    }
-
-    if (hasPrev) {
-        const prevFp = typeof prevEntry === 'string' ? prevEntry : fingerprintJsonValue(prev);
-        if (prevFp === nextFp) {
-            return { value: prev, entry: prevFp, ops: [], hasChanges: false, overflowed: false, omitted: false };
-        }
-    }
-
-    const next = normalizeJsonLeaf(value);
-    if (!hasPrev) {
-        return { value: next, entry: nextFp, ops: [], hasChanges: false, overflowed: false, omitted: false };
-    }
-    const leafDiff = diffLeaf(prev, next);
-    return {
-        value: next,
-        entry: nextFp,
-        ops: leafDiff.overflowed ? [] : leafDiff.operations,
-        hasChanges: true,
-        overflowed: leafDiff.overflowed,
-        omitted: false,
-    };
-}
-
-function buildSavedOutcome(snapshotOrSerialized) {
+function buildSavedOutcome(committedSnapshot) {
     let cachedPayload;
     let hasCachedPayload = false;
     return {
@@ -839,9 +529,9 @@ function buildSavedOutcome(snapshotOrSerialized) {
         status: 'saved',
         get payload() {
             if (!hasCachedPayload) {
-                cachedPayload = typeof snapshotOrSerialized === 'string'
-                    ? parseNormalizedSettingsObject(snapshotOrSerialized)
-                    : (isPlainObject(snapshotOrSerialized) ? structuredClone(snapshotOrSerialized) : {});
+                cachedPayload = isPlainObject(committedSnapshot)
+                    ? cloneJsonStructureSharingPrimitives(committedSnapshot)
+                    : {};
                 hasCachedPayload = true;
             }
             return cachedPayload;
@@ -882,9 +572,16 @@ export async function persistFirstRunCompletion({ setFirstRun, saveSettings }) {
 }
 
 /**
- * Create a serialized settings save coordinator managing patch-vs-full-save
- * transport, snapshot authority invalidation, `onSaved` acknowledgement order,
- * and post-save `SETTINGS_UPDATED` emission after releasing the in-flight lock.
+ * Create a single-flight coalesced settings save coordinator managing
+ * patch-vs-full-save transport, snapshot authority invalidation, `onSaved`
+ * acknowledgement order, and post-save `SETTINGS_UPDATED` emission after
+ * releasing the in-flight lock.
+ *
+ * Durability invariant: callers arriving while a write is already in flight
+ * never piggyback on that in-flight write; they coalesce into one trailing
+ * `pendingBatch` that reads fresh live state only after the in-flight write
+ * settles, so every resolved `{ ok: true }` guarantees prior mutations have
+ * been acknowledged by the server.
  *
  * @param {object} deps
  */
@@ -898,20 +595,17 @@ export function createSettingsSaveCoordinator({
     restoreTempResponseLength = () => {},
     normalizeOptions = (options = null) => ({
         onSaved: options?.onSaved,
-        asyncDiff: options?.asyncDiff !== false && options?.diffMode !== 'sync',
         directSave: options?.directSave === true,
         keepalive: options?.keepalive === true,
     }),
     buildSettingsPayload,
-    captureCharacterBoundSettingsSave = () => null,
+    getOaiSettings = null,
+    captureCharacterBoundSettingsSave = null,
     getSettingsSnapshot = () => null,
-    getSettingsSerialized = () => null,
     rememberSettingsSnapshot = () => {},
     onSettingsPersisted = () => {},
     applyPersistedSettingsPatch = null,
-    diffSerializedSettingsWithWorker = null,
     buildObjectPatchOperations = defaultBuildObjectPatchOperations,
-    enableIncrementalDiff = true,
     applyCommittedSnapshotOperations = defaultApplyCommittedSnapshotOperations,
     shouldUseSettingsPatch = () => false,
     getRequestHeaders = () => ({ 'Content-Type': 'application/json' }),
@@ -920,12 +614,11 @@ export function createSettingsSaveCoordinator({
     emitSettingsUpdated = async () => {},
     notifySaveError = () => {},
 }) {
-    let settingsSaveInFlight = null;
-    let settingsSectionCache = null;
-    let pendingSectionCache = null;
     let deferredDuringImport = null;
-    const activeAttempts = new Set();
-
+    let activeBatchPromise = null;
+    let activeWriteUsesKeepalive = false;
+    /** @type {{ directSave: boolean, keepalive: boolean, waiters: Array<{ onSaved?: Function, cardPresetSave: any, resolve: Function, reject: Function }> } | null} */
+    let pendingBatch = null;
     const activeSaves = new Set();
     const activeEmitLifecycles = new Set();
     let syncEmitDepth = 0;
@@ -935,7 +628,7 @@ export function createSettingsSaveCoordinator({
     const inFlightReconcileLog = [];
 
     function pruneInFlightReconcileLogIfIdle() {
-        if (!settingsSaveInFlight && activeSaves.size === 0 && inFlightReconcileLog.length > 0) {
+        if (!activeBatchPromise && !pendingBatch && activeSaves.size === 0 && inFlightReconcileLog.length > 0) {
             inFlightReconcileLog.length = 0;
         }
     }
@@ -1013,36 +706,42 @@ export function createSettingsSaveCoordinator({
         scheduleDebouncedSave(pending.loopCounter, hasOptions ? mergedOptions : undefined);
         return true;
     }
-    const canIncrementalDiff = enableIncrementalDiff !== false
-        && typeof buildObjectPatchOperations === 'function'
-        && buildObjectPatchOperations !== defaultBuildObjectPatchOperations;
 
-    function diffSettingsLeaf(prev, next) {
-        if (!isPlainObject(prev) || !isPlainObject(next)) {
-            return diffNormalizedJsonValue(prev, next, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
-        }
-        if (buildObjectPatchOperations === diffNormalizedJsonValue) {
-            return diffNormalizedJsonValue(prev, next, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
-        }
-        const rawResult = buildObjectPatchOperations(prev, next, {
-            maxOperations: SETTINGS_MAX_PATCH_OPERATIONS,
-            alreadyNormalized: true,
-        });
-        if (rawResult && !Array.isArray(rawResult) && Array.isArray(rawResult.operations)) {
-            return {
-                operations: rawResult.operations,
-                overflowed: Boolean(rawResult.overflowed),
-            };
-        }
-        const operations = Array.isArray(rawResult) ? rawResult : [];
-        if (operations.length === 1 && operations[0]?.op === 'replace' && operations[0]?.path === '') {
-            return { operations: [], overflowed: true };
-        }
-        return { operations, overflowed: false };
+    function isNonKeepaliveInFlight() {
+        // A queued batch cannot dispatch until the active write settles.
+        return Boolean(pendingBatch || (activeBatchPromise && !activeWriteUsesKeepalive));
     }
 
-    async function saveSettingsInternal(payloadOrSerialized, options = {}, incremental = null, attemptState = { keepalive: false }, capturedEpoch = snapshotEpoch) {
-        const useIncrementalDiff = incremental !== null;
+    function captureCardPreset(options) {
+        if (typeof captureCharacterBoundSettingsSave !== 'function') {
+            return null;
+        }
+        const oaiSettings = typeof getOaiSettings === 'function'
+            ? getOaiSettings()
+            : buildSettingsPayload()?.oai_settings;
+        return captureCharacterBoundSettingsSave(oaiSettings, options?.cardPresetOwner);
+    }
+
+    async function executeBatchWrite({ directSave, keepalive }) {
+        function postSettings(url, body) {
+            incrementReadPublication();
+            const request = {
+                method: 'POST',
+                headers: getRequestHeaders(),
+                body,
+                cache: 'no-cache',
+            };
+            activeWriteUsesKeepalive = keepalive && canUseKeepaliveForBody(body);
+            if (activeWriteUsesKeepalive) {
+                // Dispatch during the unload event, before yielding to compression.
+                return fetch(url, { ...request, keepalive: true });
+            }
+            const prepared = typeof compressRequest === 'function' ? compressRequest(request) : request;
+            return prepared && typeof prepared.then === 'function'
+                ? prepared.then(init => fetch(url, init))
+                : fetch(url, prepared);
+        }
+
         async function parseConflictPayload(response) {
             if (typeof response?.json !== 'function') {
                 return null;
@@ -1084,226 +783,198 @@ export function createSettingsSaveCoordinator({
             );
         }
 
-        let workerDiff = null;
         try {
-            if (!options.directSave && snapshotEpoch > capturedEpoch) {
-                const queuedOps = collectReconcileOperationsSince(capturedEpoch);
-                if (queuedOps.length) {
-                    const original = typeof payloadOrSerialized === 'string' ? parseNormalizedSettingsObject(payloadOrSerialized) : payloadOrSerialized;
-                    payloadOrSerialized = applyCommittedSnapshotOperations(structuredClone(original), queuedOps);
-                    incremental = null;
-                }
+            const rawPayload = buildSettingsPayload();
+            if (rawPayload === undefined) {
+                throw new TypeError('Settings payload is not JSON serializable');
             }
-            const epochBeforeWrite = snapshotEpoch;
-            let reconciledInFlight = false;
-            let cachedSerialized = typeof payloadOrSerialized === 'string' ? payloadOrSerialized : null;
-            let nextSnapshot = incremental?.payload ?? null;
-            const getSerializedPayload = () => {
-                if (cachedSerialized === null) {
-                    const source = nextSnapshot ?? incremental?.payload ?? payloadOrSerialized;
-                    cachedSerialized = JSON.stringify(source);
-                }
-                return cachedSerialized;
-            };
+
+            let epochBeforeWrite = snapshotEpoch;
+            let stagedFullSnapshot = null;
+            let nextSnapshot = null;
             let committedPatchOperations = null;
             let saved = false;
             const previousSnapshot = getSettingsSnapshot();
-            const baselineSerialized = typeof getSettingsSerialized === 'function' ? getSettingsSerialized() : null;
-            const incrementalMatchesBaseline = Boolean(
-                incremental
-                && incremental.snapshotRef === previousSnapshot,
-            );
-            const incrementalMustFullSave = Boolean(
-                incrementalMatchesBaseline
-                && (
-                    incremental.overflowed
-                    || (
-                        Array.isArray(incremental.operations)
-                        && incremental.operations.length > 0
-                        && !shouldUseSettingsPatch(incremental.operations)
-                    )
-                ),
-            );
-            const useIncrementalOperations = Boolean(
-                incrementalMatchesBaseline
-                && !incremental.overflowed
-                && Array.isArray(incremental.operations)
-                && incremental.operations.length <= SETTINGS_MAX_PATCH_OPERATIONS,
-            );
 
-            if (!options.directSave && isPlainObject(previousSnapshot) && !incrementalMustFullSave) {
-                let operations;
-                if (useIncrementalOperations) {
-                    operations = incremental.operations;
-                } else {
-                    if (!useIncrementalDiff && options.asyncDiff && typeof diffSerializedSettingsWithWorker === 'function') {
-                        try {
-                            workerDiff = await diffSerializedSettingsWithWorker(previousSnapshot, getSerializedPayload(), { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
-                        } catch (error) {
-                            console.warn('Falling back to synchronous object patch diff', error);
-                            workerDiff = null;
-                        }
-                    }
-
-                    if (workerDiff) {
-                        operations = workerDiff.operations;
-                    } else {
-                        nextSnapshot = nextSnapshot ?? parseNormalizedSettingsObject(getSerializedPayload());
-                        operations = buildObjectPatchOperations(previousSnapshot, nextSnapshot, { maxOperations: SETTINGS_MAX_PATCH_OPERATIONS });
-                    }
-                }
+            if (!directSave && isPlainObject(previousSnapshot)) {
+                const operations = buildObjectPatchOperations(previousSnapshot, rawPayload, {
+                    maxOperations: 4000,
+                    leftAlreadyNormalized: true,
+                });
 
                 if (operations.length === 0) {
-                    let payloadChanged = Boolean(incrementalMatchesBaseline && incremental?.hasChanges);
-                    if (!payloadChanged && !incrementalMatchesBaseline) {
-                        const serializedForCheck = cachedSerialized;
-                        const stringMismatch = typeof baselineSerialized === 'string' && typeof serializedForCheck === 'string'
-                            ? baselineSerialized !== serializedForCheck
-                            : true;
-                        if (stringMismatch) {
-                            const candidateNext = nextSnapshot ?? incremental?.payload ?? parseNormalizedSettingsObject(getSerializedPayload());
-                            const candidateFp = fingerprintJsonValue(candidateNext);
-                            payloadChanged = fingerprintJsonValue(previousSnapshot) !== candidateFp;
-                            if (!payloadChanged
-                                && typeof baselineSerialized === 'string'
-                                && baselineSerialized.length <= SMALL_BASELINE_VERIFY_MAX_CHARS) {
-                                try {
-                                    payloadChanged = fingerprintJsonValue(parseNormalizedSettingsObject(baselineSerialized)) !== candidateFp;
-                                } catch {
-                                    payloadChanged = true;
-                                }
-                            }
-                            if (payloadChanged) {
-                                nextSnapshot = nextSnapshot ?? candidateNext;
-                            }
-                        }
+                    // A custom differ can miss a changed leaf. The standard builder
+                    // already uses the same wire comparison on the entire document.
+                    if (buildObjectPatchOperations === defaultBuildObjectPatchOperations
+                        || compare(previousSnapshot, rawPayload, { leftAlreadyNormalized: true, maxOperations: 1 }).length === 0) {
+                        activeWriteUsesKeepalive = true;
+                        return { ok: true, noChanges: true, committedSnapshot: previousSnapshot };
                     }
-
-                    workerDiff?.discard();
-                    workerDiff = null;
-
-                    if (payloadChanged) {
-                        console.error('Settings diff produced 0 operations for a changed payload; falling back to full /api/settings/save.');
-                    } else {
-                        attemptState.keepalive = true;
-                        if (settingsSectionCache === null && incremental?.entry instanceof Map && isPlainObject(previousSnapshot)) {
-                            settingsSectionCache = { snapshot: previousSnapshot, entry: incremental.entry };
-                        }
-                        return buildSavedOutcome(useIncrementalDiff ? (nextSnapshot ?? previousSnapshot) : getSerializedPayload());
-                    }
+                    console.error('Settings diff produced 0 operations for a changed payload; falling back to full /api/settings/save.');
                 } else if (shouldUseSettingsPatch(operations)) {
-                    incrementReadPublication();
-                    const patchBody = JSON.stringify({ operations });
-                    const usePatchKeepalive = Boolean(options.keepalive) && canUseKeepaliveForBody(patchBody);
-                    attemptState.keepalive = usePatchKeepalive;
-                    const patchInit = {
-                        method: 'POST',
-                        headers: getRequestHeaders(),
-                        body: patchBody,
-                        cache: 'no-cache',
-                    };
-                    if (usePatchKeepalive) {
-                        patchInit.keepalive = true;
+                    const patchResult = await postSettings('/api/settings/patch', JSON.stringify({ operations }));
+                    if (patchResult.status === 409) {
+                        await rejectSettingsPatchConflict(patchResult);
                     }
-                    let patchRequest = patchInit;
-                    if (!usePatchKeepalive && typeof compressRequest === 'function') {
-                        const maybeCompressed = compressRequest(patchInit);
-                        patchRequest = maybeCompressed && typeof maybeCompressed.then === 'function'
-                            ? await maybeCompressed
-                            : maybeCompressed;
-                    }
-                    const patchResult = await fetch('/api/settings/patch', patchRequest);
                     saved = patchResult.ok;
-                    if (patchResult.status === 409) await rejectSettingsPatchConflict(patchResult);
                     if (saved) {
                         committedPatchOperations = operations;
-                        reconciledInFlight = snapshotEpoch !== epochBeforeWrite;
-                        if (reconciledInFlight) {
-                            workerDiff?.discard();
-                            workerDiff = null;
-                            const latest = getSettingsSnapshot();
-                            nextSnapshot = applyCommittedSnapshotOperations(parseNormalizedSettingsObject(JSON.stringify(isPlainObject(latest) ? latest : previousSnapshot)), operations);
-                            cachedSerialized = null;
-                        } else {
-                            if (workerDiff?.commit() === false) workerDiff = null;
-                            nextSnapshot = nextSnapshot ?? applyCommittedSnapshotOperations(previousSnapshot, operations);
-                        }
+                        const reconciledInFlight = snapshotEpoch !== epochBeforeWrite;
+                        const latestSnapshot = reconciledInFlight ? getSettingsSnapshot() : previousSnapshot;
+                        const baseSnapshot = isPlainObject(latestSnapshot) ? latestSnapshot : previousSnapshot;
+                        nextSnapshot = applyCommittedSnapshotOperations(baseSnapshot, operations);
                     } else {
-                        workerDiff?.discard();
-                        workerDiff = null;
+                        // Rebuild this batch from its captured patch. Live mirrors may
+                        // already contain trailing edits and server deltas received
+                        // during the request. Fold those deltas into the fallback once.
+                        stagedFullSnapshot = applyCommittedSnapshotOperations(previousSnapshot, operations);
+                        const concurrentOps = collectReconcileOperationsSince(epochBeforeWrite);
+                        if (concurrentOps.length) {
+                            stagedFullSnapshot = applyCommittedSnapshotOperations(stagedFullSnapshot, concurrentOps);
+                        }
+                        epochBeforeWrite = snapshotEpoch;
                     }
                 }
             }
 
             if (!saved) {
-                incrementReadPublication();
-                const fullBody = getSerializedPayload();
-                const useSaveKeepalive = Boolean(options.keepalive) && canUseKeepaliveForBody(fullBody);
-                attemptState.keepalive = useSaveKeepalive;
-                const plainSaveRequest = {
-                    method: 'POST',
-                    headers: getRequestHeaders(),
-                    body: fullBody,
-                    cache: 'no-cache',
-                };
-                if (useSaveKeepalive) {
-                    plainSaveRequest.keepalive = true;
+                // Stage container shells before awaiting fetch (zero string byte
+                // duplication) so concurrent live mutations cannot contaminate the
+                // committed baseline and wire bytes match the staged snapshot.
+                stagedFullSnapshot ??= cloneJsonStructureSharingPrimitives(rawPayload);
+                const serializedBody = JSON.stringify(stagedFullSnapshot);
+                if (typeof serializedBody !== 'string') {
+                    throw new TypeError('Settings payload is not JSON serializable');
                 }
-                let saveRequest = plainSaveRequest;
-                if (!useSaveKeepalive && typeof compressRequest === 'function') {
-                    const maybeCompressed = compressRequest(plainSaveRequest);
-                    saveRequest = maybeCompressed && typeof maybeCompressed.then === 'function'
-                        ? await maybeCompressed
-                        : maybeCompressed;
+                const result = await postSettings('/api/settings/save', serializedBody);
+                if (result.status === 409) {
+                    await rejectDeletedWorldReference(result);
                 }
-                const result = await fetch('/api/settings/save', saveRequest);
-                if (result.status === 409) await rejectDeletedWorldReference(result);
-                if (!result.ok) throw new Error(`Failed to save settings: HTTP ${result.status} ${result.statusText}`);
-                reconciledInFlight = snapshotEpoch !== epochBeforeWrite;
+                if (!result.ok) {
+                    throw new Error(`Failed to save settings: HTTP ${result.status} ${result.statusText}`);
+                }
+                const reconciledInFlight = snapshotEpoch !== epochBeforeWrite;
                 if (reconciledInFlight) {
-                    workerDiff?.discard();
-                    workerDiff = null;
-                    nextSnapshot = applyCommittedSnapshotOperations(parseNormalizedSettingsObject(fullBody), collectReconcileOperationsSince(epochBeforeWrite));
-                    cachedSerialized = null;
+                    const concurrentOps = collectReconcileOperationsSince(epochBeforeWrite, snapshotEpoch);
+                    nextSnapshot = concurrentOps.length > 0
+                        ? applyCommittedSnapshotOperations(stagedFullSnapshot, concurrentOps)
+                        : stagedFullSnapshot;
                 } else {
-                    if (workerDiff?.commit() === false) workerDiff = null;
-                    nextSnapshot = nextSnapshot ?? parseNormalizedSettingsObject(fullBody);
+                    nextSnapshot = stagedFullSnapshot;
                 }
             }
 
+            rememberSettingsSnapshot(nextSnapshot, { takeOwnership: true });
+
             if (committedPatchOperations && typeof applyPersistedSettingsPatch === 'function') {
-                applyPersistedSettingsPatch(committedPatchOperations, useIncrementalDiff ? cachedSerialized : getSerializedPayload(), nextSnapshot);
-            } else {
+                applyPersistedSettingsPatch(committedPatchOperations, nextSnapshot);
+            } else if (typeof onSettingsPersisted === 'function') {
                 onSettingsPersisted(
-                    useIncrementalDiff
-                        ? createCopyOnWriteView(nextSnapshot)
-                        : parseNormalizedSettingsObject(getSerializedPayload()),
+                    onSettingsPersisted.length > 0
+                        ? cloneJsonStructureSharingPrimitives(nextSnapshot)
+                        : undefined,
                 );
             }
-            rememberSettingsSnapshot(nextSnapshot, {
-                serialized: useIncrementalDiff ? null : cachedSerialized,
-                syncWorker: !workerDiff && !useIncrementalDiff,
-                deferWorkerSync: false,
-                clearWorkerSnapshot: useIncrementalDiff,
-                takeOwnership: true,
-            });
-            settingsSectionCache = (!reconciledInFlight && incremental?.entry instanceof Map && isPlainObject(nextSnapshot))
-                ? { snapshot: nextSnapshot, entry: incremental.entry }
-                : null;
-            return buildSavedOutcome(useIncrementalDiff ? nextSnapshot : getSerializedPayload());
+
+            return { ok: true, committedSnapshot: nextSnapshot };
         } catch (error) {
-            workerDiff?.discard();
             if (error?.code !== 'world_deleted' && error?.code !== 'world_deletion_unknown') {
                 rememberSettingsSnapshot(null);
-                settingsSectionCache = null;
-                pendingSectionCache = null;
-            } else {
-                pendingSectionCache = settingsSectionCache;
             }
             console.error('Error saving settings:', error);
             notifySaveError(error);
             return { ok: false, status: 'failed', error: String(error?.message || error) };
         }
+    }
+
+    function startBatch(batch) {
+        activeWriteUsesKeepalive = false;
+        const writePromise = executeBatchWrite(batch);
+        activeBatchPromise = writePromise;
+
+        const batchLifecycle = (async () => {
+            const writeResult = await writePromise;
+
+            // Release the active slot and promote any coalesced trailing batch
+            // before awaiting SETTINGS_UPDATED listeners so queued callers start
+            // promptly and recursive saves inside listeners never deadlock.
+            if (activeBatchPromise === writePromise) {
+                activeBatchPromise = null;
+            }
+            if (pendingBatch) {
+                const nextBatch = pendingBatch;
+                pendingBatch = null;
+                startBatch(nextBatch);
+            }
+
+            if (!writeResult.ok) {
+                for (const waiter of batch.waiters) {
+                    waiter.resolve(writeResult);
+                }
+                return;
+            }
+
+            const { committedSnapshot } = writeResult;
+            const waiterOnSavedErrors = new Map();
+            for (const waiter of batch.waiters) {
+                try {
+                    waiter.onSaved?.();
+                } catch (error) {
+                    waiterOnSavedErrors.set(waiter, error);
+                }
+            }
+
+            if (!writeResult.noChanges) {
+                const unownedCardSaves = [];
+                let lastCardPresetSave = null;
+                for (const waiter of batch.waiters) {
+                    if (waiter.cardPresetSave !== undefined) {
+                        lastCardPresetSave = waiter.cardPresetSave;
+                    }
+                    if (waiter.cardPresetSave && !waiter.cardPresetSave.owner) {
+                        unownedCardSaves.push(waiter.cardPresetSave);
+                    }
+                }
+                const emitPayloads = unownedCardSaves.length > 0
+                    ? unownedCardSaves.map((cardPresetSave) => ({ cardPresetSave }))
+                    : [{ cardPresetSave: lastCardPresetSave ?? null }];
+
+                activeEmitLifecycles.add(batchLifecycle);
+                try {
+                    for (const payload of emitPayloads) {
+                        let emitPromise;
+                        syncEmitDepth += 1;
+                        try {
+                            emitPromise = Promise.resolve(emitSettingsUpdated(payload));
+                        } finally {
+                            syncEmitDepth -= 1;
+                        }
+                        await emitPromise;
+                    }
+                } catch (error) {
+                    for (const waiter of batch.waiters) {
+                        waiter.reject(waiterOnSavedErrors.get(waiter) ?? error);
+                    }
+                    return;
+                } finally {
+                    activeEmitLifecycles.delete(batchLifecycle);
+                }
+            }
+
+            for (const waiter of batch.waiters) {
+                if (waiterOnSavedErrors.has(waiter)) {
+                    waiter.reject(waiterOnSavedErrors.get(waiter));
+                } else {
+                    waiter.resolve(buildSavedOutcome(committedSnapshot));
+                }
+            }
+        })();
+
+        activeSaves.add(batchLifecycle);
+        batchLifecycle.finally(() => {
+            activeSaves.delete(batchLifecycle);
+            pruneInFlightReconcileLogIfIdle();
+        });
     }
 
     async function saveSettings(loopCounter = 0, options = null) {
@@ -1314,129 +985,63 @@ export function createSettingsSaveCoordinator({
         }
         clearDeferredForImport();
         const normalizedOptions = normalizeOptions(options);
-        if (options?.keepalive === true && normalizedOptions && typeof normalizedOptions === 'object') {
-            normalizedOptions.keepalive = true;
-        }
-        if (options?.cardPresetOwner !== undefined && normalizedOptions && typeof normalizedOptions === 'object') {
+        if (options?.cardPresetOwner !== undefined) {
             normalizedOptions.cardPresetOwner = options.cardPresetOwner;
         }
         if (!isSettingsReady()) {
             console.warn('Settings not ready, scheduling another save');
-            deferSequence += 1;
             scheduleDebouncedSave(loopCounter, normalizedOptions);
+            deferSequence += 1;
             return { ok: false, status: 'deferred', reason: 'not_ready' };
         }
 
-        const MAX_RETRIES = 3; // cap-ok: existing temporary-generation override recovery policy, not a request retry limit.
+        // downstream-limit(protocol): bounds deferred save retries under temporary response-length override so a stuck override cannot block settings persistence indefinitely
+        const MAX_RETRIES = 3;
         if (isTempResponseLengthCustomized()) {
             if (loopCounter < MAX_RETRIES) {
                 console.warn('Response length is currently being overridden, scheduling another save');
-                deferSequence += 1;
                 scheduleDebouncedSave(++loopCounter, normalizedOptions);
+                deferSequence += 1;
                 return { ok: false, status: 'deferred', reason: 'temporary_response_length' };
             }
             console.error('Response length is currently being overridden, but the save loop has reached the maximum number of retries');
             restoreTempResponseLength();
         }
 
-        let payloadOrSerialized;
         let cardPresetSave;
-        let incremental = null;
         try {
-            const rawPayload = buildSettingsPayload();
-            cardPresetSave = captureCharacterBoundSettingsSave(rawPayload?.oai_settings, options?.cardPresetOwner);
-            if (canIncrementalDiff && isPlainObject(rawPayload)) {
-                const previousSnapshot = getSettingsSnapshot();
-                const committedCache = settingsSectionCache && settingsSectionCache.snapshot === previousSnapshot
-                    ? settingsSectionCache
-                    : null;
-                const baseCache = settingsSaveInFlight
-                    ? (pendingSectionCache ?? committedCache)
-                    : committedCache;
-                const baseSnapshot = baseCache
-                    ? baseCache.snapshot
-                    : (isPlainObject(previousSnapshot) ? previousSnapshot : null);
-                const hasBase = baseSnapshot !== null;
-                const built = buildSettingsNode(
-                    rawPayload,
-                    baseSnapshot,
-                    baseCache?.entry,
-                    hasBase,
-                    SETTINGS_DIFF_DEPTH,
-                    diffSettingsLeaf,
-                );
-                if (built.omitted) {
-                    throw new TypeError('Settings payload is not JSON serializable');
-                }
-                payloadOrSerialized = built.value;
-                incremental = {
-                    payload: built.value,
-                    entry: built.entry,
-                    snapshotRef: baseSnapshot,
-                    operations: hasBase ? built.ops : null,
-                    hasChanges: hasBase ? built.hasChanges : false,
-                    overflowed: hasBase ? built.overflowed : false,
-                };
-                pendingSectionCache = {
-                    snapshot: built.value,
-                    entry: built.entry,
-                };
-            } else {
-                payloadOrSerialized = JSON.stringify(rawPayload);
-                pendingSectionCache = null;
-                if (typeof payloadOrSerialized !== 'string') {
-                    throw new TypeError('Settings payload is not JSON serializable');
-                }
-            }
+            cardPresetSave = captureCardPreset(options);
         } catch (error) {
-            pendingSectionCache = settingsSectionCache;
             console.error('Error capturing settings:', error);
             notifySaveError(error);
             return { ok: false, status: 'failed', error: String(error?.message || error) };
         }
 
-        const capturedEpoch = snapshotEpoch;
-        const previous = settingsSaveInFlight;
-        const attemptState = { keepalive: false };
-        activeAttempts.add(attemptState);
-        const attempt = (async () => {
-            try {
-                if (previous) await previous;
-                return await saveSettingsInternal(payloadOrSerialized, normalizedOptions, incremental, attemptState, capturedEpoch);
-            } finally {
-                activeAttempts.delete(attemptState);
+        return await new Promise((resolve, reject) => {
+            const waiter = {
+                onSaved: normalizedOptions.onSaved,
+                cardPresetSave,
+                resolve,
+                reject,
+            };
+            if (!activeBatchPromise) {
+                startBatch({
+                    directSave: normalizedOptions.directSave,
+                    keepalive: normalizedOptions.keepalive === true,
+                    waiters: [waiter],
+                });
+            } else if (!pendingBatch) {
+                pendingBatch = {
+                    directSave: normalizedOptions.directSave,
+                    keepalive: normalizedOptions.keepalive === true,
+                    waiters: [waiter],
+                };
+            } else {
+                pendingBatch.directSave = pendingBatch.directSave || normalizedOptions.directSave;
+                pendingBatch.keepalive ||= normalizedOptions.keepalive === true;
+                pendingBatch.waiters.push(waiter);
             }
-        })();
-        settingsSaveInFlight = attempt;
-        const lifecycle = (async () => {
-            const outcome = await attempt;
-            if (settingsSaveInFlight === attempt) { settingsSaveInFlight = null; pendingSectionCache = settingsSectionCache; }
-            if (outcome.ok) {
-                normalizedOptions.onSaved?.();
-                activeEmitLifecycles.add(lifecycle);
-                let emitPromise;
-                syncEmitDepth += 1;
-                try {
-                    emitPromise = Promise.resolve(emitSettingsUpdated({ cardPresetSave }));
-                } finally {
-                    syncEmitDepth -= 1;
-                }
-                try {
-                    await emitPromise;
-                } finally {
-                    activeEmitLifecycles.delete(lifecycle);
-                }
-            }
-            return outcome;
-        })();
-
-        activeSaves.add(lifecycle);
-        try {
-            return await lifecycle;
-        } finally {
-            activeSaves.delete(lifecycle);
-            pruneInFlightReconcileLogIfIdle();
-        }
+        });
     }
 
     function getTrackedSavesToAwait({ includeEmitLifecycles }) {
@@ -1447,7 +1052,7 @@ export function createSettingsSaveCoordinator({
     }
 
     function hasPendingOrActiveSaves({ includeEmitLifecycles }) {
-        if (settingsSaveInFlight) {
+        if (activeBatchPromise || pendingBatch) {
             return true;
         }
         if (includeEmitLifecycles) {
@@ -1462,7 +1067,7 @@ export function createSettingsSaveCoordinator({
     }
 
     /**
-     * Flushes any pending debounced save and awaits every in-flight or chained
+     * Flushes any pending debounced save and awaits every in-flight or coalesced
      * save attempt before resolving so subsequent atomic server mutations do not
      * race with stale browser writes. External callers wait for independent
      * `SETTINGS_UPDATED` listeners to settle while re-entrant calls from inside
@@ -1480,8 +1085,8 @@ export function createSettingsSaveCoordinator({
             const flushedOutcome = flushed && typeof flushed.then === 'function' ? await flushed : flushed;
             const hadActiveAfterFlush = hasPendingOrActiveSaves({ includeEmitLifecycles });
 
-            if (settingsSaveInFlight) {
-                await settingsSaveInFlight;
+            if (activeBatchPromise) {
+                await activeBatchPromise;
             }
             const trackedSaves = getTrackedSavesToAwait({ includeEmitLifecycles });
             if (trackedSaves.length > 0) {
@@ -1504,8 +1109,8 @@ export function createSettingsSaveCoordinator({
 
     /**
      * Validates server delta operations and stages the reconciled snapshot
-     * update without mutating `previousSnapshot` or syncing the diff worker
-     * until the returned commit callback is invoked.
+     * update via path-copying without mutating `previousSnapshot` until the
+     * returned commit callback is invoked.
      *
      * @param {Array<object> | null | undefined} operations
      * @returns {() => void}
@@ -1523,24 +1128,24 @@ export function createSettingsSaveCoordinator({
         if (!isPlainObject(previousSnapshot)) {
             return () => {
                 snapshotEpoch += 1;
-                if (settingsSaveInFlight || activeSaves.size > 0) {
+                if (activeBatchPromise) {
                     inFlightReconcileLog.push({ epoch: snapshotEpoch, operations: clonedOperations });
                 }
             };
         }
-        const nextSnapshot = applyCommittedSnapshotOperations(structuredClone(previousSnapshot), clonedOperations);
+        const nextSnapshot = applyCommittedSnapshotOperations(previousSnapshot, clonedOperations);
         return () => {
             snapshotEpoch += 1;
-            if (settingsSaveInFlight || activeSaves.size > 0) {
+            if (activeBatchPromise) {
                 inFlightReconcileLog.push({ epoch: snapshotEpoch, operations: clonedOperations });
             }
-            rememberSettingsSnapshot(nextSnapshot, { syncWorker: true, takeOwnership: true });
+            rememberSettingsSnapshot(nextSnapshot, { takeOwnership: true });
         };
     }
 
     /**
      * Applies server-returned RFC 6902 settings delta operations to the stored
-     * baseline snapshot and re-seeds the diff worker without triggering a save.
+     * baseline snapshot without triggering a save.
      *
      * @param {Array<object> | null | undefined} operations
      * @returns {void}
@@ -1549,36 +1154,26 @@ export function createSettingsSaveCoordinator({
         prepareServerSettingsDelta(operations)();
     }
 
-    function isNonKeepaliveInFlight() {
-        if (!settingsSaveInFlight) {
-            return false;
-        }
-        for (const state of activeAttempts) {
-            if (!state.keepalive) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     return {
         saveSettings,
-        saveSettingsInternal,
-        getInFlightPromise: () => settingsSaveInFlight,
+        getInFlightPromise: () => activeBatchPromise,
         isNonKeepaliveInFlight,
+        flushDeferredForImport,
+        clearDeferredForImport,
         getSnapshotEpoch: () => snapshotEpoch,
         flushPendingSettingsSave,
         prepareServerSettingsDelta,
         reconcileServerSettingsDelta,
-        flushDeferredForImport,
-        clearDeferredForImport,
     };
 }
 
 /**
- * Owns the detached persisted-settings snapshot and its lazy diff-worker seed
- * string so boot and first-full-save baselines hand off directly to the worker
- * without re-running `JSON.stringify` on the main thread.
+ * Creates a debounced save runner exposing `.pending()`, `.cancel()`, and `.flush()`.
+ *
+ * @template {(...args: any[]) => any} T
+ * @param {T} fn
+ * @param {number} delayMs
+ * @returns {T & { pending: () => boolean, cancel: () => void, flush: () => ReturnType<T> | undefined, whenSettled: () => Promise<Awaited<ReturnType<T>> | undefined> }}
  */
 export function createFlushableDebouncedSave(fn, delayMs) {
     if (typeof fn !== 'function') {
@@ -1586,16 +1181,52 @@ export function createFlushableDebouncedSave(fn, delayMs) {
     }
     let timer = null;
     let pendingArgs = null;
+    /** @type {Array<(value: any) => void>} */
+    let pendingResolvers = [];
+
+    function settleResolvers(resolvers, result) {
+        if (resolvers.length === 0) {
+            return;
+        }
+        Promise.resolve(result).then(
+            (value) => {
+                for (const resolve of resolvers) {
+                    resolve(value);
+                }
+            },
+            () => {
+                for (const resolve of resolvers) {
+                    resolve(undefined);
+                }
+            },
+        );
+    }
+
+    function invokePending() {
+        const invokeArgs = pendingArgs || [];
+        const resolvers = pendingResolvers;
+        timer = null;
+        pendingArgs = null;
+        pendingResolvers = [];
+        let result;
+        try {
+            result = fn(...invokeArgs);
+        } catch (error) {
+            for (const resolve of resolvers) {
+                resolve(undefined);
+            }
+            throw error;
+        }
+        settleResolvers(resolvers, result);
+        return result;
+    }
 
     return Object.assign(
         function debouncedSave(...args) {
             clearTimeout(timer);
             pendingArgs = args;
             timer = setTimeout(() => {
-                const invokeArgs = pendingArgs || [];
-                timer = null;
-                pendingArgs = null;
-                fn(...invokeArgs);
+                invokePending();
             }, delayMs);
         },
         {
@@ -1608,16 +1239,26 @@ export function createFlushableDebouncedSave(fn, delayMs) {
                     timer = null;
                 }
                 pendingArgs = null;
+                const resolvers = pendingResolvers;
+                pendingResolvers = [];
+                for (const resolve of resolvers) {
+                    resolve(undefined);
+                }
             },
             flush() {
                 if (timer === null) {
                     return undefined;
                 }
-                const invokeArgs = pendingArgs || [];
                 clearTimeout(timer);
-                timer = null;
-                pendingArgs = null;
-                return fn(...invokeArgs);
+                return invokePending();
+            },
+            whenSettled() {
+                if (timer === null) {
+                    return Promise.resolve(undefined);
+                }
+                return new Promise((resolve) => {
+                    pendingResolvers.push(resolve);
+                });
             },
         },
     );
@@ -1625,8 +1266,8 @@ export function createFlushableDebouncedSave(fn, delayMs) {
 
 /**
  * Composes atomic server delta reconciliation across the coordinator snapshot,
- * diff worker, live in-memory mirrors, `selected_world_info`, and persisted
- * `settings` object so any mid-batch validation or path failure leaves all
+ * live in-memory mirrors, `selected_world_info`, and optional persisted
+ * `settings` view so any mid-batch validation or path failure leaves all
  * stores unchanged.
  *
  * @param {{
@@ -1639,6 +1280,7 @@ export function createFlushableDebouncedSave(fn, delayMs) {
  *   getPersistedSettings?: () => any,
  *   setPersistedSettings?: (next: any) => void,
  *   isPersistedSettingsSynced?: () => boolean,
+ *   onReconciled?: (() => void) | null,
  *   applyCommittedSnapshotOperations?: (baseState: any, operations: Array<object>) => any,
  * }} deps
  */
@@ -1652,6 +1294,7 @@ export function createLiveSettingsDeltaController({
     getPersistedSettings = () => null,
     setPersistedSettings = () => {},
     isPersistedSettingsSynced = () => false,
+    onReconciled = null,
     applyCommittedSnapshotOperations = defaultApplyCommittedSnapshotOperations,
 }) {
     function buildLiveTargetsAndSelectionSync() {
@@ -1718,7 +1361,7 @@ export function createLiveSettingsDeltaController({
         let nextPersistedSettings;
         const currentPersisted = getPersistedSettings();
         if (isPersistedSettingsSynced() && isPlainObject(currentPersisted)) {
-            nextPersistedSettings = applyCommittedSnapshotOperations(cloneDeltaValue(currentPersisted), operations);
+            nextPersistedSettings = applyCommittedSnapshotOperations(currentPersisted, operations);
             shouldUpdatePersisted = true;
         }
 
@@ -1730,6 +1373,9 @@ export function createLiveSettingsDeltaController({
         if (shouldUpdatePersisted) {
             setPersistedSettings(nextPersistedSettings);
         }
+        if (typeof onReconciled === 'function') {
+            onReconciled();
+        }
     }
 
     return {
@@ -1738,125 +1384,31 @@ export function createLiveSettingsDeltaController({
     };
 }
 
+/**
+ * Owns the detached persisted-settings baseline snapshot using
+ * structure-sharing container shells so immutable primitive/string leaves are
+ * shared by pointer reference without duplicating string bytes.
+ */
 export function createSettingsSnapshotStore() {
     let snapshot = null;
     let epoch = 0;
-    let lazySnapshotSerialized = null;
-    let pendingSerialized = null;
-    let workerSeeded = false;
 
-    function remember(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, clearWorkerSnapshot = false, takeOwnership = false, worker = null } = {}) {
+    function remember(nextSettings = null, { takeOwnership = false } = {}) {
         epoch += 1;
         if (!isPlainObject(nextSettings)) {
             snapshot = null;
-            lazySnapshotSerialized = null;
-            pendingSerialized = null;
-            workerSeeded = false;
-            if ((syncWorker || clearWorkerSnapshot) && worker) {
-                try {
-                    worker.postMessage({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
-                } catch {
-                    workerSeeded = false;
-                }
-            }
             return;
         }
-
-        const serializedValue = typeof serialized === 'string' && serialized.length > 0 ? serialized : null;
-        if (takeOwnership) {
-            snapshot = nextSettings;
-            lazySnapshotSerialized = null;
-        } else if (serializedValue !== null) {
-            // Defer full structuredClone/JSON.parse off the startup critical path;
-            // materialize lazily on first get() while keeping caller isolation.
-            snapshot = null;
-            lazySnapshotSerialized = serializedValue;
-        } else {
-            snapshot = structuredClone(nextSettings);
-            lazySnapshotSerialized = null;
-        }
-        if (clearWorkerSnapshot) {
-            pendingSerialized = null;
-            if (workerSeeded && worker) {
-                try {
-                    worker.postMessage({ action: 'setSnapshot', snapshotKey: 'settings', state: null });
-                } catch {
-                    // Ignore postMessage failure on closing worker.
-                }
-            }
-            workerSeeded = false;
-            return;
-        }
-        if (deferWorkerSync) {
-            workerSeeded = false;
-            pendingSerialized = null;
-            return;
-        }
-        if (!syncWorker) {
-            pendingSerialized = null;
-            return;
-        }
-
-        if (worker) {
-            try {
-                worker.postMessage({
-                    action: 'setSnapshot',
-                    snapshotKey: 'settings',
-                    serialized: serializedValue ?? JSON.stringify(snapshot),
-                });
-                workerSeeded = true;
-                pendingSerialized = null;
-            } catch {
-                workerSeeded = false;
-                pendingSerialized = serializedValue;
-            }
-        } else {
-            workerSeeded = false;
-            pendingSerialized = serializedValue;
-        }
+        snapshot = takeOwnership ? nextSettings : cloneJsonStructureSharingPrimitives(nextSettings);
     }
 
     function get() {
-        if (isPlainObject(snapshot)) {
-            return snapshot;
-        }
-        if (typeof lazySnapshotSerialized === 'string') {
-            snapshot = parseNormalizedSettingsObject(lazySnapshotSerialized);
-            lazySnapshotSerialized = null;
-            return snapshot;
-        }
-        return null;
-    }
-
-    function getSerialized() {
-        return lazySnapshotSerialized;
-    }
-
-    function getWorkerSeedPayload(previousSnapshot) {
-        if (workerSeeded) {
-            return {};
-        }
-        return {
-            previousSerialized: pendingSerialized ?? lazySnapshotSerialized ?? JSON.stringify(previousSnapshot),
-        };
-    }
-
-    function markWorkerSeeded() {
-        workerSeeded = true;
-        pendingSerialized = null;
-    }
-
-    function markWorkerReset() {
-        workerSeeded = false;
+        return isPlainObject(snapshot) ? snapshot : null;
     }
 
     return {
         remember,
         get,
-        getSerialized,
         getEpoch: () => epoch,
-        getWorkerSeedPayload,
-        markWorkerSeeded,
-        markWorkerReset,
     };
 }

@@ -30,12 +30,8 @@ import {
     createSettingsSaveCoordinator,
     createSettingsSnapshotStore,
 } from '../public/scripts/lib/settings-save-coordinator.js';
-import { buildPlainObjectPatchOperations } from '../public/scripts/lib/object-patch-diff.js';
+import { buildDiffablePatchOperations, buildObjectPatchOperations } from '../public/scripts/lib/object-patch-worker.js';
 import { fingerprintJsonValue } from '../public/scripts/lib/json-fingerprint.js';
-import {
-    createObjectPatchWorkerState,
-    handleObjectPatchWorkerMessage,
-} from '../public/scripts/workers/object-patch-worker.js';
 import { applyCommittedSnapshotOperations } from '../public/scripts/util/fast-json-patch.js';
 import { shouldUseSettingsPatch } from '../public/scripts/util/settings-patch-threshold.js';
 import { applyJsonPatch } from '../src/storage/repositories/json-patch.js';
@@ -189,7 +185,7 @@ describe('shallow character projection cache', () => {
     });
 });
 
-describe('settings-save-coordinator queued incremental saves and deferred worker sync', () => {
+describe('settings-save-coordinator queued incremental saves and snapshot isolation', () => {
     let origFetch;
 
     beforeEach(() => {
@@ -201,11 +197,8 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         jest.restoreAllMocks();
     });
 
-    test('preserves incremental section cache across overlapping saves without redundant worker postMessage or full JSON.parse', async () => {
-        const workerMessages = [];
-        const fakeWorker = { postMessage: (msg) => workerMessages.push(msg) };
+    test('coalesces overlapping saves without parsing or copying unchanged plugin branches', async () => {
         const store = createSettingsSnapshotStore();
-
         const live = {
             extension_settings: {
                 huge_plugin: { blob: 'z'.repeat(40_000) },
@@ -213,81 +206,40 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
             },
             power_user: { theme: 'dark' },
         };
-        const baselineSerialized = JSON.stringify(live);
-        store.remember(JSON.parse(baselineSerialized), {
-            serialized: baselineSerialized,
-            syncWorker: true,
-            takeOwnership: true,
-            worker: fakeWorker,
-        });
-        workerMessages.length = 0;
-
-        let persisted = JSON.parse(baselineSerialized);
-        const diffWorkerMock = jest.fn(async () => {
-            throw new Error('worker diff should not be needed when incremental section cache hits');
-        });
-
+        store.remember(live);
+        const initial = store.get();
+        let persisted = structuredClone(live);
         const coord = createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
-            getSettingsSnapshot: () => store.get(),
-            getSettingsSerialized: () => store.getSerialized(),
-            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, { ...meta, worker: fakeWorker }),
-            onSettingsPersisted: (next) => { persisted = next; },
-            applyPersistedSettingsPatch: (ops) => {
-                persisted = applyJsonPatch(persisted, ops);
-            },
-            diffSerializedSettingsWithWorker: diffWorkerMock,
-            buildObjectPatchOperations: buildPlainObjectPatchOperations,
-            applyCommittedSnapshotOperations,
+            getSettingsSnapshot: store.get,
+            rememberSettingsSnapshot: store.remember,
+            buildObjectPatchOperations,
             shouldUseSettingsPatch,
-            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         });
-
-        const gates = [];
         const requests = [];
-        globalThis.fetch = jest.fn((url, init) => {
-            requests.push({ url, body: JSON.parse(init.body) });
-            const gate = Promise.withResolvers();
-            gates.push(gate);
-            return gate.promise;
+        const gate = Promise.withResolvers();
+        globalThis.fetch = jest.fn(async (url, init) => {
+            requests.push(url);
+            if (requests.length === 1) await gate.promise;
+            persisted = applyJsonPatch(persisted, JSON.parse(init.body).operations);
+            return { ok: true, status: 200 };
         });
 
-        // First save warms section cache and enters in-flight state.
-        live.extension_settings.counter = 1;
-        const p1 = coord.saveSettings(0, { asyncDiff: false });
-
-        // Queue two more saves while p1 is still in-flight!
         const parseSpy = jest.spyOn(JSON, 'parse');
-        live.extension_settings.counter = 2;
-        const p2 = coord.saveSettings(0, { asyncDiff: true });
-        live.extension_settings.counter = 3;
-        const p3 = coord.saveSettings(0, { asyncDiff: true });
-
-        // Neither p2 nor p3 parsed the unchanged 40 KB huge_plugin section!
-        const hugeParses = parseSpy.mock.calls.filter(([arg]) => typeof arg === 'string' && arg.length > 10_000);
-        expect(hugeParses).toHaveLength(0);
-        parseSpy.mockRestore();
-
-        for (let i = 0; i < 3; i += 1) {
-            while (gates.length <= i) await Promise.resolve();
-            gates[i].resolve({ ok: true, status: 200, statusText: 'OK' });
-            await Promise.resolve();
-        }
-
-        const outcomes = await Promise.all([p1, p2, p3]);
-        expect(outcomes.every(o => o.ok)).toBe(true);
-        expect(requests.map(r => r.url)).toEqual(['/api/settings/patch', '/api/settings/patch', '/api/settings/patch']);
-        expect(diffWorkerMock).not.toHaveBeenCalled();
-        expect(persisted.extension_settings.counter).toBe(3);
-        expect(store.get().extension_settings.counter).toBe(3);
-
-        // Incremental saves cleared any previously seeded worker snapshot instead of
-        // keeping an orphaned copy or posting 40 KB strings on every save, while still
-        // allowing a lazy seed to be serialized on demand if a worker diff is ever needed.
-        expect(workerMessages).toEqual([{ action: 'setSnapshot', snapshotKey: 'settings', state: null }]);
-        const lazySeed = store.getWorkerSeedPayload(store.get());
-        expect(typeof lazySeed.previousSerialized).toBe('string');
-        expect(JSON.parse(lazySeed.previousSerialized).extension_settings.counter).toBe(3);
+        const saves = [1, 2, 3].map(value => {
+            live.extension_settings.counter = value;
+            return coord.saveSettings();
+        });
+        expect(requests).toHaveLength(1);
+        gate.resolve();
+        const results = await Promise.all(saves);
+        expect(results.map(r => r.payload.extension_settings.counter)).toEqual([1, 3, 3]);
+        expect(requests).toEqual(['/api/settings/patch', '/api/settings/patch']);
+        expect(persisted).toEqual(live);
+        expect(store.get()).toEqual(persisted);
+        expect(store.get().extension_settings.huge_plugin).toBe(initial.extension_settings.huge_plugin);
+        expect(initial.extension_settings.counter).toBe(0);
+        expect(parseSpy.mock.calls.some(([arg]) => typeof arg === 'string' && arg.length > 10_000)).toBe(false);
     });
 
     test('persists primitives, arrays, depths 0-5, all 16 JSON type transitions, and / ~ escaped keys with real plain-object-only buildObjectPatchOperations', async () => {
@@ -327,11 +279,7 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         };
 
         let serverDoc = JSON.parse(JSON.stringify(live));
-        store.remember(JSON.parse(JSON.stringify(live)), {
-            serialized: JSON.stringify(live),
-            syncWorker: false,
-            takeOwnership: true,
-        });
+        store.remember(live);
 
         const requests = [];
         globalThis.fetch = jest.fn(async (url, init) => {
@@ -348,15 +296,14 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         const coord = createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
             getSettingsSnapshot: () => store.get(),
-            getSettingsSerialized: () => store.getSerialized(),
             rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
-            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            buildObjectPatchOperations,
             applyCommittedSnapshotOperations,
             shouldUseSettingsPatch,
             getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         });
 
-        // 1. Warm section cache on first edit (shujuku depth-4 primitive + long JSON string).
+        // 1. First edit (shujuku depth-4 primitive + long JSON string).
         live.extension_settings.__userscripts.shujuku__userscript_settings_v1.__acuSettingsWrittenAt = 2000;
         live.extension_settings.__userscripts.shujuku__userscript_settings_v1.config_blob = JSON.stringify({
             enabled: false,
@@ -366,7 +313,7 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         expect((await coord.saveSettings(0, { asyncDiff: false })).ok).toBe(true);
         expect(serverDoc).toEqual(JSON.parse(JSON.stringify(live)));
 
-        // 2. Warm-cache edits across depths 1..5, arrays, booleans, numbers, strings, and `/` + `~` keys!
+        // 2. Follow-up edits across depths 1..5, arrays, booleans, numbers, strings, and `/` + `~` keys!
         live.swipes = false;
         live.amount_gen = 512;
         live.username = 'UserB';
@@ -421,90 +368,93 @@ describe('settings-save-coordinator queued incremental saves and deferred worker
         }
     });
 
-    test('deferWorkerSync followed by worker-diff fallback reseeds worker and persists revert S0 -> S1 -> S2 -> S1', async () => {
-        const workerState = createObjectPatchWorkerState();
-        const fakeWorker = {
-            postMessage: (msg) => {
-                handleObjectPatchWorkerMessage(workerState, msg);
-            },
-        };
+    test('persists a revert S0 -> S1 -> S2 -> S1 against the last committed snapshot', async () => {
         const store = createSettingsSnapshotStore();
-        const s0 = { power_user: { theme: 'dark' }, extension_settings: { flag: 'v0' } };
-        let live = structuredClone(s0);
-        let serverDoc = structuredClone(s0);
-
-        store.remember(structuredClone(s0), {
-            serialized: JSON.stringify(s0),
-            syncWorker: false,
-            takeOwnership: true,
-            worker: fakeWorker,
-        });
-
-        let seq = 0;
-        const diffWithWorker = jest.fn(async (previousSnapshot, nextSerialized, options = {}) => {
-            const id = ++seq;
-            const reply = handleObjectPatchWorkerMessage(workerState, {
-                id,
-                action: 'diffSerializedSnapshot',
-                snapshotKey: 'settings',
-                nextSerialized,
-                maxOperations: options.maxOperations ?? 4000,
-                attachTests: true,
-                ...store.getWorkerSeedPayload(previousSnapshot),
-            });
-            if (!reply?.ok) {
-                throw new Error(reply?.error || 'worker diff failed');
-            }
-            store.markWorkerSeeded();
-            return {
-                operations: reply.operations,
-                commit: () => handleObjectPatchWorkerMessage(workerState, { action: 'commitSnapshot', stageId: id }),
-                discard: () => handleObjectPatchWorkerMessage(workerState, { action: 'discardSnapshot', stageId: id }),
-            };
-        });
-
+        const live = { power_user: { theme: 'dark' }, extension_settings: { flag: 'v0' } };
+        let serverDoc = structuredClone(live);
+        store.remember(live);
         globalThis.fetch = jest.fn(async (url, init) => {
             const body = JSON.parse(init.body);
             serverDoc = url === '/api/settings/patch' ? applyJsonPatch(serverDoc, body.operations) : body;
-            return { ok: true, status: 200, statusText: 'OK' };
+            return { ok: true, status: 200 };
         });
 
-        const makeCoord = ({ enableIncrementalDiff = true } = {}) => createSettingsSaveCoordinator({
+        const coord = createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
-            getSettingsSnapshot: () => store.get(),
-            getSettingsSerialized: () => store.getSerialized(),
-            rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, { ...meta, worker: fakeWorker }),
-            diffSerializedSettingsWithWorker: diffWithWorker,
-            buildObjectPatchOperations: buildPlainObjectPatchOperations,
-            enableIncrementalDiff,
-            applyCommittedSnapshotOperations,
+            getSettingsSnapshot: store.get,
+            rememberSettingsSnapshot: store.remember,
+            buildObjectPatchOperations,
             shouldUseSettingsPatch,
-            getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
         });
+        for (const [theme, flag] of [['light', 'v1'], ['solarized', 'v2'], ['light', 'v1']]) {
+            live.power_user.theme = theme;
+            live.extension_settings.flag = flag;
+            expect((await coord.saveSettings()).ok).toBe(true);
+            expect(serverDoc).toEqual(live);
+            expect(store.get()).toEqual(live);
+        }
+        expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    });
 
-        // Save #1 (S0 -> S1): worker-mode coordinator seeds worker and commits S1.
-        const workerCoord1 = makeCoord({ enableIncrementalDiff: false });
-        live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
-        expect((await workerCoord1.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
-        expect(diffWithWorker).toHaveBeenCalledTimes(1);
-        expect(serverDoc).toEqual(live);
-        expect(workerState.snapshots.has('settings')).toBe(true);
+    test('emits compact hashed test ops for large replaced strings and removed objects instead of duplicating old payloads', () => {
+        const hugeOld = 'const data = "' + 'a'.repeat(100_000) + '";';
+        const hugeNew = hugeOld + '//1';
+        const removedEntry = { id: 'entry-1', body: 'b'.repeat(50_000) };
+        const initial = {
+            extension_settings: {
+                scripts: [{ id: 's1', content: hugeOld }, removedEntry],
+            },
+        };
+        const next = {
+            extension_settings: {
+                scripts: [{ id: 's1', content: hugeNew }],
+            },
+        };
 
-        // Save #2 (S1 -> S2): incremental coordinator diffs cold against S1 without calling worker
-        // and clears the worker's orphaned 'settings' snapshot.
-        const incrementalCoord = makeCoord({ enableIncrementalDiff: true });
-        live = { power_user: { theme: 'solarized' }, extension_settings: { flag: 'v2' } };
-        expect((await incrementalCoord.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
-        expect(diffWithWorker).toHaveBeenCalledTimes(1);
-        expect(serverDoc).toEqual(live);
-        expect(workerState.snapshots.has('settings')).toBe(false);
+        const operations = buildObjectPatchOperations(initial, next);
+        const testOps = operations.filter(op => op.op === 'test');
+        expect(testOps).toEqual([
+            { op: 'test', path: '/extension_settings/scripts/0/content', hash: fingerprintJsonValue(hugeOld) },
+            { op: 'test', path: '/extension_settings/scripts/1', hash: fingerprintJsonValue(removedEntry) },
+        ]);
+        // Wire payload carries the new script once, not twice.
+        expect(JSON.stringify(operations).length).toBeLessThan(hugeNew.length + 1000);
+        // Server-side applyJsonPatch verifies and applies the guarded operations end-to-end.
+        expect(applyJsonPatch(initial, operations)).toEqual(next);
+    });
 
-        // Save #3 (S2 -> S1): worker-mode fallback reseeds worker from S2 and persists revert cleanly.
-        const workerCoord2 = makeCoord({ enableIncrementalDiff: false });
-        live = { power_user: { theme: 'light' }, extension_settings: { flag: 'v1' } };
-        expect((await workerCoord2.saveSettings(0, { asyncDiff: true })).ok).toBe(true);
-        expect(diffWithWorker).toHaveBeenCalledTimes(2);
-        expect(serverDoc).toEqual(live);
+    test('buildDiffablePatchOperations diffs top-level Arrays with attachTests:false for chat saves', () => {
+        const prevMessages = [
+            { name: 'User', is_user: true, mes: 'Hello' },
+            { name: 'Bot', is_user: false, mes: 'Old reply' },
+        ];
+        const nextMessages = [
+            { name: 'User', is_user: true, mes: 'Hello' },
+            { name: 'Bot', is_user: false, mes: 'Edited reply' },
+            { name: 'User', is_user: true, mes: 'Follow-up' },
+        ];
+
+        const untestedOps = buildDiffablePatchOperations(prevMessages, nextMessages, {
+            maxOperations: 500,
+            attachTests: false,
+        });
+        expect(untestedOps).toEqual([
+            { op: 'replace', path: '/1/mes', value: 'Edited reply' },
+            { op: 'add', path: '/2', value: { name: 'User', is_user: true, mes: 'Follow-up' } },
+        ]);
+
+        const testedOps = buildDiffablePatchOperations(prevMessages, nextMessages, {
+            maxOperations: 500,
+            attachTests: true,
+        });
+        expect(testedOps).toEqual([
+            { op: 'test', path: '/1/mes', value: 'Old reply' },
+            { op: 'replace', path: '/1/mes', value: 'Edited reply' },
+            { op: 'add', path: '/2', value: { name: 'User', is_user: true, mes: 'Follow-up' } },
+        ]);
+
+        // Plain-object-only wrapper continues to reject root Arrays for sidecar state callers.
+        expect(buildObjectPatchOperations(prevMessages, nextMessages)).toEqual([]);
     });
 });
 

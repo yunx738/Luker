@@ -1,6 +1,6 @@
 import { Fuse } from '../lib.js';
 
-import { saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getCharacterName, getOneCharacter, select_selected_character, flushPendingSettingsSave, reconcileServerSettingsDelta, resolveChatStateTarget, applyIntegrityFromWritePayloadToTarget, seedChatMetadataSnapshot } from '../script.js';
+import { animation_duration, saveSettingsDebounced as scheduleSettingsSaveDebounced, substituteParams, getRequestHeaders, chat_metadata, this_chid, characters, saveCharacterDebounced, menu_type, eventSource, event_types, getExtensionPromptByName, saveMetadata, getCurrentChatId, extension_prompt_roles, create_save, name1, buildObjectPatchOperationsAsync, requestAsyncDiffForNextSettingsSave, getCharacterName, getOneCharacter, select_selected_character, flushPendingSettingsSave, reconcileServerSettingsDelta, resolveChatStateTarget, applyIntegrityFromWritePayloadToTarget, seedChatMetadataSnapshot } from '../script.js';
 import { readWorldInfoDocument } from './named-resource-read.js';
 import { createCanonicalNameIndex, normalizeLookupText } from './util/lookup-name.js';
 import { createIdempotencyHeaders } from './lib/idempotency.js';
@@ -68,6 +68,8 @@ import {
     computeNextBatchRange,
     getProgressiveObserverAnchorIndex,
     computeReorderedPageUids,
+    hasCrossedDragActivationDistance,
+    resolveWorldInfoIndicatorDropTarget,
     batchResizeTextareas,
     runAfterPaintOrWhenHidden,
 } from './lib/world-info-render-helpers.js';
@@ -430,9 +432,11 @@ function getWorldInfoSearchMode() {
         : WORLD_INFO_SEARCH_MODES.KEYWORD;
 }
 
-function setWorldInfoSearchAdvancedSyntaxEnabled(enabled) {
+function setWorldInfoSearchAdvancedSyntaxEnabled(enabled, { persist = true } = {}) {
     const normalized = Boolean(enabled);
-    accountStorage.setItem(SEARCH_ADVANCED_KEY, String(normalized));
+    if (persist) {
+        accountStorage.setItem(SEARCH_ADVANCED_KEY, String(normalized));
+    }
     $('#world_info_search_advanced').prop('checked', normalized);
     $('#world_info_manager_search_advanced').prop('checked', normalized);
     updateWorldInfoSearchInputState();
@@ -1482,7 +1486,7 @@ export function setWorldInfoSettings(settings, data) {
     });
     syncLukerSelect(editorSelectEl);
 
-    setWorldInfoManagerPageSize(getWorldInfoManagerPageSize());
+    setWorldInfoManagerPageSize(getWorldInfoManagerPageSize(), { persist: false });
     $('#world_info_manager_page_size').val(String(worldInfoManagerState.pageSize));
     $('#world_info_sort_order').val(accountStorage.getItem(SORT_ORDER_KEY) || '0');
     if ($('#world_info_sort_order').find(':selected').data('rule') === 'search') {
@@ -1490,7 +1494,7 @@ export function setWorldInfoSettings(settings, data) {
         accountStorage.setItem(SORT_ORDER_KEY, '0');
     }
     $('#world_info_search_mode').val(getStoredWorldInfoSearchMode());
-    setWorldInfoSearchAdvancedSyntaxEnabled(getStoredWorldInfoSearchAdvancedSyntaxEnabled());
+    setWorldInfoSearchAdvancedSyntaxEnabled(getStoredWorldInfoSearchAdvancedSyntaxEnabled(), { persist: false });
     updateWorldInfoSearchInputState();
     isHydratingWorldInfoSettings = !migratedFromLegacy;
     try {
@@ -3159,15 +3163,32 @@ async function resetWorldInfoTextareaHeights(textareas, { preserveScroll = true 
     });
 }
 
-function getWorldInfoPointerXY(event) {
-    const touches = event?.touches;
-    if (touches?.length) {
-        return { x: touches[0].clientX, y: touches[0].clientY };
+function findMatchingTouch(touchList, identifier) {
+    if (!touchList?.length) {
+        return null;
     }
 
-    const changedTouches = event?.changedTouches;
-    if (changedTouches?.length) {
-        return { x: changedTouches[0].clientX, y: changedTouches[0].clientY };
+    if (identifier === null || identifier === undefined) {
+        return touchList[0];
+    }
+
+    for (let i = 0; i < touchList.length; i++) {
+        if (touchList[i].identifier === identifier) {
+            return touchList[i];
+        }
+    }
+
+    return null;
+}
+
+function getWorldInfoPointerXY(event, touchIdentifier = null) {
+    if (String(event?.type || '').startsWith('touch')) {
+        const touch = findMatchingTouch(event.touches, touchIdentifier)
+            || findMatchingTouch(event.changedTouches, touchIdentifier);
+        if (!touch) {
+            return null;
+        }
+        return { x: touch.clientX, y: touch.clientY };
     }
 
     return {
@@ -3203,42 +3224,27 @@ function createWorldInfoDropIndicator(listRect, topPx) {
     indicator.style.background = 'var(--SmartThemeQuoteColor)';
     indicator.style.opacity = '0.75';
     indicator.style.pointerEvents = 'none';
+    indicator.style.display = 'none';
     indicator.style.zIndex = String(WORLD_INFO_INDICATOR_DRAG_Z_INDEX);
     document.body.appendChild(indicator);
     return indicator;
 }
 
-function getWorldInfoEntryAtPoint(listEl, draggedEl, x, y) {
-    let hit = null;
-    try {
-        hit = document.elementFromPoint(x, y);
-    } catch {
-        hit = null;
+function getWorldInfoListEntries(listEl) {
+    const entries = [];
+    for (const child of listEl.children) {
+        if (child instanceof HTMLElement && child.classList.contains('world_entry')) {
+            entries.push(child);
+        }
     }
-
-    if (!(hit instanceof Element)) {
-        return null;
-    }
-
-    const entry = hit.closest('.world_entry');
-    if (!(entry instanceof HTMLElement) || entry === draggedEl) {
-        return null;
-    }
-
-    return entry.closest('#world_popup_entries_list') === listEl ? entry : null;
-}
-
-function getWorldInfoFirstLastEntry(listEl, draggedEl) {
-    const allEntries = Array.from(listEl.querySelectorAll('.world_entry'))
-        .filter(entry => entry instanceof HTMLElement && entry !== draggedEl);
-
-    return {
-        first: allEntries[0] || null,
-        last: allEntries.length ? allEntries[allEntries.length - 1] : null,
-    };
+    return entries;
 }
 
 function updateWorldInfoIndicatorTarget(drag) {
+    if (!drag.started || !drag.indicatorEl) {
+        return;
+    }
+
     try {
         drag.listRect = drag.listEl.getBoundingClientRect();
         drag.viewportRect = drag.viewportEl.getBoundingClientRect();
@@ -3246,64 +3252,35 @@ function updateWorldInfoIndicatorTarget(drag) {
         // Ignore stale layout reads while the popup is closing.
     }
 
+    const entries = getWorldInfoListEntries(drag.listEl);
+    const draggedIndex = entries.indexOf(drag.draggedEl);
+    const target = resolveWorldInfoIndicatorDropTarget({
+        entryCount: entries.length,
+        draggedIndex,
+        pointerY: drag.lastY,
+        getEntryBounds: (index) => entries[index].getBoundingClientRect(),
+    });
+
+    if (!target.changed || target.refIndex < 0 || target.refIndex >= entries.length) {
+        drag.refEl = null;
+        drag.hasTargetChange = false;
+        drag.indicatorEl.style.display = 'none';
+        return;
+    }
+
+    drag.refEl = entries[target.refIndex];
+    drag.insertBefore = target.insertBefore;
+    drag.hasTargetChange = true;
+
+    const clampedTop = Math.max(drag.viewportRect.top, Math.min(drag.viewportRect.bottom, target.indicatorY));
     drag.indicatorEl.style.left = `${Math.round(drag.listRect.left)}px`;
     drag.indicatorEl.style.width = `${Math.round(drag.listRect.width)}px`;
-
-    const hitEntry = getWorldInfoEntryAtPoint(drag.listEl, drag.draggedEl, drag.lastX, drag.lastY);
-    if (hitEntry) {
-        const rect = hitEntry.getBoundingClientRect();
-        drag.insertBefore = drag.lastY < (rect.top + (rect.height / 2));
-        drag.refEl = hitEntry;
-        drag.indicatorEl.style.top = `${Math.round(drag.insertBefore ? rect.top : rect.bottom)}px`;
-        return;
-    }
-
-    const { first, last } = getWorldInfoFirstLastEntry(drag.listEl, drag.draggedEl);
-    if (!first || !last) {
-        drag.refEl = null;
-        drag.insertBefore = true;
-        drag.indicatorEl.style.top = `${Math.round(drag.viewportRect.top)}px`;
-        return;
-    }
-
-    if (drag.lastY < drag.viewportRect.top) {
-        const rect = first.getBoundingClientRect();
-        drag.refEl = first;
-        drag.insertBefore = true;
-        drag.indicatorEl.style.top = `${Math.round(rect.top)}px`;
-        return;
-    }
-
-    if (drag.lastY > drag.viewportRect.bottom) {
-        const rect = last.getBoundingClientRect();
-        drag.refEl = last;
-        drag.insertBefore = false;
-        drag.indicatorEl.style.top = `${Math.round(rect.bottom)}px`;
-        return;
-    }
-
-    if (drag.refEl && drag.refEl !== drag.draggedEl && drag.refEl.isConnected) {
-        const rect = drag.refEl.getBoundingClientRect();
-        drag.indicatorEl.style.top = `${Math.round(drag.insertBefore ? rect.top : rect.bottom)}px`;
-        return;
-    }
-
-    const mid = drag.viewportRect.top + (drag.viewportRect.height / 2);
-    if (drag.lastY < mid) {
-        const rect = first.getBoundingClientRect();
-        drag.refEl = first;
-        drag.insertBefore = true;
-        drag.indicatorEl.style.top = `${Math.round(rect.top)}px`;
-    } else {
-        const rect = last.getBoundingClientRect();
-        drag.refEl = last;
-        drag.insertBefore = false;
-        drag.indicatorEl.style.top = `${Math.round(rect.bottom)}px`;
-    }
+    drag.indicatorEl.style.top = `${Math.round(clampedTop)}px`;
+    drag.indicatorEl.style.display = '';
 }
 
 function tickWorldInfoIndicatorDrag() {
-    if (!activeWorldInfoIndicatorDrag?.active) {
+    if (!activeWorldInfoIndicatorDrag?.active || !activeWorldInfoIndicatorDrag.started) {
         return;
     }
 
@@ -3342,6 +3319,42 @@ function tickWorldInfoIndicatorDrag() {
     updateWorldInfoIndicatorTarget(drag);
 }
 
+function activateWorldInfoIndicatorDrag(drag) {
+    if (drag.started || !drag.active) {
+        return;
+    }
+
+    const viewportEl = findWorldInfoScrollContainer(drag.listEl);
+    const listRect = drag.listEl.getBoundingClientRect();
+    const viewportRect = viewportEl.getBoundingClientRect();
+    const dragRect = drag.draggedEl.getBoundingClientRect();
+
+    const ghost = createWorldInfoDragGhost(drag.draggedEl);
+    const offsetX = Math.max(0, Math.min(dragRect.width, drag.startX - dragRect.left));
+    const offsetY = Math.max(0, Math.min(dragRect.height, drag.startY - dragRect.top));
+    ghost.css({
+        width: dragRect.width > 0 ? `${Math.round(dragRect.width)}px` : '',
+        transform: `translate3d(${Math.round(drag.lastX - offsetX)}px, ${Math.round(drag.lastY - offsetY)}px, 0)`,
+    });
+    document.body.appendChild(ghost[0]);
+
+    const indicator = createWorldInfoDropIndicator(listRect, dragRect.top);
+    drag.originalOpacity = drag.draggedEl.style.opacity;
+    drag.draggedEl.style.opacity = '0.35';
+
+    drag.viewportEl = viewportEl;
+    drag.listRect = listRect;
+    drag.viewportRect = viewportRect;
+    drag.offsetX = offsetX;
+    drag.offsetY = offsetY;
+    drag.ghostEl = ghost[0];
+    drag.indicatorEl = indicator;
+    drag.started = true;
+
+    updateWorldInfoIndicatorTarget(drag);
+    drag.rafId = requestAnimationFrame(tickWorldInfoIndicatorDrag);
+}
+
 async function endWorldInfoIndicatorDrag({ commit }) {
     if (!activeWorldInfoIndicatorDrag) {
         return;
@@ -3355,32 +3368,44 @@ async function endWorldInfoIndicatorDrag({ commit }) {
         try { cancelAnimationFrame(drag.rafId); } catch { /* ignore */ }
     }
 
-    try { drag.ghostEl.remove(); } catch { /* ignore */ }
-    try { drag.indicatorEl.remove(); } catch { /* ignore */ }
-
-    drag.draggedEl.style.opacity = drag.originalOpacity;
+    if (drag.ghostEl) {
+        try { drag.ghostEl.remove(); } catch { /* ignore */ }
+    }
+    if (drag.indicatorEl) {
+        try { drag.indicatorEl.remove(); } catch { /* ignore */ }
+    }
+    if (drag.started) {
+        drag.draggedEl.style.opacity = drag.originalOpacity;
+    }
 
     window.removeEventListener('mousemove', drag.onMove, true);
     window.removeEventListener('mouseup', drag.onUp, true);
     window.removeEventListener('touchmove', drag.onMove, true);
     window.removeEventListener('touchend', drag.onUp, true);
-    window.removeEventListener('touchcancel', drag.onUp, true);
+    window.removeEventListener('touchcancel', drag.onCancel, true);
+    window.removeEventListener('keydown', drag.onKeyDown, true);
+    window.removeEventListener('blur', drag.onCancel, true);
 
-    if (!commit) {
+    if (!commit || !drag.started || !drag.hasTargetChange) {
         return;
     }
 
     const ref = drag.refEl;
-    if (ref && ref !== drag.draggedEl && ref.parentElement === drag.listEl) {
-        if (drag.insertBefore) {
-            drag.listEl.insertBefore(drag.draggedEl, ref);
-        } else {
-            drag.listEl.insertBefore(drag.draggedEl, ref.nextSibling);
-        }
-    } else {
-        drag.listEl.appendChild(drag.draggedEl);
+    if (
+        drag.draggedEl.parentElement !== drag.listEl
+        || !ref
+        || ref === drag.draggedEl
+        || ref.parentElement !== drag.listEl
+    ) {
+        return;
     }
 
+    const nextNode = drag.insertBefore ? ref : ref.nextSibling;
+    if (drag.draggedEl.nextSibling === nextNode) {
+        return;
+    }
+
+    drag.listEl.insertBefore(drag.draggedEl, nextNode);
     await persistWorldInfoEntryOrder($(drag.listEl), drag.name, drag.data);
 }
 
@@ -3389,82 +3414,129 @@ function startWorldInfoIndicatorDrag(startEvent, listEl, draggedEl, name, data) 
         return;
     }
 
-    const viewportEl = findWorldInfoScrollContainer(listEl);
-    const listRect = listEl.getBoundingClientRect();
-    const viewportRect = viewportEl.getBoundingClientRect();
-    const dragRect = draggedEl.getBoundingClientRect();
-    const pointer = getWorldInfoPointerXY(startEvent);
-
-    const ghost = createWorldInfoDragGhost(draggedEl);
-    ghost.css({
-        width: dragRect.width > 0 ? `${Math.round(dragRect.width)}px` : '',
-        transform: `translate3d(${Math.round(dragRect.left)}px, ${Math.round(dragRect.top)}px, 0)`,
-    });
-    document.body.appendChild(ghost[0]);
-
-    const indicator = createWorldInfoDropIndicator(listRect, dragRect.top);
-    const offsetX = Math.max(0, Math.min(dragRect.width, pointer.x - dragRect.left));
-    const offsetY = Math.max(0, Math.min(dragRect.height, pointer.y - dragRect.top));
-    const originalOpacity = draggedEl.style.opacity;
-    draggedEl.style.opacity = '0.35';
+    const isTouch = String(startEvent?.type || '').startsWith('touch');
+    const touchIdentifier = isTouch
+        ? (startEvent.touches?.[0]?.identifier ?? startEvent.changedTouches?.[0]?.identifier ?? null)
+        : null;
+    const pointer = getWorldInfoPointerXY(startEvent, touchIdentifier);
+    if (!pointer) {
+        return;
+    }
 
     const onMove = (event) => {
-        if (!activeWorldInfoIndicatorDrag?.active) {
+        const drag = activeWorldInfoIndicatorDrag;
+        if (!drag?.active) {
             return;
         }
 
-        if (String(event?.type || '').startsWith('touch')) {
+        if (isTouch) {
+            const nextPointer = getWorldInfoPointerXY(event, drag.touchIdentifier);
+            if (!nextPointer) {
+                return;
+            }
             try { event.preventDefault?.(); } catch { /* ignore */ }
+            drag.lastX = nextPointer.x;
+            drag.lastY = nextPointer.y;
+        } else {
+            const nextPointer = getWorldInfoPointerXY(event);
+            drag.lastX = nextPointer.x;
+            drag.lastY = nextPointer.y;
         }
 
-        const nextPointer = getWorldInfoPointerXY(event);
-        activeWorldInfoIndicatorDrag.lastX = nextPointer.x;
-        activeWorldInfoIndicatorDrag.lastY = nextPointer.y;
+        if (!drag.started && hasCrossedDragActivationDistance(drag.startX, drag.startY, drag.lastX, drag.lastY)) {
+            activateWorldInfoIndicatorDrag(drag);
+        }
     };
 
     const onUp = async (event) => {
-        stopWorldInfoDragEvent(event);
-        try {
-            if (activeWorldInfoIndicatorDrag?.active) {
-                updateWorldInfoIndicatorTarget(activeWorldInfoIndicatorDrag);
-            }
-        } catch {
-            // Ignore stale layout reads on drag end.
+        const drag = activeWorldInfoIndicatorDrag;
+        if (!drag?.active) {
+            return;
         }
-        await endWorldInfoIndicatorDrag({ commit: true });
+
+        if (isTouch && drag.touchIdentifier !== null && !findMatchingTouch(event.changedTouches, drag.touchIdentifier)) {
+            return;
+        }
+
+        stopWorldInfoDragEvent(event);
+        if (drag.started) {
+            try {
+                updateWorldInfoIndicatorTarget(drag);
+            } catch {
+                // Ignore stale layout reads on drag end.
+            }
+            await endWorldInfoIndicatorDrag({ commit: true });
+        } else {
+            await endWorldInfoIndicatorDrag({ commit: false });
+        }
+    };
+
+    const onCancel = (event) => {
+        const drag = activeWorldInfoIndicatorDrag;
+        if (!drag?.active) {
+            return;
+        }
+
+        if (
+            event?.type === 'touchcancel'
+            && drag.touchIdentifier !== null
+            && event.changedTouches?.length
+            && !findMatchingTouch(event.changedTouches, drag.touchIdentifier)
+        ) {
+            return;
+        }
+
+        void endWorldInfoIndicatorDrag({ commit: false });
+    };
+
+    const onKeyDown = (event) => {
+        if (!activeWorldInfoIndicatorDrag?.active || event.key !== 'Escape') {
+            return;
+        }
+        stopWorldInfoDragEvent(event);
+        void endWorldInfoIndicatorDrag({ commit: false });
     };
 
     activeWorldInfoIndicatorDrag = {
         listEl,
-        viewportEl,
-        listRect,
-        viewportRect,
+        viewportEl: null,
+        listRect: null,
+        viewportRect: null,
         draggedEl,
-        offsetX,
-        offsetY,
+        touchIdentifier,
+        startX: pointer.x,
+        startY: pointer.y,
+        offsetX: 0,
+        offsetY: 0,
         lastX: pointer.x,
         lastY: pointer.y,
         refEl: null,
         insertBefore: true,
-        ghostEl: ghost[0],
-        indicatorEl: indicator,
+        hasTargetChange: false,
+        started: false,
+        ghostEl: null,
+        indicatorEl: null,
         rafId: null,
         active: true,
         onMove,
         onUp,
-        originalOpacity,
+        onCancel,
+        onKeyDown,
+        originalOpacity: '',
         name,
         data,
     };
 
-    window.addEventListener('mousemove', onMove, true);
-    window.addEventListener('mouseup', onUp, true);
-    window.addEventListener('touchmove', onMove, { capture: true, passive: false });
-    window.addEventListener('touchend', onUp, { capture: true, passive: false });
-    window.addEventListener('touchcancel', onUp, { capture: true, passive: false });
-
-    updateWorldInfoIndicatorTarget(activeWorldInfoIndicatorDrag);
-    activeWorldInfoIndicatorDrag.rafId = requestAnimationFrame(tickWorldInfoIndicatorDrag);
+    if (isTouch) {
+        window.addEventListener('touchmove', onMove, { capture: true, passive: false });
+        window.addEventListener('touchend', onUp, { capture: true, passive: false });
+        window.addEventListener('touchcancel', onCancel, { capture: true, passive: false });
+    } else {
+        window.addEventListener('mousemove', onMove, true);
+        window.addEventListener('mouseup', onUp, true);
+    }
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('blur', onCancel, true);
 }
 
 function uninstallWorldInfoIndicatorDrag(worldEntriesList) {
@@ -3509,6 +3581,10 @@ function installWorldInfoIndicatorDrag(worldEntriesList, name, data) {
         }
 
         if (event.type === 'mousedown' && typeof event.button === 'number' && event.button !== 0) {
+            return;
+        }
+
+        if (event.type === 'touchstart' && event.touches && event.touches.length > 1) {
             return;
         }
 
@@ -4741,10 +4817,12 @@ function getWorldInfoManagerPageSize() {
     return WORLD_INFO_MANAGER_PAGE_SIZE_OPTIONS.includes(storedValue) ? storedValue : worldInfoManagerState.pageSize;
 }
 
-function setWorldInfoManagerPageSize(value) {
+function setWorldInfoManagerPageSize(value, { persist = true } = {}) {
     const numericValue = Number(value);
     worldInfoManagerState.pageSize = WORLD_INFO_MANAGER_PAGE_SIZE_OPTIONS.includes(numericValue) ? numericValue : 12;
-    accountStorage.setItem(WORLD_INFO_MANAGER_PAGE_SIZE_KEY, String(worldInfoManagerState.pageSize));
+    if (persist) {
+        accountStorage.setItem(WORLD_INFO_MANAGER_PAGE_SIZE_KEY, String(worldInfoManagerState.pageSize));
+    }
 }
 
 function getPinnedWorldInfoNames() {
@@ -5441,6 +5519,120 @@ const delegatedWorldEntriesLists = new WeakSet();
  * @type {{ listEl: HTMLElement, name: string, data: any, page: object[], renderPass: number, isCustomOrder: boolean, contextKey: string, defaultCommentPlaceholder: string, templatePrototype: { node: HTMLElement, hasPositionValueEl: boolean }, mountedCount: number, observer: IntersectionObserver | null, mountingBatch: boolean } | null}
  */
 let activeWorldEntriesPageState = null;
+let worldInfoEntriesDetachedOnClose = false;
+let worldInfoRestoreInFlight = false;
+let worldInfoCloseCleanupTimer = null;
+let worldInfoDrawerObserver = null;
+
+function isWorldInfoDrawerOpen(drawerEl) {
+    return drawerEl instanceof HTMLElement
+        && drawerEl.classList.contains('openDrawer')
+        && !drawerEl.classList.contains('closedDrawer');
+}
+
+function isWorldInfoDrawerPinned(drawerEl) {
+    if (drawerEl instanceof HTMLElement && drawerEl.classList.contains('pinnedOpen')) {
+        return true;
+    }
+    const pinEl = document.getElementById('WI_panel_pin');
+    return Boolean(pinEl instanceof HTMLInputElement && pinEl.checked);
+}
+
+function bindWorldInfoDrawerListCleanup() {
+    const worldInfoEl = document.getElementById('WorldInfo');
+    if (!(worldInfoEl instanceof HTMLElement) || typeof MutationObserver !== 'function') {
+        return;
+    }
+
+    worldInfoDrawerObserver?.disconnect();
+    if (worldInfoCloseCleanupTimer !== null) {
+        clearTimeout(worldInfoCloseCleanupTimer);
+        worldInfoCloseCleanupTimer = null;
+    }
+
+    let wasOpen = isWorldInfoDrawerOpen(worldInfoEl);
+
+    const scheduleCloseCleanup = () => {
+        if (worldInfoCloseCleanupTimer !== null) {
+            clearTimeout(worldInfoCloseCleanupTimer);
+            worldInfoCloseCleanupTimer = null;
+        }
+        if (isWorldInfoDrawerPinned(worldInfoEl)) {
+            return;
+        }
+        const closeDelay = Math.max(0, Number(animation_duration) || 0) * 2;
+        worldInfoCloseCleanupTimer = setTimeout(() => {
+            worldInfoCloseCleanupTimer = null;
+            if (isWorldInfoDrawerOpen(worldInfoEl) || isWorldInfoDrawerPinned(worldInfoEl)) {
+                return;
+            }
+            const listEl = document.getElementById('world_popup_entries_list');
+            if (!(listEl instanceof HTMLElement) || listEl.childElementCount === 0) {
+                return;
+            }
+            cleanupEntryList($(listEl), { measure: false });
+            worldInfoEntriesDetachedOnClose = true;
+        }, closeDelay);
+    };
+
+    const restoreDetachedEntriesOnOpen = () => {
+        if (worldInfoCloseCleanupTimer !== null) {
+            clearTimeout(worldInfoCloseCleanupTimer);
+            worldInfoCloseCleanupTimer = null;
+        }
+        if (!worldInfoEntriesDetachedOnClose || worldInfoRestoreInFlight) {
+            return;
+        }
+        const selectedBookName = getSelectedWorldEditorName();
+        if (!selectedBookName) {
+            worldInfoEntriesDetachedOnClose = false;
+            return;
+        }
+        const listEl = document.getElementById('world_popup_entries_list');
+        if (!(listEl instanceof HTMLElement) || listEl.childElementCount > 0) {
+            worldInfoEntriesDetachedOnClose = false;
+            return;
+        }
+
+        worldInfoRestoreInFlight = true;
+        void (async () => {
+            try {
+                const wiData = await loadWorldInfo(selectedBookName);
+                if (!wiData || !isWorldInfoDrawerOpen(worldInfoEl)) {
+                    return;
+                }
+                if (getSelectedWorldEditorName() !== selectedBookName) {
+                    return;
+                }
+                const currentListEl = document.getElementById('world_popup_entries_list');
+                if (!(currentListEl instanceof HTMLElement) || currentListEl.childElementCount > 0) {
+                    worldInfoEntriesDetachedOnClose = false;
+                    return;
+                }
+                await displayWorldEntries(selectedBookName, wiData, navigation_option.previous, false);
+            } catch (error) {
+                console.error('[WI] Failed to restore entries when reopening drawer:', error);
+            } finally {
+                worldInfoRestoreInFlight = false;
+            }
+        })();
+    };
+
+    worldInfoDrawerObserver = new MutationObserver(() => {
+        const isOpen = isWorldInfoDrawerOpen(worldInfoEl);
+        if (wasOpen && !isOpen) {
+            scheduleCloseCleanup();
+        } else if (!wasOpen && isOpen) {
+            restoreDetachedEntriesOnOpen();
+        }
+        wasOpen = isOpen;
+    });
+
+    worldInfoDrawerObserver.observe(worldInfoEl, {
+        attributes: true,
+        attributeFilter: ['class'],
+    });
+}
 
 function disconnectWorldEntriesProgressiveState() {
     if (activeWorldEntriesPageState?.observer) {
@@ -6390,6 +6582,7 @@ async function renderWorldEntriesPage(worldEntriesList, name, data, page, render
 
 //MARK: displayWorldEntries
 async function displayWorldEntries(name, data, navigation = navigation_option.none, flashOnNav = true) {
+    worldInfoEntriesDetachedOnClose = false;
     updateEditor = async (navigation, flashOnNav = true) => await displayWorldEntries(name, data, navigation, flashOnNav);
 
     const worldEntriesList = $('#world_popup_entries_list');
@@ -6477,7 +6670,11 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
     let startPage = 1;
 
     if (navigation === navigation_option.previous) {
-        startPage = $('#world_info_pagination').pagination('getCurrentPageNum');
+        const currentPageNum = Number($('#world_info_pagination').pagination('getCurrentPageNum'));
+        const totalPages = Math.max(1, Math.ceil(entriesArray.length / perPage));
+        startPage = Number.isInteger(currentPageNum) && currentPageNum >= 1
+            ? Math.min(currentPageNum, totalPages)
+            : 1;
     }
 
     if (typeof navigation === 'number' && Number(navigation) >= 0) {
@@ -12002,6 +12199,8 @@ export function initWorldInfo() {
             });
         });
     });
+
+    bindWorldInfoDrawerListCleanup();
 }
 
 /**

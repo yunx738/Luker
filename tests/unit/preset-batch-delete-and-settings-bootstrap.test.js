@@ -482,31 +482,23 @@ describe('settings bootstrap-hydration helpers', () => {
         expect(isSettingsGetRequest('/api/settings/get', { method: 'POST' }, '')).toBe(false);
     });
 
-    test('normalizeSettingsSaveOptions handles defaults, sync opt-out, and forced async diff', () => {
+    test('normalizeSettingsSaveOptions normalizes onSaved and directSave flags', () => {
         const onSaved = () => {};
         expect(normalizeSettingsSaveOptions(null)).toEqual({
             onSaved: undefined,
-            asyncDiff: true,
             directSave: false,
         });
-        expect(normalizeSettingsSaveOptions({ onSaved, diffMode: 'sync', directSave: true })).toEqual({
+        expect(normalizeSettingsSaveOptions({ onSaved, directSave: true })).toEqual({
             onSaved,
-            asyncDiff: false,
             directSave: true,
         });
-        expect(normalizeSettingsSaveOptions({ asyncDiff: false })).toEqual({
+        expect(normalizeSettingsSaveOptions({ directSave: false })).toEqual({
             onSaved: undefined,
-            asyncDiff: false,
             directSave: false,
         });
-        expect(normalizeSettingsSaveOptions({ diffMode: 'sync', asyncDiff: false }, { forceAsyncDiff: true })).toEqual({
-            onSaved: undefined,
-            asyncDiff: false,
-            directSave: false,
-        });
-        expect(normalizeSettingsSaveOptions({ keepalive: true }, { forceAsyncDiff: true })).toMatchObject({
+        expect(normalizeSettingsSaveOptions({ keepalive: true })).toMatchObject({
             keepalive: true,
-            asyncDiff: false,
+            directSave: false,
         });
     });
 });

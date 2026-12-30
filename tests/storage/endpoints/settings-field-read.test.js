@@ -38,7 +38,7 @@ describe.each(ENDPOINT_HARNESSES)('settings field resources on $name', ({ mode }
         if (harness) await harness.cleanup();
     });
 
-    test('reuses cached representations across /fields and /field even when settings exceeds the 16 MB tight-memory LRU ceiling', async () => {
+    test('reads individual fields without re-parsing oversized settings after /fields', async () => {
         // 9M UTF-16 chars = ~18 MB in estimateHeapBytes, plus derived serialized copies > 36 MB.
         const oversizedDoc = {
             user_name: 'power-user',
@@ -50,17 +50,16 @@ describe.each(ENDPOINT_HARNESSES)('settings field resources on $name', ({ mode }
         };
         await getSettingsRepo().save(harness.handle, oversizedDoc);
 
-        await request(harness.server)
+        const directory = await request(harness.server)
             .get('/api/settings/fields')
             .query({ account: harness.handle })
             .expect(200);
 
+        const etags = Object.fromEntries(directory.body.fields.map(field => [field.path, field.etag]));
         const readFileSpy = jest.spyOn(fs, 'readFileSync');
         const hashSpy = jest.spyOn(crypto, 'createHash');
+        const parseSpy = jest.spyOn(JSON, 'parse');
         try {
-            readFileSpy.mockClear();
-            hashSpy.mockClear();
-
             const smallField = await request(harness.server)
                 .get('/api/settings/field')
                 .query({ account: harness.handle, path: '/extension_settings/small_plugin' })
@@ -73,11 +72,22 @@ describe.each(ENDPOINT_HARNESSES)('settings field resources on $name', ({ mode }
                 .expect(200);
             expect(userField.body).toBe('power-user');
 
-            const fsReadsDuringFieldBurst = mode === 'fs' ? readFileSpy.mock.calls.length : 0;
-            expect(fsReadsDuringFieldBurst).toBe(0);
-            // Both fs and sqlite reuse derived field ETag/text representations without re-hashing!
-            expect(hashSpy).not.toHaveBeenCalled();
+            expect(smallField.headers.etag).toBe(etags['/extension_settings/small_plugin']);
+            expect(userField.headers.etag).toBe(etags['/user_name']);
+            const largeFieldLength = oversizedDoc.extension_settings.huge_plugin_a.payload.length;
+            expect(parseSpy.mock.calls.some(([text]) => text.length >= largeFieldLength)).toBe(false);
+            if (mode === 'fs') {
+                expect(readFileSpy).not.toHaveBeenCalled();
+            }
+            if (mode === 'fs' || mode === 'sqlite') {
+                expect(hashSpy).not.toHaveBeenCalled();
+            } else {
+                // MySQL and PostgreSQL read partitioned rows directly and can
+                // compute one validator per requested leaf without a document cache.
+                expect(hashSpy.mock.calls.length).toBeLessThanOrEqual(2);
+            }
         } finally {
+            parseSpy.mockRestore();
             readFileSpy.mockRestore();
             hashSpy.mockRestore();
         }

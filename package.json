@@ -44,6 +44,7 @@
         "@jimp/wasm-png": "^1.6.0",
         "@jimp/wasm-webp": "^1.6.0",
         "@lezer/json": "^1.0.3",
+        "@modelcontextprotocol/sdk": "^1.32.3",
         "@mozilla/readability": "^0.6.0",
         "@npmcli/arborist": "9.9.2",
         "@popperjs/core": "^2.11.8",
@@ -149,8 +150,24 @@
         "better-sqlite3": true
     },
     "name": "@funnycups/luker",
+    "description": "Next-generation LLM roleplay chat platform",
     "type": "module",
     "license": "AGPL-3.0",
+    "homepage": "https://luker.cups.moe",
+    "bugs": {
+        "url": "https://github.com/funnycups/Luker/issues"
+    },
+    "keywords": [
+        "luker",
+        "sillytavern",
+        "llm",
+        "roleplay",
+        "ai-chat",
+        "ai-agent",
+        "mcp",
+        "worldbook",
+        "cardapp"
+    ],
     "publishConfig": {
         "access": "public"
     },
@@ -162,6 +179,7 @@
         "index.d.ts",
         "src/",
         "default/",
+        "skills/luker-cli/",
         "public/",
         "!public/scripts/extensions/third-party/**",
         "public/scripts/extensions/third-party/.gitkeep",
@@ -178,7 +196,7 @@
         "type": "git",
         "url": "git+https://github.com/funnycups/Luker.git"
     },
-    "version": "2.11.0-beta.1",
+    "version": "2.11.0-rc.2",
     "scripts": {
         "init": "node src/server-init.js",
         "start": "node server.js",
@@ -202,7 +220,8 @@
         "native:test": "ctest --test-dir native-core/build --output-on-failure"
     },
     "bin": {
-        "luker": "src/server-global.js"
+        "luker": "src/server-global.js",
+        "luker-cli": "src/cli/index.js"
     },
     "rules": {
         "no-path-concat": "off",

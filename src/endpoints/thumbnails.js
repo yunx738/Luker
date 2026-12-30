@@ -5,10 +5,18 @@ import express from 'express';
 import { sync as writeFileAtomicSync } from 'write-file-atomic';
 import { imageSize as sizeOf } from 'image-size';
 
-import { getConfigValue, invalidateFirefoxCache, resolvePathWithinParent } from '../util.js';
+import { getConfigValue, resolvePathWithinParent } from '../util.js';
 import { stripCharacterMetadata } from '../character-card-parser.js';
 import { getNativeImageEngine, sniffNativeImageFormat } from '../native/image.js';
+import { HAS_WASM } from '../runtime-capabilities.js';
 import { getThumbnailResolution, isAnimatedWebP, isAnimatedApng, thumbnailDimensions as dimensions } from './image-metadata.js';
+import {
+    acceptsWebp,
+    getWebpQuality,
+    isFileWebpMagic,
+    isImageVariantsEnabled,
+    tryServeCachedThumbnailWebp,
+} from '../media/image-variants.js';
 import { getThumbnailFolder, invalidateThumbnail } from '../media/thumbnails.js';
 
 /** @type {Promise<{ Jimp: any, JimpMime: any, ResizeStrategy: any }> | null} */
@@ -48,8 +56,15 @@ function getThumbnailQuality() {
     return Math.min(100, Math.max(1, parseInt(getConfigValue('thumbnails.quality', 95, 'number'))));
 }
 
-function isPngThumbnailFormat() {
-    return String(getConfigValue('thumbnails.format', 'jpg')).toLowerCase().trim() === 'png';
+/**
+ * Returns the configured thumbnail encoding format (`'png'`, `'webp'`, or `'jpeg'`).
+ * @returns {'png' | 'webp' | 'jpeg'}
+ */
+function getThumbnailFormat() {
+    const raw = String(getConfigValue('thumbnails.format', 'webp')).toLowerCase().trim();
+    if (raw === 'png') return 'png';
+    if (raw === 'jpg' || raw === 'jpeg') return 'jpeg';
+    return 'webp';
 }
 
 /**
@@ -199,7 +214,7 @@ async function processSingleImage(file, originalFolder, thumbnailFolder, type) {
         const nativeFormat = nativeImage ? sniffNativeImageFormat(fileBuffer) : null;
 
         if (nativeImage && nativeFormat) {
-            const outputFormat = isPngThumbnailFormat() ? 'png' : 'jpeg';
+            const outputFormat = getThumbnailFormat();
             const quality = getThumbnailQuality();
             /** @type {Record<string, any>} */
             const options = { format: outputFormat, quality };
@@ -255,9 +270,18 @@ async function processSingleImage(file, originalFolder, thumbnailFolder, type) {
             thumbImage.cover({ w: configWidth, h: configHeight });
         }
 
-        const buffer = isPngThumbnailFormat()
-            ? await thumbImage.getBuffer(JimpMime.png)
-            : await thumbImage.getBuffer(JimpMime.jpeg, { quality: getThumbnailQuality(), jpegColorSpace: 'ycbcr' });
+        const outputFormat = getThumbnailFormat();
+        let buffer;
+        if (outputFormat === 'png') {
+            buffer = await thumbImage.getBuffer(JimpMime.png);
+        } else if (outputFormat === 'webp') {
+            if (!HAS_WASM) {
+                throw new Error('WebP thumbnail encoding requires native image engine or WASM support');
+            }
+            buffer = await thumbImage.getBuffer('image/webp', { quality: getThumbnailQuality() });
+        } else {
+            buffer = await thumbImage.getBuffer(JimpMime.jpeg, { quality: getThumbnailQuality(), jpegColorSpace: 'ycbcr' });
+        }
 
         fs.mkdirSync(path.dirname(pathToCachedFile), { recursive: true });
         writeFileAtomicSync(pathToCachedFile, buffer);
@@ -282,8 +306,8 @@ publicRouter.get('/', async function (request, response) {
             return response.sendStatus(400);
         }
 
-        response.setHeader('Cache-Control', 'private, no-cache, max-age=1');
-        response.setHeader('Vary', 'Cookie');
+        response.setHeader('Cache-Control', 'private, no-cache');
+        response.setHeader('Vary', 'Cookie, Accept');
 
         const serveOriginal = () => {
             const folder = getOriginalFolder(request.user.directories, type);
@@ -295,7 +319,6 @@ publicRouter.get('/', async function (request, response) {
                 response.setHeader('Content-Type', 'image/png');
                 return response.send(image);
             }
-            invalidateFirefoxCache(pathToOriginalFile, request, response);
             return response.sendFile(pathToOriginalFile);
         };
 
@@ -330,7 +353,29 @@ publicRouter.get('/', async function (request, response) {
         }
 
         if (fs.existsSync(pathToCachedFile)) {
-            invalidateFirefoxCache(pathToCachedFile, request, response);
+            if (await isFileWebpMagic(pathToCachedFile)) {
+                response.setHeader('Content-Type', 'image/webp');
+                return response.sendFile(pathToCachedFile, { dotfiles: 'allow' });
+            }
+
+            const requestedFmt = typeof request.query.fmt === 'string'
+                ? request.query.fmt.toLowerCase().trim()
+                : '';
+            const configuredFormat = getThumbnailFormat();
+            const wantsWebp = requestedFmt === 'webp'
+                || (requestedFmt === '' && (
+                    configuredFormat === 'webp'
+                    || (isImageVariantsEnabled() && acceptsWebp(request.headers.accept))
+                ));
+
+            if (wantsWebp) {
+                const quality = configuredFormat === 'webp' ? getThumbnailQuality() : getWebpQuality();
+                const served = await tryServeCachedThumbnailWebp(request, response, pathToCachedFile, { quality });
+                if (served) {
+                    return;
+                }
+            }
+
             return response.sendFile(pathToCachedFile, { dotfiles: 'allow' });
         }
 

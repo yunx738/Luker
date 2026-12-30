@@ -37,6 +37,8 @@ export function createSettingsDebouncedScheduler({
     let pendingCardPresetOwner = undefined;
     /** @type {Function[]} */
     let pendingOnSavedCallbacks = [];
+    let settlement = null;
+    let settle = null;
 
     function resetPendingState() {
         pending = false;
@@ -46,6 +48,8 @@ export function createSettingsDebouncedScheduler({
         pendingSyncDiff = false;
         pendingCardPresetOwner = undefined;
         pendingOnSavedCallbacks = [];
+        settlement = null;
+        settle = null;
     }
 
     function dispatchPending({ unload = false } = {}) {
@@ -54,6 +58,7 @@ export function createSettingsDebouncedScheduler({
         const syncDiff = pendingSyncDiff;
         const cardPresetOwner = pendingCardPresetOwner;
         const callbacks = pendingOnSavedCallbacks.slice();
+        const resolve = settle;
         resetPendingState();
 
         const mergedOnSaved = callbacks.length === 0
@@ -96,7 +101,16 @@ export function createSettingsDebouncedScheduler({
         }
 
         const hasMergedOptions = Object.keys(mergedOptions).length > 0;
-        return saveSettings(loopCounter, hasMergedOptions ? mergedOptions : undefined);
+        try {
+            const result = saveSettings(loopCounter, hasMergedOptions ? mergedOptions : undefined);
+            if (resolve) {
+                Promise.resolve(result).then(resolve, () => resolve(undefined));
+            }
+            return result;
+        } catch (error) {
+            resolve?.(undefined);
+            throw error;
+        }
     }
 
     function fireFromTimer() {
@@ -160,7 +174,18 @@ export function createSettingsDebouncedScheduler({
             clearTimer(timer);
             timer = null;
         }
+        settle?.(undefined);
         resetPendingState();
+    };
+
+    schedule.whenSettled = function whenSettled() {
+        if (!pending) {
+            return Promise.resolve(undefined);
+        }
+        settlement ??= new Promise(resolve => {
+            settle = resolve;
+        });
+        return settlement;
     };
 
     schedule.isPending = function isPending() {

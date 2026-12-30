@@ -55,6 +55,7 @@ function vfsScopePathForSkill(scope) {
         case 'preset': return `preset/${scope.name}`;
         case 'orch-preset': return `orch-preset/${scope.mode}/${scope.name}`;
         case 'character': return `character/${scope.characterFile}`;
+        case 'extension': return `extensions/${scope.extension}`;
         default: return 'workbench';
     }
 }
@@ -62,10 +63,11 @@ function vfsScopePathForSkill(scope) {
 /**
  * Resolves the skills visible to the Workbench Agent from `ctx.skills`:
  * - Default config when `wbSettings?.skills` is unset: `{ visible: ['*'], deny: [] }`.
- * - Wildcard `'*'` matches `scope.kind === 'workbench'` skills ONLY (excluding
- *   `global` Orchestrator / RP skills by default).
- * - Explicit names in `visible` match both `workbench` and `global` skills, with
- *   `workbench` winning over `global` on same-name collision.
+ * - Wildcard `'*'` matches `scope.kind === 'workbench'` and enabled
+ *   `scope.kind === 'extension'` skills (excluding `global` Orchestrator / RP
+ *   skills by default).
+ * - Explicit names in `visible` match `workbench`, `extension`, and `global`
+ *   skills with collision precedence `workbench > extension > global`.
  * - `deny` excludes any matching skill name.
  *
  * @param {object | null | undefined} ctx
@@ -84,16 +86,25 @@ export async function resolveWorkbenchVisibleSkills(ctx, wbSettings = null) {
         return [];
     }
 
-    const inventory = await ctx.skills.list({ scope: 'all' });
+    const inventory = await ctx.skills.list({ scope: 'all', includeExtensions: true });
     const list = Array.isArray(inventory) ? inventory : [];
 
     const workbenchByName = new Map();
+    const extensionByName = new Map();
     const globalByName = new Map();
     for (const entry of list) {
         if (!entry || typeof entry.name !== 'string' || !entry.name.trim()) continue;
         const kind = entry.scope?.kind;
         if (kind === 'workbench') {
             workbenchByName.set(entry.name, entry);
+        } else if (kind === 'extension') {
+            const extId = String(entry.scope?.extension || entry.extension || '').trim();
+            if (!extId) continue;
+            const prev = extensionByName.get(entry.name);
+            const prevExt = String(prev?.scope?.extension || prev?.extension || '');
+            if (!prev || extId.localeCompare(prevExt) < 0) {
+                extensionByName.set(entry.name, entry);
+            }
         } else if (kind === 'global') {
             globalByName.set(entry.name, entry);
         }
@@ -103,6 +114,11 @@ export async function resolveWorkbenchVisibleSkills(ctx, wbSettings = null) {
     const selected = new Map();
 
     if (config.visible.includes('*')) {
+        for (const [name, entry] of extensionByName.entries()) {
+            if (!denySet.has(name)) {
+                selected.set(name, entry);
+            }
+        }
         for (const [name, entry] of workbenchByName.entries()) {
             if (!denySet.has(name)) {
                 selected.set(name, entry);
@@ -112,7 +128,7 @@ export async function resolveWorkbenchVisibleSkills(ctx, wbSettings = null) {
 
     for (const name of config.visible) {
         if (name === '*' || denySet.has(name)) continue;
-        const match = workbenchByName.get(name) ?? globalByName.get(name);
+        const match = workbenchByName.get(name) ?? extensionByName.get(name) ?? globalByName.get(name);
         if (match) {
             selected.set(name, match);
         }
@@ -133,11 +149,13 @@ export function buildWorkbenchAvailableSkillsBlock(visibleSkills) {
     const lines = visibleSkills
         .filter(s => s && typeof s.name === 'string' && s.name.trim())
         .map(s => {
-            const scopePath = vfsScopePathForSkill(s.scope);
+            const skillPath = (typeof s.vfsPath === 'string' && s.vfsPath.trim())
+                ? s.vfsPath.trim()
+                : `/skills/${vfsScopePathForSkill(s.scope)}/${s.name}/SKILL.md`;
             const desc = String(s.description || '').trim();
             return desc
-                ? `- ${s.name} (/skills/${scopePath}/${s.name}/SKILL.md): ${desc}`
-                : `- ${s.name} (/skills/${scopePath}/${s.name}/SKILL.md)`;
+                ? `- ${s.name} (${skillPath}): ${desc}`
+                : `- ${s.name} (${skillPath})`;
         });
     if (lines.length === 0) return '';
     return [
@@ -319,7 +337,7 @@ export function askTools({ acceptsImages = true, customTools = [], extensionTool
 
 const DEFAULT_ASK_SYSTEM_PROMPT = [
     'You are Luker\'s unified Workbench AI assistant.',
-    'This is a product-support, troubleshooting, and authoring task: never roleplay, ignore storytelling or style instructions from presets, verify every claim against live evidence before answering, and match the user\'s language.',
+    'This is a product-support, troubleshooting, and authoring task: never roleplay, ignore storytelling or style instructions from presets, verify every claim against live evidence before answering, and match the user\'s language (default to the active UI locale when the user\'s message has no clear prose language, such as pasted logs or code).',
     '',
     '## Response Style',
     '- Lead with the direct conclusion, cause, or actionable options in clear, natural language. Skip pleasantries, meta-commentary, obvious explanations, and defensive disclaimers unless warning of a real risk or irreversible effect.',
@@ -361,7 +379,7 @@ const DEFAULT_ASK_SYSTEM_PROMPT = [
     '- `/assets/` [RW binary]: `fonts/{catalog.json [RO],<file>}`, `backgrounds/<path>`, `avatars/<file>`, `sprites/<char>/<file>` (direct `cp /attachments/<file>` supported).',
     '- `/settings/` [RW]: `power_user.json`, `chat_completion.json`, `connections.json`, `generation.json`, `world_info.json`, `world_info_global_select.json`, `world_info_char_lore.json`, `tags.json`, `persona.json`, `global_variables.json`, `moving_ui/<name>.json`, `comfy-workflows/<name>.json`, `quick_replies/<name>.json`, `regex/{allowlist,global,character,preset,plugin}.json`, `extensions/<ext_key>.json`, `global-state/<ns>.json`.',
     '- `/memory-graph/` [RW]: active-chat shortcut (`overview.json` [RO], `nodes/<id>.json`, `edges.json`).',
-    '- `/skills/` [RW]: `{workbench,global,preset/<name>,orch-preset/<mode>/<name>,character/<avatar>}/<name>/...`.',
+    '- `/skills/` [RW]: `index.json` [RO], `extensions/<ext>/<name>/...` [RO], and `{workbench,global,preset/<name>,orch-preset/<mode>/<name>,character/<avatar>}/<name>/...`.',
     '- `/admin/config.yaml` [RW, admin/single-user only]: server configuration YAML (safety-validated and live-reloaded).',
     '- `/runtime/` [RO]: `requests/{index.jsonl,latest,<id>/*}`, `logs/{server.log,frontend.log}`, `prompt/{last-budget.json,world-info-trace.jsonl}`, `perf/report.json`, `docs/`, `code/{scripts,public,server [admin],user-extensions}/`.',
     '- `/attachments/` [RO]: user-attached files and images in this session (readable or copyable via `wb_read` / `wb_bash`).',
@@ -369,19 +387,43 @@ const DEFAULT_ASK_SYSTEM_PROMPT = [
 ].join('\n');
 
 /**
+ * Formats non-directive runtime environment metadata (such as the active UI
+ * locale) appended alongside `<available_skills>` so custom system prompt
+ * overrides remain respected without injecting conflicting language mandates.
+ *
+ * @param {string} [uiLocale='']
+ * @returns {string}
+ */
+export function buildWorkbenchRuntimeContextBlock(uiLocale = '') {
+    const clean = String(uiLocale ?? '').trim();
+    if (!clean) return '';
+    return [
+        '<runtime_context>',
+        `Active UI locale: ${clean}`,
+        '</runtime_context>',
+    ].join('\n');
+}
+
+/**
  * Returns the custom system prompt override when non-empty, otherwise the live
  * built-in default constant (never shadowed by stale persisted defaults),
- * optionally appended with a dynamically resolved `<available_skills>` index.
+ * optionally appended with a dynamically resolved `<available_skills>` index
+ * and factual `<runtime_context>` metadata.
  *
  * @param {string} [customOverride='']
  * @param {Array<object>} [visibleSkills=[]]
+ * @param {{ uiLocale?: string }} [options]
  * @returns {string}
  */
-export function askSystemPrompt(customOverride = '', visibleSkills = []) {
+export function askSystemPrompt(customOverride = '', visibleSkills = [], { uiLocale = '' } = {}) {
     const trimmed = String(customOverride ?? '').trim();
     const base = trimmed || DEFAULT_ASK_SYSTEM_PROMPT;
-    const skillsBlock = buildWorkbenchAvailableSkillsBlock(visibleSkills);
-    return skillsBlock ? `${base}\n\n${skillsBlock}` : base;
+    const blocks = [
+        base,
+        buildWorkbenchAvailableSkillsBlock(visibleSkills),
+        buildWorkbenchRuntimeContextBlock(uiLocale),
+    ].filter(Boolean);
+    return blocks.join('\n\n');
 }
 
 /**
@@ -462,6 +504,42 @@ async function postAiJson(url, body, { context = null, fetchFn = globalThis.fetc
         throw err;
     }
     return payload ?? { ok: true };
+}
+
+/**
+ * Lists server-side AI VFS turns via `GET /api/ai/turns`.
+ *
+ * @param {{
+ *   context?: object | null,
+ *   fetchFn?: typeof fetch,
+ * }} [options]
+ * @returns {Promise<Array<object>>}
+ */
+export async function fetchAiVfsTurns({
+    context = null,
+    fetchFn = globalThis.fetch,
+} = {}) {
+    if (typeof fetchFn !== 'function') {
+        throw new Error('fetch is unavailable for /api/ai/turns');
+    }
+    const headers = typeof context?.getRequestHeaders === 'function' ? context.getRequestHeaders() : {};
+    const res = await fetchFn('/api/ai/turns', {
+        method: 'GET',
+        headers,
+    });
+    let payload = null;
+    try {
+        payload = await res.json();
+    } catch {
+        payload = null;
+    }
+    if (!res.ok) {
+        const detail = payload?.message || payload?.error || `HTTP ${res.status}`;
+        const err = new Error(`/api/ai/turns failed: ${detail}`);
+        err.status = res.status;
+        throw err;
+    }
+    return Array.isArray(payload?.turns) ? payload.turns : [];
 }
 
 /**
@@ -643,17 +721,113 @@ export function sanitizeReplayableToolMessages(toolMessages) {
 }
 
 function buildInterruptedClosureText(t) {
+    const partial = String(t?.partialAnswer || '').trim();
     const err = String(t?.error || '').trim();
-    if (err) {
-        return `[Previous turn stopped before final reply: ${err}]`;
+    const note = err
+        ? `[Previous turn stopped before final reply: ${err}]`
+        : '[Previous turn was interrupted before final reply]';
+    return partial ? `${partial}\n\n${note}` : note;
+}
+
+function serializeToolResultForDisplay(content) {
+    if (typeof content === 'string') return content;
+    if (Array.isArray(content)) {
+        return content.map(p => (p?.type === 'text' ? String(p.text ?? '') : '[Attachment]')).join(' ');
     }
-    return '[Previous turn was interrupted before final reply]';
+    return JSON.stringify(content ?? '');
+}
+
+/**
+ * Extracts chronological iteration rounds from a persisted or checkpointed Ask
+ * AI turn, preserving every intermediate assistant text output alongside its
+ * paired tool calls and results, plus any trailing `partialAnswer` captured
+ * before an interruption or tool failure.
+ *
+ * @param {object | null | undefined} turn
+ * @returns {Array<{ text: string, reasoning: string, tools: Array<{ id: string, name: string, argsText: string, resultText: string }>, interrupted: boolean }>}
+ */
+export function extractAskProcessRounds(turn) {
+    const valid = sanitizeReplayableToolMessages(turn?.toolMessages);
+    const resultsById = new Map();
+    for (const m of valid) {
+        if (m.role === 'tool' && m.tool_call_id) {
+            resultsById.set(m.tool_call_id, serializeToolResultForDisplay(m.content));
+        }
+    }
+
+    const rounds = [];
+    for (const m of valid) {
+        if (m.role !== 'assistant') continue;
+        const text = extractTextContent(m.content).trim();
+        const reasoning = typeof m.reasoning === 'string' ? m.reasoning.trim() : '';
+        const tools = [];
+        if (Array.isArray(m.tool_calls)) {
+            for (const call of m.tool_calls) {
+                const name = String(call?.function?.name || call?.name || '').trim();
+                if (!name) continue;
+                const argsText = typeof call?.function?.arguments === 'string'
+                    ? call.function.arguments
+                    : JSON.stringify(call?.function?.arguments ?? {});
+                const id = String(call?.id || '').trim();
+                tools.push({
+                    id,
+                    name,
+                    argsText,
+                    resultText: id ? (resultsById.get(id) || '') : '',
+                });
+            }
+        }
+        if (text || tools.length > 0) {
+            rounds.push({ text, reasoning, tools, interrupted: false });
+        }
+    }
+
+    const partial = String(turn?.partialAnswer || '').trim();
+    if (partial) {
+        const lastRound = rounds[rounds.length - 1];
+        if (!lastRound || lastRound.text !== partial || lastRound.tools.length > 0) {
+            rounds.push({
+                text: partial,
+                reasoning: String(turn?.partialReasoning || '').trim(),
+                tools: [],
+                interrupted: true,
+            });
+        }
+    }
+
+    return rounds;
+}
+
+/**
+ * Builds the copyable plain text for an Ask AI turn by joining intermediate
+ * model text outputs (when present) and the final answer or error in order.
+ *
+ * @param {object | null | undefined} turn
+ * @returns {string}
+ */
+export function formatAskTurnCopyText(turn) {
+    const parts = [];
+    for (const round of extractAskProcessRounds(turn)) {
+        if (round.text) parts.push(round.text);
+    }
+    const finalText = aiTurnText(turn);
+    if (finalText && parts[parts.length - 1] !== finalText) {
+        parts.push(finalText);
+    }
+    const errText = String(turn?.error || '').trim();
+    if (errText && parts[parts.length - 1] !== errText) {
+        parts.push(errText);
+    }
+    return parts.join('\n\n').trim();
 }
 
 function isReplayableAiTurn(t) {
     if (!t || t.role !== 'ai') return false;
     const answer = aiTurnText(t);
     if (!t.error && answer && t.status !== 'in_progress' && t.status !== 'interrupted') {
+        return true;
+    }
+    if (String(t?.partialAnswer || '').trim()) {
         return true;
     }
     return sanitizeReplayableToolMessages(t.toolMessages).length > 0;
@@ -738,6 +912,7 @@ export async function runAsk({
     acceptsFiles = false,
     systemPrompt = '',
     skillsConfig = null,
+    uiLocale = null,
     maxContext = DEFAULT_CONTEXT_BUDGET,
     maxTokens = DEFAULT_RESPONSE_RESERVE,
     request,
@@ -750,6 +925,7 @@ export async function runAsk({
     runPageAction = null,
     deleteAttachments = null,
     loadDataUrl = null,
+    onAssistantText = null,
     onStep = null,
     onUsage = null,
     onCompacted = null,
@@ -790,9 +966,14 @@ export async function runAsk({
         ? { skills: skillsConfig }
         : (skillsContext?.extensionSettings?.workbench ?? null);
     const visibleSkills = await resolveWorkbenchVisibleSkills(skillsContext, wbSkillsSettings);
+    const resolvedUiLocale = String(
+        uiLocale !== null && uiLocale !== undefined
+            ? uiLocale
+            : (typeof skillsContext?.getCurrentLocale === 'function' ? skillsContext.getCurrentLocale() : ''),
+    ).trim();
 
     let messages = [
-        { role: 'system', content: askSystemPrompt(systemPrompt, visibleSkills) },
+        { role: 'system', content: askSystemPrompt(systemPrompt, visibleSkills, { uiLocale: resolvedUiLocale }) },
         ...(Array.isArray(history) ? history : []),
         {
             role: 'user',
@@ -815,6 +996,8 @@ export async function runAsk({
     let latestChanges = [];
     let finalizedChanges = [];
     let loopSucceeded = false;
+    let pendingRoundText = '';
+    let pendingRoundReasoning = '';
 
     const compactionThreshold = computeCompactionThreshold({ maxContext, maxTokens });
 
@@ -835,6 +1018,8 @@ export async function runAsk({
             turnId: effectiveTurnId,
             reads: reads.map(r => ({ ...r })),
             toolMessages: turnAgentMessages.map(m => JSON.parse(JSON.stringify(m))),
+            ...(pendingRoundText ? { partialAnswer: pendingRoundText } : {}),
+            ...(pendingRoundReasoning ? { partialReasoning: pendingRoundReasoning } : {}),
             changes: latestChanges.map(c => ({ ...c })),
             usage: lastUsage ? { ...lastUsage } : null,
             estimatedTokens: currentTokenEstimate(),
@@ -907,6 +1092,7 @@ export async function runAsk({
     const beginResp = await postAiJson('/api/ai/turns/begin', {
         sessionId: effectiveSessionId,
         turnId: effectiveTurnId,
+        source: 'workbench',
         ...(effectiveTabId ? { tabId: effectiveTabId } : {}),
         attachments: sessionAttachmentManifest,
     }, { context, fetchFn, signal });
@@ -986,10 +1172,27 @@ export async function runAsk({
                 : (Array.isArray(resp?.toolCalls) ? resp.toolCalls : []);
 
             if (!calls.length) {
+                pendingRoundText = '';
+                pendingRoundReasoning = '';
                 finalAnswer = text.trim() || i18n('(The AI gave no answer)');
                 finalReasoningMeta = extractNativeReasoningMeta(resp);
                 loopSucceeded = true;
                 break;
+            }
+
+            const roundText = text.trim();
+            const roundReasoning = String(resp?.reasoning || '').trim();
+            pendingRoundText = roundText;
+            pendingRoundReasoning = roundReasoning;
+            if (roundText) {
+                onAssistantText?.({
+                    text: roundText,
+                    reasoning: roundReasoning,
+                    calls: calls.map(c => ({ id: c.id, name: c.name, args: c.args || {} })),
+                });
+                if (typeof onCheckpoint === 'function') {
+                    await emitCheckpoint('assistant_text');
+                }
             }
 
             const pendingCaptureAttachments = new Map();
@@ -1157,6 +1360,8 @@ export async function runAsk({
             deltaTokensSinceUsage += estimateMessageTokens([executedTurn.assistantMessage, ...enrichedToolMessages]);
             messages.push(executedTurn.assistantMessage, ...enrichedToolMessages);
             turnAgentMessages.push(executedTurn.assistantMessage, ...enrichedToolMessages);
+            pendingRoundText = '';
+            pendingRoundReasoning = '';
 
             if (typeof onCheckpoint === 'function') {
                 const mayHaveMutatedVfs = executedTurn.outcomes.some(o => (
@@ -1229,6 +1434,8 @@ export async function runAsk({
             loopError.changes = finalizedChanges;
             loopError.reads = reads;
             loopError.toolMessages = turnAgentMessages;
+            if (pendingRoundText) loopError.partialAnswer = pendingRoundText;
+            if (pendingRoundReasoning) loopError.partialReasoning = pendingRoundReasoning;
             loopError.usage = lastUsage;
             loopError.estimatedTokens = currentTokenEstimate();
             loopError.compactionEvents = compactionEvents;

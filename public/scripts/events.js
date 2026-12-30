@@ -73,12 +73,16 @@ export const event_types = {
     /** The visible background changed: a new global background, a chat lock or unlock, or a chat switch. Receives its CSS `url()` value. */
     BACKGROUND_CHANGED: 'background_changed',
     CHAT_DELETED: 'chat_deleted',
+    CHAT_TRASHED: 'chat_trashed',
+    CHAT_RESTORED: 'chat_restored',
     CHAT_CREATED: 'chat_created',
     CHAT_BRANCH_CREATED: 'chat_branch_created',
     CHAT_MERGED: 'chat_merged',
     CHAT_SPLIT: 'chat_split',
     CHAT_RENAMED: 'chat_renamed',
     GROUP_CHAT_DELETED: 'group_chat_deleted',
+    GROUP_CHAT_TRASHED: 'group_chat_trashed',
+    GROUP_CHAT_RESTORED: 'group_chat_restored',
     GROUP_CHAT_CREATED: 'group_chat_created',
     GENERATE_BEFORE_COMBINE_PROMPTS: 'generate_before_combine_prompts',
     GENERATE_AFTER_COMBINE_PROMPTS: 'generate_after_combine_prompts',
@@ -150,6 +154,10 @@ export const event_types = {
     /** A popup was answered and is gone. Receives the `Popup`, with its `result` and `value`. */
     POPUP_CLOSED: 'popup_closed',
     CHAT_WRITE_CONFLICT: 'chat_write_conflict',
+    /** Broadcast after `rehydrateMutations` applies one or more server-side VFS mutations. Payload: `{ mutations, applied }`. */
+    VFS_MUTATED: 'ai_vfs_mutated',
+    /** Broadcast when server-side TurnLedger records a checkpointed, finalized, or reverted turn. Payload: `{ event, turn, sourceTabId }`. */
+    AI_TURN_UPDATED: 'ai_turn_updated',
 };
 
 export const eventSource = new EventEmitter([event_types.APP_READY, event_types.APP_INITIALIZED]);

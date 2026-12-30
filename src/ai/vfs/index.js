@@ -1,12 +1,16 @@
 import { Buffer } from 'node:buffer';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { InMemoryFs } from 'just-bash';
 
+import { PUBLIC_DIRECTORIES } from '../../constants.js';
 import { encodeScopePath } from '../../skills/scope.js';
+import { normalizeExtKeyForMatch } from './extension-skills.js';
 import { getChat, getChatState } from '../../chats/service.js';
 import { getSettings } from '../../settings/service.js';
+import { ConflictError } from '../../storage/errors.js';
 import { getStorageEngine } from '../../storage/index.js';
 import { getTrashEntryStatus, restoreTrashEntry } from '../../trash/service.js';
 import {
@@ -25,6 +29,7 @@ import {
     readCharacterAvatarSnapshot,
     readCharacterCardSnapshot,
     readCharacterStateSnapshot,
+    renameCharacterDirect,
     writeBoundPresetDirect,
     writeBoundPresetStateDirect,
     writeCardAppFileDirect,
@@ -47,9 +52,11 @@ import {
     createChatsMount,
     createMemoryGraphMount,
     deleteChatFloorDirect,
+    deleteChatForRevert,
     deleteFloorStateDirect,
     deleteFloorStateLogDirect,
     deleteMgNodeDirect,
+    deleteMgStoreIfEmptyDirect,
     deletePlainChatStateDirect,
     hasActiveChatGeneration,
     parseChatKey,
@@ -61,6 +68,7 @@ import {
     readMgEdgesSnapshot,
     readMgNodeSnapshot,
     readPlainChatStateSnapshot,
+    renameChatForRevert,
     writeChatFloorDirect,
     writeChatMetadataDirect,
     writeFloorStateDirect,
@@ -165,6 +173,25 @@ export { withOwnerVfsWriteLock, withVfsPersistentWrite };
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_REPO_ROOT = path.resolve(MODULE_DIR, '..', '..', '..');
+const serverVersionCache = new Map();
+
+function readServerVersionForRoot(repoRoot) {
+    const root = repoRoot || DEFAULT_REPO_ROOT;
+    if (serverVersionCache.has(root)) {
+        return serverVersionCache.get(root);
+    }
+    let version = '';
+    try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+        if (typeof parsed?.version === 'string') {
+            version = parsed.version.trim();
+        }
+    } catch {
+        version = '';
+    }
+    serverVersionCache.set(root, version);
+    return version;
+}
 
 // downstream-limit(protocol): POSIX SYMLOOP_MAX bound (40) preventing infinite symlink resolution loops
 const MAX_SYMLINK_HOPS = 40;
@@ -235,21 +262,17 @@ const ENV_NON_EXTENSION_KEYS = new Set([
     'completion_preset_assistant',
 ]);
 
-function normalizeExtKeyForMatch(name) {
-    return String(name || '')
-        .trim()
-        .replace(/^third-party\//i, '')
-        .toLowerCase()
-        .replace(/[-_]+/g, '');
-}
-
 async function buildEnvDoc(ctx) {
     const settings = (await cachedVfsRead(ctx, 'settings', () => getSettings(ctx.owner))) || {};
-    let storageEngine = 'unknown';
-    try {
-        storageEngine = getStorageEngine()?.constructor?.name || 'unknown';
-    } catch {
-        // Storage may not be initialized in edge cases
+    const adminAccess = canAccessAdminRuntime(ctx);
+    let storageEngine;
+    if (adminAccess) {
+        storageEngine = 'unknown';
+        try {
+            storageEngine = getStorageEngine()?.constructor?.name || 'unknown';
+        } catch {
+            // Storage may not be initialized in edge cases
+        }
     }
     const extSettings = settings.extension_settings && typeof settings.extension_settings === 'object'
         ? settings.extension_settings
@@ -261,14 +284,17 @@ async function buildEnvDoc(ctx) {
     const enabledExtensions = Object.keys(extSettings)
         .filter((key) => !ENV_NON_EXTENSION_KEYS.has(key) && !disabledMatchSet.has(normalizeExtKeyForMatch(key)))
         .sort((a, b) => a.localeCompare(b));
+    const serverVersion = readServerVersionForRoot(ctx.repoRoot);
     return {
         sessionId: ctx.sessionId,
         turnId: ctx.turnId,
+        ...(serverVersion ? { serverVersion } : {}),
         activeTabContext: ctx.activeTabContext || null,
         mainApi: settings.main_api || 'openai',
         enabledExtensions,
         disabledExtensions,
-        storageEngine,
+        ...(adminAccess ? { storageEngine } : {}),
+        isAdmin: adminAccess,
         pageConnected: typeof ctx.pageRpc === 'function',
     };
 }
@@ -299,6 +325,7 @@ export function createLukerVfs({
     owner: rawOwner,
     sessionId = '',
     turnId = null,
+    turnOpAdmitted = null,
     activeTabContext = null,
     turnLedger = null,
     scratchFs = null,
@@ -306,6 +333,7 @@ export function createLukerVfs({
     pageRpc = null,
     onMutated = null,
     beforeSettingsWrite = null,
+    assertWriteQuota = null,
     readCacheBudgetBytes = undefined,
     repoRoot = DEFAULT_REPO_ROOT,
     defaultRoot = null,
@@ -313,14 +341,27 @@ export function createLukerVfs({
     publicDir = path.join(repoRoot, 'public'),
     scriptsDir = path.join(repoRoot, 'public', 'scripts'),
     serverSrcDir = path.join(repoRoot, 'src'),
-    thirdPartyExtensionsDir = path.join(repoRoot, 'public', 'scripts', 'extensions', 'third-party'),
+    thirdPartyExtensionsDir = undefined,
+    builtInExtensionsDir = undefined,
+    globalExtensionsDir = undefined,
     configPath = null,
     enableUserAccounts,
+    extensionsEnabled,
 } = {}) {
     const owner = normalizeVfsOwner(rawOwner);
     if (!owner || typeof owner.handle !== 'string' || !owner.handle.trim()) {
         throw vfsError('EINVAL', 'createLukerVfs requires owner with a non-empty handle');
     }
+
+    const resolvedThirdPartyExtensionsDir = thirdPartyExtensionsDir
+        ?? path.join(repoRoot, 'public', 'scripts', 'extensions', 'third-party');
+    const resolvedBuiltInExtensionsDir = builtInExtensionsDir
+        ?? path.join(scriptsDir, 'extensions');
+    const resolvedGlobalExtensionsDir = globalExtensionsDir
+        ?? thirdPartyExtensionsDir
+        ?? (repoRoot !== DEFAULT_REPO_ROOT
+            ? path.join(repoRoot, 'public', 'scripts', 'extensions', 'third-party')
+            : path.resolve(PUBLIC_DIRECTORIES.globalExtensions));
 
     const scratch = scratchFs || new InMemoryFs();
     const readCache = createVfsReadCache(
@@ -331,6 +372,7 @@ export function createLukerVfs({
         owner,
         sessionId: String(sessionId || ''),
         turnId: turnId ?? null,
+        turnOpAdmitted,
         activeTabContext: activeTabContext ?? null,
         turnLedger: turnLedger ?? null,
         attachments: Array.isArray(attachments) ? attachments : [],
@@ -343,9 +385,12 @@ export function createLukerVfs({
         publicDir,
         scriptsDir,
         serverSrcDir,
-        thirdPartyExtensionsDir,
+        thirdPartyExtensionsDir: resolvedThirdPartyExtensionsDir,
+        builtInExtensionsDir: resolvedBuiltInExtensionsDir,
+        globalExtensionsDir: resolvedGlobalExtensionsDir,
         configPath,
         enableUserAccounts,
+        extensionsEnabled,
     };
 
     const mounts = {
@@ -367,6 +412,21 @@ export function createLukerVfs({
 
     function toScratchSubPath(segs) {
         return segs.length === 0 ? '/' : `/${segs.join('/')}`;
+    }
+
+    function assertActiveTurnForMutation(mountName) {
+        if (!ctx.turnLedger || !ctx.turnId) return;
+        if (mountName === 'runtime' || mountName === 'attachments') return;
+        if (ctx.turnOpAdmitted === false) {
+            const err = new ConflictError('turn_not_active', { turnId: ctx.turnId });
+            err.message = `turn-ledger: turn "${ctx.turnId}" is not active for handle "${ctx.owner.handle}"`;
+            throw err;
+        }
+        if (typeof ctx.turnLedger.assertActiveTurn === 'function') {
+            ctx.turnLedger.assertActiveTurn(ctx.owner, ctx.turnId, {
+                allowFinalizing: ctx.turnOpAdmitted === true,
+            });
+        }
     }
 
     async function readlinkNoFollow(normalizedPath) {
@@ -502,11 +562,37 @@ export function createLukerVfs({
         }
         if (resourceId.startsWith('card_app_file:')) {
             const [avatar, relPath] = splitTwoEncoded(resourceId.slice('card_app_file:'.length), '#', resourceId);
-            return await readCardAppFileSnapshot(owner, avatar, relPath, { binary: false });
+            return await readCardAppFileSnapshot(owner, avatar, relPath, { binary: 'auto' });
         }
         if (resourceId.startsWith('card_app_bin:')) {
             const [avatar, relPath] = splitTwoEncoded(resourceId.slice('card_app_bin:'.length), '#', resourceId);
             return await readCardAppFileSnapshot(owner, avatar, relPath, { binary: true });
+        }
+        if (resourceId.startsWith('char_rename:')) {
+            const newAvatar = decodeResourceSeg(resourceId.slice('char_rename:'.length));
+            if (characterExists(owner, newAvatar)) {
+                return { existed: true, kind: 'json', value: { avatar: newAvatar } };
+            }
+            const oldAvatar = typeof record?.beforeSnapshot?.value?.avatar === 'string'
+                ? record.beforeSnapshot.value.avatar
+                : '';
+            if (oldAvatar && characterExists(owner, oldAvatar)) {
+                return { existed: true, kind: 'json', value: { avatar: oldAvatar } };
+            }
+            return { existed: false, kind: 'json', value: null };
+        }
+        if (resourceId.startsWith('chat_rename:')) {
+            const dstChatKey = decodeResourceSeg(resourceId.slice('chat_rename:'.length));
+            if (await getChat(owner, parseChatKey(dstChatKey))) {
+                return { existed: true, kind: 'json', value: { chatKey: dstChatKey } };
+            }
+            const srcChatKey = typeof record?.beforeSnapshot?.value?.chatKey === 'string'
+                ? record.beforeSnapshot.value.chatKey
+                : '';
+            if (srcChatKey && await getChat(owner, parseChatKey(srcChatKey))) {
+                return { existed: true, kind: 'json', value: { chatKey: srcChatKey } };
+            }
+            return { existed: false, kind: 'json', value: null };
         }
         if (resourceId.startsWith('trash_delete:')) {
             return { existed: false, kind: 'json', value: null };
@@ -616,12 +702,45 @@ export function createLukerVfs({
     async function preflightResourceState({
         resourceId,
         action,
+        nextValue,
         plannedDeletes = new Set(),
         plannedWrites = new Set(),
     } = {}) {
         const id = String(resourceId || '');
 
         if (action === 'write') {
+            if (id.startsWith('char_rename:')) {
+                const newAvatar = decodeResourceSeg(id.slice('char_rename:'.length));
+                const targetAvatar = typeof nextValue?.avatar === 'string' ? nextValue.avatar : '';
+                if (!targetAvatar) {
+                    return { status: 'conflict', reason: `Invalid character rename revert target for ${id}` };
+                }
+                if (!characterExists(owner, newAvatar)) {
+                    return { status: 'conflict', reason: `Cannot revert character rename because "${newAvatar}" no longer exists` };
+                }
+                if (targetAvatar !== newAvatar && characterExists(owner, targetAvatar)) {
+                    return { status: 'conflict', reason: `Cannot revert character rename because "${targetAvatar}" already exists` };
+                }
+                return;
+            }
+            if (id.startsWith('chat_rename:')) {
+                const dstChatKey = decodeResourceSeg(id.slice('chat_rename:'.length));
+                const targetChatKey = typeof nextValue?.chatKey === 'string' ? nextValue.chatKey : '';
+                if (!targetChatKey) {
+                    return { status: 'conflict', reason: `Invalid chat rename revert target for ${id}` };
+                }
+                const dstTarget = parseChatKey(dstChatKey);
+                if (hasActiveChatGeneration(owner, dstTarget)) {
+                    return { status: 'conflict', reason: `Cannot revert chat rename on "${dstChatKey}" while a main-chat generation is active` };
+                }
+                if (!(await getChat(owner, dstTarget))) {
+                    return { status: 'conflict', reason: `Cannot revert chat rename because "${dstChatKey}" no longer exists` };
+                }
+                if (targetChatKey !== dstChatKey && await getChat(owner, parseChatKey(targetChatKey))) {
+                    return { status: 'conflict', reason: `Cannot revert chat rename because "${targetChatKey}" already exists` };
+                }
+                return;
+            }
             if (id.startsWith('trash_delete:')) {
                 const tokenId = decodeResourceSeg(id.slice('trash_delete:'.length));
                 const status = await getTrashEntryStatus(owner, tokenId);
@@ -850,6 +969,25 @@ export function createLukerVfs({
             }
             return;
         }
+        if (id.startsWith('chat_meta:')) {
+            const chatKey = decodeResourceSeg(id.slice('chat_meta:'.length));
+            const target = parseChatKey(chatKey);
+            if (hasActiveChatGeneration(owner, target)) {
+                return { status: 'conflict', reason: `Cannot revert-delete chat "${chatKey}" while a main-chat generation is active` };
+            }
+            const liveChat = await getChat(owner, target);
+            const liveLen = Array.isArray(liveChat?.body) ? liveChat.body.length : 0;
+            const encodedChatKey = encodeResourceSeg(chatKey);
+            for (let idx = 0; idx < liveLen; idx += 1) {
+                if (!plannedDeletes.has(`chat_floor:${encodedChatKey}#${idx}`)) {
+                    return {
+                        status: 'conflict',
+                        reason: `Refusing to revert-delete chat "${chatKey}" because surviving floor #${idx} remains`,
+                    };
+                }
+            }
+            return;
+        }
         if (id.startsWith('chat_floor:')) {
             const [chatKey, idxStr] = splitTwoEncoded(id.slice('chat_floor:'.length), '#', id);
             const idx = Number(idxStr);
@@ -895,6 +1033,9 @@ export function createLukerVfs({
                 return { status: 'conflict', reason: `Cannot revert memory-graph resource because chat "${chatKey}" no longer exists` };
             }
             const encodedChatKey = encodeResourceSeg(chatKey);
+            if (plannedDeletes.has(`chat_meta:${encodedChatKey}`)) {
+                return;
+            }
             if (computeResultingChatFloorCount(liveChat.body.length, encodedChatKey, plannedDeletes, plannedWrites) < 1) {
                 return { status: 'conflict', reason: `Cannot revert memory-graph resource on "${chatKey}" without at least one chat floor` };
             }
@@ -995,10 +1136,26 @@ export function createLukerVfs({
             else await writeAssetFileDirect(ctx, bucket, relPath, nextValue, opts);
             return;
         }
+        if (id.startsWith('char_rename:')) {
+            if (isDelete) throw vfsError('EINVAL', `Unsupported delete revert for char_rename resource: ${id}`);
+            const newAvatar = decodeResourceSeg(id.slice('char_rename:'.length));
+            const targetAvatar = typeof nextValue?.avatar === 'string' ? nextValue.avatar : '';
+            if (!targetAvatar) throw vfsError('EINVAL', `Missing revert target avatar for ${id}`);
+            await renameCharacterDirect(ctx, newAvatar, targetAvatar, opts);
+            return;
+        }
+        if (id.startsWith('chat_rename:')) {
+            if (isDelete) throw vfsError('EINVAL', `Unsupported delete revert for chat_rename resource: ${id}`);
+            const dstChatKey = decodeResourceSeg(id.slice('chat_rename:'.length));
+            const targetChatKey = typeof nextValue?.chatKey === 'string' ? nextValue.chatKey : '';
+            if (!targetChatKey) throw vfsError('EINVAL', `Missing revert target chatKey for ${id}`);
+            await renameChatForRevert(ctx, dstChatKey, targetChatKey, opts);
+            return;
+        }
         if (id.startsWith('card_app_file:')) {
             const [avatar, relPath] = splitTwoEncoded(id.slice('card_app_file:'.length), '#', id);
-            if (isDelete) await deleteCardAppFileDirect(ctx, avatar, relPath, { ...opts, binary: false });
-            else await writeCardAppFileDirect(ctx, avatar, relPath, nextValue, { ...opts, binary: false });
+            if (isDelete) await deleteCardAppFileDirect(ctx, avatar, relPath, opts);
+            else await writeCardAppFileDirect(ctx, avatar, relPath, nextValue, opts);
             return;
         }
         if (id.startsWith('card_app_bin:')) {
@@ -1090,7 +1247,20 @@ export function createLukerVfs({
         }
         if (id.startsWith('chat_meta:')) {
             const chatKey = decodeResourceSeg(id.slice('chat_meta:'.length));
-            await writeChatMetadataDirect(ctx, parseChatKey(chatKey), chatKey, nextValue, opts);
+            const target = parseChatKey(chatKey);
+            if (isDelete) {
+                const liveChat = await getChat(owner, target);
+                const liveLen = Array.isArray(liveChat?.body) ? liveChat.body.length : 0;
+                if (liveLen > 0) {
+                    return {
+                        status: 'conflict',
+                        reason: `Refusing to revert-delete chat "${chatKey}" because ${liveLen} surviving floor(s) remain`,
+                    };
+                }
+                await deleteChatForRevert(ctx, target, chatKey, opts);
+            } else {
+                await writeChatMetadataDirect(ctx, target, chatKey, nextValue, { ...opts, allowCreate: true });
+            }
             return;
         }
         if (id.startsWith('group:')) {
@@ -1150,7 +1320,12 @@ export function createLukerVfs({
         }
         if (id.startsWith('mg_edges:')) {
             const chatKey = decodeResourceSeg(id.slice('mg_edges:'.length));
-            await writeMgEdgesDirect(ctx, parseChatKey(chatKey), chatKey, isDelete ? [] : nextValue, opts);
+            const target = parseChatKey(chatKey);
+            if (isDelete) {
+                await deleteMgStoreIfEmptyDirect(ctx, target, chatKey, opts);
+            } else {
+                await writeMgEdgesDirect(ctx, target, chatKey, nextValue, opts);
+            }
             return;
         }
         if (id.startsWith('settings:')) {
@@ -1290,6 +1465,12 @@ export function createLukerVfs({
         },
 
         async writeFile(p, content, options) {
+            if (typeof assertWriteQuota === 'function') {
+                const incomingBytes = (content instanceof Uint8Array || Buffer.isBuffer(content))
+                    ? content.byteLength
+                    : Buffer.byteLength(String(content ?? ''), 'utf8');
+                await assertWriteQuota(incomingBytes);
+            }
             const preResolved = await resolveSymlinks(p, { followFinal: true, allowMissingFinal: true });
             const preSegs = splitVfsPath(preResolved);
             if (preSegs[0] === 'scratch') {
@@ -1311,6 +1492,7 @@ export function createLukerVfs({
                 }
                 const mount = mounts[segs[0]];
                 if (!mount) throw vfsError('EROFS', `Cannot write outside mounted roots: ${resolved}`);
+                assertActiveTurnForMutation(segs[0]);
                 readCache.clear();
                 try {
                     return await mount.writeFile(segs.slice(1), content, options);
@@ -1321,6 +1503,12 @@ export function createLukerVfs({
         },
 
         async appendFile(p, content, options) {
+            if (typeof assertWriteQuota === 'function') {
+                const incomingBytes = (content instanceof Uint8Array || Buffer.isBuffer(content))
+                    ? content.byteLength
+                    : Buffer.byteLength(String(content ?? ''), 'utf8');
+                await assertWriteQuota(incomingBytes);
+            }
             const preResolved = await resolveSymlinks(p, { followFinal: true, allowMissingFinal: true });
             const preSegs = splitVfsPath(preResolved);
             if (preSegs[0] === 'scratch') {
@@ -1347,6 +1535,9 @@ export function createLukerVfs({
         },
 
         async mkdir(p, options = {}) {
+            if (typeof assertWriteQuota === 'function') {
+                await assertWriteQuota(0);
+            }
             const resolved = await resolveSymlinks(p, { followFinal: true, allowMissingFinal: true });
             const segs = splitVfsPath(resolved);
             if (segs.length === 0) {
@@ -1363,6 +1554,7 @@ export function createLukerVfs({
             }
             const mount = mounts[segs[0]];
             if (mount && typeof mount.mkdir === 'function') {
+                assertActiveTurnForMutation(segs[0]);
                 await mount.mkdir(segs.slice(1), options);
                 return;
             }
@@ -1378,6 +1570,9 @@ export function createLukerVfs({
         },
 
         async createExclusive(p, options) {
+            if (typeof assertWriteQuota === 'function') {
+                await assertWriteQuota(0);
+            }
             const resolved = await resolveSymlinks(p, { followFinal: false, allowMissingFinal: true });
             const segs = splitVfsPath(resolved);
             if (segs[0] === 'scratch' && segs.length > 1) {
@@ -1438,6 +1633,7 @@ export function createLukerVfs({
                     if (options.force) return;
                     throw vfsError('ENOENT', `No such file or directory: ${resolved}`);
                 }
+                assertActiveTurnForMutation(segs[0]);
                 readCache.clear();
                 try {
                     await mount.rm(segs.slice(1), options);
@@ -1510,6 +1706,7 @@ export function createLukerVfs({
                 if (srcSegs.length >= 1 && srcSegs[0] === dstSegs[0]) {
                     const mount = mounts[srcSegs[0]];
                     if (mount && typeof mount.mv === 'function') {
+                        assertActiveTurnForMutation(srcSegs[0]);
                         readCache.clear();
                         try {
                             const handled = await mount.mv(srcSegs.slice(1), dstSegs.slice(1));
@@ -1531,9 +1728,13 @@ export function createLukerVfs({
                     if (!srcMount || typeof srcMount.assertCanRemoveFile !== 'function') {
                         throw vfsError('EROFS', `Cannot move read-only VFS resource: ${src}`);
                     }
+                    assertActiveTurnForMutation(srcSegs[0]);
                     await srcMount.assertCanRemoveFile(srcSegs.slice(1));
                 } else if (srcSegs.length <= 1) {
                     throw vfsError('EROFS', 'Cannot move /scratch mount root');
+                }
+                if (dstSegs.length >= 1 && dstSegs[0] !== 'scratch') {
+                    assertActiveTurnForMutation(dstSegs[0]);
                 }
 
                 const buf = await vfs.readFileBuffer(resolvedSrc);

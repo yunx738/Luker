@@ -2,12 +2,7 @@ import { invalidateSettingsResourceReads } from '../settings-resource-read.js';
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { isPlainObject } from '../lib/chat-integrity-recovery.js';
-import {
-    buildObjectPatchOperations,
-    diffSerializedSettingsWithWorker,
-    getActiveObjectPatchWorker,
-    registerObjectPatchWorkerResetListener,
-} from '../lib/object-patch-worker.js';
+import { buildObjectPatchOperations } from '../lib/object-patch-worker.js';
 import {
     createLiveSettingsDeltaController,
     createSettingsSaveCoordinator,
@@ -15,7 +10,6 @@ import {
     persistFirstRunCompletion,
 } from '../lib/settings-save-coordinator.js';
 import { BACKGROUND_PRELOAD_CONCURRENCY, BULK_RESOURCE_READ_CONCURRENCY } from '../util/concurrent-map.js';
-import { applyCommittedSnapshotOperations } from '../util/fast-json-patch.js';
 import { listHydratedIndexedPresetNames, listHydratedOrderedPresetNames } from '../util/preset-hydration.js';
 import { shouldUseSettingsPatch } from '../util/settings-patch-threshold.js';
 import { syncLukerSelect } from '../lens-shared/select.js';
@@ -83,18 +77,15 @@ export function isSettingsGetRequest(
 }
 
 /**
- * Normalizes save options for `saveSettings`, applying an optional one-shot
- * async-diff override.
+ * Normalizes save options for `saveSettings`.
  * @param {object | null} [options] Caller-supplied save options.
- * @param {{ forceAsyncDiff?: boolean }} [state] Optional override flags.
- * @returns {{ onSaved: Function | undefined, asyncDiff: boolean, directSave: boolean }}
+ * @returns {{ onSaved: Function | undefined, directSave: boolean, keepalive?: boolean }}
  */
-export function normalizeSettingsSaveOptions(options = null, { forceAsyncDiff = false } = {}) {
+export function normalizeSettingsSaveOptions(options = null) {
     return {
         onSaved: options?.onSaved,
-        asyncDiff: options?.asyncDiff !== false && options?.diffMode !== 'sync' && !options?.keepalive,
-        ...(options?.keepalive === true ? { keepalive: true } : {}),
         directSave: options?.directSave === true,
+        ...(options?.keepalive === true ? { keepalive: true } : {}),
     };
 }
 
@@ -124,6 +115,8 @@ export function createSettingsBootstrapController(host) {
         getMirrors,
         getPrefixMirrors,
         getExtraRawSettingsFields,
+        getUserAvatarValue,
+        setUserAvatarValue,
         getSelectedWorldInfo,
         getWorldInfo,
         getRequestHeaders,
@@ -138,6 +131,7 @@ export function createSettingsBootstrapController(host) {
         t,
         setFrontendConsoleDebugLoggingEnabled,
         setUserControls,
+        getCurrentUserHandle = () => 'default-user',
         syncUpdateCenterControls,
         setRequestCompressionConfig,
         refreshSwipeButtons,
@@ -166,17 +160,13 @@ export function createSettingsBootstrapController(host) {
     } = host;
 
     const settingsSnapshotStore = createSettingsSnapshotStore();
-    registerObjectPatchWorkerResetListener(() => settingsSnapshotStore.markWorkerReset());
 
     let settingsSaveBlockedForImport = false;
-    let forceAsyncDiffForNextSettingsSave = false;
-    let forceAsyncDiffForNextSettingsSaveTimer = null;
     const loadedPresetApis = new Set();
     const presetApiPreloadPromises = new Map();
     let initialStartupReady = false;
     let settingsGetRequestInterceptorInstalled = false;
     let settingsReadPublication = 0;
-    let persistedSettingsSynced = false;
     let primedCharacters = null;
 
     function reloadLoop(error) {
@@ -221,7 +211,15 @@ export function createSettingsBootstrapController(host) {
             const signal = init?.signal ?? request?.signal;
             try {
                 const envelope = await loadSettingsEnvelopeOnFreshSnapshot({ bootstrap: false, signal });
-                return new Response(JSON.stringify(envelope), {
+                let wireEnvelope = envelope;
+                if (isPlainObject(envelope?.settingsDocument)) {
+                    const { settingsDocument, ...restEnvelope } = envelope;
+                    wireEnvelope = {
+                        ...restEnvelope,
+                        settings: JSON.stringify(settingsDocument),
+                    };
+                }
+                return new Response(JSON.stringify(wireEnvelope), {
                     headers: { 'Content-Type': 'application/json; charset=utf-8' },
                     status: 200,
                     statusText: 'OK',
@@ -442,48 +440,21 @@ export function createSettingsBootstrapController(host) {
         return snapshot;
     }
 
-    function rememberSettingsSnapshot(nextSettings = null, { serialized = null, syncWorker = true, deferWorkerSync = false, clearWorkerSnapshot = false, takeOwnership = false } = {}) {
-        settingsSnapshotStore.remember(nextSettings, {
-            serialized,
-            syncWorker, deferWorkerSync, clearWorkerSnapshot,
-            takeOwnership,
-            worker: getActiveObjectPatchWorker(),
-        });
+    function rememberSettingsSnapshot(nextSettings = null, { takeOwnership = false } = {}) {
+        settingsSnapshotStore.remember(nextSettings, { takeOwnership });
     }
 
     function getSettingsSnapshot() {
-        // rememberSettingsSnapshot owns a detached copy of a stored source.
-        // It never aliases exported settings or a consumer's payload. Callers
-        // (only saveSettingsInternal) treat the result as read-only, so returning
-        // the cached reference directly is safe and avoids one full deep clone of
-        // the entire settings tree on every save.
+        // rememberSettingsSnapshot owns detached container shells with shared
+        // immutable primitive leaves. It never aliases exported settings or a
+        // consumer's payload, so returning the baseline reference directly is
+        // safe and avoids cloning on every save.
         return settingsSnapshotStore.get();
     }
 
-    function consumeNormalizedSettingsSaveOptions(options = null) {
-        const forceAsyncDiff = forceAsyncDiffForNextSettingsSave;
-        const normalized = normalizeSettingsSaveOptions(options, { forceAsyncDiff });
-
-        if (forceAsyncDiff) {
-            forceAsyncDiffForNextSettingsSave = false;
-            if (forceAsyncDiffForNextSettingsSaveTimer) {
-                clearTimeout(forceAsyncDiffForNextSettingsSaveTimer);
-                forceAsyncDiffForNextSettingsSaveTimer = null;
-            }
-        }
-
-        return normalized;
-    }
-
     function requestAsyncDiffForNextSettingsSave() {
-        forceAsyncDiffForNextSettingsSave = true;
-        if (forceAsyncDiffForNextSettingsSaveTimer) {
-            clearTimeout(forceAsyncDiffForNextSettingsSaveTimer);
-        }
-        forceAsyncDiffForNextSettingsSaveTimer = setTimeout(() => {
-            forceAsyncDiffForNextSettingsSave = false;
-            forceAsyncDiffForNextSettingsSaveTimer = null;
-        }, 5000);
+        // Retained as a compatibility no-op: settings diffing runs synchronously
+        // against structure-sharing baseline shells without worker transfers.
     }
 
     const getPersistedSettings = () => settings;
@@ -504,6 +475,14 @@ export function createSettingsBootstrapController(host) {
         max_context: { get: () => max_context, set: setMaxContext },
         swipes: { get: () => swipes, set: setSwipesEnabled },
         firstRun: { get: () => firstRun, set: setFirstRun },
+        user_avatar: {
+            get: () => (typeof getUserAvatarValue === 'function' ? getUserAvatarValue() : getExtraRawSettingsFields().user_avatar),
+            set: (value) => {
+                if (typeof setUserAvatarValue === 'function') {
+                    setUserAvatarValue(value);
+                }
+            },
+        },
     });
 
     function buildRawSettingsObject() {
@@ -517,7 +496,7 @@ export function createSettingsBootstrapController(host) {
             username: scalars.username.get(),
             active_character: scalars.active_character.get(),
             active_group: scalars.active_group.get(),
-            user_avatar: extras.user_avatar,
+            user_avatar: scalars.user_avatar.get(),
             amount_gen: scalars.amount_gen.get(),
             max_context: scalars.max_context.get(),
             main_api: scalars.main_api.get(),
@@ -546,20 +525,16 @@ export function createSettingsBootstrapController(host) {
         isDebouncedSavePending: () => saveSettingsDebounced.pending(),
         isTempResponseLengthCustomized,
         restoreTempResponseLength,
-        normalizeOptions: consumeNormalizedSettingsSaveOptions,
+        normalizeOptions: normalizeSettingsSaveOptions,
         buildSettingsPayload: buildRawSettingsObject,
+        getOaiSettings: () => getMirrors().oai_settings,
         captureCharacterBoundSettingsSave,
         getSettingsSnapshot,
-        getSettingsSerialized: settingsSnapshotStore.getSerialized,
         rememberSettingsSnapshot,
-        onSettingsPersisted: (nextSnapshot) => {
-            setPersistedSettings(nextSnapshot);
-            persistedSettingsSynced = true;
+        onSettingsPersisted: () => {
+            setPersistedSettings(buildRawSettingsObject());
         },
-        diffSerializedSettingsWithWorker: (previousSnapshot, nextSerialized, options = {}) =>
-            diffSerializedSettingsWithWorker(previousSnapshot, nextSerialized, { ...options, snapshotStore: settingsSnapshotStore }),
         buildObjectPatchOperations,
-        applyCommittedSnapshotOperations,
         shouldUseSettingsPatch,
         getRequestHeaders,
         compressRequest,
@@ -585,10 +560,9 @@ export function createSettingsBootstrapController(host) {
         getScalars,
         getSelectedWorldInfo,
         getWorldInfo,
-        getPersistedSettings,
-        setPersistedSettings,
-        isPersistedSettingsSynced: () => persistedSettingsSynced,
-        applyCommittedSnapshotOperations,
+        onReconciled: () => {
+            setPersistedSettings(buildRawSettingsObject());
+        },
     });
 
     function applyServerSettingsDeltaToMemory(operations) {
@@ -624,7 +598,6 @@ export function createSettingsBootstrapController(host) {
             return;
         }
         rememberSettingsSnapshot(null);
-        persistedSettingsSynced = false;
 
         if (useBootstrap) {
             loadedPresetApis.clear();
@@ -632,17 +605,21 @@ export function createSettingsBootstrapController(host) {
             hydrateFullSettingsPresetData(data);
         }
 
-        if (data.result != 'file not find' && data.settings) {
+        const rawSettingsObject = isPlainObject(data?.settingsDocument)
+            ? data.settingsDocument
+            : (typeof data?.settings === 'string' && data.settings ? JSON.parse(data.settings) : null);
+
+        if (data.result != 'file not find' && isPlainObject(rawSettingsObject)) {
             const $ = globalThis.$ ?? globalThis.jQuery;
             const scalars = getScalars();
-            const parsedSettings = isPlainObject(data._parsedSettings) ? data._parsedSettings : JSON.parse(data.settings);
+            const parsedSettings = rawSettingsObject;
             setPersistedSettings(parsedSettings);
             // `loadSettingsEnvelope({ bootstrap: true })` loads the complete
             // `settings.json` document (only external presets/themes/quick-replies
             // are deferred). Capture the server baseline before loaders and
             // subscribers normalize or edit live settings.
             if (establishSnapshotBaseline && !pendingSaveAtStart && !settingsSaveCoordinator.getInFlightPromise()) {
-                rememberSettingsSnapshot(parsedSettings, { serialized: data.settings, syncWorker: false });
+                rememberSettingsSnapshot(parsedSettings);
             }
             const currentSettings = getPersistedSettings();
             if (currentSettings.username !== undefined && currentSettings.username !== '') {
@@ -651,9 +628,11 @@ export function createSettingsBootstrapController(host) {
             }
 
             setFrontendConsoleDebugLoggingEnabled(Boolean(currentSettings?.power_user?.frontend_debug_logging), { announce: false });
-            host.accountStorage.init(currentSettings?.accountStorage);
             await setUserControls(data.enable_accounts);
             setUserControlsReady(true);
+            host.accountStorage.init(currentSettings?.accountStorage, {
+                accountHandle: getCurrentUserHandle(),
+            });
             syncUpdateCenterControls();
             setRequestCompressionConfig(data.request_compression);
 
@@ -793,6 +772,12 @@ export function createSettingsBootstrapController(host) {
             } else {
                 setFirstRunOnboardingPromise(Promise.resolve());
             }
+
+            // Point exported `settings` at a shallow top-level shell backed by
+            // the live mirrors (matching upstream behavior) so the transient
+            // hydration object can be collected while `settingsSnapshotStore`
+            // keeps the isolated diff baseline.
+            setPersistedSettings(buildRawSettingsObject());
         }
         await validateDisabledSamplers();
         setSettingsReady(true);

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { cloneAsJsonWire } from '../util/json-clone.js';
+
 /**
- * Pure, import-free chat snapshot, payload-validation, and 409 conflict-recovery
- * primitives shared by `public/script.js` and `public/scripts/group-chats.js`.
+ * Pure chat snapshot, payload-validation, and 409 conflict-recovery primitives
+ * shared by `public/script.js` and `public/scripts/group-chats.js`.
  */
 
 export function isPlainObject(value) {
@@ -10,14 +12,11 @@ export function isPlainObject(value) {
         return false;
     }
     const prototype = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
+    return prototype === Object.prototype || prototype === null || Object.getPrototypeOf(prototype) === null;
 }
 
 export function cloneJsonWire(value) {
-    if (value === undefined) {
-        return undefined;
-    }
-    return JSON.parse(JSON.stringify(value));
+    return cloneAsJsonWire(value);
 }
 
 export function getChatStateTargetKey(target) {
@@ -50,10 +49,10 @@ export function getChatMetadataSnapshotKey(target) {
  * Never treats truncated/malformed/corrupted payloads as an empty chat.
  *
  * @param {any} payload Parsed JSON body from the server.
- * @param {{ isGroup?: boolean, allowEmptyLegacySolo?: boolean, clone?: (v: any) => any }} [options]
+ * @param {{ isGroup?: boolean, clone?: (v: any) => any }} [options]
  * @returns {{ ok: true, existsOnServer: boolean, metadata: object, messages: object[] } | { ok: false, corrupted: boolean, error: string }}
  */
-export function parseServerChatPayload(payload, { isGroup = false, allowEmptyLegacySolo = false, clone = cloneJsonWire } = {}) {
+export function parseServerChatPayload(payload, { isGroup = false, clone = cloneJsonWire } = {}) {
     if (payload?.corrupted) {
         return { ok: false, corrupted: true, error: 'Server reported corrupted chat' };
     }
@@ -77,15 +76,11 @@ export function parseServerChatPayload(payload, { isGroup = false, allowEmptyLeg
         };
     }
 
-    if (isPlainObject(payload) && payload.new_chat === true) {
+    if (Array.isArray(payload) && payload.length === 0) {
         return { ok: true, existsOnServer: false, metadata: {}, messages: [] };
     }
 
-    if (allowEmptyLegacySolo && Array.isArray(payload) && payload.length === 0) {
-        return { ok: true, existsOnServer: false, metadata: {}, messages: [] };
-    }
-
-    if (!Array.isArray(payload) || payload.length === 0 || !isPlainObject(payload[0])) {
+    if (!Array.isArray(payload) || !isPlainObject(payload[0])) {
         return { ok: false, corrupted: false, error: 'Unexpected server chat snapshot payload' };
     }
 

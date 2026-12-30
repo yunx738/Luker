@@ -399,6 +399,7 @@ import {
     getUserAvatars,
     getUserAvatar,
     setUserAvatar,
+    setUserAvatarValue,
     primeUserAvatarsSnapshot,
     initPersonas,
     setPersonaDescription,
@@ -427,7 +428,7 @@ import { initDebugMenuCapture } from './scripts/debug-menu-capture.js';
 import { initAndroidDebugTrail } from './scripts/luker-android-debug-trail.js';
 import { startupDiagnostics } from './scripts/lib/startup-diagnostics.js';
 import { runStartupTasks } from './scripts/lib/startup-runner.js';
-import { currentUser, getConfigValidationMessage, isAdmin, setUserControls } from './scripts/user.js';
+import { currentUser, getConfigValidationMessage, getCurrentUserHandle, isAdmin, setUserControls } from './scripts/user.js';
 import './scripts/sync-status.js';
 import { POPUP_RESULT, POPUP_TYPE, Popup, callGenericPopup, fixToastrForDialogs } from './scripts/popup.js';
 import { renderTemplate, renderTemplateAsync } from './scripts/templates.js';
@@ -483,6 +484,7 @@ import { event_types, eventSource } from './scripts/events.js';
 import { settleMessageDeleted } from './scripts/floor-state.js';
 import { initAccessibility } from './scripts/a11y.js';
 import { applyStreamFadeIn } from './scripts/util/stream-fadein.js';
+import { morphMessageHtml } from './scripts/lib/message-dom-morph.js';
 import { initDomHandlers } from './scripts/dom-handlers.js';
 import { SimpleMutex } from './scripts/util/SimpleMutex.js';
 import { cloneAsJsonWire } from './scripts/util/json-clone.js';
@@ -1627,6 +1629,7 @@ const characterCatalog = createCharacterCatalogController({
     getCharacterTalkativeness: (...args) => getCharacterTalkativeness(...args),
     getCharacterMesExample: (...args) => getCharacterMesExample(...args),
     getThumbnailUrl: (...args) => getThumbnailUrl(...args),
+    bumpThumbnailVersion: (...args) => bumpThumbnailVersion(...args),
     getPermanentAssistantAvatar,
     filterByTagState,
     isBogusFolder,
@@ -3239,6 +3242,7 @@ const StreamingProcessor = createStreamingProcessorClass({
     resolveAssistantTokenCount,
     messageFormatting,
     applyStreamFadeIn,
+    morphMessageHtml,
     formatGenerationTimer,
     addCopyToCodeBlocks,
     parseReasoningInSwipes,
@@ -4961,19 +4965,18 @@ function redrawMessageBubble(messageId) {
     if (!msg) return;
     const messageElement = $(`#chat .mes[mesid="${messageId}"]`);
     if (!messageElement.length) return;
-    const block = messageElement.find('.mes_text');
-    if (block.length) {
-        block.empty().append(
-            messageFormatting(
-                String(msg.mes ?? ''),
-                msg.name ?? '',
-                msg.is_system,
-                msg.is_user,
-                Number(messageId),
-                {},
-                false,
-            ),
+    const block = messageElement.find('.mes_text').get(0);
+    if (block instanceof HTMLElement) {
+        const formattedHtml = messageFormatting(
+            String(msg.mes ?? ''),
+            msg.name ?? '',
+            msg.is_system,
+            msg.is_user,
+            Number(messageId),
+            {},
+            false,
         );
+        morphMessageHtml(block, formattedHtml);
     }
     // Resync timer + token counter from the current slot. Takeover commit
     // mutates these fields after the placeholder DOM was rendered with
@@ -5842,8 +5845,25 @@ export async function saveChat() {
     return await chatPersistenceController.saveChat(...arguments);
 }
 
+const thumbnailCacheBusters = new Map();
+
+export function bumpThumbnailVersion(type, file) {
+    if (!type || !file) return '';
+    const key = `${type}:${file}`;
+    const prev = thumbnailCacheBusters.get(key) ?? 0;
+    const now = Date.now();
+    const version = now > prev ? now : prev + 1;
+    thumbnailCacheBusters.set(key, version);
+    return getThumbnailUrl(type, file);
+}
+
 export function getThumbnailUrl(type, file, t = false) {
-    return `/thumbnail?type=${type}&file=${encodeURIComponent(file)}${t ? `&t=${Date.now()}` : ''}`;
+    const base = `/thumbnail?type=${type}&file=${encodeURIComponent(file)}`;
+    if (t) {
+        return `${base}&t=${Date.now()}`;
+    }
+    const version = thumbnailCacheBusters.get(`${type}:${file}`);
+    return version ? `${base}&t=${version}` : base;
 }
 
 function hasActiveMessageEdit() {
@@ -6144,7 +6164,7 @@ function bindOnboardingImportActions(template, importState) {
                 // queued or boot-time saves from writing stale browser state.
                 setSettingsSaveBlockedForImport(true);
                 saveSettingsDebounced.cancel();
-                await settingsSaveCoordinator.getInFlightPromise();
+                await settingsSaveCoordinator.flushPendingSettingsSave();
             }
             const result = await uploadOnboardingImport(endpoint, file, {
                 onProgress: ({ loaded, total, done }) => {
@@ -6252,6 +6272,8 @@ const settingsBootstrapController = createSettingsBootstrapController({
         currentVersion, user_avatar,
         world_info_settings: getWorldInfoSettings(),
     }),
+    getUserAvatarValue: () => user_avatar,
+    setUserAvatarValue,
     getSelectedWorldInfo: () => selected_world_info,
     getWorldInfo: () => world_info,
     getRequestHeaders, saveSettingsDebounced,
@@ -6260,7 +6282,7 @@ const settingsBootstrapController = createSettingsBootstrapController({
     captureCharacterBoundSettingsSave, compressRequest, eventSource, event_types, toastr, t,
     setFrontendConsoleDebugLoggingEnabled,
     get accountStorage() { return accountStorage; },
-    setUserControls, syncUpdateCenterControls,
+    setUserControls, getCurrentUserHandle, syncUpdateCenterControls,
     setRequestCompressionConfig, refreshSwipeButtons, loadKoboldSettings, loadNovelSettings,
     loadTextGenSettings, loadOpenAISettings, loadHordeSettings, loadPowerUserSettings, applyPowerUserSettings,
     loadTagsSettings, loadBackgroundSettings, loadProxyPresets, changeMainAPI, initUserAvatar,
@@ -6699,6 +6721,7 @@ const characterEditor = createCharacterEditorController({
     getCharacterName: (...args) => getCharacterName(...args),
     getBase64Async,
     getThumbnailUrl: (...args) => getThumbnailUrl(...args),
+    bumpThumbnailVersion: (...args) => bumpThumbnailVersion(...args),
     ensureImageFormatSupported,
     getCharaFilename,
     charUpdatePrimaryWorld,
@@ -6965,6 +6988,21 @@ function registerDeferredDrawerSelects(id, config) {
     deferredDrawerSelectRegistry.set(id, entry);
 }
 
+const NAV_DRAWER_OPEN_STORAGE_KEYS = Object.freeze({
+    leftNavDrawerIcon: 'LNavOpened',
+    rightNavDrawerIcon: 'NavOpened',
+    WIDrawerIcon: 'WINavOpened',
+});
+
+function syncClosedDrawerOpenStorage(icons) {
+    for (const iconEl of icons) {
+        const storageKey = NAV_DRAWER_OPEN_STORAGE_KEYS[iconEl?.id];
+        if (storageKey) {
+            accountStorage.setItem(storageKey, 'false');
+        }
+    }
+}
+
 /**
  * Event handler to open or close a navbar drawer when a navbar icon is clicked.
  * Handles click events on .drawer-toggle elements.
@@ -6985,6 +7023,7 @@ export async function doNavbarIconClick() {
         for (const el of openDrawers) {
             $(el).toggleClass('closedDrawer openDrawer');
         }
+        syncClosedDrawerOpenStorage(openIcons);
         if (openDrawers.length && animation_duration) {
             await delay(animation_duration);
         }
@@ -7316,6 +7355,7 @@ const shellDomBindings = createShellDomBindings({
     saveSettingsDebounced: (...args) => saveSettingsDebounced(...args),
     doDrawerOpenClick(...args) { return doDrawerOpenClick.apply(this, args); },
     doNavbarIconClick(...args) { return doNavbarIconClick.apply(this, args); },
+    onDrawersAutoClosed: syncClosedDrawerOpenStorage,
     resetScrollHeights,
     resetMovableStyles,
     flushPendingWorldEntries,

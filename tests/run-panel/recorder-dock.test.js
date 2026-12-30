@@ -9,7 +9,8 @@ import {
     createRunStore,
     createRecorder,
     createDock,
-    HISTORY_KEY,
+    RUN_HISTORY_NAMESPACE,
+    runDocNamespace,
     parseRunKey,
     attachDock,
     openRunDock,
@@ -17,29 +18,113 @@ import {
     getRunRecorder,
 } from '../../public/scripts/run-panel/index.js';
 import { registerRunPanelLocaleData } from '../../public/scripts/run-panel/locale-data.js';
-import { accountLocalStorage } from '../../public/scripts/lens-shared/current-account.js';
 
-function createMemoryStorage() {
-    const map = new Map();
-    return {
-        map,
-        getItem(k) { return map.has(k) ? map.get(k) : null; },
-        setItem(k, v) { map.set(k, String(v)); },
-        removeItem(k) { map.delete(k); },
+function createFakeServerGlobalState() {
+    /** @type {Map<string, Map<string, object>>} */
+    const storesByHandle = new Map();
+    const listeners = new Map();
+    let failGet = null;
+    let failUpdate = null;
+    let currentState = {
+        accountsEnabled: true,
+        handle: 'alice',
+        settingsReady: true,
+        translate: (s) => s,
     };
-}
 
-function setAccountContext({ accountsEnabled = false, handle = null, settingsReady = true, translate = (s) => s } = {}) {
-    globalThis.Luker = {
-        getContext: () => ({
-            accountsEnabled,
-            currentUser: handle ? { handle } : null,
-            settingsReady,
-            translate,
-            getCurrentLocale: () => 'en',
+    function bucketFor(handle) {
+        const key = handle || '__anonymous__';
+        if (!storesByHandle.has(key)) storesByHandle.set(key, new Map());
+        return storesByHandle.get(key);
+    }
+
+    function activeBucket() {
+        return bucketFor(currentState.handle || (currentState.accountsEnabled ? '' : 'default'));
+    }
+
+    const ctx = {
+        get accountsEnabled() { return currentState.accountsEnabled; },
+        get currentUser() { return currentState.handle ? { handle: currentState.handle } : null; },
+        get settingsReady() { return currentState.settingsReady; },
+        translate: (s) => currentState.translate(s),
+        getCurrentLocale: () => 'en',
+        eventTypes: {
+            VFS_MUTATED: 'ai_vfs_mutated',
+        },
+        eventSource: {
+            on(evt, fn) {
+                if (!listeners.has(evt)) listeners.set(evt, new Set());
+                listeners.get(evt).add(fn);
+            },
+            off(evt, fn) { listeners.get(evt)?.delete(fn); },
+            removeListener(evt, fn) { listeners.get(evt)?.delete(fn); },
+            emit(evt, payload) {
+                for (const fn of [...(listeners.get(evt) || [])]) fn(payload);
+            },
+        },
+        getGlobalState: jest.fn(async (ns) => {
+            if (failGet) {
+                const err = failGet;
+                failGet = null;
+                return { ok: false, state: null, reason: 'http_error', hint: String(err?.message || err) };
+            }
+            const raw = activeBucket().get(ns);
+            return { ok: true, state: raw ? JSON.parse(JSON.stringify(raw)) : null };
+        }),
+        getGlobalStateBatch: jest.fn(async (namespaces) => {
+            if (failGet) {
+                const err = failGet;
+                failGet = null;
+                return { ok: false, results: new Map(), reason: 'http_error', hint: String(err?.message || err) };
+            }
+            const bucket = activeBucket();
+            const results = new Map();
+            for (const ns of namespaces) {
+                const raw = bucket.get(ns);
+                results.set(ns, { ok: true, state: raw ? JSON.parse(JSON.stringify(raw)) : null });
+            }
+            return { ok: true, results };
+        }),
+        updateGlobalState: jest.fn(async (ns, updater) => {
+            if (failUpdate) {
+                const err = failUpdate;
+                failUpdate = null;
+                return { ok: false, reason: 'http_error', hint: String(err?.message || err) };
+            }
+            const bucket = activeBucket();
+            const cur = bucket.get(ns);
+            const clone = cur ? JSON.parse(JSON.stringify(cur)) : {};
+            const next = await updater(clone, { attempt: 0, namespace: ns });
+            if (next === undefined || next === null) {
+                return { ok: true, state: clone, updated: false };
+            }
+            const stored = JSON.parse(JSON.stringify(next));
+            bucket.set(ns, stored);
+            return { ok: true, state: JSON.parse(JSON.stringify(stored)), updated: true };
+        }),
+        deleteGlobalState: jest.fn(async (ns) => {
+            activeBucket().delete(ns);
+            return { ok: true };
         }),
     };
+
+    const setAccountContext = ({ accountsEnabled = false, handle = null, settingsReady = true, translate = (s) => s } = {}) => {
+        currentState = { accountsEnabled, handle, settingsReady, translate };
+        globalThis.Luker = { getContext: () => ctx };
+    };
+
+    setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
+
+    return {
+        ctx,
+        bucketFor,
+        setAccountContext,
+        setFailNextGet: (err) => { failGet = err; },
+        setFailNextUpdate: (err) => { failUpdate = err; },
+    };
 }
+
+let serverEnv;
 
 beforeAll(() => {
     if (!globalThis.matchMedia) {
@@ -66,19 +151,18 @@ describe('run-panel recorder & dock', () => {
         document.head.innerHTML = '';
         document.body.innerHTML = '';
         globalThis.localStorage.clear();
-        setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
+        serverEnv = createFakeServerGlobalState();
     });
 
     afterEach(() => {
         jest.restoreAllMocks();
     });
 
-    test('two stores emitting identical runIds are keyed by composite ${source}:${runId} without collision', () => {
+    test('two stores emitting identical runIds are keyed by composite ${source}:${runId} and persisted in server Global State without touching localStorage', async () => {
         const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1700000000000);
         const orchStore = createRunStore();
         const searchStore = createRunStore();
-        const storage = accountLocalStorage();
-        const recorder = createRecorder({ storage });
+        const recorder = createRecorder();
         recorder.attach(orchStore, 'orchestrator');
         recorder.attach(searchStore, 'search');
 
@@ -95,6 +179,10 @@ describe('run-panel recorder & dock', () => {
 
         orchStore.finishRun({ runId: orchRunId, status: 'committed', finalText: 'orch-output' });
         searchStore.finishRun({ runId: searchRunId, status: 'committed', finalText: 'search-output' });
+        await recorder.flush();
+
+        // Zero business data written to localStorage
+        expect(globalThis.localStorage.length).toBe(0);
 
         const history = recorder.history();
         expect(history).toHaveLength(2);
@@ -106,15 +194,27 @@ describe('run-panel recorder & dock', () => {
         expect(recorder.getRun(`search:${searchRunId}`)?.finalText).toBe('search-output');
 
         recorder.removeRun(`search:${searchRunId}`);
+        await recorder.flush();
         const remaining = recorder.history();
         expect(remaining).toHaveLength(1);
         expect(remaining[0].source).toBe('orchestrator');
         expect(remaining[0].runId).toBe(orchRunId);
 
-        const persisted = JSON.parse(globalThis.localStorage.getItem(`${HISTORY_KEY}::alice`));
-        expect(persisted).toHaveLength(1);
-        expect(persisted[0].source).toBe('orchestrator');
+        // Persisted in server Global State index + body doc, deleted run body cleaned up
+        const aliceDocs = serverEnv.bucketFor('alice');
+        const indexDoc = aliceDocs.get(RUN_HISTORY_NAMESPACE);
+        expect(indexDoc?.entries).toHaveLength(1);
+        expect(indexDoc.entries[0].source).toBe('orchestrator');
+        expect(aliceDocs.has(runDocNamespace(`orchestrator:${orchRunId}`))).toBe(true);
+        expect(aliceDocs.has(runDocNamespace(`search:${searchRunId}`))).toBe(false);
 
+        // Fresh recorder (simulating another browser/reload) hydrates from server Global State
+        const reloaded = createRecorder();
+        await reloaded.refresh();
+        expect(reloaded.history()).toHaveLength(1);
+        expect(reloaded.getRun(`orchestrator:${orchRunId}`)?.finalText).toBe('orch-output');
+
+        reloaded.detach();
         recorder.detach();
         nowSpy.mockRestore();
     });
@@ -123,7 +223,7 @@ describe('run-panel recorder & dock', () => {
         const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(1700000000000);
         const orchStore = createRunStore();
         const searchStore = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(orchStore, 'orchestrator');
         recorder.attach(searchStore, 'search');
 
@@ -160,66 +260,56 @@ describe('run-panel recorder & dock', () => {
         nowSpy.mockRestore();
     });
 
-    test('accountsEnabled: true without handle returns empty history and never writes to storage', () => {
-        setAccountContext({ accountsEnabled: true, handle: null, settingsReady: true });
+    test('accountsEnabled: true without handle returns empty history and never writes to Global State or localStorage', async () => {
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: null, settingsReady: true });
         const store = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(store, 'orchestrator');
 
         const runId = store.startRun({ mode: 'loop' });
         store.finishRun({ runId, status: 'committed', finalText: 'secret-chat-text' });
+        await recorder.flush();
 
         expect(globalThis.localStorage.length).toBe(0);
+        expect(serverEnv.ctx.updateGlobalState).not.toHaveBeenCalled();
         expect(recorder.history()).toEqual([]);
 
         recorder.detach();
     });
 
-    test('corrupted localStorage JSON surfaces error and never overwrites existing entry with [snap]', () => {
-        const corruptedRaw = '{not valid json!!!';
-        globalThis.localStorage.setItem(`${HISTORY_KEY}::alice`, corruptedRaw);
-
+    test('server load failure surfaces error and preserves existing server and in-memory state intact', async () => {
         const errors = [];
         const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
         const store = createRunStore();
         const recorder = createRecorder({
-            storage: accountLocalStorage(),
             onError: (err) => errors.push(err),
         });
         recorder.attach(store, 'orchestrator');
 
         const runId = store.startRun({ mode: 'loop' });
-        store.finishRun({ runId, status: 'committed', finalText: 'new-run' });
+        store.finishRun({ runId, status: 'committed', finalText: 'persisted-run' });
+        await recorder.flush();
+        expect(recorder.history()).toHaveLength(1);
+
+        serverEnv.setFailNextGet(new Error('503 backend unavailable'));
+        await recorder.refresh();
 
         expect(errors.length).toBeGreaterThanOrEqual(1);
-        expect(errors[0].type).toBe('parse');
-        expect(recorder.getStorageError()?.type).toBe('parse');
+        expect(errors[0].type).toBe('load');
+        expect(recorder.getStorageError()?.type).toBe('load');
         expect(consoleSpy).toHaveBeenCalled();
-        expect(globalThis.localStorage.getItem(`${HISTORY_KEY}::alice`)).toBe(corruptedRaw);
+        // Existing cache and server state stay intact
+        expect(recorder.history()).toHaveLength(1);
+        expect(recorder.history()[0].finalText).toBe('persisted-run');
 
         recorder.detach();
     });
 
-    test('localStorage quota error surfaces error and preserves existing stored history intact', () => {
-        const backing = createMemoryStorage();
-        let throwQuota = false;
-        const quotaStorage = {
-            getHandle: () => 'alice',
-            getItem: (k) => backing.getItem(k),
-            setItem: (k, v) => {
-                if (throwQuota) {
-                    throw new DOMException('Quota exceeded', 'QuotaExceededError');
-                }
-                backing.setItem(k, v);
-            },
-            removeItem: (k) => backing.removeItem(k),
-        };
-
+    test('server write failure surfaces error, rolls back optimistic entry, and preserves previous server history intact', async () => {
         const errors = [];
         const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
         const store = createRunStore();
         const recorder = createRecorder({
-            storage: quotaStorage,
             onError: (err) => errors.push(err),
         });
         recorder.attach(store, 'orchestrator');
@@ -228,23 +318,26 @@ describe('run-panel recorder & dock', () => {
             const id = store.startRun({ mode: 'loop' });
             store.finishRun({ runId: id, status: 'committed', finalText: `run-${i}` });
         }
-        const beforeFailure = backing.getItem(HISTORY_KEY);
-        expect(JSON.parse(beforeFailure)).toHaveLength(3);
+        await recorder.flush();
+        const beforeFailure = JSON.stringify(serverEnv.bucketFor('alice').get(RUN_HISTORY_NAMESPACE));
+        expect(JSON.parse(beforeFailure).entries).toHaveLength(3);
 
-        throwQuota = true;
+        serverEnv.setFailNextUpdate(new Error('storage write rejected'));
         const id4 = store.startRun({ mode: 'loop' });
         store.finishRun({ runId: id4, status: 'committed', finalText: 'run-4' });
+        await recorder.flush();
 
         expect(errors.length).toBeGreaterThanOrEqual(1);
-        expect(errors[0].type).toBe('quota');
-        expect(recorder.getStorageError()?.type).toBe('quota');
+        expect(errors[0].type).toBe('storage');
+        expect(recorder.getStorageError()?.type).toBe('storage');
         expect(consoleSpy).toHaveBeenCalled();
-        expect(backing.getItem(HISTORY_KEY)).toBe(beforeFailure);
+        expect(JSON.stringify(serverEnv.bucketFor('alice').get(RUN_HISTORY_NAMESPACE))).toBe(beforeFailure);
+        expect(recorder.history()).toHaveLength(3);
 
         recorder.detach();
     });
 
-    test('unbounded trace data stays completely intact in history, dock details, and export', () => {
+    test('unbounded trace data stays completely intact in server Global State, dock details, and export', async () => {
         const longFinal = 'F'.repeat(60000);
         const longSection = 'B'.repeat(60000);
         const longParamValue = 'P'.repeat(2500);
@@ -254,7 +347,7 @@ describe('run-panel recorder & dock', () => {
         }
 
         const store = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(store, 'orchestrator');
 
         const runId = store.startRun({ mode: 'loop' });
@@ -276,6 +369,7 @@ describe('run-panel recorder & dock', () => {
         store.setSectionStatus({ runId, roundId, sectionId: trId, status: 'done' });
 
         store.finishRun({ runId, status: 'committed', finalText: longFinal });
+        await recorder.flush();
 
         const saved = recorder.history()[0];
         expect(saved.finalText).toBe(longFinal);
@@ -306,32 +400,37 @@ describe('run-panel recorder & dock', () => {
     });
 
     test('attachDock, openRunDock, toggleRunDock, getRunRecorder load styles idempotently and render safely without innerHTML', async () => {
-        const store = createRunStore();
-        attachDock(store, { source: 'test-source' });
-        attachDock(store, { source: 'test-source' });
+        jest.useFakeTimers();
+        try {
+            const store = createRunStore();
+            attachDock(store, { source: 'test-source' });
+            attachDock(store, { source: 'test-source' });
 
-        expect(document.querySelectorAll('link[href*="tokens.css"]')).toHaveLength(1);
-        expect(document.querySelectorAll('link[href*="dock.css"]')).toHaveLength(1);
+            expect(document.querySelectorAll('link[href*="tokens.css"]')).toHaveLength(1);
+            expect(document.querySelectorAll('link[href*="dock.css"]')).toHaveLength(1);
 
-        const recorder = getRunRecorder();
-        expect(recorder.hasSource('test-source')).toBe(true);
+            const recorder = getRunRecorder();
+            expect(recorder.hasSource('test-source')).toBe(true);
 
-        await openRunDock();
-        const dockEl = document.querySelector('.rp-dock');
-        expect(dockEl).not.toBeNull();
-        expect(dockEl.dataset.state).toBe('open');
+            await openRunDock();
+            const dockEl = document.querySelector('.rp-dock');
+            expect(dockEl).not.toBeNull();
+            expect(dockEl.dataset.state).toBe('open');
 
-        const runId = store.startRun({ mode: 'loop' });
-        store.finishRun({ runId, status: 'committed', finalText: '<img src=x onerror="alert(1)"><script>boom()</script>' });
-        await new Promise((r) => setTimeout(r, 80));
-        expect(dockEl.querySelector('img')).toBeNull();
-        expect(dockEl.querySelector('script')).toBeNull();
-        expect(dockEl.textContent).toContain('<img src=x onerror="alert(1)"><script>boom()</script>');
+            const runId = store.startRun({ mode: 'loop' });
+            store.finishRun({ runId, status: 'committed', finalText: '<img src=x onerror="alert(1)"><script>boom()</script>' });
+            jest.advanceTimersByTime(100);
+            expect(dockEl.querySelector('img')).toBeNull();
+            expect(dockEl.querySelector('script')).toBeNull();
+            expect(dockEl.textContent).toContain('<img src=x onerror="alert(1)"><script>boom()</script>');
 
-        await toggleRunDock();
-        expect(dockEl.dataset.state).toBe('closed');
-        await toggleRunDock();
-        expect(dockEl.dataset.state).toBe('open');
+            await toggleRunDock();
+            expect(dockEl.dataset.state).toBe('closed');
+            await toggleRunDock();
+            expect(dockEl.dataset.state).toBe('open');
+        } finally {
+            jest.useRealTimers();
+        }
     });
 
     test('createDock before sign-in lazily reloads prefs on handle change and does not clobber signed-in prefs', () => {
@@ -346,9 +445,9 @@ describe('run-panel recorder & dock', () => {
         }));
 
         // Construct dock BEFORE sign-in (accountsEnabled: true, handle: null)
-        setAccountContext({ accountsEnabled: true, handle: null, settingsReady: false });
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: null, settingsReady: false });
         const store = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(store, 'orchestrator');
 
         const dock = createDock({ recorder });
@@ -366,7 +465,7 @@ describe('run-panel recorder & dock', () => {
         });
 
         // Sign in as Alice -> starting a run respects Alice's autoOpen: false (goes to pill, not open)
-        setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
         const runId = store.startRun({ mode: 'spec' });
         expect(dock.isOpen()).toBe(false);
         expect(document.querySelector('.rp-dock').dataset.state).toBe('pill');
@@ -381,7 +480,7 @@ describe('run-panel recorder & dock', () => {
         document.querySelector('.rp-dock-more').click(); // close menu
 
         // Switch account to Bob -> refresh/open reloads Bob's prefs
-        setAccountContext({ accountsEnabled: true, handle: 'bob', settingsReady: true });
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: 'bob', settingsReady: true });
         dock.open();
         expect(document.querySelector('.rp-dock').style.right).toBe('32px');
         expect(document.querySelector('.rp-dock').style.bottom).toBe('96px');
@@ -394,27 +493,37 @@ describe('run-panel recorder & dock', () => {
         recorder.detach();
     });
 
-    test('recorder resets owner, history, and storageError when signed out and reloads on re-sign-in', () => {
-        globalThis.localStorage.setItem(`${HISTORY_KEY}::alice`, '{corrupted');
+    test('recorder resets owner, history, and storageError when signed out and reloads from server Global State on re-sign-in', async () => {
         const consoleSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        serverEnv.setFailNextGet(new Error('temporary outage'));
+        const recorder = createRecorder();
 
+        await recorder.refresh();
         expect(recorder.history()).toEqual([]);
-        expect(recorder.getStorageError()?.type).toBe('parse');
+        expect(recorder.getStorageError()?.type).toBe('load');
 
         // Sign out: history and storageError both clear
-        setAccountContext({ accountsEnabled: true, handle: null, settingsReady: true });
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: null, settingsReady: true });
         expect(recorder.history()).toEqual([]);
         expect(recorder.getStorageError()).toBeNull();
 
-        // Storage gets repaired and same user signs back in: must reload from storage
-        globalThis.localStorage.setItem(`${HISTORY_KEY}::alice`, JSON.stringify([
-            { source: 'orchestrator', runId: 7, status: 'committed', finalText: 'fresh' },
-        ]));
-        setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
+        // Server now has a saved run for alice and alice signs back in
+        const docNs = runDocNamespace('orchestrator:7');
+        serverEnv.bucketFor('alice').set(RUN_HISTORY_NAMESPACE, {
+            version: 2,
+            entries: [{ runKey: 'orchestrator:7', docNs, source: 'orchestrator', runId: 7, startedAtWall: 1700000001000 }],
+        });
+        serverEnv.bucketFor('alice').set(docNs, {
+            version: 1,
+            run: { source: 'orchestrator', runId: 7, runKey: 'orchestrator:7', status: 'committed', finalText: 'fresh', startedAtWall: 1700000001000 },
+        });
+        serverEnv.setAccountContext({ accountsEnabled: true, handle: 'alice', settingsReady: true });
+        await recorder.refresh();
         expect(recorder.history()).toHaveLength(1);
         expect(recorder.getRun('orchestrator:7')?.finalText).toBe('fresh');
         expect(recorder.getStorageError()).toBeNull();
+
+        recorder.detach();
         consoleSpy.mockRestore();
     });
 
@@ -439,14 +548,14 @@ describe('run-panel recorder & dock', () => {
                 value: { writeText: jest.fn(async () => {}) },
             });
             const store = createRunStore();
-            const recorder = createRecorder({ storage: accountLocalStorage() });
+            const recorder = createRecorder();
             recorder.attach(store, 'orchestrator');
             const dock = createDock({ recorder });
             dock.open();
 
             const run1 = store.startRun({ mode: 'spec' });
             store.finishRun({ runId: run1, status: 'committed', finalText: 'done' });
-            jest.advanceTimersByTime(60); // flush renderSoon so finalEl + copy button render
+            jest.advanceTimersByTime(100); // flush renderSoon so finalEl + copy button render
 
             // Click copy button to schedule toastTimer (1600ms)
             const copyBtn = document.querySelector('.rp-dock-final .lw-ibtn');
@@ -474,56 +583,66 @@ describe('run-panel recorder & dock', () => {
         }
     });
 
-    test('dock renders sd round labels, live partial images, prompts, and errors without dropping completed image sections', async () => {
+    test('dock renders sd round labels, live partial images, prompts, and errors without dropping completed image sections', () => {
+        jest.useFakeTimers();
         const sdStore = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(sdStore, 'sd');
         const dock = createDock({ recorder });
-        dock.open();
+        try {
+            dock.open();
 
-        const runId = sdStore.startRun({ mode: 'image' });
-        const roundId = sdStore.appendRound({ runId, round: { id: 'image-job-1', label: 'Message #4' } });
-        const p0 = sdStore.ensureSection({ runId, roundId, section: { id: 'p0', kind: 'prompt', title: 'Prompt 1' } });
-        sdStore.appendToSection({ runId, roundId, sectionId: p0, delta: '1girl, harbor lantern' });
-        sdStore.setSectionStatus({ runId, roundId, sectionId: p0, status: 'done' });
-        const img0 = sdStore.ensureSection({ runId, roundId, section: { id: 'img0', kind: 'image', title: 'Image 1' } });
-        const img1 = sdStore.ensureSection({ runId, roundId, section: { id: 'img1', kind: 'image', title: 'Image 2' } });
-        const unsafeImg = sdStore.ensureSection({ runId, roundId, section: { id: 'img2', kind: 'image', title: 'Image 3' } });
+            const runId = sdStore.startRun({ mode: 'image' });
+            const roundId = sdStore.appendRound({ runId, round: { id: 'image-job-1', label: 'Message #4' } });
+            const p0 = sdStore.ensureSection({ runId, roundId, section: { id: 'p0', kind: 'prompt', title: 'Prompt 1' } });
+            sdStore.appendToSection({ runId, roundId, sectionId: p0, delta: '1girl, harbor lantern' });
+            sdStore.setSectionStatus({ runId, roundId, sectionId: p0, status: 'done' });
+            const img0 = sdStore.ensureSection({ runId, roundId, section: { id: 'img0', kind: 'image', title: 'Image 1' } });
+            const img1 = sdStore.ensureSection({ runId, roundId, section: { id: 'img1', kind: 'image', title: 'Image 2' } });
+            const unsafeImg = sdStore.ensureSection({ runId, roundId, section: { id: 'img2', kind: 'image', title: 'Image 3' } });
 
-        await new Promise(r => setTimeout(r, 90));
-        expect(document.querySelector('.rp-dock-agent-name')?.textContent).toBe('Message #4');
+            jest.advanceTimersByTime(100);
+            expect(document.querySelector('.rp-dock-agent-name')?.textContent).toBe('Message #4');
 
-        // Complete Image 1 while Image 2 is still running; Image 3 gets an unsafe URL scheme
-        sdStore.setSectionStatus({ runId, roundId, sectionId: img0, status: 'done', meta: { imageUrl: '/user/images/harbor-1.png' } });
-        sdStore.setSectionStatus({ runId, roundId, sectionId: unsafeImg, status: 'done', meta: { imageUrl: 'javascript:alert(1)' } });
-        await new Promise(r => setTimeout(r, 90));
+            // Complete Image 1 while Image 2 is still running; Image 3 gets an unsafe URL scheme
+            sdStore.setSectionStatus({ runId, roundId, sectionId: img0, status: 'done', meta: { imageUrl: '/user/images/harbor-1.png' } });
+            sdStore.setSectionStatus({ runId, roundId, sectionId: unsafeImg, status: 'done', meta: { imageUrl: 'javascript:alert(1)' } });
+            jest.advanceTimersByTime(100);
 
-        // Expand row and verify Image 1 renders <img> while Image 2 still shows Running and unsafe URL is ignored
-        document.querySelector('.rp-dock-agent-head')?.click();
-        const renderedImgs = [...document.querySelectorAll('.rp-dock-detail img.rp-step-image')];
-        expect(renderedImgs.map(el => el.getAttribute('src'))).toEqual(['/user/images/harbor-1.png']);
-        expect(document.querySelector('.rp-dock-detail')?.textContent).toContain('1girl, harbor lantern');
-        expect(document.querySelector('.rp-dock-detail')?.textContent).toContain('Image 2');
+            // Expand row and verify Image 1 renders <img> while Image 2 still shows Running and unsafe URL is ignored
+            document.querySelector('.rp-dock-agent-head')?.click();
+            const renderedImgs = [...document.querySelectorAll('.rp-dock-detail img.rp-step-image')];
+            expect(renderedImgs.map(el => el.getAttribute('src'))).toEqual(['/user/images/harbor-1.png']);
+            expect(document.querySelector('.rp-dock-detail')?.textContent).toContain('1girl, harbor lantern');
+            expect(document.querySelector('.rp-dock-detail')?.textContent).toContain('Image 2');
 
-        // Fail Image 2 and append Error 2
-        sdStore.setSectionStatus({ runId, roundId, sectionId: img1, status: 'failed' });
-        const err1 = sdStore.ensureSection({ runId, roundId, section: { id: 'err1', kind: 'error', title: 'Error 2' } });
-        sdStore.appendToSection({ runId, roundId, sectionId: err1, delta: 'connection reset' });
-        sdStore.setSectionStatus({ runId, roundId, sectionId: err1, status: 'failed' });
-        sdStore.setRoundStatus({ runId, roundId, status: 'failed' });
-        sdStore.finishRun({ runId, status: 'error' });
-        await new Promise(r => setTimeout(r, 90));
+            // Fail Image 2 and append Error 2
+            sdStore.setSectionStatus({ runId, roundId, sectionId: img1, status: 'failed' });
+            const err1 = sdStore.ensureSection({ runId, roundId, section: { id: 'err1', kind: 'error', title: 'Error 2' } });
+            sdStore.appendToSection({ runId, roundId, sectionId: err1, delta: 'connection reset' });
+            sdStore.setSectionStatus({ runId, roundId, sectionId: err1, status: 'failed' });
+            sdStore.setRoundStatus({ runId, roundId, status: 'failed' });
+            sdStore.finishRun({ runId, status: 'error' });
+            jest.advanceTimersByTime(100);
 
-        expect(document.querySelector('.rp-dock-detail img.rp-step-image')?.getAttribute('src')).toBe('/user/images/harbor-1.png');
-        expect(document.querySelector('.rp-dock-detail .rp-step-err')?.textContent).toContain('connection reset');
-
-        dock.destroy();
-        recorder.detach();
+            expect(document.querySelector('.rp-dock-detail img.rp-step-image')?.getAttribute('src')).toBe('/user/images/harbor-1.png');
+            expect(document.querySelector('.rp-dock-detail .rp-step-err')?.textContent).toContain('connection reset');
+        } finally {
+            dock.destroy();
+            recorder.detach();
+            jest.useRealTimers();
+        }
     });
 
 });
 
 describe('run-panel locale-data and theme contracts', () => {
+    beforeEach(() => {
+        document.head.innerHTML = '';
+        document.body.innerHTML = '';
+        globalThis.localStorage.clear();
+        serverEnv = createFakeServerGlobalState();
+    });
     test('registerRunPanelLocaleData registers matching zh-cn and zh-tw key sets without unescaped semicolons', () => {
         const captured = {};
         registerRunPanelLocaleData((locale, data) => {
@@ -544,7 +663,7 @@ describe('run-panel locale-data and theme contracts', () => {
         const { savePrefs } = await import('../../public/scripts/lens-shared/prefs.js');
 
         savePrefs({ theme: 'light' });
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         const dock = createDock({ recorder });
         expect(document.querySelector('.rpdock')?.getAttribute('data-theme')).toBe('light');
         dock.destroy();
@@ -561,7 +680,7 @@ describe('run-panel locale-data and theme contracts', () => {
         expect(modeInfo('custom_batch').label).toBe('custom batch');
 
         const store = createRunStore();
-        const recorder = createRecorder({ storage: accountLocalStorage() });
+        const recorder = createRecorder();
         recorder.attach(store);
         const defaultRunId = store.startRun({ mode: 'custom_batch' });
         store.finishRun({ runId: defaultRunId, status: 'done', finalText: 'batch-done' });

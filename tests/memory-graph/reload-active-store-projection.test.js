@@ -4,13 +4,6 @@ import { describe, test, expect, jest, beforeAll, afterAll, beforeEach } from '@
 import { installBrowserModuleContext, installDomReadyJQuery } from '../util/browser-module-context.js';
 
 const jqueryEnv = installDomReadyJQuery();
-globalThis.window = globalThis.window || globalThis;
-globalThis.document = globalThis.document || {
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    querySelector: () => null,
-    querySelectorAll: () => [],
-};
 
 const extensionSettingsMock = { memory_graph: {} };
 const browserEnv = installBrowserModuleContext({
@@ -63,10 +56,12 @@ afterAll(() => {
 });
 
 let reloadActiveStore;
+let ensureMemoryStoreLoaded;
 
 beforeAll(async () => {
     const mod = await import('../../public/scripts/extensions/memory-graph/main.js');
     reloadActiveStore = mod.reloadActiveStore;
+    ensureMemoryStoreLoaded = mod.ensureMemoryStoreLoaded;
 });
 
 beforeEach(() => {
@@ -186,5 +181,16 @@ describe('memory-graph reloadActiveStore persistent lorebook projection sync', (
         const res = await reloadActiveStore(ctx);
         expect(res.ok).toBe(true);
         expect(saveWorldInfo).not.toHaveBeenCalled();
+    });
+
+    test('ensureMemoryStoreLoaded defers without reading state or caching an empty store when chat is still empty', async () => {
+        const { ctx } = createReloadContext({ nodes: {}, edges: [] });
+        ctx.chat = [];
+
+        const store = await ensureMemoryStoreLoaded(ctx, { force: true });
+
+        expect(store).toBeNull();
+        expect(ctx.getChatState).not.toHaveBeenCalled();
+        expect(ctx.createFloorState).not.toHaveBeenCalled();
     });
 });

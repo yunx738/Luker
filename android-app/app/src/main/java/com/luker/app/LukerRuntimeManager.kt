@@ -26,7 +26,7 @@ object LukerRuntimeManager {
     private const val MAX_PORT_PROBE_ATTEMPTS = 50
     private val started = AtomicBoolean(false)
     private val librariesLoaded = AtomicBoolean(false)
-    private const val RUNTIME_LAYOUT_VERSION = "5"
+    private const val RUNTIME_LAYOUT_VERSION = "6"
     private const val RUNTIME_MARKER = ".runtime-version"
     private const val RUNTIME_TREE_VERSION_ASSET_PATH = "runtime-tree-version.txt"
     private const val LEGACY_RUNTIME_TREE_VERSION_ASSET_PATH = ".runtime-tree-version"
@@ -34,6 +34,7 @@ object LukerRuntimeManager {
     private const val RUNTIME_BUNDLE_SIZE_ASSET_PATH = "runtime-bundle-size.txt"
     private const val RUNTIME_DIR_NAME = "luker-runtime"
     private const val NODE_COMPILE_CACHE_DIR_NAME = "node-compile-cache"
+    private const val NODE_TEMP_DIR_NAME = "tmp"
     private const val PERSISTENT_DATA_DIR_NAME = "luker-data"
     private const val CONFIG_FILE_NAME = "config.yaml"
     private const val RUNTIME_PERSIST_DIR_NAME = "_runtime-persist"
@@ -216,6 +217,7 @@ object LukerRuntimeManager {
                     Log.i(TAG, "Forwarding Android system HTTP proxy to runtime: ${systemProxy.url}")
                 }
                 configureNodeCompileCache(context)
+                configureNodeTempDir(context)
                 val args = ServerPluginRuntime.nodeArguments(
                     script,
                     *serverArgs.toTypedArray(),
@@ -575,6 +577,14 @@ object LukerRuntimeManager {
         return "${BuildConfig.VERSION_NAME}-${BuildConfig.VERSION_CODE}"
     }
 
+    internal fun prepareTempDir(cacheRoot: File): File {
+        val targetDir = File(cacheRoot, NODE_TEMP_DIR_NAME)
+        if (!targetDir.exists()) {
+            targetDir.mkdirs()
+        }
+        return targetDir
+    }
+
     private fun configureNodeCompileCache(context: Context) {
         val versionKey = resolveCompileCacheVersionKey(context, context.assets)
         val compileCacheDir = prepareCompileCacheDir(context.cacheDir, versionKey)
@@ -583,6 +593,16 @@ object LukerRuntimeManager {
             Log.i(TAG, "Configured NODE_COMPILE_CACHE=${compileCacheDir.absolutePath}")
         } catch (e: ErrnoException) {
             Log.w(TAG, "Failed to set NODE_COMPILE_CACHE=${compileCacheDir.absolutePath}", e)
+        }
+    }
+
+    private fun configureNodeTempDir(context: Context) {
+        val tempDir = prepareTempDir(context.cacheDir)
+        try {
+            Os.setenv("TMPDIR", tempDir.absolutePath, true)
+            Log.i(TAG, "Configured TMPDIR=${tempDir.absolutePath}")
+        } catch (e: ErrnoException) {
+            Log.w(TAG, "Failed to set TMPDIR=${tempDir.absolutePath}", e)
         }
     }
 
@@ -643,7 +663,7 @@ object LukerRuntimeManager {
                 )
                 LukerDebugTrail.append(
                     "native",
-                    "runtime tar extract done copied=${stats.copiedFiles} skipped=${stats.skippedFiles} pruned=${stats.prunedEntries}",
+                    "runtime tar extract done copied=${stats.copiedFiles} pruned=${stats.prunedEntries}",
                 )
             }
         }

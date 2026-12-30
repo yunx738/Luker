@@ -13,6 +13,7 @@ import { SettingsUi } from './src/ui/SettingsUi.js';
 import { debounceAsync } from '../../utils.js';
 import { selected_group } from '../../group-chats.js';
 import { loadNamedDocumentCollection } from '../../named-resource-read.js';
+import { mountLazyExtensionDrawer, unwrapRenderedDrawerHtml } from '../../lib/lazy-extension-drawer.js';
 export { debounceAsync };
 
 
@@ -46,6 +47,8 @@ let lastCharId;
 let settings;
 /** @type {SettingsUi} */
 let manager;
+/** @type {ReturnType<typeof mountLazyExtensionDrawer> | null} */
+let settingsDrawer = null;
 /** @type {ButtonUi} */
 let buttons;
 /** @type {AutoExecuteHandler} */
@@ -142,6 +145,7 @@ const handleCharChange = () => {
     if (lastCharId === this_chid) return;
 
     // Unload the old character's config and update the character ID cache.
+    settings.charConfigAvatar = null;
     settings.charConfig = null;
     lastCharId = this_chid;
 
@@ -153,17 +157,13 @@ const handleCharChange = () => {
     }
 
     // Get the character-specific config from the local settings storage.
-    let charConfig = settings.characterConfigs[character.avatar];
-
-    // If no config exists for this character, create a new one.
-    if (!charConfig) {
-        charConfig = QuickReplyConfig.from({ setList: [] });
-        settings.characterConfigs[character.avatar] = charConfig;
-    }
+    // Do not insert empty placeholder configs into characterConfigs until saved.
+    const charConfig = settings.characterConfigs[character.avatar] ?? QuickReplyConfig.from({ setList: [] });
 
     charConfig.scope = 'character';
     // The main settings save function will handle persistence.
     charConfig.onUpdate = () => settings.save();
+    settings.charConfigAvatar = character.avatar;
     settings.charConfig = charConfig;
 };
 
@@ -173,7 +173,27 @@ export async function init() {
     log('settings: ', settings);
 
     manager = new SettingsUi(settings);
-    document.querySelector('#qr_container').append(await manager.render());
+    settingsDrawer = mountLazyExtensionDrawer({
+        container: '#qr_container',
+        drawerId: 'qr--settings',
+        title: 'Quick Reply',
+        titleI18n: 'Quick Reply',
+        titleTag: 'strong',
+        mountContent: async (contentHost, { shellEl }) => {
+            const rendered = await manager.render();
+            if (!rendered) {
+                throw new Error('Failed to render Quick Reply settings template.');
+            }
+            manager.destroyBehaviorSummaries();
+            unwrapRenderedDrawerHtml(rendered, contentHost, { shellEl });
+            manager.dom = shellEl;
+            manager.mountBehaviorSummaries();
+        },
+    });
+    settings.onRequestEditSet = async (qrs) => {
+        await settingsDrawer.ensureMounted();
+        manager.selectQrSet(qrs);
+    };
 
     buttons = new ButtonUi(settings);
     buttons.show();
@@ -226,7 +246,9 @@ const finalizeInit = async () => {
     }
     debug('/executing queue');
     isReady = true;
-    manager?.refreshBehaviorSummaries();
+    if (settingsDrawer?.isMounted()) {
+        manager?.refreshBehaviorSummaries();
+    }
     debug('READY');
 };
 
@@ -234,6 +256,10 @@ const finalizeInit = async () => {
 const purgeCharacterQuickReplySets = ({ character }) => {
     // Remove the character's Quick Reply Sets from the settings.
     const avatar = character?.avatar;
+    if (avatar && settings.charConfigAvatar === avatar) {
+        settings.charConfigAvatar = null;
+        settings.charConfig = null;
+    }
     if (avatar && avatar in settings.characterConfigs) {
         log(`Purging Quick Reply Sets for character: ${avatar}`);
         delete settings.characterConfigs[avatar];
@@ -245,6 +271,9 @@ const updateCharacterQuickReplySets = (oldAvatar, newAvatar) => {
     // Update the character's Quick Reply Sets in the settings.
     if (oldAvatar && newAvatar && oldAvatar !== newAvatar) {
         log(`Updating Quick Reply Sets for character: ${oldAvatar} -> ${newAvatar}`);
+        if (settings.charConfigAvatar === oldAvatar) {
+            settings.charConfigAvatar = newAvatar;
+        }
         if (settings.characterConfigs[oldAvatar]) {
             settings.characterConfigs[newAvatar] = settings.characterConfigs[oldAvatar];
             delete settings.characterConfigs[oldAvatar];
@@ -266,7 +295,9 @@ const onChatChanged = async (chatIdx) => {
     } else {
         settings.chatConfig = null;
     }
-    manager.rerender();
+    if (settingsDrawer?.isMounted()) {
+        manager.rerender();
+    }
     buttons.refresh();
 
     await autoExec.handleChatChanged();

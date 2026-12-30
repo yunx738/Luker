@@ -6,7 +6,7 @@ import {
     createBeforeUnloadCoordinator,
     createSettingsDebouncedScheduler,
 } from '../public/scripts/lib/before-unload-coordinator.js';
-import { buildPlainObjectPatchOperations } from '../public/scripts/lib/object-patch-diff.js';
+import { buildObjectPatchOperations } from '../public/scripts/lib/object-patch-worker.js';
 import {
     createSettingsSaveCoordinator,
     createSettingsSnapshotStore,
@@ -22,6 +22,56 @@ describe('createSettingsDebouncedScheduler option coalescing and startup deferra
     afterEach(() => {
         jest.useRealTimers();
         jest.restoreAllMocks();
+    });
+
+    test('whenSettled follows a coalesced save through startup without waiting for the next batch', async () => {
+        const first = Promise.withResolvers();
+        let starting = true;
+        const saveSettings = jest.fn(() => first.promise);
+        const schedule = createSettingsDebouncedScheduler({ saveSettings, shouldDeferForStartup: () => starting });
+        await expect(schedule.whenSettled()).resolves.toBeUndefined();
+
+        schedule();
+        const waiter = schedule.whenSettled();
+        schedule(1, { directSave: true });
+        const coalesced = schedule.whenSettled();
+        jest.advanceTimersByTime(1000);
+        expect(saveSettings).not.toHaveBeenCalled();
+        starting = false;
+        jest.advanceTimersByTime(1000);
+        expect(saveSettings).toHaveBeenCalledWith(1, { directSave: true });
+
+        schedule();
+        const cancelled = schedule.whenSettled();
+        schedule.cancel();
+        await expect(cancelled).resolves.toBeUndefined();
+        const outcome = { ok: true, status: 'saved' };
+        first.resolve(outcome);
+        await expect(waiter).resolves.toBe(outcome);
+        await expect(coalesced).resolves.toBe(outcome);
+    });
+
+    test('whenSettled resolves on unload flush and releases callers on thrown or rejected saves', async () => {
+        const outcome = { ok: false, status: 'failed' };
+        const saveSettings = jest.fn()
+            .mockResolvedValueOnce(outcome)
+            .mockRejectedValueOnce(new Error('rejected'))
+            .mockImplementationOnce(() => { throw new Error('thrown'); });
+        const schedule = createSettingsDebouncedScheduler({ saveSettings });
+        schedule();
+        const flushed = schedule.whenSettled();
+        await expect(schedule.flush({ unload: true })).resolves.toBe(outcome);
+        await expect(flushed).resolves.toBe(outcome);
+        expect(saveSettings).toHaveBeenCalledWith(0, { keepalive: true, asyncDiff: false });
+
+        schedule();
+        const rejected = schedule.whenSettled();
+        await expect(schedule.flush()).rejects.toThrow('rejected');
+        await expect(rejected).resolves.toBeUndefined();
+        schedule();
+        const thrown = schedule.whenSettled();
+        expect(() => schedule.flush()).toThrow('thrown');
+        await expect(thrown).resolves.toBeUndefined();
     });
 
     test('preserves directSave, loopCounter, cardPresetOwner, and multiple onSaved callbacks when plain debounced calls coalesce', () => {
@@ -231,8 +281,7 @@ describe('before-unload-coordinator + settings-save-coordinator refresh/unload f
                 },
             },
         };
-        const baselineSerialized = JSON.stringify(live);
-        store.remember(JSON.parse(baselineSerialized), { serialized: baselineSerialized });
+        store.remember(live);
 
         const requests = [];
         globalThis.fetch = jest.fn(async (url, init) => {
@@ -243,9 +292,8 @@ describe('before-unload-coordinator + settings-save-coordinator refresh/unload f
         const saveCoordinator = createSettingsSaveCoordinator({
             buildSettingsPayload: () => live,
             getSettingsSnapshot: () => store.get(),
-            getSettingsSerialized: () => store.getSerialized?.() ?? null,
             rememberSettingsSnapshot: (next, meta = {}) => store.remember(next, meta),
-            buildObjectPatchOperations: buildPlainObjectPatchOperations,
+            buildObjectPatchOperations,
             applyCommittedSnapshotOperations,
             shouldUseSettingsPatch: (ops) => ops.length > 0 && ops.length <= 256,
             getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
@@ -267,7 +315,7 @@ describe('before-unload-coordinator + settings-save-coordinator refresh/unload f
             ),
         }));
 
-        // First save warms incremental section cache.
+        // First save establishes the updated baseline.
         live.extension_settings.__userscripts.shujuku.retries = 2;
         await saveCoordinator.saveSettings(0, { asyncDiff: false });
         expect(requests).toHaveLength(1);

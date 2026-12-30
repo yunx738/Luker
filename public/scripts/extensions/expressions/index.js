@@ -17,6 +17,7 @@ import { slashCommandReturnHelper } from '../../slash-commands/SlashCommandRetur
 import { generateWebLlmChatPrompt, isWebLlmSupported } from '../shared.js';
 import { Popup, POPUP_RESULT } from '../../popup.js';
 import { t } from '../../i18n.js';
+import { mountLazyExtensionDrawer, unwrapRenderedDrawerHtml } from '../../lib/lazy-extension-drawer.js';
 import { initializePromptDefaults, requireStoredPrompt } from '../../lib/prompt-values.js';
 import { removeReasoningFromString } from '../../reasoning.js';
 import { macros } from '../../macros/macro-system.js';
@@ -44,6 +45,9 @@ export { MODULE_NAME };
 const MODULE_NAME = 'expressions';
 
 let expressionsSummaryHandle = null;
+/** @type {ReturnType<typeof mountLazyExtensionDrawer> | null} */
+let expressionsSettingsDrawer = null;
+const isExpressionsSettingsMounted = () => Boolean(expressionsSettingsDrawer?.isMounted());
 
 function translateSummary(text, key = null) {
     const fn = getContext()?.translate ?? globalThis.__i18n?.translate;
@@ -159,6 +163,7 @@ let lastMessage = null;
 let spriteCache = {};
 let inApiCall = false;
 let lastServerResponseTime = 0;
+let wasOfflineMode = false;
 
 /** @type {{[characterName: string]: string}} */
 export let lastExpression = {};
@@ -590,7 +595,7 @@ async function moduleWorker({ newChat = false } = {}) {
 
     // non-characters not supported
     if (!context.groupId && context.characterId === undefined) {
-        const openEl = document.getElementById('open_chat_expressions');
+        const openEl = isExpressionsSettingsMounted() ? document.getElementById('open_chat_expressions') : null;
         if (!expressionUiCleared || lastNoChatOpenEl !== openEl) {
             removeExpression();
             lastNoChatOpenEl = openEl;
@@ -636,13 +641,14 @@ async function moduleWorker({ newChat = false } = {}) {
         lastCharacter = context.groupId || context.characterId;
     }
 
-    const offlineModeEl = document.querySelector('.expression_settings .offline_mode');
+    const settingsMounted = isExpressionsSettingsMounted();
+    const offlineModeEl = settingsMounted ? document.querySelector('.expression_settings .offline_mode') : null;
     const offlineCacheValid = offlineModeEl !== null
         && lastOfflineModeEl === offlineModeEl
         && lastOfflineModeDisplay !== null
         && offlineModeEl.style.display === lastOfflineModeDisplay;
     if (extension_settings.expressions.api === EXPRESSION_API.none) {
-        if (lastExpressionsEmptyUi !== 'open') {
+        if (settingsMounted && lastExpressionsEmptyUi !== 'open') {
             $('#open_chat_expressions').show();
             $('#no_chat_expressions').hide();
             lastExpressionsEmptyUi = 'open';
@@ -654,6 +660,7 @@ async function moduleWorker({ newChat = false } = {}) {
                 lastOfflineModeDisplay = 'block';
             }
         }
+        wasOfflineMode = true;
         lastCharacter = context.groupId || context.characterId;
 
         if (context.groupId) {
@@ -664,16 +671,14 @@ async function moduleWorker({ newChat = false } = {}) {
         return;
     } else {
         // force reload expressions list on connect to API
-        const offlineWasVisible = offlineCacheValid
-            ? lastOfflineModeDisplay !== 'none'
-            : (offlineModeEl ? $(offlineModeEl).is(':visible') : false);
-        if (offlineWasVisible) {
+        if (wasOfflineMode) {
             expressionsList = null;
             spriteCache = {};
             expressionsList = await getExpressionsList();
             await validateImages(spriteFolderName, true);
             await forceUpdateVisualNovelMode();
         }
+        wasOfflineMode = false;
 
         if (context.groupId && !Array.isArray(spriteCache[spriteFolderName])) {
             await validateImages(spriteFolderName, true);
@@ -832,8 +837,11 @@ async function setSpriteFolderCommand({ name }, folder) {
         folder = `${name || currentLastMessage.name}/${folder}`;
     }
 
-    $('#expression_override').val(folder.trim());
-    onClickExpressionOverrideButton();
+    const trimmedFolder = folder.trim();
+    if (isExpressionsSettingsMounted()) {
+        $('#expression_override').val(trimmedFolder);
+    }
+    await applyExpressionOverridePath(trimmedFolder);
 
     // No need to resend the expression, the folder override will automatically update the currently displayed one.
     return '';
@@ -964,18 +972,19 @@ async function getExpressionListSlashCommand(args, characterName) {
 }
 
 /**
+ * @param {object} args
  * @param {string} expressionName - Label of the expression to set as fallback
  */
-function setFallBackExpressionSlashCommand(args, expressionName) {
+async function setFallBackExpressionSlashCommand(args, expressionName) {
     expressionName = expressionName.trim().toLowerCase();
 
     if (!expressionName) return getCurrentFallbackExpression();
 
-    const select = /** @type {HTMLSelectElement} */(document.getElementById('expression_fallback'));
-    const fallbackExpressions = Array
-        .from(select?.options || [])
-        .map(option => option.value)
-        .filter(expression => expression?.length > 0);
+    const fallbackExpressions = [
+        OPTION_NO_FALLBACK,
+        OPTION_EMOJI_FALLBACK,
+        ...(await getExpressionsList()),
+    ].filter(expression => expression?.length > 0);
 
     const expressionMatch = fallbackExpressions.find(expression => includesIgnoreCaseAndAccents(expression, expressionName));
 
@@ -984,7 +993,10 @@ function setFallBackExpressionSlashCommand(args, expressionName) {
         return '';
     }
 
-    $(select).val(expressionMatch).trigger('change');
+    if (isExpressionsSettingsMounted()) {
+        $('#expression_fallback').val(expressionMatch);
+    }
+    await applyExpressionFallbackValue(expressionMatch);
 
     return expressionMatch;
 }
@@ -1361,17 +1373,43 @@ function removeExpression() {
             img.classList.remove('default');
         }
     }
-    const openEl = document.getElementById('open_chat_expressions');
-    if (openEl && openEl.style.display !== 'none') {
-        $(openEl).hide();
+    if (isExpressionsSettingsMounted()) {
+        const openEl = document.getElementById('open_chat_expressions');
+        if (openEl && openEl.style.display !== 'none') {
+            $(openEl).hide();
+        }
+        const noEl = document.getElementById('no_chat_expressions');
+        if (noEl && (noEl.style.display === 'none' || lastExpressionsEmptyUi !== 'empty')) {
+            $(noEl).show();
+        }
+        lastNoChatOpenEl = openEl;
+        lastExpressionsEmptyUi = 'empty';
     }
-    const noEl = document.getElementById('no_chat_expressions');
-    if (noEl && (noEl.style.display === 'none' || lastExpressionsEmptyUi !== 'empty')) {
-        $(noEl).show();
-    }
-    lastNoChatOpenEl = openEl;
-    lastExpressionsEmptyUi = 'empty';
     expressionUiCleared = true;
+}
+
+/**
+ * Computes valid expression groups without touching settings DOM.
+ * @param {string[]} labels
+ * @param {Expression[]} sprites
+ * @returns {Expression[]}
+ */
+function computeValidExpressions(labels, sprites) {
+    if (!Array.isArray(labels)) {
+        return [];
+    }
+    /** @type {Expression[]} */
+    const validExpressions = [];
+    for (const expression of [...labels].sort()) {
+        const images = sprites
+            .filter(s => s.label === expression)
+            .map(s => s.files)
+            .flat();
+        if (images.length > 0) {
+            validExpressions.push({ label: expression, files: images });
+        }
+    }
+    return validExpressions;
 }
 
 /**
@@ -1385,9 +1423,10 @@ async function validateImages(spriteFolderName, forceRedrawCached = false) {
     }
 
     const labels = await getExpressionsList();
+    const settingsMounted = isExpressionsSettingsMounted();
 
     if (spriteCache[spriteFolderName]) {
-        if (forceRedrawCached && $('#image_list').data('name') !== spriteFolderName) {
+        if (settingsMounted && forceRedrawCached && $('#image_list').data('name') !== spriteFolderName) {
             console.debug('force redrawing character sprites list');
             await drawSpritesList(spriteFolderName, labels, spriteCache[spriteFolderName]);
         }
@@ -1396,7 +1435,9 @@ async function validateImages(spriteFolderName, forceRedrawCached = false) {
     }
 
     const sprites = await getSpritesList(spriteFolderName);
-    let validExpressions = await drawSpritesList(spriteFolderName, labels, sprites);
+    const validExpressions = settingsMounted
+        ? await drawSpritesList(spriteFolderName, labels, sprites)
+        : computeValidExpressions(labels, sprites);
     spriteCache[spriteFolderName] = validExpressions;
 }
 
@@ -1970,11 +2011,7 @@ function onExpressionApiChanged() {
     }
 }
 
-async function onExpressionFallbackChanged() {
-    /** @type {HTMLSelectElement} */
-    const select = this;
-    const selectedValue = select.value;
-
+async function applyExpressionFallbackValue(selectedValue) {
     switch (selectedValue) {
         case OPTION_NO_FALLBACK:
             extension_settings.expressions.fallback_expression = null;
@@ -2000,6 +2037,12 @@ async function onExpressionFallbackChanged() {
 
     saveSettingsDebounced();
     refreshExpressionsBehaviorSummary();
+}
+
+async function onExpressionFallbackChanged() {
+    /** @type {HTMLSelectElement} */
+    const select = this;
+    await applyExpressionFallbackValue(select.value);
 }
 
 /**
@@ -2147,7 +2190,7 @@ async function onClickExpressionUpload(event) {
         .trigger('click');
 }
 
-async function onClickExpressionOverrideButton() {
+async function applyExpressionOverridePath(overridePath) {
     const context = getContext();
     const currentLastMessage = getLastCharacterMessage();
     const avatarFileName = getFolderNameByMessage(currentLastMessage);
@@ -2159,7 +2202,6 @@ async function onClickExpressionOverrideButton() {
         return;
     }
 
-    const overridePath = String($('#expression_override').val());
     const existingOverrideIndex = extension_settings.expressionOverrides.findIndex((e) =>
         e.name == avatarFileName,
     );
@@ -2203,6 +2245,11 @@ async function onClickExpressionOverrideButton() {
     } finally {
         inApiCall = false;
     }
+}
+
+async function onClickExpressionOverrideButton() {
+    const overridePath = String($('#expression_override').val() ?? '');
+    await applyExpressionOverridePath(overridePath);
 }
 
 async function onClickExpressionOverrideRemoveAllButton() {
@@ -2317,8 +2364,11 @@ function setExpressionOverrideHtml(forceClear = false) {
         e.name == avatarFileName,
     );
 
+    const inputEl = document.getElementById('expression_override');
     if (expressionOverride && expressionOverride.path) {
-        $('#expression_override').val(expressionOverride.path);
+        if (inputEl) {
+            $(inputEl).val(expressionOverride.path);
+        }
     } else if (expressionOverride) {
         const overrideIdx = extension_settings.expressionOverrides.indexOf(expressionOverride);
         if (overrideIdx !== -1) {
@@ -2327,8 +2377,8 @@ function setExpressionOverrideHtml(forceClear = false) {
         }
     }
 
-    if (forceClear && !expressionOverride) {
-        $('#expression_override').val('');
+    if (forceClear && !expressionOverride && inputEl) {
+        $(inputEl).val('');
     }
 }
 
@@ -2390,6 +2440,10 @@ function migrateSettings() {
         saveSettingsDebounced();
     }
 
+    if (!Array.isArray(extension_settings.expressions.custom)) {
+        extension_settings.expressions.custom = [];
+    }
+
     if (extension_settings.expressions.promptType === undefined) {
         extension_settings.expressions.promptType = PROMPT_TYPE.raw;
         saveSettingsDebounced();
@@ -2416,9 +2470,10 @@ export async function init() {
         element.hide();
         $('body').append(element);
     }
-    async function addSettings() {
+    async function mountSettingsContent(contentHost, { shellEl }) {
         const template = await renderExtensionTemplateAsync(MODULE_NAME, 'settings');
-        $('#expressions_container').append(template);
+        unwrapRenderedDrawerHtml(template, contentHost, { shellEl });
+
         $('#expression_override_button').on('click', onClickExpressionOverrideButton);
         $('#expression_upload_pack_button').on('click', onClickExpressionUploadPackButton);
         $('#expression_translate').prop('checked', extension_settings.expressions.translate).on('input', function () {
@@ -2438,14 +2493,9 @@ export async function init() {
             saveSettingsDebounced();
         });
         $('#expression_override_cleanup_button').on('click', onClickExpressionOverrideRemoveAllButton);
-        $(document).on('dragstart', '.expression', (e) => {
-            e.preventDefault();
-            return false;
-        });
         $(document).on('click', '.expression_list_item', onClickExpressionImage);
         $(document).on('click', '.expression_list_upload', onClickExpressionUpload);
         $(document).on('click', '.expression_list_delete', onClickExpressionDelete);
-        $(window).on('resize', () => updateVisualNovelModeDebounced());
         $('#open_chat_expressions').hide();
 
         await renderAdditionalExpressionSettings();
@@ -2477,15 +2527,56 @@ export async function init() {
         $('#expression_custom_remove').on('click', onClickExpressionRemoveCustom);
         $('#expression_fallback').on('change', onExpressionFallbackChanged);
         $('#expression_api').on('change', onExpressionApiChanged);
+
+        // Hydrate sprite preview list and offline state for the active chat.
+        const context = getContext();
+        const hasActiveChat = Boolean(context.groupId || context.characterId !== undefined);
+        if (hasActiveChat) {
+            const currentLastMessage = getLastCharacterMessage();
+            const spriteFolderName = getSpriteFolderName(currentLastMessage, currentLastMessage.name);
+            $('#no_chat_expressions').hide();
+            $('#open_chat_expressions').show();
+            $('.expression_settings .offline_mode').css(
+                'display',
+                extension_settings.expressions.api === EXPRESSION_API.none ? 'block' : 'none',
+            );
+            setExpressionOverrideHtml(true);
+            if (spriteFolderName) {
+                const labels = await getExpressionsList();
+                const sprites = spriteCache[spriteFolderName] ?? await getSpritesList(spriteFolderName);
+                spriteCache[spriteFolderName] = await drawSpritesList(spriteFolderName, labels, sprites);
+            }
+        } else {
+            $('#open_chat_expressions').hide();
+            $('#no_chat_expressions').show();
+        }
+
         mountExpressionsBehaviorSummary();
     }
 
     addExpressionImage();
     addVisualNovelMode();
     migrateSettings();
-    await addSettings();
+    $(document).on('dragstart', '.expression', (e) => {
+        e.preventDefault();
+        return false;
+    });
+    $(window).on('resize', () => updateVisualNovelModeDebounced());
+
+    await getExpressionsList();
+    expressionsSettingsDrawer = mountLazyExtensionDrawer({
+        container: '#expressions_container',
+        wrapperClass: 'expression_settings',
+        title: 'Character Expressions',
+        titleI18n: 'Character Expressions',
+        mountContent: mountSettingsContent,
+    });
     if (event_types?.APP_READY) {
-        eventSource.on(event_types.APP_READY, refreshExpressionsBehaviorSummary);
+        eventSource.on(event_types.APP_READY, () => {
+            if (isExpressionsSettingsMounted()) {
+                refreshExpressionsBehaviorSummary();
+            }
+        });
     }
     const wrapper = new ModuleWorkerWrapper(moduleWorker);
     const updateFunction = wrapper.update.bind(wrapper);
@@ -2523,6 +2614,22 @@ export async function init() {
                 entry.name = newAvatar;
                 saveSettingsDebounced();
             }
+        });
+    }
+    if (event_types.VFS_MUTATED) {
+        eventSource.on(event_types.VFS_MUTATED, (payload) => {
+            const mutations = Array.isArray(payload?.mutations) ? payload.mutations : [];
+            const spriteMutations = mutations.filter(m => String(m?.domain || '').trim().toLowerCase() === 'sprites');
+            if (spriteMutations.length === 0) return;
+            for (const m of spriteMutations) {
+                const target = typeof m.target === 'string' ? m.target.trim() : '';
+                if (!target || target === '*') {
+                    spriteCache = {};
+                    break;
+                }
+                delete spriteCache[target];
+            }
+            updateFunction({ force: true });
         });
     }
     if (event_types.CHARACTER_DELETED) {

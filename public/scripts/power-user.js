@@ -155,7 +155,7 @@ import { downloadTextFilesAsZip } from './zip-export.js';
 import { getBackgroundPath, isCustomBackgroundUrl } from './backgrounds.js';
 import { downloadCurrentSelfProfileReport, setSelfProfilerPreference, syncSelfProfilerEnabled } from './self-profiler.js';
 import { registerDebugMenuAction, setDebugMenuToggleState } from './debug-export.js';
-import { isSummaryResourceEntry, listThemeDirectory, readNamedDocument, readPresetDocument } from './named-resource-read.js';
+import { isSummaryResourceEntry, listThemeDirectory, loadNamedDocumentCollection, readNamedDocument, readPresetDocument } from './named-resource-read.js';
 import { invalidateThemeResourceReads } from './lib/preset-resource-invalidation.js';
 import { invalidateResourceReadsByPrefix } from './resource-read.js';
 import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
@@ -1012,6 +1012,29 @@ export async function rehydrateThemeFromServer({ action = 'write', name = '', ne
     );
 }
 
+export async function rehydrateMovingUiFromServer() {
+    invalidateResourceReadsByPrefix('/api/moving-ui');
+    const freshPresets = await loadNamedDocumentCollection('movingUI');
+    if (Array.isArray(freshPresets)) {
+        movingUIPresets = freshPresets;
+    }
+    const select = document.getElementById('movingUIPresets');
+    if (select) {
+        const $select = $(select);
+        $select.find('option:not([value="Default"])').remove();
+        for (const movingUIPreset of movingUIPresets) {
+            if (!movingUIPreset?.name || movingUIPreset.name === 'Default') continue;
+            const option = document.createElement('option');
+            option.value = movingUIPreset.name;
+            option.innerText = movingUIPreset.name;
+            option.selected = movingUIPreset.name == power_user.movingUIPreset;
+            $select.append(option);
+        }
+        syncLukerSelect(/** @type {HTMLSelectElement | null} */ (select));
+    }
+    loadMovingUIState();
+}
+
 /**
  * Reapplies visual/UI side effects after `/settings/power_user.json` is mutated
  * via server-side VFS delta.
@@ -1276,7 +1299,7 @@ const contextControls = [
     { id: 'context_chat_start', property: 'chat_start', isCheckbox: false, isGlobalSetting: false },
     { id: 'context_use_stop_strings', property: 'use_stop_strings', isCheckbox: true, isGlobalSetting: false, defaultValue: false },
     { id: 'context_names_as_stop_strings', property: 'names_as_stop_strings', isCheckbox: true, isGlobalSetting: false, defaultValue: true },
-    { id: 'context_story_string_position', property: 'story_string_position', isCheckbox: false, isGlobalSetting: false, defaultValue: extension_prompt_types.IN_PROMPT, trigger: true },
+    { id: 'context_story_string_position', property: 'story_string_position', isCheckbox: false, isGlobalSetting: false, defaultValue: extension_prompt_types.IN_PROMPT },
     { id: 'context_story_string_depth', property: 'story_string_depth', isCheckbox: false, isGlobalSetting: false, defaultValue: 1 },
     { id: 'context_story_string_role', property: 'story_string_role', isCheckbox: false, isGlobalSetting: false, defaultValue: extension_prompt_roles.SYSTEM },
 
@@ -3946,8 +3969,8 @@ async function loadContextSettings() {
             saveSettingsDebounced();
         });
 
-        if (control.trigger) {
-            $element.trigger('input');
+        if (control.id === 'context_story_string_position') {
+            $('#context_story_string_inject_settings').toggle(Number(power_user.context[control.property]) === extension_prompt_types.IN_CHAT);
         }
     });
 
@@ -5211,7 +5234,10 @@ async function resetMovablePanels(type) {
     saveSettingsDebounced();
     await eventSource.emit(event_types.MOVABLE_PANELS_RESET);
 
-    eventSource.once(event_types.SETTINGS_UPDATED, () => {
+    void saveSettingsDebounced.whenSettled().then((outcome) => {
+        if (outcome && outcome.ok === false) {
+            return;
+        }
         $('.resizing').removeClass('resizing');
         //if happening as part of preset application, do it quietly.
         if (type === 'quiet') {
@@ -5747,6 +5773,7 @@ jQuery(() => {
         const scaleY = parseFloat(Number(window.innerHeight / coreTruthWinHeight).toFixed(4));
         const scaleX = parseFloat(Number(window.innerWidth / coreTruthWinWidth).toFixed(4));
 
+        let didScaleMovingUI = false;
         if (Object.keys(power_user.movingUIState).length > 0) {
             for (var elmntName of Object.keys(power_user.movingUIState)) {
                 var elmntState = power_user.movingUIState[elmntName];
@@ -5777,6 +5804,7 @@ jQuery(() => {
                         power_user.movingUIState[elmntName].bottom = newBottom;
                         power_user.movingUIState[elmntName].left = newLeft;
                         power_user.movingUIState[elmntName].right = newRight;
+                        didScaleMovingUI = true;
                     } else {
                         console.log(`skipping ${elmntName} because it doesn't exist in the DOM`);
                     }
@@ -5787,7 +5815,9 @@ jQuery(() => {
         } else {
             console.debug('aborting MUI reset', Object.keys(power_user.movingUIState).length);
         }
-        saveSettingsDebounced();
+        if (didScaleMovingUI) {
+            saveSettingsDebounced();
+        }
         coreTruthWinWidth = window.innerWidth;
         coreTruthWinHeight = window.innerHeight;
     });

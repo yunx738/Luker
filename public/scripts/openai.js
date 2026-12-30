@@ -12,6 +12,7 @@ import {
     chat_metadata,
     characters,
     cloneAsJsonWire,
+    doNavbarIconClick,
     event_types,
     eventSource,
     extension_prompt_roles,
@@ -96,14 +97,15 @@ import { prepareContentForTokenCount } from './lib/tool-result.js';
 import { hasNativePartsInlineImage, matchesNativePartsImageRef } from './lib/native-parts-media.js';
 import {
     encodeRelativeMediaUrl,
-    hasBuiltInDocumentExtractor,
     isAudioInliningAllowed,
-    isBinaryDocumentAttachment,
-    isFileInliningAllowed,
     isImageInliningAllowed,
     isVideoInliningAllowed,
-    resolvePersistedDocumentMime,
 } from './lib/media-inlining.js';
+import {
+    isOpenAIFileInliningEnabled,
+    processMessageFileAttachments,
+    resolveInlineFilePart,
+} from './lib/openai-file-inlining.js';
 import {
     ensureAllBuiltinPresetsLoaded,
     ensureBuiltinPresetLoaded,
@@ -118,9 +120,17 @@ import {
 } from './lib/preset-resource-invalidation.js';
 import { deletePresetsBatch } from './presets/batch-delete-client.js';
 import { commitTrashToken, restoreTrashToken } from './lib/trash-client.js';
+import {
+    buildCompactSortableDragHelper,
+    ensureSortableHandleClassBatching,
+    formatLogitBiasDragTitle,
+    resolveSortableAppendTarget,
+    styleCompactSortablePlaceholder,
+} from './lib/sortable-helpers.js';
 import { peekPresetSlot, readPresetDocumentSync, setPresetSlotHydrated } from './util/lazy-preset-slots.js';
 import { clearPresetDeleted, hydrateIndexedPresetEntries } from './util/preset-hydration.js';
 import { enhanceLukerSelect, refreshOpenLukerSelect, syncLukerSelect, syncLukerSelectsIn } from './lens-shared/select.js';
+import { createExternalFieldFocuser } from './lens-shared/behavior-summary.js';
 import { isElementInHiddenContainer, setElementVisible } from './lens-shared/deferred-ui-refresh.js';
 import {
     areLookupNamesEqual,
@@ -1248,7 +1258,7 @@ function setupChatCompletionPromptManager(openAiSettings) {
 
     promptManager.saveServiceSettings = () => {
         saveSettingsDebounced();
-        return new Promise((resolve) => eventSource.once(event_types.SETTINGS_UPDATED, resolve));
+        return saveSettingsDebounced.whenSettled();
     };
 
     promptManager.tryGenerate = () => {
@@ -1622,7 +1632,6 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
 
     const batchedMessages = await Message.createManyAsync(batchedMessageDefinitions);
     let skippedLatestUserMedia = false;
-    let skippedLatestUserFiles = false;
     for (const entry of chatEntries) {
         const chatMessage = batchedMessages[entry.chatMessageIndex];
         const isLatestUserMessage = entry.chatPrompt === lastNonInjectedMessage && entry.chatPrompt.role === 'user';
@@ -1700,22 +1709,22 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             await inlineMediaAttachment(media);
         }
 
-        const activeFiles = Array.isArray(entry.chatPrompt.files)
-            ? entry.chatPrompt.files.filter(file => isBinaryDocumentAttachment(file) && Boolean(file?.url))
-            : [];
-
-        for (const file of activeFiles) {
-            if (fileInlining) {
+        const fileAttachOutcome = await processMessageFileAttachments({
+            files: entry.chatPrompt.files,
+            fileInlining,
+            mediaInlining: Boolean(settings.media_inlining),
+            isLatestUserMessage,
+            dryRun,
+            attachFile: async (file) => {
                 const attached = await chatMessage.addFile(file, { dryRun });
                 if (attached) {
                     chatMessage.native_parts = null;
                     chatMessage.native_content_blocks = null;
                     chatMessage.responses_output_items = null;
                 }
-            } else if (isLatestUserMessage && !hasBuiltInDocumentExtractor(file)) {
-                skippedLatestUserFiles = true;
-            }
-        }
+                return attached;
+            },
+        });
 
         if (isLatestUserMessage && skippedLatestUserMedia && !dryRun) {
             const warning = !settings.media_inlining
@@ -1725,12 +1734,11 @@ async function populateChatHistory(messages, prompts, chatCompletion, type = nul
             skippedLatestUserMedia = false;
         }
 
-        if (isLatestUserMessage && skippedLatestUserFiles && !dryRun) {
-            const warning = !settings.media_inlining
+        if (fileAttachOutcome.warningReason) {
+            const warning = fileAttachOutcome.warningReason === 'media_inlining_disabled'
                 ? t`Attached document was not sent because "Send inline media" is disabled in the current preset.`
                 : t`Attached document was not sent because the current API source does not support native file attachments for this file type.`;
             toastr.warning(warning, '', { preventDuplicates: true });
-            skippedLatestUserFiles = false;
         }
 
         if (canUseTools && Array.isArray(entry.chatPrompt.invocations) && entry.chatPrompt.invocations.length > 0) {
@@ -5949,75 +5957,22 @@ class Message {
      * @returns {Promise<boolean>} True if the file was attached to the message.
      */
     async addFile(fileMeta, { dryRun = false } = {}) {
-        const meta = typeof fileMeta === 'string' ? { url: fileMeta } : (fileMeta || {});
-        const rawUrl = String(meta.url || meta.file_data || '').trim();
-        if (!rawUrl) {
-            return false;
-        }
-
-        const isData = isDataURL(rawUrl);
-        let fileDataUrl = '';
-        if (isData) {
-            const commaIdx = rawUrl.indexOf(',');
-            if (commaIdx === -1) {
-                return false;
-            }
-            const header = rawUrl.slice(0, commaIdx);
-            const base64Data = rawUrl.slice(commaIdx + 1).trim();
-            if (!base64Data) {
-                return false;
-            }
-            const headerMime = header.match(/data:([^;]+)/i)?.[1]?.trim() || '';
-            const resolvedMime = resolvePersistedDocumentMime(meta, headerMime);
-            fileDataUrl = `data:${resolvedMime};base64,${base64Data}`;
-        } else {
-            try {
-                const fetchUrl = encodeRelativeMediaUrl(rawUrl);
-                const response = await fetch(fetchUrl, { method: 'GET', cache: 'force-cache' });
-                if (!response.ok) {
-                    throw new Error(`HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}`);
-                }
-                const blob = await response.blob();
-                const rawDataUrl = await getBase64Async(blob);
-                const commaIdx = rawDataUrl.indexOf(',');
-                const header = commaIdx !== -1 ? rawDataUrl.slice(0, commaIdx) : '';
-                const base64Data = commaIdx !== -1 ? rawDataUrl.slice(commaIdx + 1).trim() : '';
-                if (!base64Data) {
-                    throw new Error('Empty file payload');
-                }
-                const headerMime = header.match(/data:([^;]+)/i)?.[1]?.trim() || '';
-                const resolvedMime = resolvePersistedDocumentMime(meta, blob.type || headerMime);
-                fileDataUrl = `data:${resolvedMime};base64,${base64Data}`;
-            } catch (error) {
-                const reason = error instanceof Error ? error.message : String(error);
+        const filePart = await resolveInlineFilePart(fileMeta, {
+            dryRun,
+            fetchImpl: fetch,
+            blobToDataUrl: getBase64Async,
+            onLogError: (rawUrl, error) => {
                 console.error(`Failed to load attached file (${rawUrl}):`, error);
-                if (!dryRun) {
-                    toastr.error(t`Failed to load attached file (${rawUrl}): ${reason}`, '', { preventDuplicates: true });
-                }
-                return false;
-            }
-        }
-
-        const explicitName = String(meta.name || meta.filename || '').trim();
-        let filename = explicitName;
-        if (!filename && !isData && !rawUrl.startsWith('blob:')) {
-            const pathOnly = rawUrl.split(/[?#]/, 1)[0];
-            const lastSegment = pathOnly.split('/').pop() || '';
-            try {
-                filename = decodeURIComponent(lastSegment);
-            } catch {
-                filename = lastSegment;
-            }
-        }
-
-        this.content = this.ensureContentIsArray();
-        this.content.push({
-            type: 'file',
-            file: {
-                ...(filename ? { filename } : {}),
-                file_data: fileDataUrl,
+            },
+            onError: ({ rawUrl, reason }) => {
+                toastr.error(t`Failed to load attached file (${rawUrl}): ${reason}`, '', { preventDuplicates: true });
             },
         });
+        if (!filePart) {
+            return false;
+        }
+        this.content = this.ensureContentIsArray();
+        this.content.push(filePart);
         return true;
     }
 
@@ -8093,6 +8048,7 @@ async function saveOpenAIPreset(name, settings, triggerUi = true) {
 }
 
 function initLogitBiasListSortable(list, preset) {
+    ensureSortableHandleClassBatching();
     if (list.sortable('instance') !== undefined) {
         list.sortable('destroy');
     }
@@ -8102,6 +8058,27 @@ function initLogitBiasListSortable(list, preset) {
     list.sortable({
         delay: getSortableDelay(),
         handle: '.drag-handle',
+        helper: (_event, ui) => {
+            const itemEl = ui?.get?.(0) || ui?.[0];
+            const text = itemEl?.querySelector?.('.openai_logit_bias_text')?.value;
+            const value = itemEl?.querySelector?.('.openai_logit_bias_value')?.value;
+            return buildCompactSortableDragHelper(ui, {
+                className: 'logit-bias-drag-helper',
+                title: formatLogitBiasDragTitle(text, value),
+                fallbackTitle: 'Logit Bias',
+            });
+        },
+        appendTo: resolveSortableAppendTarget(list[0]),
+        tolerance: 'pointer',
+        forcePlaceholderSize: false,
+        placeholder: 'logit-bias-sortable-placeholder',
+        cursor: 'grabbing',
+        scroll: true,
+        scrollSensitivity: 60,
+        scrollSpeed: 18,
+        start: (_event, ui) => {
+            styleCompactSortablePlaceholder(ui);
+        },
         stop: function () {
             const order = [];
             list.children().each(function () {
@@ -8149,6 +8126,8 @@ function createNewLogitBiasEntry() {
     const list = $('.openai_logit_bias_list');
     if (list.sortable('instance') === undefined) {
         initLogitBiasListSortable(list, preset);
+    } else {
+        list.sortable('refresh');
     }
     saveSettingsDebounced();
 }
@@ -10245,9 +10224,8 @@ export function isAudioInliningSupported(settings = oai_settings) {
  * @returns {boolean} True if native file inlining is allowed
  */
 export function getFileInlining(settings = oai_settings) {
-    return isFileInliningAllowed({
+    return isOpenAIFileInliningEnabled(settings, {
         mainApi: settings !== oai_settings ? 'openai' : main_api,
-        settings,
     });
 }
 
@@ -11953,6 +11931,37 @@ export function initOpenAI() {
         customConnectionEdited('custom_prompt_post_processing');
         updateFeatureSupportFlags();
         saveSettingsDebounced();
+    });
+
+    const presetFieldFocuser = createExternalFieldFocuser();
+    let isOpeningFunctionCallingSetting = false;
+    $('#prompt_post_processing_open_fc').on('click', async function () {
+        if (isOpeningFunctionCallingSetting) return;
+        const target = document.getElementById('openai_function_calling');
+        if (!target) return;
+
+        isOpeningFunctionCallingSetting = true;
+        try {
+            const leftNavPanel = document.getElementById('left-nav-panel');
+            const wasClosed = Boolean(leftNavPanel?.classList.contains('closedDrawer'));
+            if (wasClosed) {
+                const drawerToggle = $('#ai-config-button > .drawer-toggle');
+                if (drawerToggle.length) {
+                    await doNavbarIconClick.call(drawerToggle);
+                }
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                if (typeof leftNavPanel?.getAnimations === 'function') {
+                    const running = leftNavPanel.getAnimations().filter(anim => anim.playState === 'running');
+                    if (running.length) {
+                        await Promise.allSettled(running.map(anim => anim.finished));
+                    }
+                }
+            }
+            const highlightEl = target.closest('.range-block') || target;
+            presetFieldFocuser.focus(target, { highlightEl, block: 'center' });
+        } finally {
+            isOpeningFunctionCallingSetting = false;
+        }
     });
 
     $('#names_behavior').on('input', function () {

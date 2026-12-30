@@ -1,24 +1,45 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Buffer } from 'node:buffer';
+import { promises as fsPromises } from 'node:fs';
+import path from 'node:path';
 
 import { assertWritable } from '../../storage/read-only-mode.js';
 import { runGatedWrite } from '../../sync/in-progress-gate.js';
 import { resolveOwnerDirectories, resolveOwnerUserRoot } from '../../trash/service.js';
+import { isGitMetadataSegment, resolvePathWithinParent } from '../../util.js';
 import { ByteBoundedLruMap } from '../../util/byte-budget.js';
 import { computeBashExecutionLimits } from '../memory-limits.js';
 
 /**
- * Hydrate omitted `owner.directories` from storage/user directory resolution while
- * leaving explicitly provided values (including invalid ones) untouched.
+ * Hydrate omitted `owner.directories` from storage/user directory resolution and
+ * map `PluginUserOwner` profile fields (`profile.admin`, `profile.storageQuotaBytes`)
+ * to top-level VFS owner fields while leaving explicitly provided values untouched.
  * @template T
  * @param {T} owner
  * @returns {T}
  */
 export function normalizeVfsOwner(owner) {
     if (!owner || typeof owner !== 'object') return owner;
-    if (owner.directories !== undefined) return owner;
-    const directories = resolveOwnerDirectories(owner);
-    return directories ? { ...owner, directories } : owner;
+    const needsDirs = owner.directories === undefined;
+    const directories = needsDirs ? resolveOwnerDirectories(owner) : owner.directories;
+    const hasProfile = Boolean(owner.profile && typeof owner.profile === 'object');
+    const needsIsAdmin = owner.isAdmin === undefined && hasProfile && owner.profile.admin !== undefined;
+    const needsQuota = owner.storageQuotaBytes === undefined && hasProfile && owner.profile.storageQuotaBytes !== undefined;
+
+    if ((!needsDirs || !directories) && !needsIsAdmin && !needsQuota) {
+        return owner;
+    }
+    const next = { ...owner };
+    if (needsDirs && directories) {
+        next.directories = directories;
+    }
+    if (needsIsAdmin) {
+        next.isAdmin = Boolean(owner.profile.admin);
+    }
+    if (needsQuota) {
+        next.storageQuotaBytes = owner.profile.storageQuotaBytes;
+    }
+    return next;
 }
 
 const DEFAULT_EPOCH = new Date(0);
@@ -119,6 +140,98 @@ export function vfsError(code, message) {
     const err = new Error(`${code}: ${message}`);
     err.code = code;
     return err;
+}
+
+/**
+ * Identify benign "missing path" filesystem errors without masking real I/O faults.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isMissingFsError(err) {
+    return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
+}
+
+/**
+ * Reject empty segments, `.`/`..`, dot-prefixed hidden entries, `.git` metadata,
+ * path separators, and NUL bytes when mapping VFS paths onto host directories.
+ * @param {unknown} seg
+ * @returns {boolean}
+ */
+export function isBlockedHostSegment(seg) {
+    if (typeof seg !== 'string' || !seg) return true;
+    if (seg === '.' || seg === '..') return true;
+    if (seg.startsWith('.') || isGitMetadataSegment(seg)) return true;
+    if (/[/\\\0]/.test(seg)) return true;
+    return false;
+}
+
+/**
+ * Resolve `relSegs` asynchronously within an already-realpath-resolved `realRoot`,
+ * enforcing containment across symlinks while rejecting hidden dot-prefixed entries
+ * and `.git` metadata.
+ *
+ * @param {string} realRoot
+ * @param {string[]} relSegs
+ * @returns {Promise<string | null>}
+ */
+export async function resolveSafeWithinRealRoot(realRoot, relSegs) {
+    if (typeof realRoot !== 'string' || !realRoot) return null;
+    if (!Array.isArray(relSegs) || relSegs.some(isBlockedHostSegment)) {
+        return null;
+    }
+
+    const candidate = relSegs.length === 0
+        ? realRoot
+        : resolvePathWithinParent(realRoot, relSegs.join('/'));
+    if (!candidate) return null;
+
+    let realTarget;
+    try {
+        realTarget = await fsPromises.realpath(candidate);
+    } catch (err) {
+        if (isMissingFsError(err)) return null;
+        throw err;
+    }
+
+    if (realTarget !== realRoot && !realTarget.startsWith(`${realRoot}${path.sep}`)) {
+        return null;
+    }
+
+    const resolvedRel = path.relative(realRoot, realTarget);
+    if (resolvedRel) {
+        const resolvedSegs = resolvedRel.split(path.sep).filter(Boolean);
+        if (resolvedSegs.some(isBlockedHostSegment)) {
+            return null;
+        }
+    }
+
+    return realTarget;
+}
+
+/**
+ * Safely resolve `segs` asynchronously within `rootDir`, enforcing realpath
+ * containment even across symlinks while rejecting `.git` metadata and hidden
+ * dot-prefixed segments.
+ *
+ * @param {string} rootDir
+ * @param {string[]} segs
+ * @returns {Promise<string | null>}
+ */
+export async function resolveSafeHostPath(rootDir, segs) {
+    if (typeof rootDir !== 'string' || !rootDir) {
+        return null;
+    }
+    if (!Array.isArray(segs) || segs.some(isBlockedHostSegment)) {
+        return null;
+    }
+    let realRoot;
+    try {
+        realRoot = await fsPromises.realpath(rootDir);
+    } catch (err) {
+        if (isMissingFsError(err)) return null;
+        throw err;
+    }
+    return await resolveSafeWithinRealRoot(realRoot, segs);
 }
 
 /**
@@ -466,19 +579,27 @@ export async function recordVfsMutation(ctx, {
     skipLedger = false,
 }) {
     ctx?.readCache?.clear?.();
+    let ledgerErr = null;
     if (!skipLedger && ctx?.turnLedger && ctx?.turnId) {
-        ctx.turnLedger.recordMutation(ctx.owner, {
-            turnId: ctx.turnId,
-            resourceId,
-            path,
-            label,
-            kind,
-            readBefore: beforeSnapshot,
-            readAfter: afterSnapshot,
-        });
+        try {
+            ctx.turnLedger.recordMutation(ctx.owner, {
+                turnId: ctx.turnId,
+                resourceId,
+                path,
+                label,
+                kind,
+                readBefore: beforeSnapshot,
+                readAfter: afterSnapshot,
+            });
+        } catch (err) {
+            ledgerErr = err;
+        }
     }
     if (event && typeof ctx?.onMutated === 'function') {
         await ctx.onMutated(event);
+    }
+    if (ledgerErr) {
+        throw ledgerErr;
     }
 }
 

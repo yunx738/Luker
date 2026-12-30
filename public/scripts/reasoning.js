@@ -21,6 +21,7 @@ import { isSummaryResourceEntry, readPresetDocument } from './named-resource-rea
 import { hydrateSummaryTemplateList, trackPresetApplication } from './util/preset-hydration.js';
 import { joinReasoningDetailsText } from './lib/reasoning-details.js';
 import { applyCodeBlockWrapSafety } from './lib/code-block-wrap.js';
+import { morphMessageHtml } from './lib/message-dom-morph.js';
 
 /**
  * @typedef {object} ReasoningTemplate
@@ -853,7 +854,7 @@ export class ReasoningHandler {
         if (power_user.stream_fade_in) {
             applyStreamFadeIn(this.messageReasoningContentDom, displayReasoning);
         } else {
-            this.messageReasoningContentDom.innerHTML = displayReasoning;
+            morphMessageHtml(this.messageReasoningContentDom, displayReasoning);
         }
         if (this.state === ReasoningState.Thinking) {
             applyCodeBlockWrapSafety(this.messageReasoningContentDom);
@@ -862,10 +863,14 @@ export class ReasoningHandler {
         }
 
         // Update tooltip for hidden reasoning edit
-        /** @type {HTMLElement} */
+        /** @type {HTMLElement | null} */
         const button = this.messageDom.querySelector('.mes_edit_add_reasoning');
         const isHiddenLikeReasoning = this.state === ReasoningState.Hidden || (hasStoredReasoning && !hasReasoningContent);
-        button.title = isHiddenLikeReasoning ? t`Hidden reasoning - Add reasoning block` : t`Add reasoning block`;
+        const addReasoningTitle = isHiddenLikeReasoning ? t`Hidden reasoning - Add reasoning block` : t`Add reasoning block`;
+        this.messageDom.dataset.addReasoningTitle = addReasoningTitle;
+        if (button) {
+            button.title = addReasoningTitle;
+        }
 
         // Make sure that hidden reasoning headers are collapsed by default, to not show a useless edit button
         if (this.state === ReasoningState.Hidden) {

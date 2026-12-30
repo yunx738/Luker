@@ -1551,18 +1551,23 @@ body .panelControlBar {
     flex-shrink: 0;
 }
 
-/* Defer off-screen layout and paint for historical chat messages while keeping
- * the active tail, animated swipes, search targets, editors, and open action
- * menus uncontained. */
-#chat > .mes:where(:not(.last_mes):not(.slide):not(.chat_tools_match_active)) {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
-}
+/* Defer off-screen layout and paint for historical chat messages only on
+ * engines that support CSS scroll anchoring (overflow-anchor: auto). Without
+ * scroll anchoring (WebKit/iOS), unskipping an unseen message above the
+ * viewport expands it from the 180px intrinsic estimate without compensating
+ * scrollTop, jumping the viewport upward across scrolls, toolbar resizes, and
+ * IME toggles. Keep content-visibility steady across inline edits and action
+ * menu toggles, and exclude the active tail, animated swipes, and search
+ * targets. */
+@supports (overflow-anchor: auto) {
+    #chat {
+        overflow-anchor: auto;
+    }
 
-#chat > .mes:has(.edit_textarea),
-#chat > .mes:has(.reasoning_edit_textarea),
-#chat > .mes:has(.extraMesButtons.visible) {
-    content-visibility: visible;
+    #chat > .mes:where(:not(.last_mes):not(.slide):not(.chat_tools_match_active)) {
+        content-visibility: auto;
+        contain-intrinsic-size: auto 180px;
+    }
 }
 
 #chat .mes.selected {
@@ -6340,8 +6345,8 @@ body:not(.movingUI) .drawer-content.maximized {
 .fillRight {
     /* Positive when the Chat Width is 75% or more, which leaves the side panels too narrow to use, so they go fullscreen like on mobile */
     --fullscreenNavPanels: calc((var(--sheldWidth) - 74.5vw) * 1000);
-    width: max(320px, calc((100vw - var(--sheldWidth) - 2px) /2));
-    width: max(320px, calc((100dvw - var(--sheldWidth) - 2px) /2), min(100dvw, var(--fullscreenNavPanels)));
+    width: calc((100vw - var(--sheldWidth) - 2px) /2);
+    width: max(calc((100dvw - var(--sheldWidth) - 2px) /2), min(100dvw, var(--fullscreenNavPanels)));
     max-height: calc(100vh - var(--topBarBlockSize));
     max-height: calc(100dvh - var(--topBarBlockSize));
     height: 0;
@@ -7527,4 +7532,39 @@ html[data-theme-luminance="light"] .avatar img[src="/img/logo.png"] {
     padding: 2px 8px;
     border-left: 3px solid var(--golden);
     font-size: 0.9em;
+}
+
+.prompt_post_processing_fc_hint {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    margin: 6px 0 4px;
+    padding: 6px 10px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    background-color: var(--black30a);
+    font-size: calc(var(--mainFontSize) * 0.85);
+    line-height: 1.4;
+    color: var(--SmartThemeEmColor);
+}
+
+.prompt_post_processing_fc_hint_body {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    flex: 1 1 200px;
+    min-width: 0;
+}
+
+.prompt_post_processing_fc_hint_body > i {
+    flex-shrink: 0;
+}
+
+.prompt_post_processing_fc_btn {
+    margin: 0;
+    font-size: 1em;
+    flex-shrink: 0;
+    white-space: nowrap;
 }

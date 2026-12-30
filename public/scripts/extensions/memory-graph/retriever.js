@@ -3,7 +3,7 @@
 //
 // RAG recall pipeline for memory-graph.
 // Orchestrates: [optional LLM-rewritten query] → vector pre-filter → per-type
-// bucketing → [optional per-bucket rerank] → merge → trim.
+// bucketing → [optional per-bucket rerank] → per-bucket quota trim → merge → trim.
 //
 // The LLM query rewrite is performed by the caller (injectMemoryPrompts in main.js)
 // and supplied via options.rewrittenQuery — keeping this module pure and unit-testable
@@ -33,6 +33,18 @@ const UNKNOWN_TYPE = '__unknown__';
 
 export function normalizeQueryText(value) {
     return String(value ?? '').replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeScoreThreshold(value, fallback = 0) {
+    if (value === '' || value === null || value === undefined) {
+        return fallback;
+    }
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) {
+        return fallback;
+    }
+    const clamped = Math.max(0, Math.min(1, numeric));
+    return Math.round(clamped * 10000) / 10000;
 }
 
 /**
@@ -153,7 +165,12 @@ async function rerankBucket(query, bucket, rerankProfile, settings, store, signa
                 c.finalScore = s;
             }
         }
-        bucket.sort((a, b) => (b.finalScore ?? 0) - (a.finalScore ?? 0));
+        bucket.sort((a, b) => {
+            const aScored = a.rerankScore !== null && a.rerankScore !== undefined;
+            const bScored = b.rerankScore !== null && b.rerankScore !== undefined;
+            if (aScored !== bScored) return aScored ? -1 : 1;
+            return (b.finalScore ?? 0) - (a.finalScore ?? 0);
+        });
         bucketMeta.rerankApplied = true;
         return bucket;
     } catch (err) {
@@ -176,6 +193,8 @@ async function rerankBucket(query, bucket, rerankProfile, settings, store, signa
  * @param {number} [options.maxResults=15] - Final cap on returned candidates.
  * @param {number} [options.vectorTopK=20] - Vector pre-filter Top-K (auto-lifted
  *   when perTypeK / defaultPerTypeK demand more).
+ * @param {number} [options.scoreThreshold=0] - Minimum vector similarity score
+ *   in [0, 1] (0 disables threshold filtering).
  * @param {boolean} [options.useRerank=false] - Rerank per bucket.
  * @param {object} [options.rerankProfile] - Rerank connection profile (required iff useRerank).
  * @param {string|null} [options.rewrittenQuery] - LLM-rewritten query to use in place of queryText.
@@ -194,6 +213,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
     const {
         maxResults = 15,
         vectorTopK = 20,
+        scoreThreshold = 0,
         useRerank = false,
         rerankProfile = null,
         rewrittenQuery = null,
@@ -202,6 +222,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
         excludeNodeIds = null,
         signal = null,
     } = options;
+    const normalizedThreshold = normalizeScoreThreshold(scoreThreshold, 0);
 
     const excludeSet = excludeNodeIds instanceof Set
         ? excludeNodeIds
@@ -247,6 +268,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
     try {
         vectorHits = await findSimilarNodes(effectiveQuery, store, embeddingProfile, chatId, {
             topK: effectiveTopK,
+            threshold: normalizedThreshold,
             includeVectors: false,
             signal,
         });
@@ -313,7 +335,7 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
     // Bucketing path.
     const buckets = bucketByType(scored, store);
 
-    // Per-bucket vector-order cap, then optional per-bucket rerank.
+    // Per-bucket optional rerank over all vector candidates, then per-bucket quota cap.
     let tRerankTotal = 0;
     const perBucketOrdered = [];
     for (const [type, bucket] of buckets) {
@@ -321,16 +343,16 @@ export async function runRagRecall(store, queryText, chatId, settings, options =
         bucketMeta.vectorHits = bucket.length;
 
         const quota = resolveTypeQuota(type, perTypeK, defaultPerTypeK, maxResults);
-        // Take top-quota by vector score first (bucket already sorted).
-        let capped = bucket.slice(0, quota);
+        let ordered = quota > 0 ? bucket.slice() : [];
 
-        if (useRerank && rerankProfile && capped.length > 0) {
+        if (useRerank && rerankProfile && ordered.length > 0) {
             throwIfAborted(signal, 'RAG recall aborted');
             const tRerank = performance.now();
-            capped = await rerankBucket(effectiveQuery, capped, rerankProfile, settings, store, signal, bucketMeta);
+            ordered = await rerankBucket(effectiveQuery, ordered, rerankProfile, settings, store, signal, bucketMeta);
             tRerankTotal += performance.now() - tRerank;
         }
 
+        const capped = ordered.slice(0, quota);
         bucketMeta.finalCount = capped.length;
         meta.perBucket[type] = bucketMeta;
         if (bucketMeta.rerankApplied) meta.rerankApplied = true;

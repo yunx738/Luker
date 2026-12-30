@@ -33,7 +33,7 @@ Luker 的外掛系統支援執行在瀏覽器中的前端擴展與執行在 Node
 
 ## 啟用後端外掛
 
-後端外掛預設處於停用狀態。在 `config.yaml` 中啟用：
+後端外掛預設處於停用狀態。可在**使用者設定 → 管理面板 → 後端 → 設定 → 擴充功能與外掛 → 伺服端外掛**中開啟**啟用伺服端外掛**，詳見[管理面板](/zh-TW/getting-started/deployment/admin-panel#visual-config-center)，或在 `config.yaml` 中啟用：
 
 ```yaml
 enableServerPlugins: true
@@ -385,8 +385,8 @@ export async function init(router, context) {
   - `runGatedWrite(owner, fn, options?)` 校驗 `owner.directories.root` 後在使用者級讀寫同步鎖下執行自訂寫入回呼，並在成功時觸發髒資料通知，傳入 `{ dirty: false }` 可略過髒資料通知。
 - `context.ai`：
   - 凍結的伺服端 AI 虛擬檔案系統（`LukerVfs`）、輪次變更帳本、三路 `diff3` 無損復原與 WebSocket 瀏覽器頁面橋接門面。所有方法首參均接收 `PluginUserOwner` 並遵守 `syncGate` 與 `isReadOnly()` 護欄：
-    - 輪次生命週期與復原：`beginTurn(owner, { sessionId?, turnId, tabId? })`、`finalizeTurn(owner, { sessionId?, turnId })`（合併本輪淨變更、伺服端持久化快照並回傳行級差異）以及 `revertTurn(owner, { turnId, resourceIds?, tabId? })`（執行三路合併無損復原並廣播瀏覽器端快取即時重新整理）。
-    - 沙箱 VFS 指令與檔案操作：`execBash(owner, { sessionId?, turnId?, tabId?, callId?, command, cwd?, signal? })` 在隔離的 `just-bash` 沙箱中面向掛載的 Luker 虛擬路徑執行指令，`readFile(owner, { sessionId?, turnId?, tabId?, path, offset?, limit?, signal? })`、`editFile(owner, { sessionId?, turnId?, tabId?, path, old_string?, new_string?, replace_all?, edits?, signal? })`、`writeFile(owner, { sessionId?, turnId?, tabId?, path, content?, delete?, signal? })` 讀寫掛載檔案，`deleteSession(owner, { sessionId })` 釋放指定會話的臨時 `/scratch` 工作區。
+    - 輪次生命週期與復原：`beginTurn(owner, { sessionId?, turnId?, tabId?, source? })`、`listTurns(owner)`（回傳輪次中繼資料、來源、復原狀態與輕量變更摘要）、`getTurnSummary(owner, { turnId })`、`finalizeTurn(owner, { sessionId?, turnId })`（合併本輪淨變更、伺服端持久化快照並回傳行級差異）以及 `revertTurn(owner, { turnId, resourceIds?, tabId? })`（執行三路合併無損復原、更新復原狀態並向瀏覽器廣播即時重新整理）。未傳 `turnId` 的持久化虛擬檔案系統寫入會自動建立並提交單步輪次紀錄。
+    - 沙箱 VFS 指令與檔案操作：`execBash(owner, { sessionId?, turnId?, tabId?, callId?, command, cwd?, signal? })` 在隔離的 `just-bash` 沙箱中面向掛載的 Luker 虛擬路徑執行指令，`readFile`、`editFile`、`writeFile`、`statFile`、`listDir`、`moveFile`、`mkdir`、`removeFile`、`readBinary` 與 `writeBinary` 覆蓋文字與二進位讀寫及目錄原語，`deleteSession(owner, { sessionId })` 釋放指定會話的臨時 `/scratch` 工作區。
     - 瀏覽器即時頁面橋接：`requestPageAction(owner, { sessionId?, tabId?, action, params?, signal? })` 將頁面 RPC 動作（`app_snapshot`、`app_interact`、`app_capture`、`app_evaluate`、`prompt_simulate`、`regex_test` 等）轉發至線上瀏覽器分頁；`getActivePageContext(owner, { tabId? }?)` 回傳分頁目前啟用的角色、群組、聊天與預設指標，無線上分頁時回傳 `null`。
 
 ### TypeScript 與 JSDoc 型別宣告
@@ -564,7 +564,7 @@ router.post('/save', async (req, res, next) => {
 
 ### 從管理面板安裝
 
-管理員可在管理面板的「伺服端外掛」分頁從 Git 位址安裝外掛。Luker 將儲存庫克隆到外掛目錄，並在安裝或更新後提示安裝外掛宣告的 npm 依賴。
+管理員可在**使用者設定 → 管理面板 → 後端 → 伺服端外掛**中從 Git 位址安裝外掛。Luker 將儲存庫克隆到外掛目錄，並在安裝或更新後提示安裝外掛宣告的 npm 依賴。
 
 ### 手動安裝
 

@@ -43,7 +43,25 @@ export function createAiPageBridgeHub() {
     /** @type {Map<string, { callId: string, handle: string, tabId: string, ws: import('ws').WebSocket, resolve: Function, signal: AbortSignal | null, onAbort: Function | null }>} */
     const pendingRpcs = new Map();
     /** @type {Set<(info: { handle: string, tabId: string }) => void>} */
+    const connectListeners = new Set();
+    /** @type {Set<(info: { handle: string, tabId: string }) => void>} */
     const disconnectListeners = new Set();
+
+    function addConnectListener(listener) {
+        if (typeof listener !== 'function') return () => {};
+        connectListeners.add(listener);
+        return () => { connectListeners.delete(listener); };
+    }
+
+    function notifyTabConnected(handle, tabId) {
+        for (const listener of connectListeners) {
+            try {
+                listener({ handle, tabId });
+            } catch (err) {
+                console.error('[ai-page-bridge] connect listener error:', err);
+            }
+        }
+    }
 
     function addDisconnectListener(listener) {
         if (typeof listener !== 'function') return () => {};
@@ -225,6 +243,9 @@ export function createAiPageBridgeHub() {
                 context: { ...rawContext, tabId, focusedAt },
                 focusedAt,
             });
+            if (frame.type === 'hello' || !prev || prev.ws !== ws) {
+                notifyTabConnected(handle, tabId);
+            }
             return;
         }
 
@@ -297,6 +318,33 @@ export function createAiPageBridgeHub() {
             type: 'ai_vfs_mutated',
             sourceTabId: sourceTabId ?? null,
             mutations,
+        };
+        const sentSockets = new Set();
+        for (const entry of userTabs.values()) {
+            if (sentSockets.has(entry.ws)) continue;
+            sentSockets.add(entry.ws);
+            sendJson(entry.ws, frame);
+        }
+    }
+
+    /**
+     * Broadcast TurnLedger lifecycle updates (`checkpointed`, `finalized`,
+     * `reverted`) to all connected tabs for `handle`.
+     *
+     * @param {string} handle
+     * @param {{ event: string, turn?: Record<string, any> | null, sourceTabId?: string | null }} payload
+     */
+    function broadcastTurnEvent(handle, { event, turn = null, sourceTabId = null } = {}) {
+        const cleanEvent = String(event || '').trim();
+        if (!cleanEvent) return;
+        const userTabs = tabsByHandle.get(handle);
+        if (!userTabs || userTabs.size === 0) return;
+
+        const frame = {
+            type: 'ai_turn_updated',
+            event: cleanEvent,
+            sourceTabId: sourceTabId ?? null,
+            turn: turn ?? null,
         };
         const sentSockets = new Set();
         for (const entry of userTabs.values()) {
@@ -399,8 +447,10 @@ export function createAiPageBridgeHub() {
         attachSocket,
         getTabContext,
         broadcastMutations,
+        broadcastTurnEvent,
         requestPageAction,
         disconnectUser,
+        addConnectListener,
         addDisconnectListener,
         dispose,
     };

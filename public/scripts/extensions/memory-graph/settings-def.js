@@ -515,7 +515,7 @@ export const MEMORY_SETTINGS_DEF = Object.freeze({
                 { key: 'recallApiPresetName', type: 'connection-profile', label: T('Recall API preset (Connection profile)'), emptyLabel: () => i18n('Follow Background Helper API'), visibleWhen: s => !isRag(s) },
                 { key: 'recallPresetName', type: 'preset-ref', label: T('Recall preset (params + prompt)'), builtin: 'plugin-only', visibleWhen: s => !isRag(s) },
                 { key: 'embeddingProfileId', type: 'connection-profile', profileKind: 'embedding', label: T('Embedding profile'), emptyLabel: () => i18n('Not configured'), visibleWhen: isRag },
-                { key: 'ragUseRerank', type: 'toggle', label: T('Enable rerank'), visibleWhen: isRag },
+                { key: 'ragUseRerank', type: 'toggle', label: T('Enable rerank'), visibleWhen: isRag, help: T('Rerankers may rank context-relevant roleplay memories lower. Compare recall with rerank off and on before keeping it enabled.') },
                 { key: 'rerankProfileId', type: 'connection-profile', profileKind: 'rerank', label: T('Rerank profile'), emptyLabel: () => i18n('Not configured'), visibleWhen: s => isRag(s) && Boolean(s.ragUseRerank) },
                 { key: 'ragUseQueryRewrite', type: 'toggle', label: T('Enable query rewrite (extra LLM call)'), visibleWhen: isRag },
                 { key: 'ragRewriteApiPresetName', type: 'connection-profile', label: T('Query rewrite API preset (Connection profile)'), emptyLabel: () => i18n('Follow Background Helper API'), visibleWhen: s => isRag(s) && Boolean(s.ragUseQueryRewrite) },
@@ -557,6 +557,7 @@ export const MEMORY_SETTINGS_DEF = Object.freeze({
                 { key: 'vectorTopK', type: 'number', label: T('Vector pre-filter Top-K'), min: 5, max: 100, visibleWhen: isRag },
                 { key: 'hybridMaxResults', type: 'number', label: T('Max recall results'), min: 3, max: 50, visibleWhen: isRag },
                 { key: 'ragDefaultPerTypeK', type: 'number', label: T('Default per-type quota'), min: 0, visibleWhen: isRag },
+                { key: 'ragScoreThreshold', type: 'number', label: T('Min similarity threshold (0 = off)'), min: 0, max: 1, step: 0.05, visibleWhen: isRag, help: T('Minimum vector similarity score required for a node to enter RAG recall. Set to 0 to disable filtering — cosine score scales differ across embedding models.') },
                 {
                     key: 'recallInjectPosition',
                     type: 'select',

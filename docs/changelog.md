@@ -1,155 +1,284 @@
+---
+outline: 2
+---
+
 # Changelog
 
 This changelog covers every Luker release, from v1.0.0 to the current development version.
 
 ## Unreleased
 
+<details>
+<summary>Detailed changes</summary>
+
+### Platform
+
+- Fixed on-demand frontend bundle compilation retaining bundler and WebAssembly memory in the main server process by isolating builds into a short-lived subprocess.
+- Fixed clicking Create API Token under Account → API Tokens opening a blank page.
+- Fixed collapsed Impersonate dropdowns rebuilding preset options on unrelated settings saves and prompt title hover effects triggering full-page layout while scrolling the Prompt Manager list.
+- Moved device-local UI state including drawer open and pin states, list pagination, sort and filter views, and temporary caches out of server settings into account-scoped browser storage, and eliminated unintended settings saves and empty settings-update broadcasts.
+- Fixed message patches that merge chat metadata not updating the client metadata snapshot and triggering a subsequent metadata patch conflict.
+- Fixed Firefox bypassing local HTTP cache revalidation for thumbnails and static user images.
+- Changed the default generated thumbnail format to WebP and added the WebP option to the Admin Panel.
+- Added lazy loading to group avatar templates and limited folder preview avatars in the character list to the visible row.
+
+### Workbench
+
+- Backed Workbench Change history with server TurnLedger and Global State alongside live WebSocket synchronization so edits from AI Assistant, `luker-cli`, and MCP clients appear and undo consistently across browsers.
+- Migrated Run Panel and Orchestra Lens run history from browser storage to server Global State for cross-device persistence.
+- Recorded persistent virtual filesystem writes automatically as undoable turns returning `turnId`, grouped recursive directory uploads and multi-edit bash runs automatically, and removed manual transaction begin and commit parameters from `luker-cli` and MCP tool schemas.
+- Fixed virtual filesystem undo coverage for newly created chats, character and chat renames, mixed text and binary CardApp files, and empty Memory Graph edge logs, alongside live browser cache rehydration for Moving UI, character sprites, persona avatars, extension skills, and chat settings deltas.
+- Added automatic `stderr` update notices and `env` version diagnostics in `luker-cli` and MCP when the local CLI is older than the connected server or installed harness skills lag behind the CLI package.
+- Fixed saved PAT origin isolation, loopback multi-user and BasicAuth login fallback, header clearing without re-login, and strict subcommand validation in `luker-cli`.
+- Fixed the Workbench top bar entry hiding top bar icons under custom themes with evenly distributed or layered top bar layouts.
+
+</details>
+
+## v2.11.0-rc.2 (2026-12-29)
+
+### Workbench
+
+- Added global custom HTTP header support for `luker-cli` and the built-in MCP server via CLI flags, environment variables, and origin-scoped configuration with cross-origin redirect protection and reverse-proxy authentication diagnostics.
+
+### Memory Graph
+
+- Fixed legacy Memory Graph data migration running while a chat is still loading and triggering duplicate startup and chat-switch runs.
+
+### Client Apps
+
+- Fixed Android app upgrades failing to start the embedded server when updated runtime files shared the same byte length as the previous version.
+
+**Full Changelog**: https://github.com/funnycups/Luker/compare/v2.11.0-rc.1...v2.11.0-rc.2
+
+## v2.11.0-rc.1 (2026-12-29)
+
+- **CLI, MCP Server & Virtual Filesystem**: Added `luker-cli`, the lightweight standalone `@funnycups/luker-cli` package, a built-in stdio MCP server, and local AI tool skill installation while extending the server virtual filesystem with raw binary transfer, directory operations, multi-user storage quota enforcement, and administrator-only server performance diagnostics for external coding agents and MCP clients.
+- **Personal Access Tokens & Device Authorization**: Added per-user Personal Access Token management under Account → API Tokens alongside RFC 8628 OAuth 2.0 Device Authorization with RFC 8414 discovery and a standalone browser approval page.
+- **Extension Skills & Memory Graph Recall**: Enabled frontend extensions to ship read-only skills projected into the virtual filesystem with built-in Multi-Agent Orchestrator and Memory Graph skills, added live mutation broadcasts for zero-reload extension updates, fixed bucketed RAG reranking order, and added a minimum similarity threshold for Memory Graph RAG recall.
+
+<details>
+<summary>Detailed changes</summary>
+
 ### Documentation
 
-- Rewrote the [Workbench](/advanced/workbench/) guide around unified AI Assistant, relocated [CardApp Studio](/advanced/cardapp/studio) and walkthrough guides under CardApp, updated [Skills](/advanced/skills/management) and recipe walkthroughs, and added state namespace enumeration, Workbench skill scope, server-side AI virtual filesystem, and Workbench agent tool documentation to [Server Plugin Development](/development/server-plugin) and [Extension API Reference](/development/extension-api/).
+- Added the [CLI & MCP Server](/advanced/workbench/cli-and-mcp) guide with Quick Start and external AI integration walkthroughs and the [Device Authorization & Personal Access Tokens](/development/device-auth) guide with API references, and updated the [AI Assistant](/advanced/workbench/ai-assistant), [Memory Graph](/advanced/memory-graph), [Frontend Plugin Development](/development/frontend-plugin), and [Server Plugin Development](/development/server-plugin) documentation.
+- Refreshed the GitHub README feature overview, documentation links, CLI and MCP highlights, and Lens-themed demo previews alongside updated Lens-themed screenshots for the recipe and CardApp walkthrough guides.
+
+### Workbench
+
+- Added the `luker-cli` command-line client, lightweight standalone `@funnycups/luker-cli` npm package, built-in stdio MCP server, and local AI tool skill installer exposing Luker's virtual filesystem, bidirectional local file transfer, live browser interaction, log and performance diagnostics, and three-way non-destructive undo to external coding agents and MCP clients.
+- Extended the server virtual filesystem with raw binary transfer, file metadata queries, directory listing and creation, move, rename, recursive removal, undo turn enumeration, and multi-user storage quota enforcement covering session scratch files, and added user stats, active generation tracking, and administrator-only server performance diagnostics to runtime views.
+
+### Memory Graph
+
+- Fixed bucketed RAG recall applying per-type quotas before reranking instead of reranking each full bucket first.
+- Added a configurable minimum vector similarity threshold for RAG recall.
+- Added a roleplay usage tip on the RAG rerank toggle.
+
+### Skills
+
+- Projected enabled frontend extension skills read-only into the virtual filesystem and skill index for AI Assistant, `luker-cli`, and MCP clients, and bundled built-in extension skills for Multi-Agent Orchestrator and Memory Graph.
+
+### Platform
+
+- Added per-user Personal Access Token management under Account → API Tokens and RFC 8628 OAuth 2.0 Device Authorization with RFC 8414 discovery and a standalone browser approval page.
+- Fixed mobile chat scroll positions jumping upward when dismissing the on-screen keyboard, returning from the background, resizing the viewport, or scrolling history in browsers without scroll anchoring.
+- Fixed a response mismatch with SillyTavern on new solo chat reads that caused third-party extensions inspecting chat loads to treat new chats as failed reads and block saving.
+
+### Extension API
+
+- Supported declaring skill directories in frontend extension manifests with optional extension-skill inclusion in skill listing APIs, and added a virtual filesystem mutation broadcast event enabling subscribed extensions such as Multi-Agent Orchestrator to refresh live state without reloading.
+
+### Server Plugins
+
+- Extended the server plugin AI virtual filesystem API and TypeScript declarations with raw binary read and write, file metadata, directory listing and creation, move and rename, recursive removal, and undo turn listing and summary methods.
+
+### Client Apps
+
+- Fixed embedded Android and HarmonyOS runtimes failing on temporary file operations when the system temporary directory is inaccessible.
+- Fixed embedded mobile servers failing during server plugin Git installs and updates, S3 sync, and Google Translate voice synthesis.
+
+</details>
+
+**Full Changelog**: https://github.com/funnycups/Luker/compare/v2.11.0-beta.2...v2.11.0-rc.1
+
+## v2.11.0-beta.2 (2026-12-28)
+
+- **Unified AI Assistant & Workbench**: Consolidated Q&A, AI Iteration, Completion Preset Assistant, and Character Editor Assistant into AI Assistant with a sandboxed virtual filesystem, live UI sync, inline diffs, cross-reload undo, context compaction, custom tools, file attachments, completion notices, automatic performance diagnostics, and conversation import and export.
+- **Performance, Memory & Load Optimization**: Switched SQLite, MySQL, and PostgreSQL storage for chats, settings, and World Info to incremental records, linked a native core into mobile builds with SQLite as the default for fresh mobile installs, and added memory-budgeted caches, on-demand WebP delivery, off-screen image hibernation, deferred automatic backups, on-demand loading for heavy frontend and backend modules, and drag-and-drop sorting optimizations.
+- **UI, Themes & Authoring Refresh**: Reorganized User Settings by task and separated theme styles from per-role reading typography with font management and live previews, added offline LaTeX math rendering, tool-based multi-draft Impersonate, pinch-to-zoom image previews, Character Card V3 storage and export dialogs, and a visual server config center.
+- **Connections, Models & Multimodal Support**: Added image tool results, native main-chat document attachments, unified custom Base URLs and keyless endpoints across providers, and a synced global Background auxiliary tab while fixing reasoning replay, tool signatures, proxy isolation, and profile switching.
+- **Image Generation Upgrades**: Redesigned Image Generation settings by backend capability, added native resolution tiers alongside NovelAI Diffusion V5 and Precise Reference, and fixed aspect ratio handling, background aborts, and Workbench freezes.
+- **Atomic Storage, Sync & Trash Recovery**: Moved core character, chat, World Info, preset, and theme lifecycle operations to atomic server actions with short-term trash undo, enhanced LAN pairing and keyed sync conflict merging, and resolved database backup, Clean-Up, corrupted data isolation, and sync stall bugs.
+- **Client App Improvements**: Added selectable data directories and stronger background keep-alive for Android Full, exposed iOS Full data in the Files app and USB sharing, and fixed system bar theming, popup windows, back-gesture handling, and authenticated iOS downloads.
+- **World Info, Presets, Security & Upstream Sync**: Tracked SillyTavern 1.20.1, redesigned lorebook binding dialogs, hardened extension, server plugin, session, and outbound network security, and fixed Prompt Manager filter dragging, card-bound preset conflicts, and preset-switch lag.
+
+<details>
+<summary>Detailed changes</summary>
+
+### Documentation
+
+- Overhauled the documentation site with Quick Start and Full Guide reading modes, an interactive Regex Scope Simulator, refreshed screenshots, and legacy route redirects.
+- Added the [Admin Panel](/getting-started/deployment/admin-panel) guide, updated the server configuration reference with cross-links across deployment, migration, diagnostics, and sync guides, and fixed wide Markdown tables overflowing on desktop.
 - Added the [Impersonate](/core/chat/impersonate) guide covering isolated settings, tool-based reply submission, and multi-draft selection.
-- Updated the [Server Plugin Development](/development/server-plugin) guide with World Info, presets, themes, settings, and groups domain service APIs, atomic theme rename, strict secret resolution helpers, skill inspection, and TypeScript declarations.
-- Updated the [Extension API Reference](/development/extension-api/) guides with atomic lifecycle methods for presets, characters, World Info, chats, and themes alongside selector, tag input, undo toast, and task AI assignment primitives.
+- Rewrote the [Workbench](/advanced/workbench/) guide around unified AI Assistant, relocated [CardApp Studio](/advanced/cardapp/studio) and walkthrough guides under CardApp, and updated the [Skills](/advanced/skills/management), [Image Generation](/extensions/image-generation), and recipe walkthrough guides.
+- Updated the [Server Plugin Development](/development/server-plugin) and [Extension API Reference](/development/extension-api/) guides for World Info, presets, themes, settings, groups, font library, short-term trash, server-side AI virtual filesystem, atomic lifecycle methods, popup options, chat integrity and trash lifecycle events, state namespace enumeration, Workbench skill scope, Workbench agent tools, strict secret resolution, skill inspection, character export specifications, UI primitives, and TypeScript declarations.
 
 ### Workbench
 
 - Unified Q&A, AI Iteration, Completion Preset Assistant, and Character Editor Assistant into AI Assistant with live troubleshooting, sandboxed virtual filesystem operations, prompt dry-run simulation, isolated regex testing, live browser UI inspection and interaction, and direct editing across character cards, world books, presets, skills, Memory Graph, Multi-Agent Orchestrator, Image Generation, and persistent states.
+- Covered themes, custom CSS, cross-character and group chat histories, editable chat logs, floor-state commit logs, character creation, renaming, and deletion with Trash-backed undo, atomic global preset and world book renaming, CardApp workspace files, fonts, backgrounds, avatars, sprites, runtime source views, and administrator server configuration through AI Assistant's virtual filesystem and live interface sync.
 - Added immediate live UI refresh, inline collapsible unified diff cards, and cross-reload three-way non-destructive undo for AI Assistant edits with explicit conflict reporting on overlapping manual changes.
 - Added a header context-usage ring, manual context compaction, and automatic proactive or overflow context compaction with expandable summary dividers in AI Assistant.
 - Added Custom tools management under Workbench → Settings with a built-in web search and webpage reader tool, a syntax-highlighted JavaScript editor, and extension-registered agent tools.
 - Added direct AI launch buttons on the Character Card Editor, World Info panel, and OpenAI Preset Manager toolbars alongside guided post-replace world book diff staging and merging in AI Assistant.
 - Simplified background AI routing to per-target overrides, shared Workbench defaults, and global auxiliary settings, removing duplicate model and preset slots from Memory Graph, Multi-Agent Orchestrator, and CardApp Studio while exposing connection profile and generation preset selectors directly in native extension settings when Workbench is disabled.
-- Extended Config snapshot backups to preserve per-target preset overrides, automatically migrating legacy iteration preset bindings and dropping deprecated request-binding fields when importing older Config snapshot backups and Preset Packs.
-- Fixed multi-option segmented controls in Workbench extension settings overflowing narrow mobile containers.
-- Fixed interface lag during frequent UI and settings updates while Workbench or confirmation dialogs are open.
+- Extended Config snapshot backups to preserve per-target preset overrides and Workbench skill settings, automatically migrating legacy iteration preset bindings and dropping deprecated request-binding fields when importing older Config snapshot backups and Preset Packs.
 - Added file attachment support in AI Assistant alongside images, persisting uploaded files per session with branch copying and session cleanup, mounting them read-only in the virtual filesystem for on-demand inspection, and sending supported document files natively when enabled.
-- Added in-app completion notices with one-click session jump-back and optional background system notifications gated by User Settings Generation Complete Notification for AI Assistant and Image Studio.
+- Added in-app completion notices with one-click session jump-back and optional background system notifications controlled by User Settings Generation Complete Notification for AI Assistant and Image Studio.
 - Added automatic cross-platform page performance monitoring with a centered alert dialog for event blocking, sustained long frames, critical memory pressure, and recovered renderer exits, routing directly into a new AI Assistant investigation session with read-only diagnostics, confirmation before edits, and post-fix verification.
-- Refined the built-in AI Assistant prompt to deliver clearer user-facing explanations using visible interface labels while keeping internal implementation details on demand.
 - Persisted intermediate tool execution progress and undo diffs incrementally during AI Assistant, Image Studio, and CardApp Studio runs so follow-up messages continue from saved steps after errors or disconnects.
 - Added conversation export and import for AI Assistant, Image Studio, and CardApp Studio, exporting text-only sessions as JSON and bundling attached files or generated studio images as self-contained ZIP archives.
-- Expanded AI Assistant's virtual filesystem and live interface sync to cover user and built-in themes, custom CSS, cross-character and group chat histories, editable chat logs, floor-state commit logs, character creation and deletion with Trash-backed undo, CardApp workspace files, atomic world book renaming, fonts, backgrounds, avatars, sprites, runtime source views, and administrator server configuration.
+- Stored AI Assistant conversations in global state across chat switches while keeping legacy chat, character, and preset conversations readable in their original context.
+- Passed the active interface language into AI Assistant runtime context and localized performance alert summaries and prefilled launch drafts across languages.
+- Preserved, displayed per turn, and enabled copying of intermediate assistant text produced before tool calls during multi-turn AI Assistant runs and interruptions.
+- Locked Workbench asynchronous actions and AI Assistant fork and edit controls during in-flight writes and sends to prevent duplicate submissions and concurrent write conflicts.
+- Updated the Workbench duplicate preset entry diagnostic rule to trigger only on exact normalized text matches and completed Simplified and Traditional Chinese translations for Memory Graph, Multi-Agent Orchestrator, and Web Search settings in Workbench.
+- Fixed AI Assistant chat scroll unpinning from the bottom during tool step updates, container resizes, and deferred layout while preserving turn DOM nodes across streaming updates.
+- Fixed multi-option segmented controls in Workbench extension settings overflowing narrow mobile containers, interface lag during frequent updates while Workbench or confirmation dialogs are open, and multi-lorebook chat contexts concatenating lorebook lists into a single string.
 
 ### CardApp Studio
 
 - Relocated CardApp Studio into the built-in CardApp extension and unified its AI connection and preset configuration under CardApp settings and Workbench → API & Presets.
+- Enforced character card authoring rules preventing CardApp Studio tools from altering system prompt or post-history instructions, removed fuzzy indentation patch fallbacks in favor of explicit ambiguous-anchor errors, isolated runtime operations to the active character, aborted pending approval and conflict dialogs on stop, displayed initialization diagnostics without stack truncation, and fixed empty repository commit-log queries and floating menu clicks closing immediately.
+- Fixed CardApp Studio edit conflicts failing to rebase against current file content, parsing plain-text conflict resolutions as JSON, and displaying unlocalized conflict dialogs.
+
+### Multi-Agent Orchestrator
+
+- Removed fixed wall-clock timeouts in research loop mode and length truncation on custom tool names, descriptions, and bodies, resolved agent skill visibility along the preset inheritance chain, and fell back to a standalone popup when opening the orchestration run panel with Workbench disabled.
+- Fixed orchestration state load failures clearing cached snapshots, model option load failures failing silently, and the orchestration view overflowing on narrower desktop widths, leaving popovers open when hidden, or desynchronizing when disabled.
+
+### Memory Graph
+
+- Removed count and character caps on Memory Graph recall quotas, keyword and neighborhood searches, and filter-rule AI diagnostics, preserved sparse character-level overrides, and automatically synchronized vector indices after session edits.
+- Fixed Memory Graph load failures returning an empty graph silently, recall debugging parameter mismatches, switching chats failing to abort active recall requests, chat deletion leaving cached memory state behind, and Workbench-dependent AI edit buttons remaining visible when Workbench is disabled.
 
 ### Skills
 
 - Added the dedicated Workbench skill scope isolated from roleplay scopes, shipped bundled Workbench assistant skills manageable in Browse bundled, and added interactive skill chips with Manage skills... under Workbench → Settings.
+- Added HTTP link support, private-address filtering, per-hop redirect validation, and download size limits for skill URL imports, enforced SKILL.md frontmatter name consistency on writes and renames, and removed the default 10-result cap on skill content searches.
 
 ### Image Generation
 
-- Redesigned the Image Generation settings panel to separate pixel budget, resolution tier, and default aspect ratio by backend capability with live dimension previews, natural-language prefix reminders, collapsed classic trigger options, and a Workbench Image Studio top-bar shortcut.
-- Added native resolution tier support for Google AI Gemini 3 and Imagen 4, OpenRouter, and xAI Grok Imagine.
-- Fixed image generation backends ignoring dynamic aspect ratios, distorting dimensions when clamping oversized requests, or exposing unsupported parameters.
+- Redesigned the Image Generation settings panel by backend capability with pixel budgets, native resolution tiers for Google AI Gemini 3, Imagen 4, OpenRouter, and xAI Grok Imagine, default aspect ratios, live dimension previews, natural-language prefix reminders, collapsed classic trigger options, and a Workbench Image Studio top-bar shortcut while fixing ignored dynamic aspect ratios, distorted oversized clamping, and unsupported parameters.
 - Added NovelAI Diffusion V5 support, covering V5 Full, V5 Curated, V5 Full Medium Effort, and multi-image Precise Reference with character, style, and outfit references.
-- Fixed opening Image Generation in Workbench freezing the application or sending repeated ComfyUI workflow requests.
-- Fixed image generation failing or aborting when switching the app to the background before the result finishes returning.
+- Fixed missing ComfyUI workflows falling back silently to the default template and added Basic authentication forwarding and query-parameter encoding for ComfyUI job submission, history polling, and image downloads.
+- Removed prompt truncation on failed AI illustration placeholders, added activity locking and cancellation forwarding to character profile chats, synced dimension displays when toggling NovelAI Anlas protection, and surfaced character profile read errors explicitly.
+- Fixed opening Image Generation in Workbench freezing the application or sending repeated ComfyUI workflow requests, and fixed image generation failing or aborting when switching the app to the background before the result finishes returning.
 
 ### TTS
 
 - Fixed the GPT-SoVITS-Adapter endpoint field failing to populate saved values or persist edits.
+- Fixed script injection risks in TTS voice previews and voice mapping lists, redacted credentials and tokens from TTS debug and save logs, and fixed NPC dialogue attribution skipping completion waits, shifting multi-paragraph utterance indices, and misaligning repeated or reordered lines.
+- Fixed duplicate TTS audio event listeners, cancelled utterances still playing asynchronously, preview audio URL leaks, hanging Kokoro worker requests and fixed initialization timeouts, unknown provider field errors, swallowed Fish Audio server errors, and missing default Google native voice initialization.
 
 ### Platform
 
 - Switched PNG character card storage to single-chunk Character Card V3 format and replaced the export menu with an export dialog supporting PNG and JSON formats, V3, V2-compatible V3, and V2 specifications, and optional character skill bundling.
 - Now tracks SillyTavern 1.20.1.
-- Unified outbound proxy routing across the server, update checks, and Git and npm self-updates, honoring configured request proxies, proxy environment variables, and Windows, macOS, and Linux system proxy and PAC settings.
-- Restored automatic word wrapping for standard message code blocks and added a per-block word-wrap toggle alongside the copy button while keeping oversized single-line blocks horizontally scrollable.
+- Unified outbound proxy routing across the server, update checks, and Git and npm self-updates, honoring configured request proxies, proxy environment variables, and Windows, macOS, and Linux system proxy and PAC settings while strengthening proxy credential redaction in logs and errors.
 - Replaced the raw YAML config page under Account → User management → Server → Config with a categorized visual server config center featuring cross-section search, URL-extracting import domain whitelist management, live reload for common runtime settings, pending-restart tracking, external override indicators, and a Raw YAML editor view.
-- Unified dropdown selectors and World Info keyword tag inputs onto self-developed controls across Workbench, Preset Manager, Connection Profile, World Info, Memory Graph filters, and high-frequency settings panels.
 - Added interactive import domain approval for administrators with one-time or permanent persistence, per-hop redirect whitelist validation, live import whitelist reloading, and clear rejection errors for non-whitelisted URL imports.
 - Reorganized the User Settings drawer into task-based category panels with responsive sidebar and tab navigation, persistent setting descriptions, collapsible more-options sections, environment-aware control filtering, and cross-category search.
-- Separated theme style files, per-theme layout and typography overrides, and global appearance preferences in User Settings, with read-only built-in theme controls, unified theme style draft saving, and a dedicated Movable UI Panels section.
-- Unified Connection Profile editing under explicit save across native API controls and Advanced options, adding an unsaved-changes indicator and a confirmation prompt before switching profiles with unsaved edits.
+- Unified dropdown selectors and World Info keyword tag inputs onto self-developed controls across Workbench, Preset Manager, Connection Profile, World Info, Memory Graph filters, and high-frequency settings panels.
 - Updated Impersonate to submit replies through tool calls and open a draft picker modal with optional labels, fill, and fill-and-send actions when multiple candidates are returned.
 - Added the Scroll to start of new messages option under User Settings to align new replies and swipes to the start of the message.
-- Bundled built-in frontend scripts and static assets for cached reuse, consolidated extension discovery, parallelized extension asset prefetching, and deferred legacy selector compatibility assets to on-demand loading while preserving extension load order.
+- Added offline LaTeX math rendering across chat messages and AI Assistant, upgraded AI Assistant to full Markdown rendering with nested formatting, syntax-highlighted code blocks, blockquotes, and tables, and added collapsible details rendering to the in-app What's New and Update Center modals.
+- Restored automatic word wrapping for standard message code blocks and added a per-block word-wrap toggle alongside the copy button while keeping oversized single-line blocks horizontally scrollable.
 - Unified native popup styling with Workbench and migrated What's New, Update Center, onboarding, and Web Search confirmation modals onto the native popup.
 - Added continuous pinch-to-zoom, wheel zoom, and zoomed panning to chat image and AI illustration previews, and opened run-panel images in a viewport-fitted in-page zoomable viewer.
-- Updated the Chat Completion preset panel so the preset selector spans a full row with action buttons placed below.
-- Fixed pressing Enter during IME composition confirming tag or input widgets prematurely, Escape closing parent modals ahead of top-layer popovers, and closed dialogs leaving orphaned autocomplete menus.
-- Fixed hidden and collapsed extension settings panels triggering synchronous DOM refreshes and layout reflows when switching API connections or presets.
-- Fixed frame drops when opening the Character Management drawer and deferred background and persona thumbnail list rendering until their panels open.
-- Fixed redundant startup requests for World Info lists, user avatars, recent chats, and reasoning templates, as well as unintended Quick Reply and settings saves triggered during boot.
-- Fixed server crashes when a generation or upstream request is cancelled before the request is sent.
-- Fixed regular chat saves interrupting active reply recovery, multi-turn auto-continues and long tool calls colliding with background reply saving, and reconnects racing with in-progress saves.
-- Fixed generation cancellations before request dispatch not reaching the server, cancellations during saving disagreeing with disk state, retried jobs receiving stale reply data from prior attempts, and validation errors or evicted jobs triggering retry loops.
-- Fixed linked images in the run panel and chat interface brightening excessively on touch or hover.
-- Fixed pinned sidebars synced from desktop remaining open and obscuring other top-bar panels on mobile, narrow viewports, or full-width drawer layouts.
-- Fixed newly detected extensions failing to move and the last previously saved extension failing to move down in Hook Order after saving a custom order.
-- Fixed generation requests bypassing WebSocket delivery when extensions or scripts intercept network requests during startup or through hidden frames.
-- Fixed diagnostics exports truncating browser frontend logs.
-- Fixed World Info books storing duplicate original character-book snapshots on import and read.
-- Fixed opening and editing a World Info entry overwriting untouched selective, memo, probability, role, and timed-effect fields.
-- Fixed severe mobile UI freezes and repeated layout reflows during window resizing, hidden run-panel timers, and active status pill updates.
-- Fixed Docker container upgrades retaining stale Git build metadata and reporting outdated commits.
-- Blocked HTTP access to dot-prefixed hidden files and directories inside third-party extensions.
-- Restricted unauthenticated static access in multi-user mode to login page assets and unified third-party extension serving behind login authentication.
-- Added offline LaTeX math rendering across chat messages and AI Assistant, and upgraded AI Assistant to full Markdown rendering with nested formatting, syntax-highlighted code blocks, blockquotes, and tables.
+- Blocked symbolic links during third-party extension installation, updates, branch switches, and static serving alongside dot-prefixed hidden files, restricted unauthenticated static access in multi-user mode to login page assets, moved global extensions behind login authentication, and required valid session versions for password-protected accounts.
+- Expanded outbound private-address filtering coverage and wired it into the CORS proxy, fixed private-address whitelists being ignored or misapplied when filtering is disabled, in local auto mode, or behind proxies, allowed transparent-proxy Fake-IP ranges and NAT64-mapped public addresses, and skipped local DNS preflight when routing through forward proxies to preserve original hostnames.
+- Invalidated existing sessions on other devices after password changes or recovery, bound account reset and recovery codes to account creation time, disabled background sync and cleared pending codes when disabling accounts, switched authentication comparisons to constant time with log-injection filtering, and tightened URL import site matching, avatar validation, and remote extension update checks.
+- Bundled built-in frontend scripts, head stylesheets, and static assets for cached reuse, consolidated extension discovery, parallelized extension asset prefetching, deferred legacy selector compatibility assets, collapsed settings drawers, message edit buttons, KaTeX, rare syntax-highlighting grammars, image zoom and cropping scripts, Workbench, TTS providers, Image Studio, and secondary extension runtimes until first use, narrowed global page observers, released World Info entry DOM nodes on drawer close, loaded only the active core locale at startup, and optimized long-chat progressive rendering, off-screen message isolation, and over-budget streaming frame throttling.
+- Deferred loading of heavy backend dependencies and low-frequency routes until first use, bundled mobile server code with per-target runtime pruning, moved mobile bootstrap logging to asynchronous writes with V8 compile caching, skipped compression on non-immutable direct loopback responses, and omitted chat metadata from active generation recovery queries.
+- Added a cross-platform C++20 native core linked into mobile builds with embedded SQLite, SIMD JSONL chat parsing and search, native PNG, JPEG, and WebP image encoding and decoding with character card chunk handling, native BPE and SentencePiece tokenization, and native S3 sync verification and Git object reads, defaulting fresh mobile installs to SQLite storage.
+- Added transparent on-the-fly WebP negotiation and discrete width resizing for static user images and thumbnails with strong ETag validation, added off-screen chat image bitmap hibernation and immediate lightbox image release, and revoked replaced background thumbnail object URLs.
 - Derived in-memory budgets for Request Inspector, console log capture, delivery task replay, shared character card caches, JSON and SQLite document caches, idempotency snapshots, ComfyUI object info, and world list metadata from the effective process memory ceiling, merged duplicate backend console log buffers into a single store, and defaulted `requestInspector.byteBudgetBytes` and `performance.memoryCacheCapacity` to `auto`.
-- Deferred automatic chat backup loading and serialization until the throttle interval fires, skipped writes identical to the latest backup, raised the default `backups.chat.throttleInterval` to `600000` ms, and stopped chat state updates from triggering full chat backups.
-- Switched SQLite, MySQL, and PostgreSQL storage for chats, settings, and World Info to incremental record storage that reads and writes only changed messages, setting sections, or world entries, with automatic database upgrades and legacy backup restore support.
-- Merged built-in head stylesheets into immutable bundles, deferred collapsed settings drawer selector enhancement alongside Workbench, TTS provider, and Image Generation studio module loading, and optimized long-chat progressive rendering, off-screen message isolation, and over-budget streaming frame throttling.
-- Deferred loading of heavy backend dependencies and low-frequency routes until first use, bundled mobile server code with per-target runtime pruning, moved mobile bootstrap logging to asynchronous writes with V8 compile caching, and skipped compression on non-immutable direct loopback responses.
-- Added a cross-platform C++20 native core linked into mobile builds with embedded SQLite, SIMD JSONL chat parsing and search, native PNG, JPEG, and WebP image processing with character card chunk handling, native BPE and SentencePiece tokenization, and native S3 sync verification and Git object reads, defaulting fresh mobile installs to SQLite storage.
+- Deferred automatic chat backup loading and serialization until the throttle interval fires, skipped writes identical to the latest backup, raised the default `backups.chat.throttleInterval` to 600000 ms, and stopped chat state updates from triggering full chat backups.
+- Optimized drag-and-drop sorting in Quick Reply, Tag Management, and Logit Bias lists with compact drag previews, thin drop indicators, and batched handle initialization.
+- Preserved stable chat integrity identifiers across regular message and metadata writes while guarding concurrent edits with targeted patch assertions and per-user file transaction serialization.
+- Fixed character-dedicated personas being ignored by World Info filters and binding guards, slash command completion and variable helpers, persona search, message avatar locking, and chat avatar previews, and allowed deleting dedicated personas when their avatar file is missing.
+- Hardened message variable operation logs against prototype pollution, fixed nested-path arithmetic and array push or pop macro parsing, and fixed live editing drops and cross-chat overwrites in the per-message variable operations panel.
+- Fixed smooth streaming splitting multi-code-unit characters like emoji, duplicating one-shot finish or usage or tool or reasoning metadata, and mis-handling OpenAI Responses streaming events or simultaneous reasoning and text chunks.
+- Fixed macros corrupting booleans, objects, large integers, and leading-zero numeric strings as well as <span v-pre>`{{each}}`</span> ignoring scoped variables.
+- Fixed solo and group chat switching races, renaming or merging and splitting chats before flushing pending edits or without updating group chat lists, deleting a group member failing to return to the group view, and creating or switching into groups aborting unexpectedly.
+- Redacted API keys in active secret summaries, input autocomplete suggestions, and slash command completions while fixing secret slash commands on first write, custom sources, and missing targets.
+- Fixed translation, Quick Reply, Character Expressions, Data Bank attachments, and vector retrieval clearing existing content or settings on failure, skipping persistence, or hiding errors, and fixed speech-to-text errors leaving temporary audio files behind and tokenizer failures hanging forever.
+- Fixed run-panel live refreshes resetting expanded blocks and scroll positions, extension toggles and updates failing without rollback or error notices, server async startup exiting early, and invalid server config hot-reloads corrupting cached configuration.
+- Fixed mobile keyboard resize collapsing chat scroll positions, mobile back gestures failing to close top-layer dialogs and popovers in stack order, and tapping outside the left chat options menu failing to dismiss it.
+- Fixed pressing Enter during IME composition confirming inputs prematurely, Escape closing parent modals ahead of inner popovers or code editors, closed dialogs leaving orphaned autocomplete menus, and fallback clipboard copying failing inside native dialogs.
+- Fixed hidden and collapsed extension settings panels triggering synchronous DOM refreshes and layout reflows when switching API connections or presets, frame drops when opening the Character Management drawer, and eager Background and Persona thumbnail rendering.
+- Fixed redundant startup requests for World Info lists, user avatars, recent chats, and reasoning templates, as well as unintended Quick Reply and settings saves triggered during boot.
+- Fixed server crashes when a generation or upstream request is cancelled before the request is sent, WebSocket terminal stream errors being masked as generic network failures, regular chat saves interrupting active reply recovery, multi-turn auto-continues and long tool calls colliding with background reply saving, and generation cancellations racing with request dispatch, retries, or saving.
+- Fixed linked images in the run panel and chat interface brightening excessively on touch or hover, pinned sidebars synced from desktop obscuring top-bar panels on mobile or full-width drawer layouts, and side navigation panels overflowing on narrower desktop viewports.
+- Fixed newly detected extensions failing to move and the last previously saved extension failing to move down in Hook Order after saving a custom order, generation requests bypassing WebSocket delivery when extensions or scripts intercept startup requests, and diagnostics exports truncating browser frontend logs.
+- Fixed severe mobile UI freezes and repeated layout reflows during window resizing, hidden run-panel timers, and active status pill updates, Docker container upgrades retaining stale Git build metadata and reporting outdated commits, and page freezes or browser out-of-memory crashes when loading or saving large settings, chats, or World Info.
 
 ### Connections & Models
 
 - Added support for tool results carrying image content across Claude, Gemini, OpenAI Responses, OpenAI-compatible providers, and plain-text tool calling, with image preview rendering in Request Inspector.
+- Added native document attachment support for PDF, Office, OpenDocument, RTF, and EPUB files in main chat, sending original files directly across Claude, Gemini, OpenAI Responses, and OpenAI-compatible protocols when Send inline media is enabled.
 - Added support for selecting a saved API key per request across backend status, credits, model listing, captioning, media, and search endpoints, rejecting missing or deleted key IDs explicitly.
-- Added a dedicated Background auxiliary tab to Connection Profile for managing the global auxiliary model and feature preset in real-time sync with Workbench.
-- Updated TTS attribution, slow-regex AI diagnosis, and Image Generation prompt, studio, and character profile agent tasks to inherit the global auxiliary model and preset when their own slots are left empty.
+- Added a dedicated Background auxiliary tab to Connection Profile for managing the global auxiliary model and feature preset in real-time sync with Workbench, and updated TTS attribution, slow-regex AI diagnosis, and Image Generation prompt, studio, and character profile agent tasks to inherit it when their own slots are left empty.
+- Unified Connection Profile editing under explicit save across native API controls and Advanced options, adding an unsaved-changes indicator and a confirmation prompt before switching profiles with unsaved edits.
+- Redesigned the Connection Profile creation dialog and details view with a structured summary card, collapsible provider-filtered non-default settings, full-height mobile name input, and clean default names.
 - Changed the default API to Chat Completion with Custom (OpenAI-compatible) as the default source.
 - Separated legacy reverse proxy routing from Base URL routing, preserving existing proxy paths, proxy credentials, and unmigrated connection profiles.
-- Unified Base URL overrides and keyless custom endpoint support across cloud Chat Completion, Image Captioning, and Image Generation sources, and removed the discontinued CometAPI provider.
-- Fixed Image Captioning vision model list requests for Mistral, xAI, and Moonshot ignoring custom Base URLs, reverse proxies, and per-request saved API keys.
-- Fixed OpenAI and Google video generation aborting prematurely or ignoring custom endpoints, and forwarded configured custom headers on local text completion backend requests.
-- Removed the fixed timer timeout from embedding requests.
-- Redesigned the Connection Profile creation dialog and details view with a structured summary card, collapsible provider-filtered non-default settings, full-height mobile name input, and clean default names.
-- Fixed secret labels displaying raw API keys or service account keys when key exposure is enabled.
-- Added custom Base URL and keyless endpoint support across vector embedding and rerank providers, and surfaced vector index errors directly instead of deleting existing indices.
-- Fixed renaming or deleting connection profiles and chat completion presets leaving stale references across Workbench, Connection Profile, Impersonate, Memory Graph, Multi-Agent Orchestrator, CardApp, Image Generation, Web Search, Vector Storage, and TTS.
-- Fixed switching connection profiles sending previous credentials or custom headers to the new host, switching Embedding or Rerank sources carrying over old keys, and named profile requests losing their assigned secret.
+- Unified Base URL overrides and keyless custom endpoint support across cloud Chat Completion, Image Captioning, Image Generation, and vector embedding and rerank providers, removed the discontinued CometAPI provider, removed the fixed timer timeout from embedding requests, and surfaced vector index errors directly while preserving existing indices.
+- Lifted official-endpoint model capability and tool-calling restrictions when using custom Base URLs or reverse proxies, removed model-name and metadata gating for inline media, enabled plain-text function calling across all chat completion sources, and added tool-calling support for Perplexity.
+- Removed the saved-URL restriction when fetching models from unsaved custom endpoints while skipping server-stored API keys if custom headers already supply authorization, enabled redirect following and unified proxy routing for draft model probes, and fixed server secret read errors clearing client secret state.
+- Added a hint under Prompt Post-Processing in the API Connection panel explaining that function calling is decoupled and providing a button that jumps to Enable function calling in the preset panel.
+- Added strict DNS validation for dynamically constructed Azure TTS and Chutes upstream subdomains, and masked custom-endpoint API key inputs in Embedding and Rerank connection profiles.
 - Added connection profile support for Vertex AI, Azure OpenAI, Workers AI, NanoGPT, MiniMax, SiliconFlow, and Pollinations model and endpoint fields, resetting omitted fields and isolating quiet requests from main-chat stopping strings.
-- Fixed connection profile toggles overwriting unsaved panel edits, failed switches leaving partial settings applied, extension requests skipping retries and macro substitution, and missing or incompatible profile names silently falling back to the main chat connection.
-- Removed model-name and metadata gating for inline media, sending enabled image, video, and audio attachments according to active API source format support.
-- Fixed proxy connections stripping explicit reasoning effort, Bedrock dot-prefixed and newer models falling back to restricted capability defaults, and Claude reasoning summary display flags inverting between automatic and explicit effort modes.
-- Fixed standalone tool-calling turns dropping native reasoning and replay data, consecutive tool turns collapsing together, prompt budget checks diverging from inserted tool messages, and OpenRouter stripping non-Gemini tool signatures.
-- Fixed internal reasoning fields leaking to unsupported upstream providers, non-streaming replies dropping reasoning blocks or images across multiple sources, and Cohere, AI21, and Mistral tool or multimodal messages alongside OpenAI Responses roles, speaker prefixes, and mid-chat system prompts converting incorrectly.
-- Unified chain-of-thought extraction and signature replay across OpenAI-compatible and OpenRouter models, and reconciled native protocol blocks after prompt hooks modify messages.
-- Lifted official-endpoint model capability and tool-calling restrictions when using custom Base URLs or reverse proxies, enabled plain-text function calling across all chat completion sources, and added tool-calling support for Perplexity.
-- Fixed fetched models in Embedding and Rerank connection profiles failing to expand from the model input and replaced the native suggestion list with a searchable dropdown picker.
-- Added native document attachment support for PDF, Office, OpenDocument, RTF, and EPUB files in main chat, sending original files directly across Claude, Gemini, OpenAI Responses, and OpenAI-compatible protocols when Send inline media is enabled.
+- Isolated extension and preset-override chat completion requests from main-chat Logit Bias caches, tokenizers, tool capability checks, inline media flags, and image compression thresholds while lifting multi-candidate limits on custom endpoints.
+- Fixed renaming connection profiles and chat completion presets leaving stale cross-module references and deleting Embedding or Rerank profiles leaving dangling bindings, while retaining missing chat profile or preset names for explicit indicators and errors on deletion.
+- Fixed switching connection profiles sending previous credentials or custom headers to the new host, switching Embedding or Rerank sources carrying over old keys, named profile requests losing their assigned secret, failed switches leaving partial settings applied, extension requests skipping retries and macro substitution, and missing or incompatible profile names silently falling back to the main chat connection.
+- Fixed Image Captioning vision model list requests for Mistral, xAI, and Moonshot ignoring custom Base URLs, reverse proxies, and per-request saved API keys, as well as Chutes and Workers AI ignoring per-request saved API keys.
+- Fixed OpenAI, Google, and Z.AI video generation aborting prematurely or ignoring custom endpoints, forwarded configured custom headers on local text completion backend requests, and stopped client disconnects from aborting Kobold and KoboldCpp text completions.
+- Fixed `/model` and manual model selection failing before remote model lists finish loading, added Azure OpenAI support to `/model`, and fixed non-custom chat completion connection tests omitting custom headers or rejecting header-only authentication.
+- Fixed secret labels displaying raw API keys or service account keys when key exposure is enabled, and replaced the Embedding and Rerank fetched model suggestion list with a searchable dropdown picker.
+- Fixed proxy connections stripping explicit reasoning effort, Bedrock dot-prefixed and newer models falling back to restricted capability defaults, and Claude reasoning summary display flags differing between automatic and explicit effort modes.
+- Fixed standalone tool-calling turns dropping native reasoning and replay data, consecutive tool turns collapsing together, prompt budget checks diverging from inserted tool messages, OpenRouter stripping non-Gemini tool signatures, Claude message merging breaking thinking-block ordering or tool-result placement, and plain-text tool calling corrupting multimodal arrays or losing reasoning replay during format retries.
+- Unified streaming chain-of-thought extraction across OpenAI-compatible and OpenRouter models alongside cross-protocol reasoning and signature replay, native speaker-prefix block replay, and prompt-hook reconciliation across Claude, Gemini, OpenAI Responses, OpenRouter, and OpenAI-compatible sources.
+- Fixed internal reasoning fields leaking to unsupported upstream providers, non-streaming replies dropping reasoning blocks or images across multiple sources, appended assistant prompts retaining stale native reasoning signatures, Google AI and Vertex AI omitting URL encoding for keys and project IDs, OpenRouter fetching model catalogs unnecessarily when prompt caching is off, WebLLM and KoboldCpp batch embeddings duplicating inputs, and Cohere, AI21, Mistral, and OpenAI Responses tool or multimodal conversion issues.
 
 ### World Info
 
 - Redesigned character primary and additional, chat, and persona lorebook binding dialogs with searchable selection, inline lorebook creation, role swapping, and missing-book indicators.
-- Fixed importing and saving World Info and presets whose names end with periods, normalized unsupported filename characters in embedded character card lorebooks, and surfaced server error details when saving or importing World Info fails.
-- Fixed character filter rules remaining uninitialized when converting embedded character lorebooks or loading World Info in batches.
-- Fixed World Info custom-sort drag handles being hidden on mobile and narrow viewports and wrapping onto a separate line on narrow desktop screens.
+- Fixed importing and saving World Info, presets, and chats whose names end with periods, normalized unsupported filename characters in embedded character card lorebooks, and surfaced server error details when saving or importing World Info fails.
+- Fixed World Info books with leading or trailing whitespace in their names returning empty reads or leaving stale cache entries after deletion, and fixed World Info books storing duplicate original character-book snapshots on import, read, and save.
+- Fixed opening and editing a World Info entry overwriting untouched selective, memo, probability, role, and timed-effect fields, and fixed character filter rules remaining uninitialized when converting embedded character lorebooks or loading World Info in batches.
+- Fixed World Info entry UID 0 failing to show activation tracking, fixed settings reloads duplicating listeners or leaving stale snapshot caches, and fixed custom-sort drag handles hiding on narrow screens, wrapping onto a new line, or jumping entries to the top or bottom when clicked.
 
 ### Presets
 
-- Fixed dragging a prompt while filtering in Prompt Manager removing unmatched prompt entries and clearing prompt groups.
-- Fixed Prompt Manager batch edit hiding the search bar while still applying active search filters and automatically selecting hidden entries between non-contiguous matches.
-- Fixed presets with leading, trailing, or repeated spaces in their names failing to load and preset reads failing when interrupted by concurrent cache invalidation.
-- Fixed UI lag when switching presets by eliminating duplicate Prompt Manager renders, synchronous layout reflows, and hidden Regex panel refreshes while optimizing drag initialization and caching SQLite preset reads.
-- Fixed background Prompt Manager refreshes cancelling drag gestures during the press-and-hold delay before dragging starts.
+- Updated the Chat Completion preset panel so the preset selector spans a full row with action buttons placed below.
 - Updated default preset restoration to overwrite only the preset document atomically while preserving preset states, preset skills, and preset group assignments.
 - Updated the built-in plugin-only and agent-director presets to default to a 1,000,000-token context limit and a 65,535-token maximum response length.
-- Fixed active character-bound presets blocking deletion of same-named global presets, exporting character preset contents instead of global presets, reselecting character presets after restoring defaults, and allowing same-named character presets to bypass regex script authorization.
-- Fixed edits to character-bound presets being lost or written to another character when switching characters or presets within the save debounce window.
-- Fixed character-bound preset states using storage-incompatible keys and leaving orphaned records when presets or characters are renamed or deleted.
-- Fixed lazy-loaded presets issuing repeated synchronous requests and non-OpenAI background preloading desynchronizing preset dropdown values or restoring deleted presets.
+- Allowed non-default ports in preset URL imports under unified private-address whitelist checks.
+- Fixed dragging a prompt while filtering in Prompt Manager removing unmatched entries and clearing groups, batch edit hiding the search bar or selecting hidden entries across non-contiguous matches or collapsed groups, protected prompts being altered in bulk actions, empty subgroups failing to render, and background refreshes cancelling drag gestures during press-and-hold.
+- Fixed presets with leading, trailing, or repeated spaces in their names failing to load, and fixed UI lag when switching presets by eliminating duplicate Prompt Manager renders, synchronous layout reflows, and hidden Regex panel refreshes while optimizing drag initialization and caching SQLite preset reads.
+- Fixed active character-bound presets blocking deletion of same-named global presets, exporting character preset contents instead of global presets, reselecting character presets after restoring defaults, losing or miswriting edits during rapid switching, leaving orphaned or storage-incompatible state records, bypassing regex script authorization, and failing to resolve cleanly in `/preset`, preset-linked World Info, background tasks, and extensions.
+- Fixed lazy-loaded presets losing slots on rename or issuing repeated synchronous requests, concurrent built-in preset loads aborting sibling callers, KoboldAI and NovelAI preset load failures skipping UI rollback, preset renames migrating regex and skill authorizations before confirmation, and non-OpenAI background preloading desynchronizing preset dropdown values or restoring deleted presets.
 
 ### Regex
 
-- Added a live performance warning in the Regex Editor when Alter Chat Display and Alter Outgoing Prompt are checked together on overlapping message types, advising users to rewrite messages directly unless the original text must be preserved.
+- Added a live performance warning in the Regex Editor when Alter Chat Display and Alter Outgoing Prompt are checked together on overlapping message types, advising users to rewrite messages directly unless the original text must be preserved, and fixed regex preset change detection missing preset-level script count changes.
 
 ### Themes
 
+- Separated theme style files, per-theme layout and typography overrides, and global appearance preferences in User Settings, with read-only built-in theme controls, unified theme style draft saving, and a dedicated Movable UI Panels section.
 - Added All, Assistant, and User reading tabs under User Settings → Appearance & Reading → Reading & Appearance for per-role reading font and typography overrides, strengthened chat reading override precedence, and fixed base line height compression when enlarging reading font size.
 - Added Manage Fonts under Reading & Appearance for uploading local WOFF2, WOFF, TTF, and OTF font files and importing sanitized online font stylesheets or direct font links with automatic cross-device sync.
 - Added a live dual-message reading preview card in Reading & Appearance that updates user and assistant font and typography overrides in real time.
@@ -162,52 +291,72 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 ### Search Tools
 
 - Surfaced an explicit fallback warning in webpage visit results when Jina Reader extraction fails and falls back to direct HTML fetching.
+- Removed the hardcoded result-count cap on backend web search endpoints and the default character cap on webpage visits, lifted hardcoded port and hostname blocks in favor of unified private-address whitelist validation while rejecting embedded credentials, fixed search-state load failures clearing World Info, and wired cancellation through search and webpage visit tools.
 
 ### Storage & Sync
 
-- Fixed S3 sync failing to reach endpoints on Android and bypassing configured system or request proxies.
-- Added word-code pairing, QR code scanning and image import, automatic multi-address probing preferring local physical interfaces over VPN tunnels, optional device names, and camera permissions across desktop and mobile apps for LAN sync.
-- Updated LAN sync to activate the managed protocol listener when the main server binds only to loopback and to exempt authenticated direct private-LAN sync traffic from IP and host whitelists.
+- Switched SQLite, MySQL, and PostgreSQL storage for chats, settings, and World Info to incremental record storage that reads and writes only changed messages, setting sections, or world entries, with automatic database upgrades and legacy backup restore support.
 - Moved deletion and undo for characters, chats, groups, World Info, presets, themes, and Quick Reply sets to server-side atomic operations with short-term trash recovery, extending undo support to group deletion, cleaned-up media files, Quick Reply items, regex scripts and presets, and discarded character-bound presets.
-- Consolidated character, chat, Quick Reply set, and custom theme rename, bulk favorite and duplicate, chat branching and checkpoints, solo-to-group conversion, local avatar and background copy, and bulk attachment deletion into atomic server operations with incremental UI updates.
+- Consolidated character, chat, World Info, preset, Quick Reply set, and custom theme rename, bulk favorite and duplicate, chat branching and checkpoints, solo-to-group conversion, local avatar and background copy, and bulk attachment deletion into atomic server operations with incremental UI updates.
+- Isolated corrupted chats, presets, World Info books, settings, and state records so single unreadable files no longer break listings, search, or silent overwrites, blocked symlink deletion in user image directories, and added permanent-delete confirmation when unreadable items cannot enter Trash.
+- Added word-code pairing with attempt lockout, QR code scanning and image import, automatic multi-address probing preferring local physical interfaces over VPN tunnels, optional device names, in-flight pairing cancellation, and camera permissions across desktop and mobile apps for LAN sync.
+- Updated LAN sync to activate the managed protocol listener when the main server binds only to loopback and to exempt authenticated direct private-LAN sync and migration traffic from IP and host whitelists.
+- Hardened LAN sync pairing against account enumeration and tightened sync token and route scope validation, fixed incoming sync requests overwriting configured domain or reverse-proxy peer addresses with raw socket IPs, fixed sync cache invalidations being dropped during active generation, and fixed unreadable floor-state commit logs being overwritten as empty logs.
 - Deduplicated retried write requests and unified read-only storage write blocking, fixing spurious deletion errors caused by mobile browsers automatically retrying requests after returning from the background.
-- Added cancellation support for in-flight LAN pairing requests.
-- Fixed severe startup stalls and high server memory usage on Android when loading large settings files.
-- Grouped settings, core character fields, and startup resource listings for incremental cache reuse while isolating large built-in and third-party extension data, separated preset extension data from core parameters, and added memory-bounded settings caching for SQLite.
+- Fixed severe startup stalls and high server memory usage across filesystem storage modes when loading large settings files, grouped settings, core character fields, and startup resource listings for incremental cache reuse while isolating large extension data, separated preset extension data from core parameters, and added memory-bounded settings caching for SQLite.
 - Fixed same-mode database backup and restore ignoring category selections and merge mode, and fixed account reset, settings reset, and fresh database seeding leaving stale database rows or shadowing existing settings.
-- Updated Clean-Up to read chats, groups, and settings directly from database storage in a single pass with database orphan chat preview and deletion, fixing false orphan detection of active images and attachments in database modes.
-- Added database-aware storage usage accounting across Storage Inspector, Admin Overview, and user quotas, switched migration snapshots to non-blocking async file copies, tightened read-only and sync write guards, and consolidated group chat import into an atomic server operation.
+- Updated Clean-Up to read chats, groups, and settings directly from database storage in a single pass with database orphan chat preview and deletion, scanned legacy preset state files to protect referenced media, and fixed false orphan detection of active images and attachments in database modes.
+- Added database-aware storage usage accounting across Storage Inspector, System Overview, and user quotas, removed Storage Inspector traversal timeouts and chat header byte limits while including group chat state files, switched migration snapshots to non-blocking async file copies, tightened pre-migration name-length checks and sync write guards, added `--configPath` without mutating config files in storage CLI scripts, and consolidated group chat import into an atomic server operation.
 - Fixed background sync staying bound to the previous storage engine after live migration, deleting users without unregistering sync timers, and closed SQLite engines silently reopening.
 - Added CardApp files, skills, image metadata, and filesystem-mode statistics to full backups and cross-mode restores, and fixed cross-mode overwrite restores merging old records or skipping rollback snapshots for file-only selections.
 - Fixed synced chats recording truncated timestamps in database modes, synced changes not refreshing Recent Chats, character cards, or skill listings immediately, and initial sync setup skipping post-sync cache refreshes.
 - Fixed administrator backup restores and LAN migrations locking and triggering sync on the administrator account instead of the target account, and isolated full account resets from concurrent reads and sync cycles.
-- Fixed LAN sync failing to resolve local network interfaces when VPN or virtual tunnel routes override default routing, closing temporary outbound listeners prematurely, and marking unaccepted pending pairings as failed during scheduled sync runs.
-- Fixed large user backups and chat exports exhausting renderer memory and crashing the page during in-page buffering.
-- Fixed S3 sync status polling and background sync cycles repeatedly re-verifying the entire local sync repository on the main thread and freezing the desktop interface.
+- Fixed LAN sync failing to resolve local network interfaces under VPN or virtual tunnel default routes, closing temporary outbound listeners prematurely, and marking unaccepted pending pairings as failed during scheduled sync runs.
+- Fixed large user backups and chat exports exhausting renderer memory and crashing the page during in-page buffering, and added an in-progress cancel action for backup downloads.
+- Fixed S3 sync status polling and background sync cycles repeatedly re-verifying the entire local sync repository on the main event loop and freezing the interface.
 - Redesigned sync conflict resolution to show the current-version card only when a file was edited after the conflict or partially merged, order this device's version first with explicit local, remote, or cloud labels and timestamps, allow full device names to wrap, show the default device name on the Sync page, add source legends to line diffs, and provide bulk selection controls.
+- Added three-way keyed conflict merging during sync for Workbench, CardApp Studio, Image Studio, and AI undo state indexes and collections.
 
 ### Extension API
 
-- Exposed atomic lifecycle methods for presets, characters, World Info, chats, and themes alongside state namespace enumeration across all persistent state scopes, isolated regex script testing, Workbench agent tool registration, Memory Graph active store reload and vector sync hooks, and selector, tag input, undo toast, and task AI assignment primitives across the frontend extension context layers.
+- Exposed atomic lifecycle methods for presets, characters, World Info, chats, and themes alongside theme apply, save, and patch methods, font library management, preset state cache invalidation, group management, native popup dialog options, chat branch integrity fields, chat trash and restore lifecycle events, state namespace enumeration across all persistent state scopes, untruncated state API error hints, isolated regex script testing, Workbench agent tool registration, Memory Graph active store reload and vector sync hooks, and selector, tag input, undo toast, and task AI assignment primitives across the frontend extension context layers.
 
 ### Server Plugins
 
-- Exposed frozen World Info, presets, themes, settings, groups, short-term trash, and server-side AI virtual filesystem domain APIs on the server plugin host context alongside atomic character, chat, and theme lifecycle operations, state namespace enumeration across all scopes, Workbench skill scope support, strict secret resolution helpers, skill inspection, and TypeScript declarations.
+- Exposed frozen World Info, presets, themes, settings, groups, font library, short-term trash, and server-side AI virtual filesystem domain APIs on the server plugin host context alongside atomic character, chat, and theme lifecycle operations, preset state enumeration and patching, character export format options, chat branch integrity responses, state namespace enumeration across all scopes, Workbench skill scope support, strict secret resolution helpers, skill inspection, and TypeScript declarations.
+- Hardened server plugin Git installation and updates by rejecting hyphen-prefixed repository URLs, enforcing private-address and per-hop redirect checks, disabling symlinks during clones and pulls, and forwarding configured outbound proxies to system Git.
 
 ### Client Apps
 
 - Added custom data directory selection on first launch and in-app migration under User Settings → Account → Storage for the Android Full edition, with automatic gallery exclusion, startup recovery prompts, and data preservation across uninstall.
 - Exposed the iOS Full edition local data directory in the Files app under On My iPhone/iPad → Luker and over USB file sharing in Finder and Apple Devices, with automatic data migration on upgrade and an Open in Files action under User Settings → Account → Storage.
 - Reduced the bottom safe-area inset in the iOS app on portrait phones.
-- Fixed Android, iOS, and HarmonyOS system bar colors falling out of sync on custom CSS stylesheet imports, color scheme switches, dynamic styles, and floating input bars.
-- Added independent status bar and bottom area color syncing with stylesheet load tracking in the HarmonyOS app.
+- Fixed Android, iOS, and HarmonyOS system bar colors falling out of sync on custom CSS stylesheet imports, color scheme switches, dynamic styles, and floating input bars, and added independent status bar and bottom area color syncing with stylesheet load tracking in the HarmonyOS app.
 - Fixed Android remote and Lite connections showing duplicate status notifications when background keep-alive is enabled, and removed the server URL from Android and HarmonyOS endpoint status notifications.
-- Enabled viewport fitting and pinch-to-zoom for popup windows in the Android app.
-- Fixed new-window requests and sign-in popups replacing the main view in the iOS app by opening them in an in-app popup window.
+- Enabled viewport fitting and pinch-to-zoom for popup windows in the Android app, and fixed new-window requests and sign-in popups replacing the main view in the iOS app by opening them in an in-app popup window.
 - Fixed file downloads in the iOS app failing on HTTP-authenticated servers, clearing saved HTTP authentication credentials on subsequent requests, opening downloadable attachments in place of the page, saving error responses as files, or overwriting concurrent downloads with identical filenames.
 - Strengthened Android background keep-alive during active generations and background tasks with non-intrusive silent audio playback, CPU and Wi-Fi wake locks, persistent renderer priority, and paused background animations.
+- Moved Android diagnostics package export onto a background thread with live performance sampling and renderer-exit metadata, hardened Android popup WebViews and iOS main-frame bridge origin checks, fixed backslash URL origin bypasses in Android and HarmonyOS external link checks alongside HarmonyOS runtime update bundle cleanup and validation, and restricted desktop data directory migration cleanup to Luker-managed entries.
+
+</details>
+
+### New Contributors
+
+* @Sylfloria made their first contribution in https://github.com/funnycups/Luker/commit/60c5a9e32
+* @wasdwx made their first contribution in https://github.com/funnycups/Luker/pull/120
+
+**Full Changelog**: https://github.com/funnycups/Luker/compare/v2.11.0-beta.1...v2.11.0-beta.2
 
 ## v2.11.0-beta.1 (2026-12-15)
+
+- **Modular Workbench & Easy Onboarding**: Extracted Workbench into a toggleable built-in extension with Easy and Expert modes, first-launch onboarding, Quick Setup, Feature quick controls across Orchestration, Memory Graph, Web Search, and Image Generation, and Q&A Proposed changes cards.
+- **Config Management, Preset Packs & Built-In Presets**: Added the API & Presets page with inline connection editing, the Feature presets library, transactional Config snapshot backups, sanitized Preset Packs, read-only built-in presets, and collapsible preset groups.
+- **Client Apps & Lite Editions**: Launched remote-only Lite editions for Android, iOS, and HarmonyOS alongside iOS Lock Screen and Dynamic Island Live Activities, iPad multi-size window support, desktop context menus, and unified diagnostics capture.
+- **Connection, Media & UI Reliability**: Simplified Connection Profile dialogs and fixed stale parameters on switch, dropped media attachments, Gemini web search with function calling errors, mobile keyboard reflow lag, out-of-bounds floating windows, and blocking preset loads.
+- **Orchestration & Memory Graph Integration**: Added quick tier switching with automatic background task handoff between Orchestrator and Memory Graph and fixed director preset interference, loop replay loss, and plain-text tool injection.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Documentation
 
@@ -344,9 +493,22 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Added per-generation read-only Chat Completion preset overrides via `llmPresetName` and `llmPresetOverride` on `Generate`, `generateQuietPrompt`, `sendOpenAIRequest`, and `GENERATION_AFTER_COMMANDS` parameters.
 - Added `resolveTaskAi`, `getFrontendLogsSnapshot`, `getLastItemizedPromptParams`, `wasFirstRunAtBoot`, `registerStartupOnboardingPrompt`, `completeOnboardingPrompt`, `themes.list`, `themes.getActive`, and `themes.delete` on `Luker.getContext`.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.10.0...v2.11.0-beta.1
 
 ## v2.10.0 (2026-12-01)
+
+- **Unified Update Channels & System Proxy Forwarding**: Unified stable, beta, and dev update channels with in-app release notes across web, Docker, desktop, and mobile, added desktop install and data directory setup, and forwarded host system proxies across platforms.
+- **Performance & Memory Efficiency**: Migrated to lightweight on-demand tokenizers across server and browser, optimized character cards, large World Info, Prompt Manager, settings saves, macro lexing, S3 sync, and bounded caches, and trimmed mobile bundle sizes.
+- **Connection, Streaming & Tool-Calling Fixes**: Added ultra-high reasoning effort for Google AI Studio and Vertex AI and fixed streaming truncation, thought signatures, stale native blocks, and structured JSON parsing across Claude, Gemini, and Cohere.
+- **Themes, Visuals & Notifications**: Added a dark-adaptive Luker logo, set Lens with automatic color scheme as the default theme, refined auto-expanding input and toast countdown bars, and upgraded the chat illustration lightbox.
+- **Regex Diagnostics, Memory Graph & Extensions**: Added in-place AI diagnosis with sandbox testing for slow regexes, enabled multi-turn tool continuation in Memory Graph, and fixed hidden-floor state drift plus Git and non-Git extension update handling.
+- **Storage, Clean-Up & Secret Hardening**: Added keep-latest and cap-based backup clean-up actions and fixed leftover database files, concurrent chat overwrites, lost extension Git metadata on restore, and secret leakage in logs.
+- **Server Plugin Host API**: Introduced a typed host context API for server plugins covering users, chats, character cards, storage, and secrets.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Documentation
 
@@ -497,9 +659,22 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Optimized macro lexing by coalescing consecutive non-delimiter text runs and fixed stack overflows when evaluating very long macro variable values.
 - Replaced inline-style CSS parent selectors with explicit state hooks to reduce interface style recalculation overhead.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.9.0...v2.10.0
 
 ## v2.9.0 (2026-11-28)
+
+- **New Workbench & Shared Run Panel**: Launched the floating Workbench window with read-only Q&A, unified AI iteration workspaces, live behavior summaries, and a shared Run panel while embedding Multi-Agent Orchestrator and Memory Graph management.
+- **AI Illustration & Image Studio**: Added automatic and manual chat illustrations, freeform Image Studio, a global character library, cross-backend reference images, and ComfyUI workflow AI iteration while removing ComfyUI timeouts.
+- **Native Clients & Unified Account Center**: Launched native iOS, HarmonyOS, and desktop apps alongside encrypted S3 Sync, global state storage, a unified Account window, npm CLI distribution, and SillyTavern 1.19.1 alignment.
+- **Connections, Models & Streaming Tool Previews**: Added support for new flagship models, decoupled reasoning effort from thought visibility, unified plain-text function calling on the server, and added live streaming tool-argument previews, Claude server-tool auto-continue, and additional search providers.
+- **Memory Graph & Request Inspector Overhaul**: Consolidated Memory Graph compression into a single summary tier with redesigned extraction cadence and concurrent mode, and upgraded Request Inspector with strict protocol parsing, plain-text tool diagnostics, abort controls, and image previews.
+- **Themes, Notifications, Keep-Alive & Startup Speed**: Added declarative theme palettes with Lens, a stackable notification engine, Picture-in-Picture keep-alive, and a post-update modal while accelerating startup via ETag caching and deferred loading.
+- **Reliability & Security Hardening**: Resolved data consistency and security bugs across backups, SQL and LAN sync, group chats, character replacement, World Info, presets, skills, regexes, and third-party extensions while blocking oversized unauthenticated payloads.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Documentation
 
@@ -715,6 +890,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed <span v-pre>`{{each}}`</span> rendering nothing for inline JSON literals containing <span v-pre>`}}`</span> or ending right before closing braces, such as <span v-pre>`{{each::{"a":1,"b":2}}}`</span>, and fixed token count estimation erroring when a tokenizer fails to load.
 - Fixed built-in extension translations overriding core UI and other extensions, aligned Chinese UI names for Memory Graph and Multi-Agent Orchestrator, fixed missing content in long mobile extension drawers, and fixed **Auth & Limits** admin tab alignment, while skipping empty blur layers when Blur Strength is set to zero.
 
+</details>
+
 ### New Contributors
 * @MCSeekeri made their first contribution in https://github.com/funnycups/Luker/pull/44
 * @AX995 made their first contribution in https://github.com/funnycups/Luker/pull/49
@@ -726,6 +903,16 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.8.0...v2.9.0
 
 ## v2.8.0 (2026-10-01)
+
+- **SQL Storage Engines & LAN Sync**: Added SQLite, MySQL, and PostgreSQL storage engines with resumable migration, cross-mode backup conversion, Storage Inspector, and incremental LAN Sync with per-file conflict resolution.
+- **Orchestrator & Memory Graph Expansion**: Added built-in director presets, preset-scoped skills, custom tool authoring in Iteration Studio, a graph revision workbench, plotline nodes, crawl extraction mode, and persistent injection lookback controls.
+- **Unified Generation & Protocol Support**: Added OpenAI Responses, unified generation pipelines and cross-turn thinking replay, moved token counting to background workers, and added per-profile timeouts and retries, auto-continue on truncation, WebSocket auto-reconnect, and TTS NPC dialogue attribution.
+- **Iteration Studio & Card Management**: Added durable tool-call replay, diff cards, on-demand field reads, and explicit errors in Iteration Studio alongside multi-preset card bindings, message-anchored prompts, local-binding preservation on card replace, and chat merge and split.
+- **Request Inspector, World Info & Auth Polish**: Displayed reasoning blocks, signatures, embedding, and rerank traffic with automatic retention clean-up in Request Inspector, redesigned mobile World Info editing, and refined OAuth initialization and translations.
+- **Mobile Keep-Alive, Crash Diagnostics & Upstream Sync**: Added Android crash diagnostics bundles, crash-loop safe mode, native downloads, and mobile Picture-in-Picture and audio keep-alive alongside SillyTavern 1.19.0 alignment.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Multi-Agent Orchestrator
 
@@ -947,6 +1134,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed chat metadata assignment and chat-scoped variable persistence.
 - Floor state now exposes a log size accessor.
 
+</details>
+
 ### New Contributors
 * @hershalakenya519-arch made their first contribution in https://github.com/funnycups/Luker/pull/17
 * @Illustar0 made their first contribution in https://github.com/funnycups/Luker/pull/25
@@ -960,6 +1149,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.7.0...v2.8.0
 
 ## v2.7.0 (2026-06-13)
+
+- **Orchestrator Preset Libraries & Run Panel**: Added global and character-scoped preset libraries across all orchestration modes, replaced trace popups with the live streaming Run panel, and added subagent regex search, global lorebook editing, and immediate stop handling.
+- **Performance & Startup Responsiveness**: Moved long-prompt token counting off the blocking path, made startup version checks non-blocking, and improved chat view and Prompt Manager responsiveness.
+- **Diagnostics & Stability Fixes**: Moved debug export bundling to the server with full Request Inspector history, hardened floor-state corruption recovery, and fixed Memory Graph floor anchoring, Claude prompt caching, and World Info drawer resets.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Multi-Agent Orchestration
 
@@ -1011,6 +1207,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Added documentation on authoring custom orchestration tools.
 - Added a recipe "Customize per-card orchestration" walking through three actions — generate a card-specific orchestration from one sentence, use simulation and annotation to mark clichés and unexpected output so the studio can refine the orchestration, and have the AI write a custom tool that validates output format.
 
+</details>
+
 ### New Contributors
 * @1362278443 made their first contribution in https://github.com/funnycups/Luker/pull/12
 
@@ -1025,6 +1223,15 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.6.0...v2.6.1
 
 ## v2.6.0 (2026-06-07)
+
+- **Skills Subsystem & Custom Orchestrator Tools**: Introduced global, character, and preset-scoped skills with bundled writing skills, opened custom tool registration and per-agent tool overrides across all orchestration modes, and added World Info diff editing in Iteration Studio.
+- **Sandboxed Simulation Review**: Added silent generation simulation across Multi-Agent Orchestrator and card and preset assistants with full chain inspection, triggered lorebooks, and inline annotations fed back into AI iteration.
+- **Client-Side Tokenizers & Performance**: Moved major JSON and SentencePiece tokenizers to the browser for instant counting, freed detached list DOM nodes, and made regex sections independently collapsible.
+- **Immersive Mode, Mobile & Backup UX**: Synced immersive mode state across devices with an on-screen exit control, improved Android back navigation, crash stack capture, and authenticated streaming downloads, and added per-file backup restore progress.
+- **Core Stability Fixes**: Fixed multi-source streaming state crosstalk, takeover swipes, variable shorthand logging, Memory Graph corruption recovery, and extension load ordering.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Highlights
 
@@ -1098,6 +1305,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 - Added trilingual extension-API docs under docs/development/extension-api/ covering character-overrides, the Skill iteration-studio surface, and the full character-editor-assistant API; the repo also picked up a lint that forbids plugins from importing each other or the core directly — they must go through the three-layer getContext() / getExtensionApi() surface.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.5.1...v2.6.0
 
 ## v2.5.1 (2026-05-27)
@@ -1113,6 +1322,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.5.0...v2.5.1
 
 ## v2.5.0 (2026-05-27)
+
+- **Built-In plugin-only Preset & Guides**: Added the plugin-only preset decoupling roleplay context from plugin tasks alongside quick import and help buttons next to preset selectors.
+- **Memory Graph & Orchestrator Summary Quality**: Rewrote event summary and topic merging guidelines, added pre-creation node deduplication checks, and fixed Memory Graph branch tracking and director trace chat binding.
+- **Preset Iteration, Performance & Mobile UX**: Expanded editable preset fields for Iteration AI, synced Android system bar colors with themes, added backup upload progress, and fixed mobile iteration dialog layout and long macro argument freezes.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Presets & help guides
 
@@ -1156,6 +1372,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 - Fixed long stuttering when STscript parses long parameters (extremely long base64, commands containing many pipes).
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.4.1...v2.5.0
 
 ## v2.4.1 (2026-05-26)
@@ -1167,6 +1385,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.4.0...v2.4.1
 
 ## v2.4.0 (2026-05-25)
+
+- **Multi-Agent Recipes & Tool Permissions**: Launched the Recipes walkthrough section for end-to-end multi-agent setup, added independent per-agent tool permissions, and refined the split-pane trace modal.
+- **Iteration Dialog & Preset Assistant Upgrades**: Fixed post-approval stalls and missing edit feedback in iteration dialogs, added identifier-targeted prompt editing in Preset Assistant, refined orchestration optimization guidance, and fixed preset cloning.
+- **Memory Graph Persistence Fixes**: Resolved silent state rollback after reloads across extraction, compaction, and editor writes, surfaced persistence failure toasts, and enabled incremental vector index syncing across reloads.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Documentation
 
@@ -1202,9 +1427,19 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed an occasional "Chat patch conflict" on chat save that previously needed an auto-retry to go through.
 - Fixed the CardApp third-party `sendMessage` silent option not actually being silent — messages still entered chat history; it now genuinely runs quietly and returns the AI's reply as a string to the caller.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.3.0...v2.4.0
 
 ## v2.3.0 (2026-05-25)
+
+- **Unified AI Iteration Dialog**: Shipped a shared split-pane AI iteration dialog across Preset Assistant, Memory Graph, Multi-Agent Orchestrator, Character Editor, and CardApp Studio with inline diffs, tool toggles, lorebook reads, and automatic continuation.
+- **Orchestrator & Memory Graph Advances**: Redesigned orchestration notes, added an intent scout subagent, exposed Memory Graph read, write, and compaction APIs, refined extraction prompts, and sped up mobile Memory Graph imports.
+- **CardApp, Announcements & Self-Registration**: Added path-based variable operations, World Info viewing and recursion editing in Character Editor, administrator in-app announcements, and optional user self-registration.
+- **Reliability, Observability & UX Fixes**: Hardened chat saving, added per-profile automatic request retries, full frontend log capture, Request Inspector endpoint fingerprints, and Claude and Gemini prompt cache toggles while fixing layout and localization bugs.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### AI iteration popup
 
@@ -1273,6 +1508,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fix backdrop bleed-through making popup content blurry while scrolling.
 - Fix script-set reverse proxy being overridden by the base URL.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.2.2...v2.3.0
 
 ## v2.2.2 (2026-05-18)
@@ -1291,6 +1528,16 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.2.0...v2.2.1
 
 ## v2.2.0 (2026-05-17)
+
+- **Director Mode & Cascading Tools**: Introduced Director orchestration mode bypassing main LLM dispatch, added layered tool permissions across all orchestration modes, expanded runtime traces, and fixed tool-name compatibility and mode override bugs.
+- **Connection Manager & Model Picker Overhaul**: Unified Base URL and reverse proxy settings into the API Endpoint drawer, added per-profile RPM rate limiting with live countdowns, dedicated Embedding and Rerank tabs, and input-driven model pickers.
+- **Character, CardApp & Iteration Framework APIs**: Added data-driven character updates, strict extension field replacement, the reusable Iteration Studio shell, public message takeover APIs, floor-scoped variable writes, auto-apply toggles, and auxiliary lorebook reads.
+- **Streaming Tasks & Recovery Improvements**: Added streaming task generation for OpenAI-family sources with per-plugin toggles, enabled default macro substitution for task messages, upgraded generation recovery to SSE streaming with inline reply previews, and fixed multi-provider non-streaming responses.
+- **Save, Memory Graph & Backup Safety**: Surfaced chat write conflicts with debounced metadata saves, added per-type Memory Graph extraction cadence, protected overwrite backup restores with snapshot rollback, and validated server configs before save.
+- **Server & Android Hardening**: Prevented silent backend crashes from log serialization and unhandled rejections, parallelized extension activation, added Android crash exit capture, and fixed Windows updater execution.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### Multi-Agent Orchestrator
 
@@ -1418,6 +1665,8 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Documentation: five new extension-API reference pages (World Info, Characters, Slash Commands, Macros & Variables, UI & Popups), with existing pages expanded across chat lifecycle, swipe API, extension prompts, media helpers, prompt envelope inspection, reasoning helpers, settings views, low-level generation primitives, service classes, i18n, settings storage, debug and scraper registration, tokenization, utilities, and symbols / constants. A new basics/macros guide ships across en / zh-CN / zh-TW. All changes mirrored to all three locales.
 - Documentation: clicking the top nav on a zh-CN / zh-TW docs page no longer drops the reader on the English version — nav, sidebar, doc footer, outline, search labels, footer, and UI strings now live in per-locale `themeConfig`. A full triple-language audit also caught and fixed `changelog.md` being entirely zh-CN under an English title, plus four cross-language internal links in `memory-graph.md`.
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.1.2...v2.2.0
 
 ## v2.1.2 (2026-05-10)
@@ -1435,6 +1684,13 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.1.0...v2.1.1
 
 ## v2.1.0 (2026-05-09)
+
+- **Full-Stack CardApp Studio Editing**: Enabled character-scoped regex, Memory Graph, and Multi-Agent Orchestrator editing inside CardApp Studio alongside error logs, session history, and chat World Info APIs.
+- **Unified Vector Config & Memory Graph Tools**: Added shared Embedding and retrieval settings in the API drawer for Vector Storage and Memory Graph, manual vector recomputation, and web search tools in loop mode.
+- **Macros, Token Estimation & Performance Fixes**: Added object traversal in variable macros and frontend token estimation, reduced extension update check traffic, and fixed preset editing lag, plain-text function calling, and mobile preset group rendering.
+
+<details>
+<summary>Detailed changes</summary>
 
 - **Variable macros support iterating over objects**
 - **CardApp Studio allows operations on regex, memory-graph data, and multi-agent orchestration at the character card level.**
@@ -1455,9 +1711,22 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Loop orchestration mode can now call search tools from the search plugin
 - Added a front-end token estimation feature
 
+</details>
+
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v2.0.0...v2.1.0
 
 ## v2.0.0 (2026-05-07)
+
+- **Official Documentation Site**: Launched the official Luker documentation site covering core guides, built-in plugins, CardApp authoring, and frontend and server plugin references.
+- **CardApp, Studio & Preset Assistant**: Introduced the CardApp frontend character card standard, the AI-assisted CardApp Studio editor, and Completion Preset Assistant for guided preset and lorebook maintenance.
+- **Floor State, Per-Message Variables & Memory Graph**: Added floor-aligned state and per-message variable tracking that rewind with deletes and swipes, upgraded Memory Graph with hybrid recall and schema migration, and added Orchestrator loop mode.
+- **Presets, Prompts & World Info Overhaul**: Added collapsible nested preset and prompt groups, multi-lorebook binding, a bulk World Info field editor, deletion undo toasts, and decoupled presets from connection profiles.
+- **WebSocket Proxy, Diagnostics & Security**: Added an auto-retrying WebSocket proxy tunnel, Request Inspector, reranking and Jina AI embeddings, redacted debug log exports, slow-regex protection, and random initial admin passwords.
+- **UI, Performance & Mobile Refinements**: Modernized dialogs and drawers, added frontend performance sampling, smoothed long-chat and preset editing responsiveness, and improved mobile keyboards, small-screen modals, and the Android client.
+- **Upstream Sync & Architecture Cleanup**: Synced with SillyTavern 1.18, moved character storage to V2-first with a unified generation layer, removed deprecated extensions and fallbacks, and fixed major save and streaming bugs.
+
+<details>
+<summary>Detailed changes</summary>
 
 ### ★ Documentation
 
@@ -1708,6 +1977,8 @@ https://luker.cups.moe/guide/authentication.html
 - Drop the world-info string fallback in favor of entry arrays
 - Split monolithic extensions into internal modules
 
+</details>
+
 ### New Contributors
 
 * @Youzini-afk made their first contribution in https://github.com/funnycups/Luker/pull/1
@@ -1955,6 +2226,14 @@ https://luker.cups.moe/guide/authentication.html
 
 ## v1.21.0 (2026-03-07)
 
+- **Unified Plain-Text Function Calling Runtime**: Standardized core and extension function calling with a main-chat plain-text toggle in the API drawer and consistent streaming and multi-tool replay.
+- **Decoupled Web Search & Orchestrator Upgrades**: Separated web search from Orchestrator with DuckDuckGo support and Character Editor integration, and added node search, research viewers, and editable orchestration results.
+- **Memory Graph Persistence & Stability**: Added incremental operation logs, chat baseline import, default character traits, configurable recall injection depth, and stronger rollback and abort handling.
+- **LAN Migration & Core Polish**: Added secure LAN backup migration alongside World Info hook improvements, shared plugin lorebooks, regex list refreshes, and post-abort generation continuation.
+
+<details>
+<summary>Detailed changes</summary>
+
 - Refresh regex script list when opening the drawer
 - Stabilize image generation tracking and clear the generation toast after the last active job stops.
 - Keep API profile stable when switching chat presets
@@ -1984,6 +2263,8 @@ https://luker.cups.moe/guide/authentication.html
 - Use shared plugin lorebooks and refresh lorebook list after runtime creation
 - Add a safe LAN migration flow for user backup, and clear the progress toast before download.
 - Continue generation after plugin aborts and abort in-flight backend requests on client cancel
+
+</details>
 
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v1.20.0...v1.21.0
 
@@ -2093,6 +2374,14 @@ https://luker.cups.moe/guide/authentication.html
 
 ## v1.12.0 (2026-02-23)
 
+- **Macros 2.0 Migration & Large-Chat Rendering**: Completed the Macros 2.0 engine migration and significantly improved message rendering, batch prepending, and edit performance in large chats.
+- **Image & Media Pipeline Expansion**: Added Z.AI GLM-Image and stable-diffusion.cpp backends, generation progress and abort improvements, updated Pollinations APIs, and upgraded background media metadata and sorting.
+- **Model, Vector & Compatibility Additions**: Added Claude Opus 4.6, NanoGPT and Moonshot reasoning controls, configurable Gemini thought signatures, vector storage slash commands, and plugin authentication fixes.
+- **Upstream SillyTavern Sync**: Integrated upstream SillyTavern updates including pinned recent chats, HTTP Basic Auth fixes, configurable CORS, character update APIs, and improved cross-message search.
+
+<details>
+<summary>Detailed changes</summary>
+
 - Improve orchestrator character-scope handling.
 - Stay compatible with scripts and plugins that rely on the old timing.
 - Fix authentication issues in API preset used by plugins
@@ -2193,6 +2482,8 @@ https://luker.cups.moe/guide/authentication.html
 - https://github.com/SillyTavern/SillyTavern/commit/26d495f45
 - https://github.com/SillyTavern/SillyTavern/commit/6f5032f20
 - https://github.com/SillyTavern/SillyTavern/commit/bee4d9a81
+
+</details>
 
 **Full Changelog**: https://github.com/funnycups/Luker/compare/v1.11.0...v1.12.0
 
@@ -2332,6 +2623,14 @@ https://luker.cups.moe/guide/authentication.html
 
 ## v1.0.0 (2026-02-20)
 
+- **Incremental Patch Storage & Card-Scoped Bindings**: Switched core saves and World Info to patch-first updates to save bandwidth and prevent overwrites, decoupled chat completion and API presets, and added portable character-scoped persona and preset bindings.
+- **Built-In Authoring & Memory Suite**: Launched Multi-Agent Orchestrator, Memory Graph, Character Editor Assistant, post-replace World Info merge guidance, and World Info activation tracing.
+- **Android Client & Mobile Capabilities**: Added Luker Android app support with native file picking, download handling, permission bridges, and in-app extension installation.
+- **Multi-User Auth & Backup**: Added GitHub and Discord OAuth sign-in, user storage quotas, and selective category backup and restore.
+
+<details>
+<summary>Detailed changes</summary>
+
 ### Core optimizations
 
 - Switched major save flows to a patch-first model (RFC 6902), significantly reducing repeated full-file rewrites and network traffic usage.
@@ -2364,3 +2663,5 @@ https://luker.cups.moe/guide/authentication.html
 ### Backup & restore
 
 - Added built-in Backup/Restore with selectable data categories.
+
+</details>

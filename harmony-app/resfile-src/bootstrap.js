@@ -345,18 +345,17 @@ export function resolveCompileCacheDir({ env = process.env, fallbackDir = null }
 
 /**
  * Enables Node's V8 compile cache when supported by the runtime.
- * @param {{ env?: Record<string, string | undefined>, fallbackDir?: string | null, moduleApi?: typeof module, log?: (level: string, ...args: unknown[]) => void }} [options]
+ * @param {{ env?: Record<string, string | undefined>, fallbackDir?: string | null, log?: (level: string, ...args: unknown[]) => void }} [options]
  */
 export function enableBootstrapCompileCache({
     env = process.env,
     fallbackDir = null,
-    moduleApi = module,
     log,
 } = {}) {
     if (env?.NODE_DISABLE_COMPILE_CACHE) {
         return { enabled: false, status: 'disabled', directory: null };
     }
-    if (typeof moduleApi?.enableCompileCache !== 'function') {
+    if (typeof module?.enableCompileCache !== 'function') {
         return { enabled: false, status: 'unsupported', directory: null };
     }
     const targetDir = resolveCompileCacheDir({ env, fallbackDir });
@@ -369,8 +368,8 @@ export function enableBootstrapCompileCache({
         log?.('WARN', `compile cache dir creation failed (${targetDir}): ${error?.message ?? error}`);
         return { enabled: false, status: 'failed', directory: targetDir, message: String(error?.message ?? error) };
     }
-    const result = moduleApi.enableCompileCache(targetDir);
-    const statusMap = moduleApi.constants?.compileCacheStatus;
+    const result = module.enableCompileCache(targetDir);
+    const statusMap = module.constants?.compileCacheStatus;
     const enabled = result?.status === statusMap?.ENABLED || result?.status === statusMap?.ALREADY_ENABLED;
     if (!enabled && result?.message) {
         log?.('WARN', `compile cache unavailable (${targetDir}): ${result.message}`);
@@ -381,6 +380,30 @@ export function enableBootstrapCompileCache({
         directory: result?.directory ?? targetDir,
         message: result?.message,
     };
+}
+
+export function ensureBootstrapTempDir({
+    env = process.env,
+    fallbackDir = null,
+    log,
+} = {}) {
+    const configured = ['TMPDIR', 'TMP', 'TEMP']
+        .map((key) => (typeof env?.[key] === 'string' ? env[key].trim() : ''))
+        .find((value) => value.length > 0);
+    const targetDir = configured || fallbackDir || null;
+    if (!targetDir) {
+        return null;
+    }
+    try {
+        fs.mkdirSync(targetDir, { recursive: true });
+    } catch (error) {
+        log?.('WARN', `temp dir creation failed (${targetDir}): ${error?.message ?? error}`);
+        return null;
+    }
+    if (!configured && env) {
+        env.TMPDIR = targetDir;
+    }
+    return targetDir;
 }
 
 function isDirectEntry(moduleUrl) {
@@ -429,6 +452,12 @@ async function runMain() {
         'BOOT',
         `compileCache enabled=${compileCache.enabled} status=${compileCache.status} dir=${compileCache.directory ?? '<none>'}`,
     );
+
+    const tmpDir = ensureBootstrapTempDir({
+        fallbackDir: path.join(dataRoot, '.tmp'),
+        log: appendLog,
+    });
+    appendLog('BOOT', `tmpDir=${tmpDir ?? '<none>'}`);
 
     const startedAt = Date.now();
     const prepared = await prepareHarmonyRuntime({

@@ -1052,8 +1052,6 @@ export function createCharacterCatalogController(host) {
         $('#character_source').attr('disabled', !getCharacterSource(chid) ? '' : null);
 
         eventSource.emit(event_types.CHARACTER_EDITOR_OPENED, chid);
-
-        host.saveSettingsDebounced();
     }
 
     function select_rm_create({ switchMenu = true } = {}) {
@@ -1310,8 +1308,11 @@ export function createCharacterCatalogController(host) {
                 const avatarFileName = `${data.file_name}.png`;
                 await invalidateCharacterResource(avatarFileName);
 
-                if (exists && this_chid !== undefined) {
-                    await globalThis.fetch(host.getThumbnailUrl('avatar', avatarFileName), { cache: 'reload' });
+                if (exists) {
+                    host.bumpThumbnailVersion?.('avatar', avatarFileName);
+                    if (this_chid !== undefined) {
+                        await globalThis.fetch(`/thumbnail?type=avatar&file=${encodeURIComponent(avatarFileName)}`, { cache: 'reload' });
+                    }
                 }
 
                 $('#character_search_bar').val('').trigger('input');

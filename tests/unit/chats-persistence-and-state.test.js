@@ -3,17 +3,15 @@ import { afterEach, describe, expect, jest, test } from '@jest/globals';
 import {
     attachDiffPatchTests,
     attachObjectPatchTests,
+    buildDiffablePatchOperations,
     buildObjectPatchOperations,
     buildObjectPatchOperationsAsync,
-    buildObjectPatchOperationsWithWorker,
-    cleanupObjectPatchWorker,
     decodeJsonPointerSegment,
-    diffSerializedSettingsWithWorker,
-    getActiveObjectPatchWorker,
     getJsonPointerValue,
     normalizeJsonObject,
-    registerObjectPatchWorkerResetListener,
 } from '../../public/scripts/lib/object-patch-worker.js';
+import { fingerprintJsonValue } from '../../public/scripts/lib/json-fingerprint.js';
+import { applyJsonPatch } from '../../src/storage/repositories/json-patch.js';
 import {
     buildChatMessagePatchOperations,
     buildChatMetadataPatchOperations,
@@ -54,42 +52,6 @@ function createJsonResponse(body, { status = 200, statusText = 'OK' } = {}) {
         clone: () => makeResponse(),
     });
     return makeResponse();
-}
-
-function createFakeWorkerClass() {
-    const instances = [];
-    class FakeWorker {
-        constructor(url, options) {
-            this.url = url;
-            this.options = options;
-            this.messages = [];
-            this.terminated = false;
-            this.listeners = new Map();
-            instances.push(this);
-        }
-
-        addEventListener(type, listener) {
-            if (!this.listeners.has(type)) {
-                this.listeners.set(type, new Set());
-            }
-            this.listeners.get(type).add(listener);
-        }
-
-        postMessage(message) {
-            this.messages.push(message);
-        }
-
-        emitMessage(data) {
-            for (const listener of this.listeners.get('message') || []) {
-                listener({ data });
-            }
-        }
-
-        terminate() {
-            this.terminated = true;
-        }
-    }
-    return { FakeWorker, instances };
 }
 
 function createTestHost(overrides = {}) {
@@ -178,8 +140,6 @@ function createTestHost(overrides = {}) {
 
 afterEach(() => {
     resetAllRuntimeStores();
-    cleanupObjectPatchWorker();
-    delete globalThis.Worker;
 });
 
 describe('object-patch-worker leaf', () => {
@@ -223,20 +183,25 @@ describe('object-patch-worker leaf', () => {
         expect(buildObjectPatchOperations({ a: 1 }, null)).toEqual([]);
     });
 
-    test('buildObjectPatchOperationsAsync falls back synchronously when Worker is undefined', async () => {
-        delete globalThis.Worker;
-        const ops = await buildObjectPatchOperationsAsync({ name: 'old' }, { name: 'new' });
-        expect(ops).toEqual([
+    test('buildObjectPatchOperationsAsync preserves attachTests and returns guarded RFC 6902 ops', async () => {
+        const guarded = await buildObjectPatchOperationsAsync({ name: 'old' }, { name: 'new' });
+        expect(guarded).toEqual([
             { op: 'test', path: '/name', value: expect.anything() },
             { op: 'replace', path: '/name', value: 'new' },
         ]);
-        expect(getActiveObjectPatchWorker()).toBeNull();
+
+        const unguarded = await buildObjectPatchOperationsAsync(
+            { name: 'old', keep: true },
+            { name: 'new', keep: true },
+            { attachTests: false },
+        );
+        expect(unguarded).toEqual([
+            { op: 'replace', path: '/name', value: 'new' },
+        ]);
     });
 
-    test('buildObjectPatchOperationsWithWorker handles attachTests and maxOperations uniformly for objects and arrays without Worker', async () => {
-        delete globalThis.Worker;
-
-        const unguardedObjectOps = await buildObjectPatchOperationsWithWorker(
+    test('buildDiffablePatchOperations handles attachTests and maxOperations uniformly for objects and arrays', () => {
+        const unguardedObjectOps = buildDiffablePatchOperations(
             { a: 1, keep: true },
             { a: 2, keep: true },
             { attachTests: false },
@@ -245,7 +210,7 @@ describe('object-patch-worker leaf', () => {
             { op: 'replace', path: '/a', value: 2 },
         ]);
 
-        const guardedArrayOps = await buildObjectPatchOperationsWithWorker(
+        const guardedArrayOps = buildDiffablePatchOperations(
             [{ mes: 'old' }],
             [{ mes: 'new' }],
             { attachTests: true },
@@ -255,7 +220,7 @@ describe('object-patch-worker leaf', () => {
             { op: 'replace', path: '/0/mes', value: 'new' },
         ]);
 
-        const unguardedArrayOps = await buildObjectPatchOperationsWithWorker(
+        const unguardedArrayOps = buildDiffablePatchOperations(
             [{ mes: 'old' }],
             [{ mes: 'new' }],
             { attachTests: false },
@@ -264,7 +229,7 @@ describe('object-patch-worker leaf', () => {
             { op: 'replace', path: '/0/mes', value: 'new' },
         ]);
 
-        const cappedArrayOps = await buildObjectPatchOperationsWithWorker(
+        const cappedArrayOps = buildDiffablePatchOperations(
             [{ mes: 'a' }, { mes: 'b' }],
             [{ mes: 'x' }, { mes: 'y' }],
             { maxOperations: 1, attachTests: false },
@@ -274,135 +239,33 @@ describe('object-patch-worker leaf', () => {
         ]);
     });
 
-    test('buildObjectPatchOperationsAsync preserves attachTests when the worker rejects', async () => {
-        const { FakeWorker, instances } = createFakeWorkerClass();
-        globalThis.Worker = FakeWorker;
-        const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    test('emits compact hashed test ops for large replaced strings and removed objects compatible with server applyJsonPatch', () => {
+        const hugeOld = 'const data = "' + 'a'.repeat(100_000) + '";';
+        const hugeNew = hugeOld + '//1';
+        const removedEntry = { id: 'entry-1', body: 'b'.repeat(50_000) };
+        const initial = {
+            extension_settings: {
+                scripts: [{ id: 's1', content: hugeOld }, removedEntry],
+            },
+        };
+        const next = {
+            extension_settings: {
+                scripts: [{ id: 's1', content: hugeNew }],
+            },
+        };
 
-        try {
-            const unguardedPromise = buildObjectPatchOperationsAsync(
-                { name: 'old', keep: true },
-                { name: 'new', keep: true },
-                { attachTests: false },
-            );
-            const worker = instances[0];
-            expect(worker.messages[0]).toMatchObject({ attachTests: false });
-            worker.emitMessage({ id: worker.messages[0].id, ok: false, error: 'worker failed' });
-            await expect(unguardedPromise).resolves.toEqual([
-                { op: 'replace', path: '/name', value: 'new' },
-            ]);
-
-            const guardedPromise = buildObjectPatchOperationsAsync(
-                { name: 'old', keep: true },
-                { name: 'new', keep: true },
-                { attachTests: true },
-            );
-            expect(worker.messages[1]).toMatchObject({ attachTests: true });
-            worker.emitMessage({ id: worker.messages[1].id, ok: false, error: 'worker failed' });
-            await expect(guardedPromise).resolves.toEqual([
-                { op: 'test', path: '/name', value: expect.anything() },
-                { op: 'replace', path: '/name', value: 'new' },
-            ]);
-
-            const defaultPromise = buildObjectPatchOperationsAsync(
-                { name: 'old', keep: true },
-                { name: 'new', keep: true },
-            );
-            expect(worker.messages[2]).toMatchObject({ attachTests: true });
-            worker.emitMessage({ id: worker.messages[2].id, ok: false, error: 'worker failed' });
-            await expect(defaultPromise).resolves.toEqual([
-                { op: 'test', path: '/name', value: expect.anything() },
-                { op: 'replace', path: '/name', value: 'new' },
-            ]);
-            expect(warnSpy).toHaveBeenCalledTimes(3);
-        } finally {
-            warnSpy.mockRestore();
-        }
-    });
-
-    test('cleanupObjectPatchWorker rejects pending requests, clears timers, runs all listeners, and rethrows the first listener error', async () => {
-        const { FakeWorker } = createFakeWorkerClass();
-        globalThis.Worker = FakeWorker;
-
-        const clearTimeoutSpy = jest.spyOn(globalThis, 'clearTimeout');
-        const listenerError = new Error('listener 1 boom');
-        const listener1 = jest.fn(() => {
-            throw listenerError;
+        const operations = buildObjectPatchOperations(initial, next, {
+            maxOperations: 4000,
+            attachTests: true,
         });
-        const listener2 = jest.fn();
-        const unsubscribe1 = registerObjectPatchWorkerResetListener(listener1);
-        const unsubscribe2 = registerObjectPatchWorkerResetListener(listener2);
 
-        const snapshotStore = {
-            getWorkerSeedPayload: jest.fn(() => ({ previousSerialized: '{"a":1}' })),
-            markWorkerSeeded: jest.fn(),
-        };
-
-        try {
-            const pendingPromise = diffSerializedSettingsWithWorker({ a: 1 }, '{"a":2}', { snapshotStore });
-            expect(() => cleanupObjectPatchWorker(new Error('worker reset'))).toThrow(listenerError);
-
-            await expect(pendingPromise).rejects.toThrow('worker reset');
-            expect(clearTimeoutSpy).toHaveBeenCalledTimes(1);
-            expect(listener1).toHaveBeenCalledTimes(1);
-            expect(listener2).toHaveBeenCalledTimes(1);
-            expect(getActiveObjectPatchWorker()).toBeNull();
-        } finally {
-            unsubscribe1();
-            unsubscribe2();
-            clearTimeoutSpy.mockRestore();
-        }
-    });
-
-    test('diffSerializedSettingsWithWorker tracks worker lifecycle and notifies reset listeners on cleanup', async () => {
-        const { FakeWorker, instances } = createFakeWorkerClass();
-        globalThis.Worker = FakeWorker;
-
-        const resetListener = jest.fn();
-        const unsubscribe = registerObjectPatchWorkerResetListener(resetListener);
-
-        const snapshotStore = {
-            getWorkerSeedPayload: jest.fn(() => ({ previousSerialized: '{"a":1}' })),
-            markWorkerSeeded: jest.fn(),
-        };
-
-        try {
-            const diffPromise = diffSerializedSettingsWithWorker({ a: 1 }, '{"a":2}', { snapshotStore });
-            expect(instances).toHaveLength(1);
-            const worker = instances[0];
-            expect(getActiveObjectPatchWorker()).toBe(worker);
-            expect(worker.url).toBe('/scripts/workers/object-patch-worker.js');
-            expect(worker.options).toEqual({ type: 'module' });
-            expect(worker.messages[0]).toMatchObject({
-                action: 'diffSerializedSnapshot',
-                snapshotKey: 'settings',
-                nextSerialized: '{"a":2}',
-                previousSerialized: '{"a":1}',
-                maxOperations: 4000,
-                attachTests: true,
-            });
-
-            const expectedOps = [{ op: 'replace', path: '/a', value: 2 }];
-            worker.emitMessage({ id: worker.messages[0].id, ok: true, operations: expectedOps });
-            const handle = await diffPromise;
-
-            expect(snapshotStore.markWorkerSeeded).toHaveBeenCalledTimes(1);
-            expect(handle.operations).toEqual(expectedOps);
-            handle.commit();
-            handle.discard();
-            expect(worker.messages[1]).toEqual({ action: 'commitSnapshot', stageId: worker.messages[0].id });
-            expect(worker.messages[2]).toEqual({ action: 'discardSnapshot', stageId: worker.messages[0].id });
-
-            const pendingPromise = diffSerializedSettingsWithWorker({ a: 2 }, '{"a":3}', { snapshotStore });
-            cleanupObjectPatchWorker(new Error('worker reset'));
-            await expect(pendingPromise).rejects.toThrow('worker reset');
-
-            expect(worker.terminated).toBe(true);
-            expect(getActiveObjectPatchWorker()).toBeNull();
-            expect(resetListener).toHaveBeenCalledTimes(1);
-        } finally {
-            unsubscribe();
-        }
+        const testOps = operations.filter(op => op.op === 'test');
+        expect(testOps).toEqual([
+            { op: 'test', path: '/extension_settings/scripts/0/content', hash: fingerprintJsonValue(hugeOld) },
+            { op: 'test', path: '/extension_settings/scripts/1', hash: fingerprintJsonValue(removedEntry) },
+        ]);
+        expect(JSON.stringify(operations).length).toBeLessThan(hugeNew.length + 1000);
+        expect(applyJsonPatch(initial, operations)).toEqual(next);
     });
 });
 
@@ -429,7 +292,6 @@ describe('chats state-client pure helpers', () => {
     });
 
     test('buildChatMessagePatchOperations and buildChatMetadataPatchOperations exclude integrity and attach guards', async () => {
-        delete globalThis.Worker;
         const previousMessages = [{ mes: 'hello', extra: {} }];
         const nextMessages = [{ mes: 'world', extra: { dropped: undefined } }];
         const messageOps = await buildChatMessagePatchOperations(previousMessages, nextMessages);
@@ -981,9 +843,9 @@ describe('executeGroupChatSaveAttempt', () => {
         expect(metaChanged.chatMetadata.integrity).toBe('g-int-meta');
     });
 
-    test('patch 409 falls straight through to /api/chats/group/save and full-save 409 triggers single loadGroupChat retry', async () => {
+    test('patch 409 enters conflict resolution directly without blind /api/chats/group/save fallback and retries once after loadGroupChat', async () => {
         const requests = [];
-        let fullSaveAttempts = 0;
+        let patchAttempts = 0;
         const { params, store, target, chatMetadata } = createGroupSaveParams({
             chat: [{ mes: 'new-content' }],
             chatMetadata: { integrity: 'g-int-1' },
@@ -1001,14 +863,11 @@ describe('executeGroupChatSaveAttempt', () => {
                 fetchImpl: jest.fn(async (url, init) => {
                     requests.push({ url, body: JSON.parse(init.body) });
                     if (url === '/api/chats/group/patch') {
-                        return createJsonResponse({ error: 'integrity' }, { status: 409 });
-                    }
-                    if (url === '/api/chats/group/save') {
-                        fullSaveAttempts += 1;
-                        if (fullSaveAttempts === 1) {
+                        patchAttempts += 1;
+                        if (patchAttempts === 1) {
                             return createJsonResponse({ error: 'integrity' }, { status: 409 });
                         }
-                        return createJsonResponse({ ok: true, integrity: 'g-int-recovered' });
+                        return createJsonResponse({ ok: true, integrity: 'g-int-server' });
                     }
                     throw new Error(`Unexpected URL: ${url}`);
                 }),
@@ -1020,15 +879,12 @@ describe('executeGroupChatSaveAttempt', () => {
         await expect(executeGroupChatSaveAttempt(params)).resolves.toBe(true);
         expect(requests.map((r) => r.url)).toEqual([
             '/api/chats/group/patch',
-            '/api/chats/group/save',
             '/api/chats/group/patch',
-            '/api/chats/group/save',
         ]);
         expect(params.resolveChatWriteConflictForTarget).toHaveBeenCalledTimes(1);
         expect(params.loadGroupChat).toHaveBeenCalledTimes(1);
-        expect(requests[2].body.integrity).toBe('g-int-server');
-        expect(requests[3].body.chat[0].chat_metadata.integrity).toBe('g-int-server');
-        expect(chatMetadata.integrity).toBe('g-int-recovered');
+        expect(requests[1].body.integrity).toBe('g-int-server');
+        expect(chatMetadata.integrity).toBe('g-int-server');
     });
 
     test('invalid group ack throws plain Error without useGenericSaveToast', async () => {

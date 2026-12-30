@@ -15,8 +15,9 @@ export class QuickReplyConfig {
 
 
     static from(props) {
-        props.setList = props.setList?.map(it => QuickReplySetLink.from(it))?.filter(it => it.set) ?? [];
-        const instance = Object.assign(new this(), props);
+        const raw = props && typeof props === 'object' ? props : {};
+        const setList = raw.setList?.map(it => QuickReplySetLink.from(it))?.filter(it => it.set) ?? [];
+        const instance = Object.assign(new this(), raw, { setList });
         instance.init();
         return instance;
     }
@@ -37,7 +38,9 @@ export class QuickReplyConfig {
             qrl.isVisible = isVisible;
             this.hookQuickReplyLink(qrl);
             this.setList.push(qrl);
-            this.setListDom.append(qrl.renderSettings(this.setList.length - 1));
+            if (this.setListDom) {
+                this.setListDom.append(qrl.renderSettings(this.setList.length - 1));
+            }
             this.update();
         }
     }
@@ -65,6 +68,9 @@ export class QuickReplyConfig {
         this.updateSetListDom();
     }
     updateSetListDom() {
+        if (!this.setListDom) {
+            return;
+        }
         this.setListDom.innerHTML = '';
         // @ts-ignore
         $(this.setListDom).sortable({
@@ -114,7 +120,7 @@ export class QuickReplyConfig {
 
     toJSON() {
         return {
-            setList: this.setList,
+            setList: this.setList.map(it => it.toJSON()),
         };
     }
 }

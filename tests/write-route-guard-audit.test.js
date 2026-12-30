@@ -70,7 +70,9 @@ function toSampleRequestPath(routePath) {
 
 // Read-only POST endpoints (legacy ST convention uses POST for body parameters)
 const READ_ONLY_POST_ROUTES = new Set([
+    'POST /api/ai/vfs/list',
     'POST /api/ai/vfs/read',
+    'POST /api/ai/vfs/stat',
     'POST /api/assets/character',
     'POST /api/avatars/get',
     'POST /api/backgrounds/folders',
@@ -161,6 +163,10 @@ const INTERNAL_RUN_GATED_WRITE_ROUTES = new Set([
     'POST /api/ai/turns/revert',
     'POST /api/ai/vfs/bash',
     'POST /api/ai/vfs/edit',
+    'POST /api/ai/vfs/mkdir',
+    'POST /api/ai/vfs/mv',
+    'PUT /api/ai/vfs/raw',
+    'POST /api/ai/vfs/rm',
     'POST /api/ai/vfs/write',
     'POST /api/assets/download',
     'POST /api/extensions/install',
@@ -202,6 +208,7 @@ const TRANSIENT_OR_UNSYNCED_ROUTES = new Set([
 
 // Auth/account metadata and server-wide admin operations (never mutate per-user synced files).
 const ACCOUNT_AND_ADMIN_GLOBAL_ROUTES = new Set([
+    'DELETE /api/users/tokens/:id',
     'POST /api/users/announcements/create',
     'POST /api/users/announcements/delete',
     'POST /api/users/announcements/me/mark-read',
@@ -215,6 +222,8 @@ const ACCOUNT_AND_ADMIN_GLOBAL_ROUTES = new Set([
     'POST /api/users/create',
     'POST /api/users/delete',
     'POST /api/users/demote',
+    'POST /api/users/device-auth/approve',
+    'POST /api/users/device-auth/deny',
     'POST /api/users/disable',
     'POST /api/users/enable',
     'POST /api/users/import/config',
@@ -232,6 +241,7 @@ const ACCOUNT_AND_ADMIN_GLOBAL_ROUTES = new Set([
     'POST /api/users/settings/save',
     'POST /api/users/storage/migrate',
     'POST /api/users/storage/migrate/reset',
+    'POST /api/users/tokens',
     'POST /api/users/update/ring',
     'POST /api/users/update/start',
     'POST /api/users/whats-new/ack',
@@ -389,6 +399,10 @@ describe('Storage read-only mode write-route 503 guard audit', () => {
     test.each([
         ['POST', '/api/ai/turns/revert'],
         ['POST', '/api/ai/vfs/edit'],
+        ['POST', '/api/ai/vfs/mkdir'],
+        ['POST', '/api/ai/vfs/mv'],
+        ['PUT', '/api/ai/vfs/raw'],
+        ['POST', '/api/ai/vfs/rm'],
         ['POST', '/api/ai/vfs/write'],
         ['POST', '/api/media/delete'],
         ['POST', '/api/sprites/delete'],

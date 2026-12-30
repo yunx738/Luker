@@ -102,6 +102,7 @@ const zhCNSidebar = [
         text: '部署、访问与安全',
         collapsed: true,
         items: [
+          { text: '管理员面板', link: '/zh-CN/getting-started/deployment/admin-panel' },
           { text: '基础配置', link: '/zh-CN/getting-started/deployment/configuration' },
           { text: '鉴权与安全', link: '/zh-CN/getting-started/deployment/authentication' },
           { text: '局域网访问', link: '/zh-CN/getting-started/deployment/lan-access' },
@@ -208,6 +209,7 @@ const zhCNSidebar = [
         items: [
           { text: '概览与配置', link: '/zh-CN/advanced/workbench/' },
           { text: 'AI 问问', link: '/zh-CN/advanced/workbench/ai-assistant' },
+          { text: 'CLI 与 MCP 服务', link: '/zh-CN/advanced/workbench/cli-and-mcp' },
         ],
       },
       { text: '记忆图', link: '/zh-CN/advanced/memory-graph' },
@@ -308,6 +310,7 @@ const zhCNSidebar = [
     items: [
       { text: '前端插件开发', link: '/zh-CN/development/frontend-plugin' },
       { text: '后端插件开发', link: '/zh-CN/development/server-plugin' },
+      { text: '设备授权与个人访问令牌', link: '/zh-CN/development/device-auth' },
       {
         text: 'Extension API 参考',
         collapsed: true,
@@ -372,6 +375,7 @@ const zhTWSidebar = [
         text: '部署、存取與安全',
         collapsed: true,
         items: [
+          { text: '管理面板', link: '/zh-TW/getting-started/deployment/admin-panel' },
           { text: '基礎配置', link: '/zh-TW/getting-started/deployment/configuration' },
           { text: '驗證與安全', link: '/zh-TW/getting-started/deployment/authentication' },
           { text: '區域網路存取', link: '/zh-TW/getting-started/deployment/lan-access' },
@@ -478,6 +482,7 @@ const zhTWSidebar = [
         items: [
           { text: '概覽與設定', link: '/zh-TW/advanced/workbench/' },
           { text: 'AI 問問', link: '/zh-TW/advanced/workbench/ai-assistant' },
+          { text: 'CLI 與 MCP 服務', link: '/zh-TW/advanced/workbench/cli-and-mcp' },
         ],
       },
       { text: '記憶圖', link: '/zh-TW/advanced/memory-graph' },
@@ -578,6 +583,7 @@ const zhTWSidebar = [
     items: [
       { text: '前端外掛開發', link: '/zh-TW/development/frontend-plugin' },
       { text: '後端外掛開發', link: '/zh-TW/development/server-plugin' },
+      { text: '裝置授權與個人存取權杖', link: '/zh-TW/development/device-auth' },
       {
         text: 'Extension API 參考',
         collapsed: true,
@@ -642,6 +648,7 @@ const enSidebar = [
         text: 'Deployment, Access & Security',
         collapsed: true,
         items: [
+          { text: 'Admin Panel', link: '/getting-started/deployment/admin-panel' },
           { text: 'Configuration', link: '/getting-started/deployment/configuration' },
           { text: 'Authentication & Security', link: '/getting-started/deployment/authentication' },
           { text: 'LAN Access', link: '/getting-started/deployment/lan-access' },
@@ -748,6 +755,7 @@ const enSidebar = [
         items: [
           { text: 'Overview & Setup', link: '/advanced/workbench/' },
           { text: 'AI Assistant', link: '/advanced/workbench/ai-assistant' },
+          { text: 'CLI & MCP Server', link: '/advanced/workbench/cli-and-mcp' },
         ],
       },
       { text: 'Memory Graph', link: '/advanced/memory-graph' },
@@ -848,6 +856,7 @@ const enSidebar = [
     items: [
       { text: 'Frontend Plugin Development', link: '/development/frontend-plugin' },
       { text: 'Server Plugin Development', link: '/development/server-plugin' },
+      { text: 'Device Authorization & PAT API', link: '/development/device-auth' },
       {
         text: 'Extension API Reference',
         collapsed: true,
@@ -1078,6 +1087,38 @@ export default defineConfig({
   markdown: {
     config: (md) => {
       registerDocModeContainers(md)
+      let tableDepth = 0
+      const defaultTableOpen = md.renderer.rules.table_open
+      const defaultTableClose = md.renderer.rules.table_close
+      const defaultCodeInline = md.renderer.rules.code_inline
+      md.renderer.rules.table_open = (tokens, idx, options, env, self) => {
+        tableDepth++
+        return (
+          '<div class="luker-table-wrap">' +
+          (defaultTableOpen
+            ? defaultTableOpen(tokens, idx, options, env, self)
+            : self.renderToken(tokens, idx, options))
+        )
+      }
+      md.renderer.rules.table_close = (tokens, idx, options, env, self) => {
+        tableDepth = Math.max(0, tableDepth - 1)
+        return (
+          (defaultTableClose
+            ? defaultTableClose(tokens, idx, options, env, self)
+            : self.renderToken(tokens, idx, options)) + '</div>'
+        )
+      }
+      md.renderer.rules.code_inline = (tokens, idx, options, env, self) => {
+        const rendered = defaultCodeInline
+          ? defaultCodeInline(tokens, idx, options, env, self)
+          : self.renderToken(tokens, idx, options)
+        if (tableDepth <= 0) return rendered
+        return rendered.replace(
+          /(<code[^>]*>)([\s\S]*?)(<\/code>)/,
+          (_, open, inner, close) =>
+            open + inner.replace(/([./=])(?=[A-Za-z0-9_[\]])/g, '$1<wbr>') + close,
+        )
+      }
       const defaultFence = md.renderer.rules.fence
       diagrams.configureMarkdown(md)
       const diagramFence = md.renderer.rules.fence

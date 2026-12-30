@@ -298,9 +298,9 @@ export async function loadSettingsEnvelope({ bootstrap = false, signal } = {}) {
         }
     }
 
-    const envelope = {
+    return {
         ...presetData,
-        settings: JSON.stringify(settingsDocument),
+        settingsDocument,
         world_names,
         ...(bootstrap ? { world_info_items: catalog.worldInfo.items } : {}),
         themes,
@@ -317,10 +317,4 @@ export async function loadSettingsEnvelope({ bootstrap = false, signal } = {}) {
         enable_accounts: metadata.enable_accounts,
         request_compression: metadata.request_compression,
     };
-    Object.defineProperty(envelope, '_parsedSettings', {
-        value: settingsDocument,
-        enumerable: false,
-        configurable: true,
-    });
-    return envelope;
 }

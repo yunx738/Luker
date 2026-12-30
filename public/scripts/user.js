@@ -9,7 +9,6 @@ import { t } from './i18n.js';
 import { POPUP_RESULT, POPUP_TYPE, callGenericPopup } from './popup.js';
 import { debounce } from './utils.js';
 import { downloadFromServer } from './luker-download.js';
-import { openDataWindow } from './data-window.js';
 import { resetResourceReads } from './resource-read.js';
 import { invalidateSettingsResourceReads } from './settings-resource-read.js';
 import { resetLiveReconcileSeqTracking } from './sync-status.js';
@@ -1022,6 +1021,47 @@ export async function requestMakeSnapshot() {
 }
 
 /**
+ * Lists API tokens owned by the current user.
+ * @returns {Promise<Array<{ id: string, label: string, prefix: string, createdAt: number, lastUsedAt: number | null, expiresAt: number | null }>>}
+ */
+export async function fetchApiTokens() {
+    const response = await fetch('/api/users/tokens', {
+        method: 'GET',
+        headers: getRequestHeaders({ omitContentType: true }),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data?.error || data?.message || 'Failed to load API tokens');
+    }
+    const data = await response.json();
+    return Array.isArray(data?.tokens) ? data.tokens : [];
+}
+
+/**
+ * Creates a new Personal Access Token for the current user.
+ * @param {{ label: string, expiresInDays?: number | null }} params
+ */
+export async function requestCreateApiToken({ label, expiresInDays = null }) {
+    const response = await postUserApi('/api/users/tokens', { label, expiresInDays });
+    return response.json();
+}
+
+/**
+ * Revokes an API token owned by the current user.
+ * @param {string} id
+ */
+export async function requestRevokeApiToken(id) {
+    const response = await fetch(`/api/users/tokens/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+        headers: getRequestHeaders({ omitContentType: true }),
+    });
+    if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data?.error || data?.message || 'Failed to revoke API token');
+    }
+}
+
+/**
  * Restores the settings from a snapshot.
  * @param {string} name Snapshot name
  * @returns {Promise<void>}
@@ -1394,10 +1434,12 @@ jQuery(() => {
     $('#logout_button').on('click', () => {
         logout();
     });
-    $('#admin_button').on('click', () => {
+    $('#admin_button').on('click', async () => {
+        const { openDataWindow } = await import('./data-window.js');
         openDataWindow({ tab: 'users' });
     });
-    $('#account_button').on('click', () => {
+    $('#account_button').on('click', async () => {
+        const { openDataWindow } = await import('./data-window.js');
         openDataWindow({ tab: 'profile' });
     });
     $('#server_logs_button').on('click', () => {

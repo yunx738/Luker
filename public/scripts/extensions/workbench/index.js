@@ -9,9 +9,9 @@
 import { entryI18n, entryI18nFormat } from './entry-i18n.js';
 import { ensureWorkbenchEntryStyles, removeWorkbenchEntryStyles } from './entry-styles.js';
 import { createWorkbenchApi } from './api.js';
-import { defaultRegistry, getEntryMode, markFirstRunSimpleDefault, scheduleNotify, setCollapseHandler, setOpenHandler, setPresetPackModalHandler, subscribe } from './registry.js';
+import { defaultRegistry, getEntryMode, scheduleNotify, setCollapseHandler, setOpenHandler, setPresetPackModalHandler, subscribe } from './registry.js';
 import { createQuickSetupPrompt } from './model/quick-setup-modal.js';
-import { historyStorage, readSettings, subscribeWorkbenchBindingLifecycle } from './model/workbench-settings.js';
+import { readSettings, subscribeWorkbenchBindingLifecycle } from './model/workbench-settings.js';
 import { registerPostReplaceMergeAction } from './post-replace/merge-action.js';
 
 const MENU_ID = 'luker_workbench_wand_item';
@@ -145,7 +145,7 @@ function addTopbarButton() {
     drawer.id = TOPBAR_HOLDER_ID;
     drawer.className = 'drawer wb-topbar-drawer';
     const header = document.createElement('div');
-    header.className = 'drawer-header';
+    header.className = 'drawer-toggle drawer-header';
     const btn = document.createElement('div');
     btn.id = TOPBAR_DRAWER_ID;
     btn.className = 'drawer-icon fa-solid fa-table-columns fa-fw closedIcon';
@@ -154,7 +154,7 @@ function addTopbarButton() {
     const tip = entryI18n('Workbench');
     btn.title = tip;
     btn.setAttribute('aria-label', tip);
-    bindActivate(btn, () => toggle());
+    bindActivate(header, () => toggle());
     header.appendChild(btn);
     drawer.appendChild(header);
     holder.appendChild(drawer);
@@ -305,7 +305,6 @@ export function activate() {
     boundCtx = ctx;
 
     const { eventSource, eventTypes } = ctx;
-    markFirstRunSimpleDefault(ctx);
     readSettings(ctx);
     ctx.registerExtensionApi?.('workbench', createWorkbenchApi(defaultRegistry));
 
@@ -324,7 +323,6 @@ export function activate() {
             getContext,
             getRegistry: () => defaultRegistry,
             getAppHistory: () => handle?.history ?? null,
-            historyStorage: () => historyStorage(),
             onApplied: (res) => {
                 defaultRegistry.notify?.();
                 handle?.reload?.();

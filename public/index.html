@@ -31,8 +31,6 @@
     <link href="css/brands.min.css" rel="stylesheet">
     <link href="css/jquery-ui.min.css" rel="stylesheet">
     <link href="css/bright.min.css" rel="stylesheet">
-    <link href="css/cropper.min.css" rel="stylesheet">
-    <link href="lib/katex/katex.min.css" rel="stylesheet">
     <link rel="apple-touch-icon" sizes="57x57" href="img/apple-icon-57x57.png" />
     <link rel="apple-touch-icon" sizes="72x72" href="img/apple-icon-72x72.png" />
     <link rel="apple-touch-icon" sizes="114x114" href="img/apple-icon-114x114.png" />
@@ -4275,6 +4273,18 @@
                                 <option data-i18n="prompt_post_processing_strict" value="strict">Strict (user first, alternating roles)</option>
                                 <option data-i18n="prompt_post_processing_single" value="single">Single user message (no tools)</option>
                             </select>
+                            <div id="prompt_post_processing_fc_hint" class="prompt_post_processing_fc_hint">
+                                <span class="prompt_post_processing_fc_hint_body">
+                                    <i class="fa-solid fa-circle-info opacity50p" aria-hidden="true"></i>
+                                    <span data-i18n="Prompt post-processing is decoupled from function calling. Toggle function calling in the preset panel.">
+                                        Prompt post-processing is decoupled from function calling. Toggle function calling in the preset panel.
+                                    </span>
+                                </span>
+                                <button id="prompt_post_processing_open_fc" type="button" class="menu_button menu_button_icon prompt_post_processing_fc_btn" title="Open the preset panel and jump to Enable function calling" data-i18n="[title]Open the preset panel and jump to Enable function calling">
+                                    <i class="fa-solid fa-sliders fa-xs" aria-hidden="true"></i>
+                                    <span data-i18n="Go to Function Calling">Go to Function Calling</span>
+                                </button>
+                            </div>
                         </div>
                         <div class="flex-container flex">
                             <div id="api_button_openai" class="api_button menu_button menu_button_icon" type="submit" data-i18n="Connect">Connect</div>
@@ -7459,7 +7469,7 @@
         <div id="user_avatar_template" class="template_element">
             <div class="avatar-container">
                 <div imgfile="" class="avatar">
-                    <img src="" alt="User Avatar" loading="lazy" decoding="async">
+                    <img src="" alt="User Avatar" loading="lazy" decoding="async" fetchpriority="low">
                 </div>
                 <div class="flex-container wide100pLess70px character_select_container">
                     <div class="wide100p character_name_block">
@@ -8247,7 +8257,7 @@
         <div id="character_template" class="template_element">
             <div class="character_select entity_block flex-container wide100p alignitemsflexstart" chid="" id="">
                 <div class="avatar" title="">
-                    <img src="" loading="lazy" decoding="async">
+                    <img src="" loading="lazy" decoding="async" fetchpriority="low">
                 </div>
                 <div class="flex-container wide100pLess70px character_select_container">
                     <div class="wide100p character_name_block">
@@ -8440,6 +8450,15 @@
                 </div>
             </div>
         </div>
+        <template id="message_edit_buttons_template">
+            <div class="mes_edit_done menu_button  fa-solid fa-check" title="Confirm" data-i18n="[title]Confirm"></div>
+            <div class="mes_edit_copy menu_button  fa-solid fa-copy" title="Copy this message" data-i18n="[title]Copy this message"></div>
+            <div class="mes_edit_add_reasoning menu_button fa-solid fa-lightbulb" title="Add a reasoning block" data-i18n="[title]Add a reasoning block"></div>
+            <div class="mes_edit_delete menu_button  fa-solid fa-trash-can" title="Delete this message" data-i18n="[title]Delete this message"></div>
+            <div class="mes_edit_up menu_button  fa-solid fa-chevron-up " title="Move message up" data-i18n="[title]Move message up"></div>
+            <div class="mes_edit_down menu_button  fa-solid fa-chevron-down" title="Move message down" data-i18n="[title]Move message down"></div>
+            <div class="mes_edit_cancel menu_button  fa-solid fa-xmark" title="Cancel" data-i18n="[title]Cancel"></div>
+        </template>
         <div id="message_template" class="template_element">
             <div class="mes" mesid="" ch_name="" is_user="" is_system="" bookmark_link="">
                 <div class="for_checkbox"></div><input type="checkbox" class="del_checkbox">
@@ -8484,15 +8503,7 @@
                             <div data-tooltip="Click to open checkpoint chat&#10;Shift+Click to replace the existing checkpoint with a new one" class="mes_button mes_bookmark fa-solid fa-flag" data-i18n="[data-tooltip]Open checkpoint chat&#10;Shift+Click to replace the existing checkpoint with a new one"></div>
                             <div title="Edit" class="mes_button mes_edit fa-solid fa-pencil " data-i18n="[title]Edit"></div>
                         </div>
-                        <div class="mes_edit_buttons">
-                            <div class="mes_edit_done menu_button  fa-solid fa-check" title="Confirm" data-i18n="[title]Confirm"></div>
-                            <div class="mes_edit_copy menu_button  fa-solid fa-copy" title="Copy this message" data-i18n="[title]Copy this message"></div>
-                            <div class="mes_edit_add_reasoning menu_button fa-solid fa-lightbulb" title="Add a reasoning block" data-i18n="[title]Add a reasoning block"></div>
-                            <div class="mes_edit_delete menu_button  fa-solid fa-trash-can" title="Delete this message" data-i18n="[title]Delete this message"></div>
-                            <div class="mes_edit_up menu_button  fa-solid fa-chevron-up " title="Move message up" data-i18n="[title]Move message up"></div>
-                            <div class="mes_edit_down menu_button  fa-solid fa-chevron-down" title="Move message down" data-i18n="[title]Move message down"></div>
-                            <div class="mes_edit_cancel menu_button  fa-solid fa-xmark" title="Cancel" data-i18n="[title]Cancel"></div>
-                        </div>
+                        <div class="mes_edit_buttons"></div>
                     </div>
                     <details class="mes_reasoning_details">
                         <summary class="mes_reasoning_summary flex-container">
@@ -8528,22 +8539,22 @@
         </div>
         <div id="group_avatars_template" class="template_element">
             <div class="avatar avatar_collage collage_1">
-                <img alt="img1" class="img_1" src="">
+                <img alt="img1" class="img_1" src="" loading="lazy" decoding="async" fetchpriority="low">
             </div>
             <div class="avatar avatar_collage collage_2">
-                <img alt="img1" class="img_1" src="">
-                <img alt="img2" class="img_2" src="">
+                <img alt="img1" class="img_1" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img2" class="img_2" src="" loading="lazy" decoding="async" fetchpriority="low">
             </div>
             <div class="avatar avatar_collage collage_3">
-                <img alt="img1" class="img_1" src="">
-                <img alt="img2" class="img_2" src="">
-                <img alt="img3" class="img_3" src="">
+                <img alt="img1" class="img_1" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img2" class="img_2" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img3" class="img_3" src="" loading="lazy" decoding="async" fetchpriority="low">
             </div>
             <div class="avatar avatar_collage collage_4">
-                <img alt="img1" class="img_1" src="">
-                <img alt="img2" class="img_2" src="">
-                <img alt="img3" class="img_3" src="">
-                <img alt="img4" class="img_4" src="">
+                <img alt="img1" class="img_1" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img2" class="img_2" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img3" class="img_3" src="" loading="lazy" decoding="async" fetchpriority="low">
+                <img alt="img4" class="img_4" src="" loading="lazy" decoding="async" fetchpriority="low">
             </div>
         </div>
 
@@ -8631,7 +8642,7 @@
         <div id="group_member_template" class="template_element">
             <div class="group_member">
                 <div class="avatar">
-                    <img alt="Avatar" src="" />
+                    <img alt="Avatar" src="" loading="lazy" decoding="async" fetchpriority="low" />
                 </div>
                 <div class="group_member_name">
                     <div class="character_name_block">
@@ -8706,7 +8717,7 @@
         </div>
         <div id="inline_avatar_template" class="template_element">
             <div class="avatar inline_avatar flex alignitemscenter textAlignCenter">
-                <img src="" loading="lazy" decoding="async">
+                <img src="" loading="lazy" decoding="async" fetchpriority="low">
             </div>
         </div>
         <div id="alternate_greetings_template" class="template_element">
@@ -9364,11 +9375,8 @@
     <script src="lib/jquery.transit.min.js"></script>
     <script src="lib/jquery-cookie-1.4.1.min.js"></script>
     <script src="lib/jquery.ui.touch-punch.min.js"></script>
-    <script src="lib/cropper.min.js"></script>
-    <script src="lib/jquery-cropper.min.js"></script>
     <script src="lib/pagination.js"></script>
     <script src="lib/toolcool-color-picker.js"></script>
-    <script src="lib/jquery.izoomify.js"></script>
     <script type="module" src="lib/structured-clone/monkey-patch.js"></script>
     <script type="module" src="lib/swiped-events.js"></script>
     <script type="module" src="lib/eventemitter.js"></script>
@@ -9387,6 +9395,7 @@
             let docHeightRaf = 0;
             const applyDocumentHeight = () => {
                 docHeightRaf = 0;
+                if (!useNativeViewportHeight && !(window.innerHeight > 0)) return;
                 const next = useNativeViewportHeight ? '100dvh' : `${window.innerHeight}px`;
                 if (next === lastDocHeight) return;
                 lastDocHeight = next;

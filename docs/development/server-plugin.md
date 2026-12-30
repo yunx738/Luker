@@ -33,7 +33,7 @@ Use a frontend extension for browser UI and client-side workflows; use a server 
 
 ## Enabling Server Plugins
 
-Server plugins are disabled by default. Enable them in `config.yaml`:
+Server plugins are disabled by default. Turn on **Enable server plugins** under **User Settings → Admin Panel → Server → Config → Extensions & Plugins → Server Plugins** (see [Admin Panel](/getting-started/deployment/admin-panel#visual-config-center)), or set it in `config.yaml`:
 
 ```yaml
 enableServerPlugins: true
@@ -385,8 +385,8 @@ All five namespaces expose request-free domain services accepting a `PluginUserO
   - `runGatedWrite(owner, fn, options?)` validates `owner.directories.root`, executes custom filesystem or database mutations under the per-user reader/writer sync lock, and notifies the sync dirty listener unless `{ dirty: false }` is passed.
 - `context.ai`:
   - Frozen server-authoritative facade over Luker's AI virtual filesystem (`LukerVfs`), Turn Ledger, 3-way `diff3` revert engine, and WebSocket Browser Page Bridge. All methods require a `PluginUserOwner` (`{ handle, directories? }`) and honor `syncGate` and `isReadOnly()` invariants:
-    - Turn lifecycle & undo: `beginTurn(owner, { sessionId?, turnId, tabId? })`, `finalizeTurn(owner, { sessionId?, turnId })` (coalesces net `(T0, T1)` mutations, persists turn snapshots, and returns unified diffs), and `revertTurn(owner, { turnId, resourceIds?, tabId? })` (performs non-destructive 3-way merge revert and broadcasts live browser cache rehydration).
-    - Sandboxed VFS execution & file ops: `execBash(owner, { sessionId?, turnId?, tabId?, callId?, command, cwd?, signal? })` (runs sandboxed `just-bash` strictly over mounted Luker VFS paths with zero host disk or network access), `readFile(owner, { sessionId?, turnId?, tabId?, path, offset?, limit?, signal? })`, `editFile(owner, { sessionId?, turnId?, tabId?, path, old_string?, new_string?, replace_all?, edits?, signal? })`, `writeFile(owner, { sessionId?, turnId?, tabId?, path, content?, delete?, signal? })`, and `deleteSession(owner, { sessionId })` (evicts the ephemeral `/scratch` workspace for `sessionId`).
+    - Turn lifecycle & undo: `beginTurn(owner, { sessionId?, turnId?, tabId?, source? })`, `listTurns(owner)` (returns indexed turn metadata, source, revert status, and lightweight change summaries), `getTurnSummary(owner, { turnId })`, `finalizeTurn(owner, { sessionId?, turnId })` (coalesces net `(T0, T1)` mutations, persists turn snapshots, and returns unified diffs), and `revertTurn(owner, { turnId, resourceIds?, tabId? })` (performs non-destructive 3-way merge revert, updates turn revert state, and broadcasts live browser updates). Persistent VFS write calls without an explicit `turnId` automatically create and finalize a single-step turn.
+    - Sandboxed VFS execution & file ops: `execBash(owner, { sessionId?, turnId?, tabId?, callId?, command, cwd?, signal? })` (runs sandboxed `just-bash` strictly over mounted Luker VFS paths with zero host disk or network access), `readFile(owner, { sessionId?, turnId?, tabId?, path, offset?, limit?, signal? })`, `editFile(owner, { sessionId?, turnId?, tabId?, path, old_string?, new_string?, replace_all?, edits?, signal? })`, `writeFile(owner, { sessionId?, turnId?, tabId?, path, content?, delete?, recursive?, force?, signal? })`, `statFile(owner, { sessionId?, turnId?, tabId?, path, signal? })`, `listDir(owner, { sessionId?, turnId?, tabId?, path?, recursive?, signal? })`, `moveFile(owner, { sessionId?, turnId?, tabId?, src, dest, signal? })`, `mkdir(owner, { sessionId?, turnId?, tabId?, path, recursive?, signal? })`, `removeFile(owner, { sessionId?, turnId?, tabId?, path, recursive?, force?, signal? })`, `readBinary(owner, { sessionId?, turnId?, tabId?, path, signal? })`, `writeBinary(owner, { sessionId?, turnId?, tabId?, path, content, signal? })`, and `deleteSession(owner, { sessionId })` (evicts the ephemeral `/scratch` workspace for `sessionId`).
     - Live Browser Page Bridge: `requestPageAction(owner, { sessionId?, tabId?, action, params?, signal? })` routes page RPC actions (`app_snapshot`, `app_interact`, `app_capture`, `app_evaluate`, `prompt_simulate`, `regex_test`, etc.) to a connected browser tab, and `getActivePageContext(owner, { tabId? }?)` returns the tab's active character, group, chat, and preset pointers or `null` when offline.
 
 ### TypeScript and JSDoc Declarations
@@ -564,7 +564,7 @@ router.post('/save', async (req, res, next) => {
 
 ### Installing from the Admin Panel
 
-Administrators can install a plugin from a Git URL in the Admin Panel. Luker clones the repository into the plugins directory and offers to install declared npm dependencies after installation or update.
+Administrators can install a plugin from a Git URL under **User Settings → Admin Panel → Server → Server Plugins**. Luker clones the repository into the plugins directory and offers to install declared npm dependencies after installation or update.
 
 ### Manual Installation
 

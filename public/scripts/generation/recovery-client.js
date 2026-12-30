@@ -143,7 +143,7 @@ export function createGenerationRecoveryController(host) {
         };
     }
 
-    function getLukerPersistTargetForCurrentChat() {
+    function getLukerActiveJobTargetForCurrentChat() {
         const selectedGroup = host.getSelectedGroup();
         if (selectedGroup) {
             const group = host.getGroups().find(x => x.id == selectedGroup);
@@ -154,9 +154,6 @@ export function createGenerationRecoveryController(host) {
             return {
                 kind: 'group',
                 id: group.chat_id,
-                char_name: name2,
-                chat_metadata: { ...chat_metadata },
-                integrity: chat_metadata?.integrity,
             };
         }
 
@@ -169,6 +166,17 @@ export function createGenerationRecoveryController(host) {
             kind: 'character',
             avatar_url: character.avatar,
             file_name: character.chat,
+        };
+    }
+
+    function getLukerPersistTargetForCurrentChat() {
+        const locator = getLukerActiveJobTargetForCurrentChat();
+        if (!locator) {
+            return null;
+        }
+
+        return {
+            ...locator,
             char_name: name2,
             chat_metadata: { ...chat_metadata },
             integrity: chat_metadata?.integrity,
@@ -293,10 +301,10 @@ export function createGenerationRecoveryController(host) {
     }
 
     async function reconcileServerPersistedReply(isStale) {
-        // Backend persisted the reply after ACK timeout and rotated chat integrity.
-        // Re-sync local write snapshot + integrity from server BEFORE emitting
-        // MESSAGE_RECEIVED or accepting the next turn so subsequent saves stay
-        // incremental instead of tripping a 409 and falling back to full save.
+        // Backend persisted the reply after ACK timeout and advanced the stored
+        // message list. Re-sync the local write snapshot from server BEFORE
+        // emitting MESSAGE_RECEIVED or accepting the next turn so subsequent
+        // saves stay incremental instead of tripping a 409 patch conflict.
         const syncedSnapshot = await host.refreshChatWriteSnapshotsFromServer();
         if (isStale?.()) {
             return;
@@ -387,7 +395,7 @@ export function createGenerationRecoveryController(host) {
     async function startLukerGenerationRecovery() {
         stopLukerGenerationRecovery();
 
-        const persistTarget = getLukerPersistTargetForCurrentChat();
+        const persistTarget = getLukerActiveJobTargetForCurrentChat();
         if (!persistTarget) {
             return;
         }

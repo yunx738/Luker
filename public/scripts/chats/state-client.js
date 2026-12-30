@@ -10,10 +10,11 @@ import {
 } from '../lib/chat-integrity-recovery.js';
 import {
     attachObjectPatchTests,
+    buildDiffablePatchOperations,
     buildObjectPatchOperations,
     buildObjectPatchOperationsAsync,
-    buildObjectPatchOperationsWithWorker,
     decodeJsonPointerSegment,
+    getJsonPointerValue,
     normalizeJsonObject,
 } from '../lib/object-patch-worker.js';
 import { STATE_ERROR_REASONS, makeStateError, makeStateOk } from '../lib/state-errors.js';
@@ -31,7 +32,7 @@ import { invalidateResourceReadsByPrefix, invalidateResourceReadsWhere } from '.
 import { invalidateStateResources, normalizeStateNamespace, readStateEnvelope } from '../state-resource.js';
 import { getBoundPresetStateKeyPrefix } from '../lib/bound-preset-state-key.js';
 import { BULK_RESOURCE_READ_CONCURRENCY, mapWithConcurrency } from '../util/concurrent-map.js';
-import { applyPatch as applyJsonPatch, compare as compareJsonPatch } from '../util/fast-json-patch.js';
+import { applyPatch as applyJsonPatch } from '../util/fast-json-patch.js';
 import { cloneAsJsonWire } from '../util/json-clone.js';
 import { findCanonicalNameInList } from '../util/lookup-name.js';
 
@@ -92,7 +93,11 @@ export function attachChatMessagePatchTests(previousMessages, operations) {
         }
 
         const index = extractTopMessageIndexFromPath(operation.path);
-        const shouldAddTest = (opName === 'replace' || opName === 'remove')
+        const isExistingMessagePropertyAdd = opName === 'add'
+            && Number.isInteger(index)
+            && typeof operation.path === 'string'
+            && operation.path.startsWith(`/${index}/`);
+        const shouldAddTest = (opName === 'replace' || opName === 'remove' || isExistingMessagePropertyAdd)
             && Number.isInteger(index)
             && index >= 0
             && index < workingMessages.length
@@ -140,50 +145,97 @@ export function attachChatMessagePatchTests(previousMessages, operations) {
     return guardedOperations;
 }
 
-export async function buildChatMessagePatchOperations(previousMessages, nextMessages, { nextIsWireForm = false } = {}) {
+export async function buildChatMessagePatchOperations(
+    previousMessages,
+    nextMessages,
+    { nextIsWireForm = false, previousIsWireForm = false } = {},
+) {
     const previous = Array.isArray(previousMessages) ? previousMessages : [];
     // Wire-form the next side so compare matches what server would see, not
     // the structured shape that mutated chat[] still carries (sparse slots,
     // undefined fields). Callers that already froze a wire-form snapshot via
-    // cloneAsJsonWire can opt out of a second full-chat clone.
+    // cloneAsJsonWire can opt out of a second container-shell clone.
     const next = Array.isArray(nextMessages)
         ? (nextIsWireForm ? nextMessages : cloneAsJsonWire(nextMessages))
         : [];
-    let operations;
-    try {
-        operations = await buildObjectPatchOperationsWithWorker(previous, next, {
-            maxOperations: 2000,
-            attachTests: false,
-        });
-    } catch (error) {
-        console.warn('Falling back to synchronous chat message diff', error);
-        operations = compareJsonPatch(previous, next);
-    }
+    const operations = buildDiffablePatchOperations(previous, next, {
+        maxOperations: 2000,
+        leftAlreadyNormalized: previousIsWireForm,
+        rightAlreadyNormalized: true,
+        attachTests: false,
+    });
     return attachChatMessagePatchTests(previous, operations);
 }
 
-function normalizeChatMetadataForPatch(metadata) {
-    // `integrity` is a concurrency token, not business metadata.
-    // Excluding it avoids stale-snapshot JSON-Patch test failures on /integrity.
-    const source = isPlainObject(metadata) ? cloneAsJsonWire(metadata) : {};
-    delete source.integrity;
-    return source;
+function stripIntegrityForMetadataPatch(metadata) {
+    // `integrity` is the chat's immutable identity UUID; excluding it from
+    // metadata diffs prevents patch operations from mutating or clearing it.
+    if (!isPlainObject(metadata)) {
+        return {};
+    }
+    if (!Object.hasOwn(metadata, 'integrity')) {
+        return metadata;
+    }
+    const stripped = { ...metadata };
+    delete stripped.integrity;
+    return stripped;
 }
 
-export function buildChatMetadataPatchOperations(previousMetadata, nextMetadata) {
-    return buildObjectPatchOperations(
-        normalizeChatMetadataForPatch(previousMetadata),
-        normalizeChatMetadataForPatch(nextMetadata),
-        { maxOperations: 2000 },
-    );
+function attachAbsentKeyGuardsForObjectAdds(previousMetadata, operations) {
+    if (!Array.isArray(operations) || operations.length === 0) {
+        return operations;
+    }
+    const base = isPlainObject(previousMetadata) ? previousMetadata : {};
+    const guarded = [];
+    for (const op of operations) {
+        if (
+            op
+            && typeof op === 'object'
+            && String(op.op || '').trim().toLowerCase() === 'add'
+            && typeof op.path === 'string'
+            && op.path.startsWith('/')
+        ) {
+            const lastSlash = op.path.lastIndexOf('/');
+            const parentPath = lastSlash === 0 ? '' : op.path.slice(0, lastSlash);
+            const parentResolved = getJsonPointerValue(base, parentPath);
+            const targetResolved = getJsonPointerValue(base, op.path);
+            if (parentResolved.found && isPlainObject(parentResolved.value) && !targetResolved.found) {
+                guarded.push({ op: 'test', path: op.path });
+            }
+        }
+        guarded.push(op);
+    }
+    return guarded;
 }
 
-export async function buildChatMetadataPatchOperationsAsync(previousMetadata, nextMetadata) {
-    return await buildObjectPatchOperationsAsync(
-        normalizeChatMetadataForPatch(previousMetadata),
-        normalizeChatMetadataForPatch(nextMetadata),
-        { maxOperations: 2000 },
+export function buildChatMetadataPatchOperations(previousMetadata, nextMetadata, options = {}) {
+    const strippedPrev = stripIntegrityForMetadataPatch(previousMetadata);
+    const ops = buildObjectPatchOperations(
+        strippedPrev,
+        stripIntegrityForMetadataPatch(nextMetadata),
+        {
+            maxOperations: 2000,
+            leftAlreadyNormalized: options?.leftAlreadyNormalized === true,
+            rightAlreadyNormalized: options?.rightAlreadyNormalized === true,
+            alreadyNormalized: options?.alreadyNormalized === true,
+        },
     );
+    return attachAbsentKeyGuardsForObjectAdds(strippedPrev, ops);
+}
+
+export async function buildChatMetadataPatchOperationsAsync(previousMetadata, nextMetadata, options = {}) {
+    const strippedPrev = stripIntegrityForMetadataPatch(previousMetadata);
+    const ops = await buildObjectPatchOperationsAsync(
+        strippedPrev,
+        stripIntegrityForMetadataPatch(nextMetadata),
+        {
+            maxOperations: 2000,
+            leftAlreadyNormalized: options?.leftAlreadyNormalized === true,
+            rightAlreadyNormalized: options?.rightAlreadyNormalized === true,
+            alreadyNormalized: options?.alreadyNormalized === true,
+        },
+    );
+    return attachAbsentKeyGuardsForObjectAdds(strippedPrev, ops);
 }
 
 /**
@@ -1065,8 +1117,8 @@ export function createChatStateClient(host) {
 
                 const nextState = normalizeJsonObject(nextStateRaw);
                 const operations = options?.asyncDiff === false
-                    ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
-                    : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
+                    ? buildObjectPatchOperations(currentState, nextState, { maxOperations, alreadyNormalized: true })
+                    : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations, alreadyNormalized: true });
                 if (operations.length === 0) {
                     return makeStateOk({ state: nextState, updated: false });
                 }
@@ -1383,8 +1435,8 @@ export function createChatStateClient(host) {
 
                 const nextState = normalizeJsonObject(nextStateRaw);
                 const operations = options?.asyncDiff === false
-                    ? buildObjectPatchOperations(currentState, nextState, { maxOperations })
-                    : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations });
+                    ? buildObjectPatchOperations(currentState, nextState, { maxOperations, alreadyNormalized: true })
+                    : await buildObjectPatchOperationsAsync(currentState, nextState, { maxOperations, alreadyNormalized: true });
                 if (operations.length === 0) {
                     return makeStateOk({ state: nextState, updated: false });
                 }

@@ -426,6 +426,8 @@ export interface ServerPluginChatsApi {
             integrity?: string;
             force?: boolean;
             incomingGenerationId?: string;
+            expectedMessageCount?: number | null;
+            expectedTailMessage?: Record<string, unknown> | null;
             syncGate?: boolean;
         },
     ): Promise<{
@@ -446,6 +448,7 @@ export interface ServerPluginChatsApi {
             incomingGenerationId?: string;
             allowMissing?: boolean;
             allowDocumentPointers?: boolean;
+            expectedMessageCount?: number | null;
             syncGate?: boolean;
         },
     ): Promise<{ applied: number; total_messages: number; integrity: string }>;
@@ -621,6 +624,7 @@ export interface ServerPluginChatsApi {
         newChatFile: string;
         updatedGroup: Record<string, unknown> | null;
         sourceIntegrity: string;
+        branchIntegrity: string;
         sourceMessageExtra: Record<string, unknown>;
     }>;
     convertSoloChatToGroup(
@@ -2825,10 +2829,11 @@ export interface ServerPluginGroupsServiceApi {
 export interface ServerPluginAiApi {
     beginTurn(
         owner: PluginUserOwner,
-        params: {
+        params?: {
             sessionId?: string;
-            turnId: string;
+            turnId?: string;
             tabId?: string | null;
+            source?: string;
             attachments?: Array<{
                 path: string;
                 name?: string;
@@ -2837,8 +2842,9 @@ export interface ServerPluginAiApi {
                 kind?: 'image' | 'file';
             }>;
         },
-    ): {
+    ): Promise<{
         sessionId: string;
+        source: string;
         turnId: string;
         tabId: string | null;
         startedAt: string;
@@ -2850,7 +2856,47 @@ export interface ServerPluginAiApi {
             size: number;
             kind: 'image' | 'file';
         }>;
-    };
+    }>;
+    listTurns(owner: PluginUserOwner): Promise<{
+        turns: Array<{
+            turnId: string;
+            sessionId: string;
+            source: string;
+            status: 'in_progress' | 'finalized' | 'partially_reverted' | 'reverted' | string;
+            startedAt: string | null;
+            updatedAt: string | null;
+            finalizedAt: string | null;
+            revertedAt: string | null;
+            revertedResourceIds: string[];
+            changes: Array<{
+                resourceId: string;
+                path: string;
+                label: string;
+                action: 'add' | 'modify' | 'delete';
+            }>;
+        }>;
+    }>;
+    getTurnSummary(
+        owner: PluginUserOwner,
+        params: { turnId: string },
+    ): Promise<{
+        turnId: string;
+        sessionId: string;
+        source: string;
+        status: 'in_progress' | 'finalized' | 'partially_reverted' | 'reverted' | string;
+        startedAt: string | null;
+        updatedAt: string | null;
+        finalizedAt: string | null;
+        revertedAt: string | null;
+        revertedResourceIds: string[];
+        changes: Array<{
+            resourceId: string;
+            path: string;
+            label: string;
+            action: 'add' | 'modify' | 'delete';
+            unifiedDiff: string;
+        }>;
+    } | null>;
     finalizeTurn(
         owner: PluginUserOwner,
         params: { sessionId?: string; turnId: string },
@@ -2885,6 +2931,7 @@ export interface ServerPluginAiApi {
             sessionId?: string;
             turnId?: string | null;
             tabId?: string | null;
+            source?: string;
             callId?: string;
             command: string;
             cwd?: string;
@@ -2897,6 +2944,7 @@ export interface ServerPluginAiApi {
         spilledPath?: string;
         totalBytes: number;
         totalLines: number;
+        turnId?: string;
     }>;
     readFile(
         owner: PluginUserOwner,
@@ -2922,6 +2970,7 @@ export interface ServerPluginAiApi {
             sessionId?: string;
             turnId?: string | null;
             tabId?: string | null;
+            source?: string;
             path: string;
             old_string?: string;
             new_string?: string;
@@ -2946,12 +2995,111 @@ export interface ServerPluginAiApi {
             path: string;
             content?: string;
             delete?: boolean;
+            recursive?: boolean;
+            force?: boolean;
             signal?: AbortSignal | null;
         },
     ): Promise<{
         ok: boolean;
         path: string;
         action: 'written' | 'deleted';
+        canonicalPath?: string;
+        uid?: number;
+    }>;
+    statFile(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path: string;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{
+        path: string;
+        kind: 'file' | 'directory' | 'symlink';
+        size: number;
+        mtime: string | null;
+        target?: string;
+    }>;
+    listDir(
+        owner: PluginUserOwner,
+        params?: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path?: string;
+            recursive?: boolean;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{
+        path: string;
+        entries: Array<{
+            name: string;
+            path: string;
+            kind: 'file' | 'directory' | 'symlink';
+            target?: string;
+        }>;
+    }>;
+    moveFile(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            src: string;
+            dest: string;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{ ok: boolean; src: string; dest: string }>;
+    mkdir(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path: string;
+            recursive?: boolean;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{ ok: boolean; path: string }>;
+    removeFile(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path: string;
+            recursive?: boolean;
+            force?: boolean;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{ ok: boolean; path: string; action: 'deleted' }>;
+    readBinary(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path: string;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{ path: string; buffer: Buffer; bytes: number; mime: string }>;
+    writeBinary(
+        owner: PluginUserOwner,
+        params: {
+            sessionId?: string;
+            turnId?: string | null;
+            tabId?: string | null;
+            path: string;
+            content: Buffer | Uint8Array;
+            signal?: AbortSignal | null;
+        },
+    ): Promise<{
+        ok: boolean;
+        path: string;
+        bytes: number;
+        action: 'written';
         canonicalPath?: string;
         uid?: number;
     }>;
