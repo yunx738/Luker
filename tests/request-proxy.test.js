@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { describe, test, expect, jest, afterAll, afterEach, beforeAll, beforeEach } from '@jest/globals';
 import { ProxyAgent } from 'proxy-agent';
 import { createDispatchContext } from '../src/luker-dispatch/context.js';
@@ -300,6 +305,89 @@ describe('initRequestProxy system proxy integration', () => {
         expect(await resolveProxyForUrl('https://github.com/org/repo')).toBe('http://127.0.0.1:7895');
         expect(await resolveProxyForUrl('http://127.0.0.1:8000/api')).toBe('');
         expect(osResolver).toHaveBeenCalledTimes(1);
+
+        // Dynamic host systemProxyFile takes precedence over static systemProxyUrl and osSystemProxyResolver.
+        const proxyFileDir = await fs.mkdtemp(path.join(os.tmpdir(), 'luker-sysproxy-file-'));
+        const proxyStateFile = path.join(proxyFileDir, 'system-proxy.json');
+        const proxyServer = http.createServer((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(`proxied:${req.url}`);
+        });
+        const directServer = http.createServer((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/plain' });
+            res.end(`direct:${req.url}`);
+        });
+        await new Promise((resolve) => proxyServer.listen(0, '127.0.0.1', resolve));
+        await new Promise((resolve) => directServer.listen(0, '127.0.0.1', resolve));
+        const liveProxyUrl = `http://127.0.0.1:${proxyServer.address().port}`;
+        const directPort = directServer.address().port;
+
+        const writeAtomicProxyState = async (payload) => {
+            const tmpPath = `${proxyStateFile}.tmp`;
+            await fs.writeFile(tmpPath, JSON.stringify(payload), 'utf8');
+            await fs.rename(tmpPath, proxyStateFile);
+        };
+
+        try {
+            await writeAtomicProxyState({ url: '', bypass: [] });
+            http.globalAgent = originalHttpAgent;
+            https.globalAgent = originalHttpsAgent;
+            initRequestProxy({
+                enabled: false,
+                url: '',
+                bypass: [],
+                systemProxyFile: proxyStateFile,
+                systemProxyUrl: 'http://127.0.0.1:1',
+                osSystemProxyResolver: osResolver,
+                enableKeepAlive: false,
+                privateRequestFilterEnabled: false,
+                quiet: true,
+            });
+
+            expect(getGlobalProxyInfo()).toEqual({ enabled: false, url: '' });
+            expect(await resolveProxyForUrl('https://github.com/org/repo')).toBe('');
+
+            // Enable system proxy at runtime via atomic file replacement.
+            await writeAtomicProxyState({ url: liveProxyUrl, bypass: ['*.bypass.example'] });
+            expect(getGlobalProxyInfo()).toEqual({ enabled: true, url: liveProxyUrl });
+            expect(await resolveProxyForUrl('https://github.com/org/repo')).toBe(liveProxyUrl);
+            expect(await resolveProxyForUrl('https://svc.bypass.example/v1')).toBe('');
+            expect(await resolveProxyForUrl(`http://127.0.0.1:${directPort}/loopback`)).toBe('');
+
+            const proxiedBody = await new Promise((resolve, reject) => {
+                http.get('http://remote.example/v1/models', (res) => {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+                }).on('error', reject);
+            });
+            expect(proxiedBody).toBe('proxied:http://remote.example/v1/models');
+
+            // Disable system proxy at runtime and verify traffic immediately switches back to direct.
+            await writeAtomicProxyState({ url: '', bypass: [] });
+            expect(getGlobalProxyInfo()).toEqual({ enabled: false, url: '' });
+            expect(await resolveProxyForUrl('https://github.com/org/repo')).toBe('');
+
+            const directBody = await new Promise((resolve, reject) => {
+                http.get(`http://127.0.0.1:${directPort}/direct-check`, (res) => {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+                }).on('error', reject);
+            });
+            expect(directBody).toBe('direct:/direct-check');
+
+            // Removing the file also resolves to direct cleanly.
+            await writeAtomicProxyState({ url: liveProxyUrl, bypass: [] });
+            expect(getGlobalProxyInfo()).toEqual({ enabled: true, url: liveProxyUrl });
+            await fs.unlink(proxyStateFile);
+            expect(getGlobalProxyInfo()).toEqual({ enabled: false, url: '' });
+            expect(await resolveProxyForUrl('https://github.com/org/repo')).toBe('');
+        } finally {
+            await new Promise((resolve) => proxyServer.close(resolve));
+            await new Promise((resolve) => directServer.close(resolve));
+            await fs.rm(proxyFileDir, { recursive: true, force: true });
+        }
 
         // Static host systemProxyUrl takes precedence over native osSystemProxyResolver.
         http.globalAgent = originalHttpAgent;
@@ -1090,6 +1178,160 @@ describe('initRequestProxy system proxy integration', () => {
         expect(caughtAuthorityLess).toBeInstanceOf(Error);
         expect(caughtAuthorityLess.message).not.toContain(usr);
         expect(caughtAuthorityLess.message).not.toContain(pwd);
+    });
+
+    test('verifies IP-only TLS certificates against the target IP through HTTP CONNECT and SOCKS5 proxies', async () => {
+        const execFileAsync = promisify(execFile);
+        const tlsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'luker-ip-tls-proxy-'));
+        const openSockets = new Set();
+        const trackSocket = (socket) => {
+            openSockets.add(socket);
+            socket.once('close', () => openSockets.delete(socket));
+            return socket;
+        };
+
+        /** @type {https.Server | null} */
+        let matchingServer = null;
+        /** @type {https.Server | null} */
+        let mismatchedServer = null;
+        /** @type {http.Server | null} */
+        let httpProxyServer = null;
+        /** @type {net.Server | null} */
+        let socksProxyServer = null;
+        /** @type {ProxyAgent | undefined} */
+        let httpProxyAgent;
+        /** @type {ProxyAgent | undefined} */
+        let socksProxyAgent;
+
+        try {
+            await execFileAsync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'ca.key', '-out', 'ca.pem', '-days', '1', '-subj', '/CN=Luker IP Test CA'], { cwd: tlsDir });
+            const issueIpOnlyCert = async (prefix, ip) => {
+                await execFileAsync('openssl', ['req', '-newkey', 'rsa:2048', '-nodes', '-keyout', `${prefix}.key`, '-out', `${prefix}.csr`, '-subj', '/O=Luker IP Cert'], { cwd: tlsDir });
+                await fs.writeFile(path.join(tlsDir, `${prefix}.ext`), `subjectAltName=IP:${ip}\nextendedKeyUsage=serverAuth\n`);
+                await execFileAsync('openssl', ['x509', '-req', '-in', `${prefix}.csr`, '-CA', 'ca.pem', '-CAkey', 'ca.key', '-CAcreateserial', '-out', `${prefix}.pem`, '-days', '1', '-extfile', `${prefix}.ext`], { cwd: tlsDir });
+                return {
+                    key: await fs.readFile(path.join(tlsDir, `${prefix}.key`)),
+                    cert: await fs.readFile(path.join(tlsDir, `${prefix}.pem`)),
+                };
+            };
+
+            const ca = await fs.readFile(path.join(tlsDir, 'ca.pem'));
+            const matchingCreds = await issueIpOnlyCert('matching', '127.0.0.1');
+            const mismatchedCreds = await issueIpOnlyCert('mismatched', '192.0.2.1');
+
+            matchingServer = https.createServer(matchingCreds, (_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/plain' });
+                res.end('ip-tls-ok');
+            });
+            mismatchedServer = https.createServer(mismatchedCreds, (_req, res) => {
+                res.writeHead(200, { 'content-type': 'text/plain' });
+                res.end('unexpected');
+            });
+
+            httpProxyServer = http.createServer();
+            httpProxyServer.on('connect', (req, clientSocket, head) => {
+                trackSocket(clientSocket);
+                const lastColon = req.url.lastIndexOf(':');
+                const targetHost = req.url.slice(0, lastColon).replace(/^\[|\]$/g, '');
+                const targetPort = Number(req.url.slice(lastColon + 1));
+                const upstream = trackSocket(net.connect(targetPort, targetHost, () => {
+                    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                    if (head && head.length > 0) upstream.write(head);
+                    upstream.pipe(clientSocket);
+                    clientSocket.pipe(upstream);
+                }));
+                upstream.on('error', () => clientSocket.destroy());
+                clientSocket.on('error', () => upstream.destroy());
+            });
+
+            socksProxyServer = net.createServer((client) => {
+                trackSocket(client);
+                let stage = 0;
+                let buf = Buffer.alloc(0);
+                client.on('data', (chunk) => {
+                    buf = Buffer.concat([buf, chunk]);
+                    if (stage === 0 && buf.length >= 2) {
+                        const nmethods = buf[1];
+                        if (buf.length < 2 + nmethods) return;
+                        buf = buf.subarray(2 + nmethods);
+                        stage = 1;
+                        client.write(Buffer.from([0x05, 0x00]));
+                    }
+                    if (stage === 1 && buf.length >= 4) {
+                        const atyp = buf[3];
+                        let offset = 4;
+                        let targetHost = '';
+                        if (atyp === 0x01) {
+                            if (buf.length < offset + 6) return;
+                            targetHost = `${buf[offset]}.${buf[offset + 1]}.${buf[offset + 2]}.${buf[offset + 3]}`;
+                            offset += 4;
+                        } else if (atyp === 0x03) {
+                            const len = buf[offset];
+                            if (buf.length < offset + 1 + len + 2) return;
+                            targetHost = buf.subarray(offset + 1, offset + 1 + len).toString('utf8');
+                            offset += 1 + len;
+                        } else {
+                            client.destroy();
+                            return;
+                        }
+                        const targetPort = buf.readUInt16BE(offset);
+                        buf = buf.subarray(offset + 2);
+                        stage = 2;
+                        const upstream = trackSocket(net.connect(targetPort, targetHost, () => {
+                            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, (targetPort >> 8) & 0xff, targetPort & 0xff]));
+                            if (buf.length > 0) upstream.write(buf);
+                            upstream.pipe(client);
+                            client.pipe(upstream);
+                        }));
+                        upstream.on('error', () => client.destroy());
+                        client.on('error', () => upstream.destroy());
+                    }
+                });
+            });
+
+            const listenOnLoopback = (server) => new Promise((resolve, reject) => {
+                server.once('error', reject);
+                server.listen(0, '127.0.0.1', () => {
+                    server.off('error', reject);
+                    resolve(server.address().port);
+                });
+            });
+
+            const [matchingPort, mismatchedPort, httpProxyPort, socksProxyPort] = await Promise.all([
+                listenOnLoopback(matchingServer),
+                listenOnLoopback(mismatchedServer),
+                listenOnLoopback(httpProxyServer),
+                listenOnLoopback(socksProxyServer),
+            ]);
+
+            httpProxyAgent = createRequestProxyAgent(`http://127.0.0.1:${httpProxyPort}`);
+            socksProxyAgent = createRequestProxyAgent(`socks5h://127.0.0.1:${socksProxyPort}`);
+
+            const httpsGet = (port, agent) => new Promise((resolve, reject) => {
+                const req = https.get(`https://127.0.0.1:${port}/v1/models`, { ca, agent }, (res) => {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => resolve({ statusCode: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+                });
+                req.on('error', reject);
+            });
+
+            await expect(httpsGet(matchingPort, httpProxyAgent)).resolves.toEqual({ statusCode: 200, body: 'ip-tls-ok' });
+            await expect(httpsGet(matchingPort, socksProxyAgent)).resolves.toEqual({ statusCode: 200, body: 'ip-tls-ok' });
+            await expect(httpsGet(mismatchedPort, httpProxyAgent)).rejects.toThrow(/IP: 127\.0\.0\.1 is not in the cert's list: 192\.0\.2\.1/);
+            await expect(httpsGet(mismatchedPort, socksProxyAgent)).rejects.toThrow(/IP: 127\.0\.0\.1 is not in the cert's list: 192\.0\.2\.1/);
+        } finally {
+            try { httpProxyAgent?.destroy?.(); } catch { /* ignore */ }
+            try { socksProxyAgent?.destroy?.(); } catch { /* ignore */ }
+            for (const socket of openSockets) socket.destroy();
+            await Promise.all([
+                matchingServer ? new Promise((resolve) => matchingServer.close(resolve)) : Promise.resolve(),
+                mismatchedServer ? new Promise((resolve) => mismatchedServer.close(resolve)) : Promise.resolve(),
+                httpProxyServer ? new Promise((resolve) => httpProxyServer.close(resolve)) : Promise.resolve(),
+                socksProxyServer ? new Promise((resolve) => socksProxyServer.close(resolve)) : Promise.resolve(),
+            ]);
+            await fs.rm(tlsDir, { recursive: true, force: true });
+        }
     });
 });
 

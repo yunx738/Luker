@@ -350,11 +350,11 @@ describe('extractCardAppFiles - edge cases', () => {
 });
 
 describe('card-app HTTP routes security', () => {
-    function buildApp() {
+    function buildApp(handle = 'alice') {
         const app = express();
         app.use((req, _res, next) => {
             req.user = {
-                profile: { handle: 'alice', admin: false },
+                profile: { handle: typeof handle === 'function' ? handle() : handle, admin: false },
                 directories: { cardApps: cardAppsDir },
             };
             next();
@@ -362,6 +362,50 @@ describe('card-app HTTP routes security', () => {
         app.use('/api/card-app', cardAppRouter);
         return app;
     }
+
+    test('revalidates CardApp files with account-scoped ETags across edits and account switches', async () => {
+        let activeHandle = 'alice';
+        const app = buildApp(() => activeHandle);
+        const charId = 'cache-char';
+
+        await request(app)
+            .put(`/api/card-app/${charId}/index.js`)
+            .send({ content: 'export const v = 1;\n' })
+            .expect(200);
+
+        const first = await request(app)
+            .get(`/api/card-app/${charId}/index.js`)
+            .expect(200);
+        expect(first.text).toBe('export const v = 1;\n');
+        expect(first.headers['cache-control']).toBe('private, no-cache, max-age=1');
+        expect(first.headers.vary).toBeUndefined();
+        expect(first.headers.etag).toBeTruthy();
+
+        await request(app)
+            .get(`/api/card-app/${charId}/index.js`)
+            .set('If-None-Match', first.headers.etag)
+            .expect(304);
+
+        activeHandle = 'bob';
+        const otherAccount = await request(app)
+            .get(`/api/card-app/${charId}/index.js`)
+            .set('If-None-Match', first.headers.etag)
+            .expect(200);
+        expect(otherAccount.headers.etag).not.toBe(first.headers.etag);
+
+        activeHandle = 'alice';
+        await request(app)
+            .put(`/api/card-app/${charId}/index.js`)
+            .send({ content: 'export const v = 22;\n' })
+            .expect(200);
+
+        const edited = await request(app)
+            .get(`/api/card-app/${charId}/index.js`)
+            .set('If-None-Match', first.headers.etag)
+            .expect(200);
+        expect(edited.text).toBe('export const v = 22;\n');
+        expect(edited.headers.etag).not.toBe(first.headers.etag);
+    });
 
     test('rejects reading, writing, deleting, renaming, and creating .git paths with 400', async () => {
         const app = buildApp();

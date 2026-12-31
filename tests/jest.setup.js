@@ -4,17 +4,18 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 import { getConfigFilePath, reloadConfigCache, setConfigFilePath } from '../src/util/config.js';
+import {
+    setBackupsDirectory,
+    setGlobalExtensionsDirectory,
+    setServerPluginsDirectory,
+} from '../src/constants.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-// On dev machines the repo-root `config.yaml` exists (created by server.js
-// first-run via `addMissingConfigValues`, then gitignored). On CI it does
-// not — the workflow only checks out tracked files. Fall back to the
-// committed `default/config.yaml` so `getConfig()` finds a valid file and
-// doesn't `process.exit(1)` from every Jest worker on setup.
-const localConfigPath = path.resolve(__dirname, '../config.yaml');
-const defaultConfigPath = path.resolve(__dirname, '../default/config.yaml');
-const configPath = fs.existsSync(localConfigPath) ? localConfigPath : defaultConfigPath;
+// Always bootstrap Jest workers from the committed `default/config.yaml` so
+// local developer settings in the gitignored repo-root `config.yaml` (such as
+// hostWhitelist or thumbnail format overrides) never drift test results from CI.
+const configPath = path.resolve(__dirname, '../default/config.yaml');
 
 if (!getConfigFilePath()) {
     setConfigFilePath(configPath);
@@ -39,9 +40,24 @@ if (!getConfigFilePath()) {
 // makeEndpointHarness / makeTempFsEngineHarness).
 // Bootstrap only. The harness setup replaces this path with a managed run
 // directory before the test module evaluates and removes this bootstrap root.
+// Redirect global mutable host directories (DATA_ROOT, globalExtensions,
+// serverPlugins, backups) into the same per-worker scratch tree so no test
+// ever mutates files under the repository working tree.
 if (!globalThis.DATA_ROOT) {
     const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'luker-jest-bootstrap-'));
-    globalThis.DATA_ROOT = scratchRoot;
+    const dataRoot = path.join(scratchRoot, 'data');
+    const globalExtensionsDir = path.join(scratchRoot, 'global-extensions');
+    const serverPluginsDir = path.join(scratchRoot, 'plugins');
+    const backupsDir = path.join(scratchRoot, 'backups');
+    fs.mkdirSync(dataRoot, { recursive: true });
+    fs.mkdirSync(globalExtensionsDir, { recursive: true });
+    fs.mkdirSync(serverPluginsDir, { recursive: true });
+    fs.mkdirSync(backupsDir, { recursive: true });
+    globalThis.__lukerJestBootstrapRoot = scratchRoot;
+    globalThis.DATA_ROOT = dataRoot;
+    setGlobalExtensionsDirectory(globalExtensionsDir);
+    setServerPluginsDirectory(serverPluginsDir);
+    setBackupsDirectory(backupsDir);
 }
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 
 /** @type {Promise<typeof import('esbuild')> | null} */
 let esbuildPromise = null;
+/** @type {Promise<typeof import('acorn')> | null} */
+let acornPromise = null;
 
 async function loadEsbuild() {
     if (!esbuildPromise) {
@@ -22,6 +24,20 @@ async function loadEsbuild() {
     return esbuildPromise;
 }
 
+async function loadAcorn() {
+    if (!acornPromise) {
+        acornPromise = import('acorn')
+            .catch((error) => {
+                acornPromise = null;
+                throw new Error(
+                    `Cannot load "acorn" required for mobile server bundle path auditing (${error?.message ?? error}). Install devDependencies (e.g. npm ci) before staging a mobile target.`,
+                    { cause: error },
+                );
+            });
+    }
+    return acornPromise;
+}
+
 export const MOBILE_TARGETS = Object.freeze(['android', 'ios', 'harmony']);
 export const JITLESS_MOBILE_TARGETS = new Set(['ios', 'harmony']);
 
@@ -29,9 +45,9 @@ export const JITLESS_MOBILE_TARGETS = new Set(['ios', 'harmony']);
  * Packages kept external on every mobile target because they either serve
  * static assets directly from `node_modules/` (`katex`, `tiktoken`,
  * `@agnai/*`), load runtime data files via `createRequire` / `__dirname`
- * (`tiktoken`, `js-tiktoken`, `gpt-3-encoder`, `yargs`, `write-file-atomic`,
- * `@tootallnate/quickjs-emscripten`), or are build/native packages never
- * executed on mobile (`better-sqlite3`, `webpack`, `terser`, etc.).
+ * (`tiktoken`, `js-tiktoken`, `gpt-3-encoder`, `yargs`, `write-file-atomic`),
+ * or are build/native packages never executed on mobile (`better-sqlite3`,
+ * `webpack`, `terser`, etc.).
  */
 export const ALWAYS_EXTERNAL_PACKAGES = Object.freeze([
     'tiktoken',
@@ -42,7 +58,6 @@ export const ALWAYS_EXTERNAL_PACKAGES = Object.freeze([
     'write-file-atomic',
     'gpt-3-encoder',
     'yargs',
-    '@tootallnate/quickjs-emscripten',
 ]);
 
 /**
@@ -76,6 +91,7 @@ export const MOBILE_EXCLUDED_EXTERNAL_PACKAGES = Object.freeze([
 export const WASM_RUNTIME_EXTERNAL_PACKAGES = Object.freeze([
     'sillytavern-transformers',
     'onnxruntime-web',
+    'quickjs-wasi',
     '@jimp/wasm-webp',
     '@jimp/wasm-png',
     '@jimp/wasm-jpeg',
@@ -179,99 +195,205 @@ function buildEsbuildExternalPatterns(target) {
     return [...patterns];
 }
 
-function replaceExactlyOnce(source, needle, replacement, label) {
-    const first = source.indexOf(needle);
-    if (first === -1) {
-        throw new Error(`Mobile server bundle path alignment failed for ${label}: expected pattern not found: ${needle}`);
+const ALLOWED_IMPORT_META_PATH_FILES = new Set([
+    'src/server-directory.js',
+]);
+
+function isSafeCreateRequireImportMetaUrl(node, parent, grandParent, createRequireIds, moduleNamespaces) {
+    if (
+        !parent
+        || parent.type !== 'MemberExpression'
+        || parent.computed
+        || parent.object !== node
+        || parent.property?.type !== 'Identifier'
+        || parent.property.name !== 'url'
+    ) {
+        return false;
     }
-    const second = source.indexOf(needle, first + needle.length);
-    if (second !== -1) {
-        throw new Error(`Mobile server bundle path alignment failed for ${label}: pattern matched multiple times: ${needle}`);
+    if (
+        !grandParent
+        || grandParent.type !== 'CallExpression'
+        || grandParent.arguments.length !== 1
+        || grandParent.arguments[0] !== parent
+    ) {
+        return false;
     }
-    return `${source.slice(0, first)}${replacement}${source.slice(first + needle.length)}`;
+    const { callee } = grandParent;
+    if (callee?.type === 'Identifier') {
+        return createRequireIds.has(callee.name);
+    }
+    if (
+        callee?.type === 'MemberExpression'
+        && !callee.computed
+        && callee.object?.type === 'Identifier'
+        && moduleNamespaces.has(callee.object.name)
+        && callee.property?.type === 'Identifier'
+        && callee.property.name === 'createRequire'
+    ) {
+        return true;
+    }
+    return false;
+}
+
+function isRelativePathLiteral(node) {
+    if (!node) return false;
+    if (node.type === 'Literal' && typeof node.value === 'string') {
+        return node.value.startsWith('./') || node.value.startsWith('../') || node.value === '.' || node.value === '..';
+    }
+    if (node.type === 'TemplateLiteral' && node.quasis.length > 0) {
+        const head = node.quasis[0]?.value?.cooked ?? '';
+        return head.startsWith('./') || head.startsWith('../');
+    }
+    return false;
 }
 
 /**
- * Create the esbuild plugin that aligns relative `import.meta.url` paths for
- * chunks placed flat under `<outputDir>/src/`, collapses `just-bash` to its
+ * Rejects module-relative `import.meta` path lookups in repository source files
+ * bundled flat under `<outputDir>/src/`. Only `src/server-directory.js` may
+ * compute the repository root from its own module location; other modules may
+ * use `createRequire(import.meta.url)` for package or absolute-path requires
+ * (never relative `./` or `../` specifiers) and must anchor repository paths on
+ * `serverDirectory`.
+ *
+ * @param {string} source
+ * @param {string} relPath
+ * @param {typeof import('acorn')} acorn
+ */
+export function assertNoUnsafeImportMeta(source, relPath, acorn) {
+    if (ALLOWED_IMPORT_META_PATH_FILES.has(relPath) || !source.includes('import.meta')) {
+        return;
+    }
+    const ast = acorn.parse(source, {
+        ecmaVersion: 'latest',
+        sourceType: 'module',
+        locations: true,
+    });
+
+    const createRequireIds = new Set();
+    const moduleNamespaces = new Set();
+    for (const stmt of ast.body) {
+        if (stmt.type !== 'ImportDeclaration') continue;
+        const spec = stmt.source?.value;
+        if (spec !== 'node:module' && spec !== 'module') continue;
+        for (const item of stmt.specifiers) {
+            if (item.type === 'ImportSpecifier' && item.imported?.name === 'createRequire') {
+                createRequireIds.add(item.local.name);
+            } else if (item.type === 'ImportDefaultSpecifier' || item.type === 'ImportNamespaceSpecifier') {
+                moduleNamespaces.add(item.local.name);
+            }
+        }
+    }
+
+    const unsafeLines = [];
+    const relativeRequireLines = [];
+    const boundCreateRequireFns = new Set();
+
+    const visit = (node, parent, grandParent, greatGrandParent) => {
+        if (!node || typeof node !== 'object') return;
+        if (
+            node.type === 'MetaProperty'
+            && node.meta?.name === 'import'
+            && node.property?.name === 'meta'
+        ) {
+            if (!isSafeCreateRequireImportMetaUrl(node, parent, grandParent, createRequireIds, moduleNamespaces)) {
+                unsafeLines.push(node.loc?.start?.line ?? '?');
+                return;
+            }
+            // Track `const req = createRequire(import.meta.url)` bindings and
+            // reject immediate relative calls like `createRequire(import.meta.url)('../package.json')`.
+            if (greatGrandParent?.type === 'VariableDeclarator' && greatGrandParent.id?.type === 'Identifier' && greatGrandParent.init === grandParent) {
+                boundCreateRequireFns.add(greatGrandParent.id.name);
+            } else if (greatGrandParent?.type === 'CallExpression' && greatGrandParent.callee === grandParent) {
+                if (isRelativePathLiteral(greatGrandParent.arguments[0])) {
+                    relativeRequireLines.push(greatGrandParent.loc?.start?.line ?? '?');
+                }
+            }
+            return;
+        }
+        for (const [key, value] of Object.entries(node)) {
+            if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
+            if (Array.isArray(value)) {
+                for (const child of value) {
+                    if (child && typeof child.type === 'string') {
+                        visit(child, node, parent, grandParent);
+                    }
+                }
+            } else if (value && typeof value.type === 'string') {
+                visit(value, node, parent, grandParent);
+            }
+        }
+    };
+    visit(ast, null, null, null);
+
+    if (boundCreateRequireFns.size > 0) {
+        const visitRequires = (node) => {
+            if (!node || typeof node !== 'object') return;
+            if (
+                node.type === 'CallExpression'
+                && (
+                    (node.callee?.type === 'Identifier' && boundCreateRequireFns.has(node.callee.name))
+                    || (
+                        node.callee?.type === 'MemberExpression'
+                        && !node.callee.computed
+                        && node.callee.object?.type === 'Identifier'
+                        && boundCreateRequireFns.has(node.callee.object.name)
+                        && node.callee.property?.type === 'Identifier'
+                        && node.callee.property.name === 'resolve'
+                    )
+                )
+                && isRelativePathLiteral(node.arguments[0])
+            ) {
+                relativeRequireLines.push(node.loc?.start?.line ?? '?');
+            }
+            for (const [key, value] of Object.entries(node)) {
+                if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
+                if (Array.isArray(value)) {
+                    for (const child of value) {
+                        if (child && typeof child.type === 'string') visitRequires(child);
+                    }
+                } else if (value && typeof value.type === 'string') {
+                    visitRequires(value);
+                }
+            }
+        };
+        visitRequires(ast);
+    }
+
+    if (unsafeLines.length > 0) {
+        const lineList = [...new Set(unsafeLines)].join(', ');
+        throw new Error(
+            `Mobile server bundle rejected module-relative import.meta usage in ${relPath} (line ${lineList}). `
+            + 'Bundled server chunks are flattened under src/, so relative import.meta paths break at runtime. '
+            + 'Anchor paths on serverDirectory from src/server-directory.js (or reuse packageJson from src/util/version-detect.js).',
+        );
+    }
+
+    if (relativeRequireLines.length > 0) {
+        const lineList = [...new Set(relativeRequireLines)].join(', ');
+        throw new Error(
+            `Mobile server bundle rejected relative createRequire(import.meta.url) path in ${relPath} (line ${lineList}). `
+            + 'Bundled server chunks are flattened under src/, so relative require paths break at runtime. '
+            + 'Anchor paths on serverDirectory from src/server-directory.js (or reuse packageJson from src/util/version-detect.js).',
+        );
+    }
+}
+
+/**
+ * Create the esbuild plugin that audits bundled repository modules against
+ * module-relative `import.meta` path resolution, collapses `just-bash` to its
  * single-file CJS bundle (avoiding ~200 tiny command chunks), provides local
  * `__filename`/`__dirname` bindings to the 3 CJS files inside `@npmcli`, and
- * guards `sillytavern-transformers` on `--jitless` targets.
+ * guards `better-sqlite3` / `sillytavern-transformers` on mobile/jitless targets.
  *
  * @param {string} repoRoot
  * @param {'android' | 'ios' | 'harmony' | null} target
+ * @param {typeof import('acorn')} acorn
  * @returns {import('esbuild').Plugin}
  */
-function createMobileServerBundlePlugin(repoRoot, target) {
+function createMobileServerBundlePlugin(repoRoot, target, acorn) {
     const resolvedRoot = fs.realpathSync(path.resolve(repoRoot));
     const jitless = isJitlessTarget(target);
     const justBashCjs = path.join(resolvedRoot, 'node_modules', 'just-bash', 'dist', 'bundle', 'index.cjs');
-
-    const pathAlignmentTransforms = new Map([
-        [
-            'plugins.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const __dirname = import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url));',
-                'const __dirname = path.dirname(import.meta.dirname ?? path.dirname(fileURLToPath(import.meta.url)));',
-                'plugins.js',
-            ),
-        ],
-        [
-            'src/storage/engines/sqlite-schema.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const MIGRATIONS_DIR = path.join(__dirname, \'migrations\');',
-                'const MIGRATIONS_DIR = path.join(__dirname, \'storage\', \'engines\', \'migrations\');',
-                'src/storage/engines/sqlite-schema.js',
-            ),
-        ],
-        [
-            'src/storage/engines/postgres-schema.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const MIGRATIONS_DIR = path.join(__dirname, \'migrations\');',
-                'const MIGRATIONS_DIR = path.join(__dirname, \'storage\', \'engines\', \'migrations\');',
-                'src/storage/engines/postgres-schema.js',
-            ),
-        ],
-        [
-            'src/storage/engines/mysql-schema.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const MIGRATIONS_DIR = path.join(__dirname, \'migrations\');',
-                'const MIGRATIONS_DIR = path.join(__dirname, \'storage\', \'engines\', \'migrations\');',
-                'src/storage/engines/mysql-schema.js',
-            ),
-        ],
-        [
-            'src/ai/vfs/index.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const DEFAULT_REPO_ROOT = path.resolve(MODULE_DIR, \'..\', \'..\', \'..\');',
-                'const DEFAULT_REPO_ROOT = path.resolve(MODULE_DIR, \'..\');',
-                'src/ai/vfs/index.js',
-            ),
-        ],
-        [
-            'src/sync/backends/s3/verify-runner.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const WORKER_URL = new URL(\'./verify-worker.js\', import.meta.url);',
-                'const WORKER_URL = new URL(\'./sync/backends/s3/verify-worker.js\', import.meta.url);',
-                'src/sync/backends/s3/verify-runner.js',
-            ),
-        ],
-        [
-            'src/frontend-bundles/index.js',
-            (code) => replaceExactlyOnce(
-                code,
-                'const BUILDER_DIR = path.dirname(fileURLToPath(import.meta.url));',
-                'const BUILDER_DIR = path.join(serverDirectory, \'src\', \'frontend-bundles\');',
-                'src/frontend-bundles/index.js',
-            ),
-        ],
-    ]);
 
     return {
         name: 'luker-mobile-server-bundle',
@@ -330,20 +452,16 @@ function createMobileServerBundlePlugin(repoRoot, target) {
                     realArgPath = path.resolve(args.path);
                 }
                 const relPath = path.relative(resolvedRoot, realArgPath).replaceAll(path.sep, '/');
-                const align = pathAlignmentTransforms.get(relPath);
-                if (align) {
-                    const source = fs.readFileSync(args.path, 'utf8');
-                    return {
-                        loader: 'js',
-                        contents: align(source),
-                    };
-                }
                 if (CJS_SHIM_RELATIVE_PATHS.has(relPath)) {
                     const source = fs.readFileSync(args.path, 'utf8');
                     return {
                         loader: 'js',
                         contents: `var __filename = __lukerBundleFilename, __dirname = __lukerBundleDirname;\n${source}`,
                     };
+                }
+                if (relPath && !relPath.startsWith('..') && !relPath.startsWith('node_modules/')) {
+                    const source = fs.readFileSync(args.path, 'utf8');
+                    assertNoUnsafeImportMeta(source, relPath, acorn);
                 }
                 return null;
             });
@@ -391,12 +509,12 @@ export async function bundleMobileServer({ repoRoot, outputDir, target = null })
     if (!repoRoot || !outputDir) {
         throw new Error('bundleMobileServer requires repoRoot and outputDir');
     }
-    const esbuild = await loadEsbuild();
+    const [esbuild, acorn] = await Promise.all([loadEsbuild(), loadAcorn()]);
     const resolvedRoot = fs.realpathSync(path.resolve(repoRoot));
     const resolvedOut = path.resolve(outputDir);
     const normalizedTarget = normalizeMobileTarget(target);
     const external = buildEsbuildExternalPatterns(normalizedTarget);
-    const plugin = createMobileServerBundlePlugin(resolvedRoot, normalizedTarget);
+    const plugin = createMobileServerBundlePlugin(resolvedRoot, normalizedTarget, acorn);
 
     const serverMainSrc = path.join(resolvedRoot, 'src', 'server-main.js');
     const commandLineSrc = path.join(resolvedRoot, 'src', 'command-line.js');

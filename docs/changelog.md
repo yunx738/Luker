@@ -13,6 +13,14 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 
 ### Platform
 
+- Optimized Git management for third-party extensions and server plugins to list remote branches without downloading history, fetch target branches shallowly on switch, and automatically keep repositories shallow while reclaiming obsolete Git caches during updates.
+- Fixed PNG decoding failing when large metadata chunks appear before image data.
+- Fixed the hidden Custom Provider key selector populating all saved API keys repeatedly during startup and unrelated settings updates.
+- Fixed HTTPS requests to IP-address endpoints failing TLS certificate verification when routed through HTTP or SOCKS proxies.
+- Fixed queued chat saves, debounced writes, and saves triggered during chat transitions or temporary character switches overwriting newly loaded chats or clearing saved messages and metadata on disk.
+- Fixed chat branching, export, rename, merge, split, deletion, and message reload actions continuing after a failed chat save and discarding unsaved edits.
+- Fixed rapid repeated clicks on chat branch or checkpoint actions creating duplicate branches and corrupting active chat metadata or snapshot state across chat switches.
+- Fixed chat scroll positions jumping to earlier messages or the start of the latest message when switching back to the browser, resizing the viewport, or rehydrating synced settings.
 - Fixed on-demand frontend bundle compilation retaining bundler and WebAssembly memory in the main server process by isolating builds into a short-lived subprocess.
 - Fixed clicking Create API Token under Account → API Tokens opening a blank page.
 - Fixed collapsed Impersonate dropdowns rebuilding preset options on unrelated settings saves and prompt title hover effects triggering full-page layout while scrolling the Prompt Manager list.
@@ -21,6 +29,9 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Fixed Firefox bypassing local HTTP cache revalidation for thumbnails and static user images.
 - Changed the default generated thumbnail format to WebP and added the WebP option to the Admin Panel.
 - Added lazy loading to group avatar templates and limited folder preview avatars in the character list to the visible row.
+- Fixed session refreshes invalidating cached thumbnails and CardApp files across page reloads.
+- Added Sign in with ChatGPT plan access for OpenAI Responses alongside API keys, supporting automatic local browser callbacks, manual redirect URL paste for personal self-hosted deployments, multi-account switching, and credential isolation across Connection Manager and Workbench.
+- Fixed overwrite restores wiping the global extensions directory when a backup archive contains no global extension entries, added global extensions extraction and rollback snapshots for cross-mode restores, and made the storage migration CLI honor the configured global extensions path with global extensions opt-in by default.
 
 ### Workbench
 
@@ -31,6 +42,10 @@ This changelog covers every Luker release, from v1.0.0 to the current developmen
 - Added automatic `stderr` update notices and `env` version diagnostics in `luker-cli` and MCP when the local CLI is older than the connected server or installed harness skills lag behind the CLI package.
 - Fixed saved PAT origin isolation, loopback multi-user and BasicAuth login fallback, header clearing without re-login, and strict subcommand validation in `luker-cli`.
 - Fixed the Workbench top bar entry hiding top bar icons under custom themes with evenly distributed or layered top bar layouts.
+
+### Client Apps
+
+- Fixed embedded servers in the Android, iOS, and HarmonyOS apps continuing to use startup proxy settings after system proxy or network changes.
 
 </details>
 
