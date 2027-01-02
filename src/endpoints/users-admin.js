@@ -48,6 +48,7 @@ import {
     StorageInspectorError,
 } from '../storage/inspector.js';
 import { DEFAULT_USER, PUBLIC_DIRECTORIES } from '../constants.js';
+import { uploadAvatarMiddleware } from '../middleware/multerMonkeyPatch.js';
 import { getInitialSeenVersionFields } from '../whats-new.js';
 import { clearCapturedLogs, getCapturedLogs } from '../log-capture.js';
 import {
@@ -806,7 +807,7 @@ router.post('/backups/prune', requireAdminMiddleware, async (request, response, 
     }
 });
 
-router.post('/import/config', requireAdminMiddleware, async (request, response, next) => {
+router.post('/import/config', requireAdminMiddleware, uploadAvatarMiddleware, async (request, response, next) => {
     let uploadPath = '';
 
     try {
@@ -860,7 +861,7 @@ router.post('/import/config', requireAdminMiddleware, async (request, response, 
     }
 });
 
-router.post('/import/global-extensions', requireAdminMiddleware, async (request, response, next) => {
+router.post('/import/global-extensions', requireAdminMiddleware, uploadAvatarMiddleware, async (request, response, next) => {
     let uploadPath = '';
 
     try {
@@ -916,8 +917,14 @@ router.post('/plugins/list', requireAdminMiddleware, async (_request, response) 
     }
 });
 
+const SERVER_PLUGINS_DISABLED_ERROR = 'Server plugins are disabled in config. Enable enableServerPlugins and restart the server first.';
+
 router.post('/plugins/install', requireAdminMiddleware, async (request, response) => {
     try {
+        if (!getConfigValue('enableServerPlugins', false, 'boolean')) {
+            return response.status(403).json({ error: SERVER_PLUGINS_DISABLED_ERROR });
+        }
+
         const repoUrl = String(request.body?.repoUrl || '').trim();
         if (!repoUrl) {
             return response.status(400).json({ error: 'Missing plugin repository URL' });
@@ -943,6 +950,10 @@ router.post('/plugins/install', requireAdminMiddleware, async (request, response
 
 router.post('/plugins/update', requireAdminMiddleware, async (request, response) => {
     try {
+        if (!getConfigValue('enableServerPlugins', false, 'boolean')) {
+            return response.status(403).json({ error: SERVER_PLUGINS_DISABLED_ERROR });
+        }
+
         const directory = String(request.body?.directory || '').trim();
         if (!directory) {
             return response.status(400).json({ error: 'Missing plugin directory name' });
@@ -966,6 +977,10 @@ router.post('/plugins/update', requireAdminMiddleware, async (request, response)
 
 router.post('/plugins/install-dependencies', requireAdminMiddleware, async (request, response) => {
     try {
+        if (!getConfigValue('enableServerPlugins', false, 'boolean')) {
+            return response.status(403).json({ error: SERVER_PLUGINS_DISABLED_ERROR });
+        }
+
         const directory = String(request.body?.directory || '').trim();
         if (!directory) {
             return response.status(400).json({ error: 'Missing plugin directory name' });

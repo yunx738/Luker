@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Buffer } from 'node:buffer';
-import rawFetch from 'node-fetch';
+import rawFetch from '../../../net/fetch.js';
 
 import { isValidUrl } from '../../../util.js';
-import { guardAbortedFetch } from '../../../util/node-fetch.js';
+import { guardAbortedFetch } from '../../../net/abort.js';
 import { getUntrustedRequestAgent } from '../../../private-request-filter.js';
+import { wrapUntrustedAgentWithRequestProxy } from '../../../request-proxy.js';
 
 const guardedRawFetch = guardAbortedFetch(rawFetch);
 
@@ -23,9 +24,9 @@ export function isWebUrl(value) {
 
 /**
  * Fetches a generated media URL returned by an upstream provider.
- * Links pointing to a different host than the configured endpoint use the
- * untrusted request agent to prevent SSRF into private networks, unless an
- * explicit per-profile network proxy is configured.
+ * Links pointing to a different hostname than the configured endpoint always
+ * enforce `privateAddressWhitelist` via `getUntrustedRequestAgent()` (wrapped
+ * with the validated per-request proxy when `network_proxy` is set).
  *
  * @param {string} mediaUrl Returned media URL
  * @param {string} endpointUrl Configured upstream endpoint URL
@@ -64,7 +65,7 @@ export async function fetchGeneratedMediaResponse(mediaUrl, endpointUrl, ctx = n
         ? options.sameHostHeaders
         : undefined;
 
-    if (isSameHostname || hasExplicitProfileProxy) {
+    if (isSameHostname) {
         return await fetchFn(mediaUrl, {
             ...(method ? { method } : {}),
             ...(effectiveHeaders ? { headers: effectiveHeaders } : {}),
@@ -72,10 +73,15 @@ export async function fetchGeneratedMediaResponse(mediaUrl, endpointUrl, ctx = n
         });
     }
 
+    const untrustedAgent = getUntrustedRequestAgent();
+    const effectiveAgent = hasExplicitProfileProxy
+        ? wrapUntrustedAgentWithRequestProxy(untrustedAgent, networkProxy)
+        : untrustedAgent;
+
     return await untrustedFetch(mediaUrl, {
         ...(method ? { method } : {}),
         ...(effectiveHeaders ? { headers: effectiveHeaders } : {}),
-        agent: getUntrustedRequestAgent(),
+        agent: effectiveAgent,
         signal,
     });
 }

@@ -136,11 +136,16 @@ function toOutcome(result) {
     const skipped = Number(result?.skippedCount || 0);
     const rejected = Number(result?.rejectedCount || 0);
     const failed = Number(result?.failedCount || 0);
-    const targetable = result?.preflight?.targetableEntries;
-    // Database backups carry their rows in the engine dump instead of files:
-    // the restore moved data even when no file was written, so it is not empty.
+    const converted = cross?.converted && typeof cross.converted === 'object'
+        ? Object.values(cross.converted).reduce((sum, count) => sum + Number(count || 0), 0)
+        : 0;
+    // Same-mode database backups carry their rows in the engine dump instead of
+    // disk files; cross-mode restores report exact converted record counts so
+    // zero files + zero converted records always surfaces as empty.
     const engineDump = Number(result?.preflight?.engineDumpEntries || 0) > 0;
-    const empty = !engineDump && (targetable !== undefined ? Number(targetable) === 0 : restored === 0);
+    const empty = cross
+        ? (restored === 0 && converted === 0)
+        : (!engineDump && restored === 0);
     return {
         restored,
         skipped,
@@ -278,11 +283,19 @@ export function createBackupSource(state, emit, options = {}) {
         }
     }
 
-    const tempDbError = async kind => failure(
-        t`This backup comes from another database engine and needs a temporary database connection.`,
-        'needs-temp-db',
-        { kind, source: engineLabel(kind), target: engineLabel(await currentEngineKind()) },
-    );
+    const tempDbError = async kind => {
+        if (!isAdmin()) {
+            return failure(
+                t`Failed to restore backup: Cross-mode scratch database credentials require administrator privileges.`,
+                'TEMP_DB_ADMIN_ONLY',
+            );
+        }
+        return failure(
+            t`This backup comes from another database engine and needs a temporary database connection.`,
+            'needs-temp-db',
+            { kind, source: engineLabel(kind), target: engineLabel(await currentEngineKind()) },
+        );
+    };
 
     return {
         start() {
@@ -366,6 +379,10 @@ export function createBackupSource(state, emit, options = {}) {
                     });
                 }
                 const kind = session.probe?.crossModeRequired ? session.probe.scratchCredsNeeded : null;
+                if (kind && !isAdmin()) {
+                    await discardUpload(session);
+                    throw await tempDbError(kind);
+                }
                 if (kind && !tempDb) throw await tempDbError(kind);
                 const scratchCreds = kind ? buildScratchCreds(kind, tempDb) : null;
 

@@ -1,9 +1,9 @@
 import fs from 'node:fs';
 import { Buffer } from 'node:buffer';
 
-import fetch from 'node-fetch';
-import FormData from 'form-data';
 import express from 'express';
+import fetch from '../net/fetch.js';
+import { encodeMultipartFormData } from '../net/multipart.js';
 
 import { CustomAuthError, redactCustomKey, resolveCustomAuth } from '../custom-auth.js';
 import { getConfigValue, mergeObjectWithYaml, excludeKeysByYaml, trimV1, isValidHostLabel } from '../util.js';
@@ -26,6 +26,7 @@ import {
 import { runLukerDispatch } from '../luker-dispatch/runner.js';
 import { dispatchSdOpenaiImage } from '../luker-dispatch/providers/sd/openai-image.js';
 import { resolveSdSecret } from '../luker-dispatch/providers/sd/sd-auth.js';
+import { uploadAvatarMiddleware } from '../middleware/multerMonkeyPatch.js';
 
 export const router = express.Router();
 
@@ -905,21 +906,23 @@ function createTranscribeHandler({ secretKey, apiUrl, providerName }) {
             }
 
             console.info(`Processing audio file with ${providerName}`, request.file.path);
-            const formData = new FormData();
-            formData.append('file', fs.createReadStream(request.file.path), { filename: 'audio.wav', contentType: 'audio/wav' });
-            formData.append('model', request.body.model);
-
+            const audioBuffer = await fs.promises.readFile(request.file.path);
+            const parts = [
+                { name: 'file', buffer: audioBuffer, filename: 'audio.wav', contentType: 'audio/wav' },
+                { name: 'model', value: String(request.body.model ?? '') },
+            ];
             if (request.body.language) {
-                formData.append('language', request.body.language);
+                parts.push({ name: 'language', value: String(request.body.language) });
             }
+            const multipart = encodeMultipartFormData(parts);
 
             const result = await fetch(apiUrl, {
                 method: 'POST',
                 headers: {
                     'Authorization': `Bearer ${key}`,
-                    ...formData.getHeaders(),
+                    ...multipart.headers,
                 },
-                body: formData,
+                body: multipart.body,
             });
 
             if (!result.ok) {
@@ -943,31 +946,31 @@ function createTranscribeHandler({ secretKey, apiUrl, providerName }) {
     };
 }
 
-router.post('/transcribe-audio', createTranscribeHandler({
+router.post('/transcribe-audio', uploadAvatarMiddleware, createTranscribeHandler({
     secretKey: SECRET_KEYS.OPENAI,
     apiUrl: 'https://api.openai.com/v1/audio/transcriptions',
     providerName: 'OpenAI',
 }));
 
-router.post('/groq/transcribe-audio', createTranscribeHandler({
+router.post('/groq/transcribe-audio', uploadAvatarMiddleware, createTranscribeHandler({
     secretKey: SECRET_KEYS.GROQ,
     apiUrl: 'https://api.groq.com/openai/v1/audio/transcriptions',
     providerName: 'Groq',
 }));
 
-router.post('/mistral/transcribe-audio', createTranscribeHandler({
+router.post('/mistral/transcribe-audio', uploadAvatarMiddleware, createTranscribeHandler({
     secretKey: SECRET_KEYS.MISTRALAI,
     apiUrl: 'https://api.mistral.ai/v1/audio/transcriptions',
     providerName: 'MistralAI',
 }));
 
-router.post('/zai/transcribe-audio', createTranscribeHandler({
+router.post('/zai/transcribe-audio', uploadAvatarMiddleware, createTranscribeHandler({
     secretKey: SECRET_KEYS.ZAI,
     apiUrl: 'https://api.z.ai/api/paas/v4/audio/transcriptions',
     providerName: 'Z.AI',
 }));
 
-router.post('/chutes/transcribe-audio', async (request, response) => {
+router.post('/chutes/transcribe-audio', uploadAvatarMiddleware, async (request, response) => {
     try {
         const key = resolveRequestSecret(request, SECRET_KEYS.CHUTES, { required: true });
 

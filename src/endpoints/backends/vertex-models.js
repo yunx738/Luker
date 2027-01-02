@@ -1,7 +1,8 @@
-import rawFetch from 'node-fetch';
-import { guardAbortedFetch } from '../../util/node-fetch.js';
+import rawFetch from '../../net/fetch.js';
+import { guardAbortedFetch } from '../../net/abort.js';
 
 const fetch = guardAbortedFetch(rawFetch);
+import { ResponseBodyTooLargeError, readResponseJson } from '../../net/read-response-body.js';
 import { redactError } from '../../util/redact.js';
 
 import { getVertexApiHost } from '../vertex-host.js';
@@ -142,8 +143,11 @@ export async function fetchVertexModels(modelsUrl, {
             data = await readJsonWithByteLimit(response, byteBudget, signal);
         } else {
             try {
-                data = await response.json();
+                data = await readResponseJson(response, { signal });
             } catch (cause) {
+                if (signal?.aborted || isAbortError(cause) || cause instanceof ResponseBodyTooLargeError) {
+                    throw cause;
+                }
                 throw new VertexModelsResponseError(`Failed to parse Vertex AI models page ${pageNumber}.`, { cause });
             }
         }

@@ -885,7 +885,6 @@ async function applyConnectionProfile(profile, isCurrent = () => true, qualifyCo
                         }
                     }
                     $('#openai_base_url').val(value);
-                    setElementVisible(document.querySelectorAll('.reverse_proxy_warning'), oai_settings.reverse_proxy !== '' || oai_settings.base_url !== '');
                     updateReverseProxyConflictWarning();
                     continue;
                 }
@@ -1691,7 +1690,7 @@ export async function init() {
                     const detail = String(error?.message || '');
                     console.warn('[connection-manager] Invalid network proxy:', detail);
                     toastr.error(detail.startsWith('Unsupported proxy protocol')
-                        ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, SOCKS, or PAC.`
+                        ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, or SOCKS.`
                         : t`Invalid network proxy URL.`);
                     return false;
                 }
@@ -2167,7 +2166,7 @@ export async function init() {
                 const detail = String(error?.message || '');
                 console.warn('[connection-manager] Invalid network proxy:', detail);
                 toastr.error(detail.startsWith('Unsupported proxy protocol')
-                    ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, SOCKS, or PAC.`
+                    ? t`Unsupported network proxy protocol. Use HTTP, HTTPS, or SOCKS.`
                     : t`Invalid network proxy URL.`);
                 syncProfileEditorControls({ forceSyncInputs: true });
                 return;
@@ -3119,6 +3118,7 @@ export async function init() {
         getSettings: () => extension_settings.connectionManager,
         saveSettings,
         writeSecret,
+        getSecretState: () => secret_state,
         SECRET_KEYS,
         applySelectedMainProfile,
         deleteConnectionProfile,

@@ -1,36 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { afterEach, beforeEach, describe, expect, jest, test } from '@jest/globals';
 import { CC_PROFILE_DEFAULTS } from '../../public/scripts/extensions/connection-manager/profile-normalization.js';
+import { createProfileResolver } from '../../public/scripts/extensions/connection-manager/profile-resolver-core.js';
+import { createConnectionManagerWorkbenchApi, serializePublicProfile } from '../../public/scripts/extensions/connection-manager/workbench-api.js';
 import { validateCustomSnapshot } from '../../public/scripts/custom-connection.js';
 import { getProfileCustomConnection } from '../../public/scripts/custom-providers.js';
 import { loadResourceBootstrap, resetResourceReads } from '../../public/scripts/resource-read.js';
 
 const mockExtensionSettings = { connectionManager: { profiles: [] } };
-jest.unstable_mockModule('../../public/script.js', () => ({
-    CONNECT_API_MAP: {
+const { resolveChatCompletionRequestProfile } = createProfileResolver({
+    getConnectionManagerSettings: () => mockExtensionSettings.connectionManager,
+    getConnectApiMap: () => ({
         openai: { selected: 'openai', type: 'openai' },
         custom: { selected: 'openai', type: 'custom' },
         deepseek: { selected: 'openai', type: 'deepseek' },
-    },
-}));
-jest.unstable_mockModule('../../public/scripts/extensions.js', () => ({
-    extension_settings: mockExtensionSettings,
-}));
-jest.unstable_mockModule('../../public/scripts/openai.js', () => ({
-    chat_completion_sources: {
-        CUSTOM: 'custom',
-        DEEPSEEK: 'deepseek',
-        OPENAI: 'openai',
-    },
-    proxies: [],
-}));
-
-const { createConnectionManagerWorkbenchApi, serializePublicProfile } = await import(
-    '../../public/scripts/extensions/connection-manager/workbench-api.js'
-);
-const { resolveChatCompletionRequestProfile } = await import(
-    '../../public/scripts/extensions/connection-manager/profile-resolver.js'
-);
+    }),
+    getProxies: () => [],
+    getProfileCustomConnection,
+});
 
 function createHarness(overrides = {}) {
     const state = {
@@ -2465,6 +2452,100 @@ describe('connection-manager workbench API facade', () => {
             expect(keyedChat.ok).toBe(true);
             expect(keyedChat.profile['secret-id']).toBe('sec-api_key_openai-1');
             expect(keyedChat.profile['strict-secret-id']).toBeUndefined();
+        });
+
+        test('listSavedSecrets returns masked summaries and create/update/probe reuse an explicit saved secretId without duplicating secrets', async () => {
+            const secretState = {
+                api_key_openai: [
+                    { id: 'oai-saved-1', label: 'Team Key', value: 'sk-live-secret-111', active: true },
+                    { id: 'oai-saved-2', label: 'Backup Key', value: 'sk-live-secret-222', active: false },
+                ],
+                api_key_custom: [
+                    { id: 'cust-saved-1', label: 'Relay Key', value: 'sk-relay-secret-333', active: true },
+                ],
+            };
+            const h = createHarness({
+                deps: {
+                    getSecretState: () => secretState,
+                },
+            });
+
+            // Masked summary list never exposes raw secret values
+            const listed = h.api.listSavedSecrets('api_key_openai');
+            expect(listed).toEqual([
+                { id: 'oai-saved-1', label: 'Team Key (*******111)', active: true },
+                { id: 'oai-saved-2', label: 'Backup Key (*******222)', active: false },
+            ]);
+            expect(JSON.stringify(listed)).not.toContain('sk-live-secret');
+
+            // Rejects foreign or nonexistent secretId
+            const badCreate = await h.api.createQuickProfile({
+                mode: 'chat',
+                name: 'Wrong Bucket',
+                source: 'openai',
+                secretId: 'cust-saved-1',
+                model: 'gpt-5',
+            });
+            expect(badCreate.ok).toBe(false);
+            expect(h.mocks.writeSecret).not.toHaveBeenCalled();
+
+            // Reuses existing saved secret without writing a new duplicate secret
+            const createdCustom = await h.api.createQuickProfile({
+                mode: 'chat',
+                name: 'Reused Relay',
+                source: 'custom',
+                apiUrl: 'https://relay.example.com/v1',
+                secretId: 'cust-saved-1',
+                model: 'claude-4',
+            });
+            expect(createdCustom.ok).toBe(true);
+            expect(h.mocks.writeSecret).not.toHaveBeenCalled();
+            expect(createdCustom.profile['secret-id']).toBe('cust-saved-1');
+            expect(createdCustom.profile['custom-connection'].credential).toEqual({
+                mode: 'reference',
+                key: 'api_key_custom',
+                id: 'cust-saved-1',
+                endpoint: 'https://relay.example.com/v1',
+            });
+
+            // Draft model probe forwards explicit secretId without draft_no_auth
+            h.mocks.fetchMock.mockResolvedValueOnce({
+                ok: true,
+                status: 200,
+                json: async () => ({ data: [{ id: 'gpt-5' }] }),
+            });
+            const probed = await h.api.listModelsForDraft({
+                mode: 'chat',
+                source: 'openai',
+                secretId: 'oai-saved-2',
+            });
+            expect(probed.ok).toBe(true);
+            expect(JSON.parse(h.mocks.fetchMock.mock.calls.at(-1)[1].body)).toEqual({
+                chat_completion_source: 'openai',
+                draft_probe: true,
+                secret_id: 'oai-saved-2',
+            });
+
+            // Updating an existing profile can switch to another saved secretId without calling writeSecret
+            const createdOai = await h.api.createQuickProfile({
+                mode: 'chat',
+                name: 'OpenAI Reusable',
+                source: 'openai',
+                secretId: 'oai-saved-1',
+                model: 'gpt-5',
+            });
+            expect(createdOai.ok).toBe(true);
+            const switched = await h.api.updateQuickProfile({
+                id: createdOai.profile.id,
+                mode: 'chat',
+                name: 'OpenAI Reusable',
+                source: 'openai',
+                secretId: 'oai-saved-2',
+                model: 'gpt-5',
+            });
+            expect(switched.ok).toBe(true);
+            expect(switched.profile['secret-id']).toBe('oai-saved-2');
+            expect(h.mocks.writeSecret).not.toHaveBeenCalled();
         });
     });
 });

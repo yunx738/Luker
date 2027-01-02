@@ -38,7 +38,7 @@ const RUNTIME_LAUNCHERS = Object.freeze({
     bun: (args, serverEntry) => ({ command: 'bun', args: [serverEntry, ...args], useAlienCwd: true }),
     deno: (args) => ({
         command: 'deno',
-        args: ['run', '--allow-run', '--allow-net', '--allow-read', '--allow-write', '--allow-sys', '--allow-env', 'server.js', ...args],
+        args: ['run', '--allow-run', '--allow-net', '--allow-read', '--allow-write', '--allow-sys', '--allow-env', '--allow-ffi', 'server.js', ...args],
         useAlienCwd: false,
     }),
     'mobile-android': (args, serverEntry) => ({ command: process.execPath, args: [serverEntry, ...args], useAlienCwd: true }),
@@ -221,6 +221,40 @@ function verifyStagedOutOfBandEntrypoints(stagedDir, { jitless, alienCwd }) {
                 '  }',
                 '});',
                 'w.postMessage({ id: 1, op: "evictClosureCache", payload: { gitDir: "/tmp/luker-smoke-probe" } });',
+            ].join(' '),
+        ],
+        { cwd: alienCwd, stdio: 'pipe' },
+    );
+
+    // 3. Standalone VFS Bash Worker entry (verify file exists and execute a real sandboxed command)
+    const bashWorkerFile = path.join(stagedDir, 'src', 'ai', 'bash-worker.js');
+    assert.ok(fs.existsSync(bashWorkerFile), `Missing staged bash-worker entry: ${bashWorkerFile}`);
+    const bashWorkerUrl = pathToFileURL(bashWorkerFile).href;
+    execFileSync(
+        process.execPath,
+        [
+            ...(jitless ? ['--jitless'] : []),
+            '-e',
+            [
+                'const { Worker } = require("node:worker_threads");',
+                `const w = new Worker(new URL(${JSON.stringify(bashWorkerUrl)}));`,
+                'let done = false;',
+                'w.on("error", (e) => { console.error(e); process.exit(1); });',
+                'w.on("exit", (code) => { if (!done) { console.error("bash-worker exited early:", code); process.exit(code || 1); } });',
+                'w.on("message", (msg) => {',
+                '  if (msg?.type === "fs_call") {',
+                '    w.postMessage({ type: "fs_result", execId: msg.execId, id: msg.id, ok: true, value: msg.method === "exists" ? false : null });',
+                '    return;',
+                '  }',
+                '  if (msg?.type === "exec_result" && msg?.execId === 1 && msg?.ok === true && msg?.result?.exitCode === 0 && msg?.result?.stdout === "smoke-bash-ok") {',
+                '    done = true;',
+                '    w.terminate().then(() => process.exit(0));',
+                '  } else {',
+                '    console.error("unexpected bash-worker reply:", msg);',
+                '    process.exit(1);',
+                '  }',
+                '});',
+                'w.postMessage({ type: "exec_start", execId: 1, command: "printf smoke-bash-ok", cwd: "/", capabilities: {}, initialAllPaths: [] });',
             ].join(' '),
         ],
         { cwd: alienCwd, stdio: 'pipe' },

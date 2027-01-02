@@ -141,18 +141,16 @@ async function waitForSwipeIdle(page, timeoutMs = 30_000) {
         const stop = document.querySelector('#mes_stop');
         const stopHidden = !stop || getComputedStyle(stop).display === 'none';
         const swiping = document.body.dataset.swiping === 'true';
-        return stopHidden && !swiping;
+        const generating = document.body.dataset.generating === 'true';
+        return stopHidden && !swiping && !generating;
     }, { timeout: timeoutMs });
-    await page.waitForTimeout(150);
 }
 
 async function swipeRightToVariant(page, targetCounter, marker, { timeoutMs = 30_000 } = {}) {
     await waitForSwipeIdle(page, timeoutMs);
-    await page.evaluate(() => {
-        const arrow = document.querySelector('#chat .last_mes .swipe_right');
-        if (!arrow) throw new Error('.swipe_right not in DOM');
-        arrow.click();
-    });
+    const lastMes = page.locator('#chat .last_mes');
+    await lastMes.hover();
+    await lastMes.locator('.swipe_right').first().click();
     await page.waitForFunction(
         ({ targetCounter, marker }) => {
             const stop = document.querySelector('#mes_stop');
@@ -393,7 +391,7 @@ test.describe('core chat turns, swipes, edits, deletes, and generation controls'
                 return counterText === '2/3' && (mes?.innerText || '').includes('Second variant');
             }, { timeout: 15_000 });
 
-            await page.waitForTimeout(1200);
+            await waitForSwipeIdle(page, 15_000);
 
             expect(await readSwipesCounter(page)).toBe('2/3');
             const renderedLast = (await getRenderedChatTexts(page)).at(-1);
@@ -407,6 +405,18 @@ test.describe('core chat turns, swipes, edits, deletes, and generation controls'
             expect(lastBefore.swipes[0]).toContain('First variant');
             expect(lastBefore.swipes[1]).toContain('Second variant');
             expect(lastBefore.swipes[2]).toContain('Third variant');
+
+            const avatarFolder = await page.evaluate(() => {
+                const ctx = window.Luker.getContext();
+                return (ctx.characters[ctx.characterId]?.avatar || '').replace(/\.png$/, '');
+            });
+            const jsonlPath = resolve(server.dataRoot, 'default-user', 'chats', avatarFolder, `${before.chatId}.jsonl`);
+            await expect.poll(() => {
+                if (!existsSync(jsonlPath)) return null;
+                const lines = readFileSync(jsonlPath, 'utf8').trim().split('\n');
+                const lastRecord = JSON.parse(lines[lines.length - 1]);
+                return lastRecord?.swipe_id ?? null;
+            }, { timeout: 15_000 }).toBe(1);
 
             await server.restart();
             await reloadAndAwait(page, server.baseURL);
@@ -558,7 +568,7 @@ test.describe('core chat turns, swipes, edits, deletes, and generation controls'
             expect(renderedAfterDelete.some(t => /Reply 1/.test(t))).toBe(true);
             expect(renderedAfterDelete.some(t => /Reply 3/.test(t))).toBe(true);
 
-            await page.waitForTimeout(400);
+            await page.evaluate(() => window.Luker.getContext().saveChat?.());
 
             await server.restart();
             await reloadAndAwait(page, server.baseURL);
@@ -613,8 +623,6 @@ test.describe('core chat turns, swipes, edits, deletes, and generation controls'
                 }, { wantLen: id }, { timeout: 10_000 });
             }
 
-            await page.waitForTimeout(400);
-
             const renderedAfter = await getRenderedChatTexts(page);
             expect(renderedAfter).toHaveLength(truncateStart);
             expect(renderedAfter.some(t => /Turn 1 user/.test(t))).toBe(true);
@@ -664,7 +672,10 @@ test.describe('core chat turns, swipes, edits, deletes, and generation controls'
             expect(beforeRendered).toContain('path bends');
 
             await continueViaUI(page);
-            await page.waitForTimeout(400);
+            await expect.poll(
+                () => page.locator(`.mes[mesid="${replyId}"] .mes_text`).innerText(),
+                { timeout: 15_000 },
+            ).toContain('headland');
 
             const afterCount = page.locator('#chat .mes');
             await expect(afterCount, `chat length should NOT grow on Continue; before=${beforeCount}`).toHaveCount(beforeCount);
@@ -1035,5 +1046,110 @@ test.describe('Mobile chat IME scroll stability', () => {
         });
         expect(afterForegroundRehydrate.lastHeight).toBeGreaterThan(afterForegroundRehydrate.clientHeight);
         expect(afterForegroundRehydrate.distFromBottom).toBeLessThanOrEqual(5);
+    });
+
+    test('progressive history prepend emits MORE_MESSAGES_LOADED and keeps scroll anchored when listeners collapse earlier blocks', async ({ resources, page }) => {
+        const server = await startServer({ scope: resources, batchKey: 'chat', scenarioId: 'progressive-prepend-events' });
+        markOnboarded({ dataRoot: server.dataRoot });
+
+        await awaitMainUI(page, server.baseURL);
+        await selectCharacterByName(page, 'Seraphina');
+        await expect(page.locator('#chat > .mes')).toHaveCount(1, { timeout: 10_000 });
+
+        const target = await page.evaluate(() => {
+            const ctx = window.Luker.getContext();
+            return { avatar: ctx.characters[ctx.characterId].avatar, chat: ctx.getCurrentChatId() };
+        });
+        const chatFile = resolve(server.dataRoot, 'default-user', 'chats', target.avatar.replace(/\.png$/, ''), `${target.chat}.jsonl`);
+        const headerLine = readFileSync(chatFile, 'utf8').trim().split('\n')[0];
+        const totalMessages = 48;
+        const codeBlock = [
+            '```html',
+            '<!DOCTYPE html><html><head><style>',
+            ...Array.from({ length: 160 }, (_, lineIdx) => `.panel-rule-${lineIdx} { display: block; padding: 4px 8px; }`),
+            '</style></head><body><div>Harbor ledger view</div></body></html>',
+            '```',
+        ].join('\n');
+        const seededLines = [
+            headerLine,
+            ...Array.from({ length: totalMessages }, (_, idx) => JSON.stringify({
+                name: idx % 2 === 0 ? 'Seraphina' : 'User',
+                is_user: idx % 2 === 1,
+                is_system: false,
+                send_date: 'December 28, 2026 12:00am',
+                mes: idx % 2 === 0
+                    ? `Ledger turn #${idx}: Seraphina marks the harbor tide.\n\n${codeBlock}`
+                    : `Watch turn #${idx}: Report the lantern status.`,
+                extra: idx === 0
+                    ? { var_ops: [{ op: 'setvar', scope: 'local', key: 'harbor_watch', value: 'lit' }] }
+                    : {},
+            })),
+        ];
+        writeFileSync(chatFile, `${seededLines.join('\n')}\n`, 'utf8');
+
+        await reloadAndAwait(page, server.baseURL);
+
+        // Register a public extension-style listener before opening the long chat.
+        await page.evaluate(() => {
+            const ctx = window.Luker.getContext();
+            const state = {
+                chatLoadedCount: null,
+                moreLoadedCalls: 0,
+                earliestSeenOnMoreLoaded: null,
+            };
+            const collapseFrontendBlocks = () => {
+                for (const pre of document.querySelectorAll('#chat > .mes pre')) {
+                    if (pre.dataset.collapsedByTest === '1') {
+                        continue;
+                    }
+                    pre.dataset.collapsedByTest = '1';
+                    pre.style.display = 'none';
+                }
+            };
+            ctx.eventSource.on(ctx.event_types.CHAT_LOADED, () => {
+                state.chatLoadedCount = document.querySelectorAll('#chat > .mes').length;
+                collapseFrontendBlocks();
+            });
+            ctx.eventSource.on(ctx.event_types.MORE_MESSAGES_LOADED, () => {
+                state.moreLoadedCalls += 1;
+                const firstMesId = Number(document.querySelector('#chat > .mes')?.getAttribute('mesid'));
+                if (Number.isFinite(firstMesId)) {
+                    state.earliestSeenOnMoreLoaded = state.earliestSeenOnMoreLoaded === null
+                        ? firstMesId
+                        : Math.min(state.earliestSeenOnMoreLoaded, firstMesId);
+                }
+                collapseFrontendBlocks();
+            });
+            window.__progressiveEventProbe = state;
+        });
+
+        await selectCharacterByName(page, 'Seraphina');
+        await expect(page.locator('#chat > .mes')).toHaveCount(totalMessages, { timeout: 15_000 });
+        await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+
+        const result = await page.evaluate(() => {
+            const chatEl = document.getElementById('chat');
+            const allPres = Array.from(document.querySelectorAll('#chat > .mes pre'));
+            const uncollapsedMesIds = allPres
+                .filter((pre) => pre.dataset.collapsedByTest !== '1')
+                .map((pre) => Number(pre.closest('.mes')?.getAttribute('mesid')));
+            const firstVarOpsBtn = document.querySelector('#chat > .mes[mesid="0"] .mes_var_ops');
+            return {
+                probe: window.__progressiveEventProbe,
+                totalPres: allPres.length,
+                uncollapsedMesIds,
+                firstVarOpsDisplay: firstVarOpsBtn ? getComputedStyle(firstVarOpsBtn).display : null,
+                distFromBottom: Math.round(chatEl.scrollHeight - chatEl.clientHeight - chatEl.scrollTop),
+            };
+        });
+
+        expect(result.probe.chatLoadedCount).toBeLessThan(totalMessages);
+        expect(result.probe.moreLoadedCalls).toBeGreaterThanOrEqual(1);
+        expect(result.probe.earliestSeenOnMoreLoaded).toBe(0);
+        expect(result.totalPres).toBe(totalMessages / 2);
+        expect(result.uncollapsedMesIds).toEqual([]);
+        expect(result.firstVarOpsDisplay).not.toBe('none');
+        expect(result.distFromBottom).toBeLessThanOrEqual(5);
+        await expect(page.locator('#chat > .mes.last_mes')).toBeInViewport({ timeout: 5_000 });
     });
 });

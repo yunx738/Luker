@@ -472,6 +472,10 @@ export interface ServerPluginChatsApi {
             syncGate?: boolean;
         },
     ): Promise<{ applied: number; total_messages: number; created: boolean; integrity: string }>;
+    /**
+     * Merges ordered slices from one or more chats into a new chat.
+     * Throws `QuotaExceededError` (HTTP 413) when the output exceeds the owner's storage quota.
+     */
     mergeChats(
         owner: PluginUserOwner,
         options: {
@@ -484,6 +488,10 @@ export interface ServerPluginChatsApi {
             syncGate?: boolean;
         },
     ): Promise<{ file_name: string }>;
+    /**
+     * Splits a chat at the given message boundaries into new target chats.
+     * Throws `QuotaExceededError` (HTTP 413) when the output exceeds the owner's storage quota.
+     */
     splitChat(
         owner: PluginUserOwner,
         options: {
@@ -1249,6 +1257,12 @@ export interface ServerPluginPresetsApi {
         name: string,
         namespace: string,
     ): Promise<Record<string, unknown> | null>;
+    getStatesBatch(
+        ownerOrHandle: PluginOwnerOrHandle,
+        apiId: PresetApiId,
+        name: string,
+        namespaces: string[],
+    ): Promise<Record<string, Record<string, unknown> | null>>;
     list(ownerOrHandle: PluginOwnerOrHandle, apiId: PresetApiId): Promise<PresetListItem[]>;
     listWithDocs(ownerOrHandle: PluginOwnerOrHandle, apiId: PresetApiId): Promise<PresetWithDoc[]>;
     listStateNamespaces(ownerOrHandle: PluginOwnerOrHandle, apiId: PresetApiId, name: string): Promise<string[]>;
@@ -1529,6 +1543,10 @@ export interface ServerPluginSecretsApi {
     read(owner: PluginRootUserOwner, key: string, id?: string | null): Promise<string>;
     write(owner: PluginRootUserOwner, key: string, value: string, label?: string, options?: { activate?: boolean }): Promise<string>;
     delete(owner: PluginRootUserOwner, key: string, id?: string | null): Promise<void>;
+    deleteMany(
+        owner: PluginRootUserOwner,
+        items: ReadonlyArray<{ key: string; id?: string | null }>,
+    ): Promise<{ deleted: number; affectedKeys: string[] }>;
     rotate(owner: PluginRootUserOwner, key: string, id: string): Promise<void>;
     rename(owner: PluginRootUserOwner, key: string, id: string, label: string): Promise<void>;
     getState(owner: PluginRootUserOwner): Promise<Record<string, SecretStateEntry[] | null>>;
@@ -2315,6 +2333,12 @@ export interface ServerPluginPresetsServiceApi {
         name: string,
         namespace: string,
     ): Promise<Record<string, unknown> | null>;
+    getPresetStatesBatch(
+        owner: PluginUserOwner,
+        apiId: PresetApiId,
+        name: string,
+        namespaces: string[],
+    ): Promise<Record<string, Record<string, unknown> | null>>;
     setPresetState(
         owner: PluginUserOwner,
         apiId: PresetApiId,

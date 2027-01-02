@@ -168,6 +168,7 @@ const EXPECTED_PRESET_METHODS = [
     'getDefaultPreset',
     'restoreDefaultPreset',
     'getPresetState',
+    'getPresetStatesBatch',
     'setPresetState',
     'patchPresetState',
     'deletePresetState',
@@ -975,6 +976,10 @@ describe.each([
         expect((await context.storage.presets.get(handle, 'openai', 'DefaultPlus')).temp).toBe(0.9);
         await context.storage.presets.setState(owner, 'openai', 'DefaultPlus', 'ns-1', { step: 2 });
         expect(await context.storage.presets.getState(handle, 'openai', 'DefaultPlus', 'ns-1')).toEqual({ step: 2 });
+        expect(await context.storage.presets.getStatesBatch(handle, 'openai', 'DefaultPlus', ['ns-1', 'ns-missing'])).toEqual({
+            'ns-1': { step: 2 },
+            'ns-missing': null,
+        });
         const patchedPresetState = await context.storage.presets.patchState(
             owner,
             'openai',
@@ -1132,9 +1137,11 @@ describe.each([
             await expect(context.secrets.read(/** @type {any} */ (badOwner), SECRET_KEYS.OPENAI)).rejects.toThrow(TypeError);
             await expect(context.secrets.write(/** @type {any} */ (badOwner), SECRET_KEYS.OPENAI, 'sk-1')).rejects.toThrow(TypeError);
             await expect(context.secrets.delete(/** @type {any} */ (badOwner), SECRET_KEYS.OPENAI)).rejects.toThrow(TypeError);
+            await expect(context.secrets.deleteMany(/** @type {any} */ (badOwner), [])).rejects.toThrow(TypeError);
             await expect(context.secrets.rotate(/** @type {any} */ (badOwner), SECRET_KEYS.OPENAI, 'id-1')).rejects.toThrow(TypeError);
             await expect(context.secrets.rename(/** @type {any} */ (badOwner), SECRET_KEYS.OPENAI, 'id-1', 'lbl')).rejects.toThrow(TypeError);
         }
+        await expect(context.secrets.deleteMany(owner, /** @type {any} */ ('not-an-array'))).rejects.toThrow(TypeError);
 
         // getState returns all-null SecretStateMap without creating secrets.json or calling blocking fs.existsSync
         const existsSyncSpy = jest.spyOn(fs, 'existsSync');
@@ -1222,9 +1229,16 @@ describe.each([
         expect(dirtyEvents).toHaveLength(6);
 
         await context.secrets.delete(owner, SECRET_KEYS.OPENAI, idInactive);
-        await context.secrets.delete(owner, SECRET_KEYS.OPENAI, id1);
-        await context.secrets.delete(owner, 'custom_plugin_token', customId);
-        expect(dirtyEvents).toHaveLength(9);
+        expect(dirtyEvents).toHaveLength(7);
+        const batchOutcome = await context.secrets.deleteMany(owner, [
+            { key: SECRET_KEYS.OPENAI, id: id1 },
+            { key: 'custom_plugin_token', id: customId },
+        ]);
+        expect(batchOutcome).toEqual({
+            deleted: 2,
+            affectedKeys: [SECRET_KEYS.OPENAI, 'custom_plugin_token'],
+        });
+        expect(dirtyEvents).toHaveLength(8);
         expect(await context.secrets.read(owner, SECRET_KEYS.OPENAI)).toBe('sk-second-654321');
         expect(await context.secrets.read(owner, 'custom_plugin_token')).toBe('');
     });
@@ -1439,6 +1453,10 @@ describe.each([
 
         await context.presets.setPresetState(owner, 'openai', 'StudioPreset', 'ns-a', { count: 1 });
         expect(await context.presets.getPresetState(owner, 'openai', 'StudioPreset', 'ns-a')).toEqual({ count: 1 });
+        expect(await context.presets.getPresetStatesBatch(owner, 'openai', 'StudioPreset', ['ns-a', 'ns-missing'])).toEqual({
+            'ns-a': { count: 1 },
+            'ns-missing': null,
+        });
         await context.presets.patchPresetState(owner, 'openai', 'StudioPreset', 'ns-a', [{ op: 'replace', path: '/count', value: 2 }]);
         expect(await context.presets.getPresetState(owner, 'openai', 'StudioPreset', 'ns-a')).toEqual({ count: 2 });
         expect(await context.presets.listPresetStateNamespaces(owner, 'openai', 'StudioPreset')).toEqual(['ns-a']);

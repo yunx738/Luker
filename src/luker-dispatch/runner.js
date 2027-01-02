@@ -15,7 +15,7 @@ import { findEntry } from '../request-inspector.js';
 import { createDispatchContext } from './context.js';
 import { redactError } from '../util/redact.js';
 import { createRequestProxyAgent } from '../request-proxy.js';
-import { createFetchAbortError } from '../util/node-fetch.js';
+import { createFetchAbortError } from '../net/abort.js';
 import { isAbortError } from '../endpoints/backends/model-list-probe-utils.js';
 import {
     assertTransientMediaRead,
@@ -408,7 +408,7 @@ export async function runLukerDispatch(request, response, { endpoint, select, pi
         });
         registerTransientCleanup(session, () => releaseTransientDeliveryTasks(session));
     }
-    void operation.catch(error => {
+    const dispatchSettled = operation.catch(error => {
         if (isSupersededAttempt()) return;
         appendDeliveryEvent(task, {
             kind: 'error',
@@ -416,4 +416,5 @@ export async function runLukerDispatch(request, response, { endpoint, select, pi
         });
         failDeliveryTask(task, error.message);
     });
+    task.dispatchPromise = dispatchSettled;
 }

@@ -13,10 +13,10 @@ import os from 'node:os';
 import path from 'node:path';
 
 let fetchMockHandler = async () => {
-    throw new Error('Unexpected node-fetch call');
+    throw new Error('Unexpected outbound fetch call');
 };
 
-jest.unstable_mockModule('node-fetch', () => ({
+jest.unstable_mockModule('../../src/net/fetch.js', () => ({
     default: async (url, options) => fetchMockHandler(String(url), options),
 }));
 
@@ -86,7 +86,7 @@ beforeAll(async () => {
 
 beforeEach(async () => {
     fetchMockHandler = async () => {
-        throw new Error('Unexpected node-fetch call');
+        throw new Error('Unexpected outbound fetch call');
     };
     const secretsPath = path.join(dirs.root, 'secrets.json');
     if (fs.existsSync(secretsPath)) {
@@ -103,13 +103,12 @@ afterAll(() => {
 });
 
 function jsonResponse(body, { ok = true, status = 200, statusText = 'OK' } = {}) {
-    return {
-        ok,
-        status,
+    const resolvedStatus = !ok && status >= 200 && status < 300 ? 500 : status;
+    return new Response(JSON.stringify(body), {
+        status: resolvedStatus,
         statusText,
-        text: async () => JSON.stringify(body),
-        json: async () => body,
-    };
+        headers: { 'content-type': 'application/json' },
+    });
 }
 
 function makeFetch(handler) {
@@ -819,12 +818,10 @@ describe('listModels — unsupported sources', () => {
 
 describe('listModels — error handling', () => {
     test('surfaces the upstream status and body', async () => {
-        const { fetchImpl } = makeFetch(() => ({
-            ok: false,
+        const { fetchImpl } = makeFetch(() => new Response('invalid api key', {
             status: 401,
             statusText: 'Unauthorized',
-            text: async () => 'invalid api key',
-            json: async () => ({}),
+            headers: { 'content-type': 'text/plain' },
         }));
 
         await expect(mod.listModels({

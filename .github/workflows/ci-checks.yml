@@ -1,0 +1,444 @@
+name: ✅ CI Checks
+
+on:
+  push:
+    branches:
+      - release
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: ci-checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  run-eslint:
+    name: ✅ Lint & Boundary Checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run ESLint on test suites
+        run: npm run lint:tests
+
+      - name: Check plugin import boundaries
+        run: npm run lint:plugin-imports
+
+      - name: Check newly-added arbitrary caps in PR diff
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || 'HEAD^1' }}
+        run: node scripts/check-arbitrary-caps.js --base "$PR_BASE_SHA"
+
+  run-tests:
+    name: ✅ Run Unit & Local Storage Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/package-lock.json
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts --prefix tests
+
+      - name: Build native-core addon
+        run: |
+          cmake -S native-core -B native-core/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUKER_NATIVE_BUILD_STATIC=OFF \
+            -DLUKER_NATIVE_BUILD_NODE_ADDON=ON \
+            -DLUKER_NATIVE_BUILD_TESTS=OFF
+          cmake --build native-core/build --config Release -j
+
+      - name: Build SQLite native dependency
+        run: npm run storage:install-sqlite
+
+      - name: Run managed Jest unit tests
+        run: node tests/harness/run.js --profile unit --framework jest -- --maxWorkers=3
+
+      - name: Run managed local storage tests
+        run: npm run test:storage:local --prefix tests -- --maxWorkers=3
+
+  run-native-tests:
+    name: ✅ Run Native Core C++ & Parity Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/package-lock.json
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts --prefix tests
+
+      - name: Build native-core addon and C++ tests
+        run: npm run native:build
+
+      - name: Run C++20 CTest unit suite
+        run: npm run native:test
+
+      - name: Run managed native parity & integration tests
+        run: npm run test:native --prefix tests
+
+  run-desktop-smoke:
+    name: ✅ Desktop Electron Smoke (Linux + native-core)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            desktop-app/package-lock.json
+            tests/package-lock.json
+
+      - name: Install native and display dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++ xvfb xauth libgtk-3-0 libnss3 libasound2t64 libgbm1
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Install root, desktop, and test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix tests
+          (cd desktop-app && npm ci --ignore-scripts=false)
+
+      - name: Build native-core addon and frontend bundles
+        run: |
+          cmake -S native-core -B native-core/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUKER_NATIVE_BUILD_STATIC=OFF \
+            -DLUKER_NATIVE_BUILD_NODE_ADDON=ON \
+            -DLUKER_NATIVE_BUILD_TESTS=OFF
+          cmake --build native-core/build --config Release -j
+          node docker/build-lib.js
+
+      - name: Run Electron desktop boot smoke test
+        env:
+          PW_INCLUDE_DESKTOP: "1"
+          LUKER_PREBUILT_BUNDLES_DIR: ${{ github.workspace }}/dist/_prebuilt-bundles
+        run: xvfb-run -a node tests/harness/run.js --profile desktop -- e2e/desktop/01-boot-and-first-turn.e2e.js
+
+  run-runtime-smoke:
+    name: ✅ Runtime Smoke (${{ matrix.runtime }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [node, bun, deno, mobile-android, mobile-jitless]
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Setup Bun
+        if: matrix.runtime == 'bun'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Setup Deno
+        if: matrix.runtime == 'deno'
+        uses: denoland/setup-deno@v2
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run black-box server smoke check
+        run: node scripts/smoke-runtime.mjs ${{ matrix.runtime }}
+
+  run-storage-sql:
+    name: ✅ Run SQL Storage Integration Tests
+    runs-on: ubuntu-latest
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306/tcp
+        options: >-
+          --tmpfs /var/lib/mysql:rw,size=1g
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: luker
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: luker_test
+          POSTGRES_INITDB_ARGS: '--nosync'
+        ports:
+          - 5432/tcp
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=512m
+          --health-cmd="pg_isready -h 127.0.0.1 -U luker -d luker_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+      rustfs:
+        image: rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+        env:
+          RUSTFS_ACCESS_KEY: luker-rustfs-ak
+          RUSTFS_SECRET_KEY: luker-test-secret
+        ports:
+          - 9000/tcp
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/package-lock.json
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Install root dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts --prefix tests
+
+      - name: Build native-core addon
+        run: |
+          cmake -S native-core -B native-core/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUKER_NATIVE_BUILD_STATIC=OFF \
+            -DLUKER_NATIVE_BUILD_NODE_ADDON=ON \
+            -DLUKER_NATIVE_BUILD_TESTS=OFF
+          cmake --build native-core/build --config Release -j
+
+      - name: Build SQLite native dependency
+        run: npm run storage:install-sqlite
+
+      - name: Wait for RustFS service
+        env:
+          LUKER_TEST_RUSTFS_ENDPOINT: http://127.0.0.1:${{ job.services.rustfs.ports['9000'] }}
+        run: |
+          node -e '
+            const deadline = Date.now() + 60_000;
+            (async () => {
+              while (Date.now() < deadline) {
+                try {
+                  const res = await fetch(process.env.LUKER_TEST_RUSTFS_ENDPOINT + "/");
+                  if (res.status === 403 || res.status === 200) process.exit(0);
+                } catch {}
+                await new Promise(r => setTimeout(r, 500));
+              }
+              console.error("RustFS did not become ready within 60s");
+              process.exit(1);
+            })();
+          '
+
+      - name: Run managed SQL storage tests with database preflight
+        # The DB fixtures share one MySQL/Postgres service; tmpfs keeps DDL in
+        # memory, while bounding workers avoids connection/lock spikes.
+        env:
+          LUKER_TEST_MYSQL_ROOT_URL: mysql://root:root@127.0.0.1:${{ job.services.mysql.ports['3306'] }}
+          LUKER_TEST_POSTGRES_URL: postgresql://luker:postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/luker_test
+          LUKER_TEST_RUSTFS_ENDPOINT: http://127.0.0.1:${{ job.services.rustfs.ports['9000'] }}
+        run: npm run test:storage:sql --prefix tests
+
+  run-frontend-tests:
+    name: ✅ Browser Frontend Integration Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/package-lock.json
+
+      - name: Install root and test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix tests
+
+      - name: Install Playwright Chromium
+        run: npx --prefix tests playwright install --with-deps chromium
+
+      - name: Build frontend bundles
+        run: node docker/build-lib.js
+
+      - name: Run managed frontend browser tests
+        env:
+          LUKER_PREBUILT_BUNDLES_DIR: ${{ github.workspace }}/dist/_prebuilt-bundles
+        run: node tests/harness/run.js --profile frontend
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-frontend-artifacts
+          path: test-results/playwright
+          if-no-files-found: ignore
+
+  run-e2e-tests:
+    name: ✅ Browser E2E Tests (${{ matrix.shard }}/6)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
+
+    services:
+      rustfs:
+        image: rustfs/rustfs@sha256:1803faef57627e2d9c2e7d89d655d712ddded5389040054987163043fecb6a3c
+        env:
+          RUSTFS_ACCESS_KEY: luker-rustfs-ak
+          RUSTFS_SECRET_KEY: luker-test-secret
+        ports:
+          - 9000/tcp
+        options: >-
+          --tmpfs /data:rw,uid=10001,gid=10001
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            tests/package-lock.json
+
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake g++
+
+      - name: Install root and test dependencies
+        run: |
+          npm ci --ignore-scripts
+          npm ci --ignore-scripts --prefix tests
+
+      - name: Build native-core addon
+        run: |
+          cmake -S native-core -B native-core/build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLUKER_NATIVE_BUILD_STATIC=OFF \
+            -DLUKER_NATIVE_BUILD_NODE_ADDON=ON \
+            -DLUKER_NATIVE_BUILD_TESTS=OFF
+          cmake --build native-core/build --config Release -j
+
+      - name: Build SQLite native dependency
+        run: npm run storage:install-sqlite
+
+      - name: Install Playwright Chromium
+        run: npx --prefix tests playwright install --with-deps chromium
+
+      - name: Build frontend bundles
+        run: node docker/build-lib.js
+
+      - name: Wait for RustFS service
+        env:
+          LUKER_TEST_RUSTFS_ENDPOINT: http://127.0.0.1:${{ job.services.rustfs.ports['9000'] }}
+        run: |
+          node -e '
+            const deadline = Date.now() + 60_000;
+            (async () => {
+              while (Date.now() < deadline) {
+                try {
+                  const res = await fetch(process.env.LUKER_TEST_RUSTFS_ENDPOINT + "/");
+                  if (res.status === 403 || res.status === 200) process.exit(0);
+                } catch {}
+                await new Promise(r => setTimeout(r, 500));
+              }
+              console.error("RustFS did not become ready within 60s");
+              process.exit(1);
+            })();
+          '
+
+      - name: Run sharded Playwright E2E tests
+        env:
+          LUKER_PREBUILT_BUNDLES_DIR: ${{ github.workspace }}/dist/_prebuilt-bundles
+          LUKER_TEST_RUSTFS_ENDPOINT: http://127.0.0.1:${{ job.services.rustfs.ports['9000'] }}
+          PW_WORKERS: "2"
+        run: node tests/harness/run.js --profile e2e -- --shard=${{ matrix.shard }}/6
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-shard-${{ matrix.shard }}
+          path: test-results/playwright
+          if-no-files-found: ignore

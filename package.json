@@ -79,7 +79,6 @@
         "env-paths": "^3.0.0",
         "express": "^4.21.0",
         "fflate": "^0.8.2",
-        "form-data": "^4.0.4",
         "fuse.js": "^7.1.0",
         "google-translate-api-x": "^10.7.2",
         "handlebars": "^4.7.9",
@@ -108,7 +107,6 @@
         "morphdom": "^2.7.7",
         "multer": "^2.1.1",
         "mysql2": "^3.22.5",
-        "node-fetch": "^3.3.2",
         "node-persist": "^4.0.4",
         "open": "^10.2.0",
         "pg": "^8.21.0",
@@ -124,10 +122,10 @@
         "sillytavern-transformers": "2.14.6",
         "simple-git": "^4.3.0",
         "slidetoggle": "^4.0.0",
+        "socks": "^2.8.7",
         "terser": "^5.46.1",
         "tiktoken": "^1.0.22",
         "url-join": "^5.0.0",
-        "vectra": "^0.2.2",
         "wavefile": "^11.0.0",
         "webpack": "^5.105.4",
         "write-file-atomic": "^5.0.1",
@@ -138,14 +136,6 @@
     },
     "engines": {
         "node": ">= 24"
-    },
-    "overrides": {
-        "vectra": {
-            "openai": "^4.17.0"
-        },
-        "node-fetch": {
-            "whatwg-url": "^14.0.0"
-        }
     },
     "allowScripts": {
         "better-sqlite3": true
@@ -197,7 +187,7 @@
         "type": "git",
         "url": "git+https://github.com/funnycups/Luker.git"
     },
-    "version": "2.11.0-rc.2",
+    "version": "2.11.0-rc.3",
     "scripts": {
         "init": "node src/server-init.js",
         "start": "node server.js",
@@ -209,6 +199,7 @@
         "start:no-csrf": "node server.js --disableCsrf",
         "lint": "eslint \"src/**/*.js\" \"public/**/*.js\" ./*.js",
         "lint:fix": "eslint \"src/**/*.js\" \"public/**/*.js\" ./*.js --fix",
+        "lint:tests": "eslint --config tests/.eslintrc.cjs \"tests/**/*.js\"",
         "lint:plugin-imports": "node scripts/check-plugin-imports.js",
         "lint:caps": "node scripts/check-arbitrary-caps.js --staged",
         "lint:i18n": "node scripts/check-i18n-coverage.js",
@@ -217,8 +208,8 @@
         "storage:install-sqlite": "node scripts/install-sqlite.js",
         "storage:migrate": "node scripts/storage-migrate.js",
         "storage:audit-names": "node scripts/audit-storage-names.js",
-        "native:build": "cmake -S native-core -B native-core/build -DLUKER_NATIVE_BUILD_TESTS=ON -DLUKER_NATIVE_BUILD_NODE_ADDON=ON -DCMAKE_BUILD_TYPE=Release && cmake --build native-core/build -j",
-        "native:test": "ctest --test-dir native-core/build --output-on-failure"
+        "native:build": "cmake -S native-core -B native-core/build -DLUKER_NATIVE_BUILD_TESTS=ON -DLUKER_NATIVE_BUILD_NODE_ADDON=ON -DCMAKE_BUILD_TYPE=Release && cmake --build native-core/build --config Release -j",
+        "native:test": "ctest --test-dir native-core/build -C Release --output-on-failure"
     },
     "bin": {
         "luker": "src/server-global.js",
@@ -265,5 +256,18 @@
         "eslint-plugin-luker": "file:./eslint-rules",
         "eslint-plugin-playwright": "^2.3.0",
         "typescript": "^5.9.3"
+    },
+    "optionalDependencies": {
+        "@funnycups/luker-native-android-arm": "1.0.0",
+        "@funnycups/luker-native-android-arm64": "1.0.0",
+        "@funnycups/luker-native-android-x64": "1.0.0",
+        "@funnycups/luker-native-darwin-arm64": "1.0.0",
+        "@funnycups/luker-native-darwin-x64": "1.0.0",
+        "@funnycups/luker-native-linux-arm64-gnu": "1.0.0",
+        "@funnycups/luker-native-linux-arm64-musl": "1.0.0",
+        "@funnycups/luker-native-linux-x64-gnu": "1.0.0",
+        "@funnycups/luker-native-linux-x64-musl": "1.0.0",
+        "@funnycups/luker-native-win32-arm64": "1.0.0",
+        "@funnycups/luker-native-win32-x64": "1.0.0"
     }
 }

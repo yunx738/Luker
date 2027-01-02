@@ -38,7 +38,7 @@ import {
 } from '../util.js';
 import { runStartupUpdateCheck } from '../endpoints/system-update.js';
 import { installLogCapture } from '../log-capture.js';
-import { SERVER_PLUGINS_DIRECTORY } from '../constants.js';
+import { SERVER_PLUGINS_DIRECTORY, UPLOADS_DIRECTORY } from '../constants.js';
 import { managedLanListener } from '../lan-listener.js';
 import { startSyncService } from '../sync/sync-service.js';
 import { init as statsInit, onExit as statsOnExit } from '../stats/service.js';
@@ -56,6 +56,7 @@ import { migrateGroupChatsMetadataFormat } from '../groups/migration.js';
 import { migrateLegacyThemesForAllUsers } from '../themes/theme-migration.js';
 import { initializeAllUserMetadata } from '../endpoints/image-metadata.js';
 import { applyPendingSafeMode } from '../safe-mode.js';
+import { startRestoreUploadSessionSweeper } from '../restore-upload-sessions.js';
 import { startTrashCleanupScheduler, sweepExpiredTrashEntries } from '../trash/service.js';
 import { ServerStartup } from './http-server.js';
 
@@ -90,6 +91,57 @@ export function setDnsResolutionOrder(cliArgs) {
  * @param {Record<string, any>} [options.deps]
  * @returns {{ preSetupTasks: () => Promise<void>, postSetupTasks: (result: import('./http-server.js').ServerStartupResult, serverStartup: ServerStartup) => Promise<void>, startServer: () => Promise<void>, exitProcess: () => Promise<void> }}
  */
+export async function configureOutboundNetworking({
+    cliArgs,
+    getConfigValueFn = getConfigValue,
+    getDockerPrivateRangesFn = getDockerPrivateRanges,
+    hasSystemProxyResolverFn = hasSystemProxyResolver,
+    createOsSystemProxyResolverFn = createOsSystemProxyResolver,
+    validateSupportedProxyUrlFn = validateSupportedProxyUrl,
+    initPrivateRequestFilterFn = initPrivateRequestFilter,
+    initRequestProxyFn = initRequestProxy,
+}) {
+    const trimmedSystemProxyFile = String(cliArgs.systemProxyFile || '').trim();
+    const trimmedSystemProxyUrl = String(cliArgs.systemProxyUrl || '').trim();
+    const hasValidExplicitProxy = Boolean(
+        cliArgs.requestProxyEnabled && validateSupportedProxyUrlFn(cliArgs.requestProxyUrl),
+    );
+    const hasValidStaticSystemProxy = Boolean(
+        !cliArgs.requestProxyEnabled && !trimmedSystemProxyFile && validateSupportedProxyUrlFn(trimmedSystemProxyUrl),
+    );
+    const hasHostSystemProxy = !cliArgs.requestProxyEnabled && (hasSystemProxyResolverFn() || Boolean(trimmedSystemProxyFile));
+    const shouldUseNativeOsProxy = !cliArgs.requestProxyEnabled && !trimmedSystemProxyUrl && !hasHostSystemProxy;
+    const osSystemProxyResolver = shouldUseNativeOsProxy ? createOsSystemProxyResolverFn() : null;
+
+    const requestFilterOptions = {
+        listen: cliArgs.listen,
+        userAccounts: !!getConfigValueFn('enableUserAccounts', false, 'boolean'),
+        mode: getConfigValueFn('privateAddressWhitelist.mode', 'auto'),
+        privateAddressWhitelist: getConfigValueFn('privateAddressWhitelist.allowedRanges', ['127.0.0.0/8', '::1/128']),
+        dockerRanges: await getDockerPrivateRangesFn(),
+        logBlocked: !!getConfigValueFn('privateAddressWhitelist.log.blockedRequests', true, 'boolean'),
+        logAllowed: !!getConfigValueFn('privateAddressWhitelist.log.allowedRequests', false, 'boolean'),
+        allowUnresolvedHosts: !!getConfigValueFn('privateAddressWhitelist.allowUnresolvedHosts', false, 'boolean'),
+        enableKeepAlive: cliArgs.enableKeepAlive,
+        requestProxyEnabled: Boolean(
+            hasValidExplicitProxy || hasValidStaticSystemProxy,
+        ),
+    };
+    const privateRequestFilterEnabled = initPrivateRequestFilterFn(requestFilterOptions);
+
+    initRequestProxyFn({
+        enabled: cliArgs.requestProxyEnabled,
+        url: cliArgs.requestProxyUrl,
+        bypass: cliArgs.requestProxyBypass,
+        systemProxyFile: cliArgs.systemProxyFile,
+        systemProxyUrl: cliArgs.systemProxyUrl,
+        systemProxyBypass: cliArgs.systemProxyBypass,
+        osSystemProxyResolver,
+        enableKeepAlive: cliArgs.enableKeepAlive,
+        privateRequestFilterEnabled,
+    });
+}
+
 export function createServerLifecycle({
     app,
     cliArgs,
@@ -115,6 +167,7 @@ export function createServerLifecycle({
     const recoverTransientSessionsFn = deps.recoverTransientSessions ?? recoverTransientSessions;
     const sweepExpiredTrashEntriesFn = deps.sweepExpiredTrashEntries ?? sweepExpiredTrashEntries;
     const startTrashCleanupSchedulerFn = deps.startTrashCleanupScheduler ?? startTrashCleanupScheduler;
+    const startRestoreUploadSessionSweeperFn = deps.startRestoreUploadSessionSweeper ?? startRestoreUploadSessionSweeper;
     const getVersionFn = deps.getVersion ?? getVersion;
     const runStartupUpdateCheckFn = deps.runStartupUpdateCheck ?? runStartupUpdateCheck;
     const migrateGroupChatsMetadataFormatFn = deps.migrateGroupChatsMetadataFormat ?? migrateGroupChatsMetadataFormat;
@@ -160,6 +213,7 @@ export function createServerLifecycle({
     const exit = deps.exit ?? ((code) => process.exit(code));
 
     let stopTrashCleanupScheduler = null;
+    let stopRestoreUploadSessionSweeper = null;
     let cleanupPlugins = null;
     let consoleTitle = processRef.title;
     let isExiting = false;
@@ -192,6 +246,10 @@ export function createServerLifecycle({
             stopTrashCleanupScheduler();
             stopTrashCleanupScheduler = null;
         }
+        if (typeof stopRestoreUploadSessionSweeper === 'function') {
+            stopRestoreUploadSessionSweeper();
+            stopRestoreUploadSessionSweeper = null;
+        }
         webpackMiddleware.dispose();
         diskCacheImpl.dispose();
         if (aiServiceImpl) {
@@ -220,7 +278,7 @@ export function createServerLifecycle({
         }
         console.log();
         if (!HAS_WASM) {
-            console.log(color.yellow('Runtime: WebAssembly unavailable (JITless). HTTP uses node-fetch; local inference, AVIF/WebP images, and non-OpenAI exact tokenization are degraded.'));
+            console.log(color.yellow('Runtime: WebAssembly unavailable (JITless). Local inference, AVIF/WebP images, and non-OpenAI exact tokenization are degraded.'));
         }
         try {
             cleanupStaleScratchDirsFn();
@@ -230,44 +288,15 @@ export function createServerLifecycle({
 
         // Configure private request filter and outbound proxy before any startup
         // network traffic (startup update checks, plugin auto-updates, etc.).
-        const trimmedSystemProxyFile = String(cliArgs.systemProxyFile || '').trim();
-        const trimmedSystemProxyUrl = String(cliArgs.systemProxyUrl || '').trim();
-        const hasValidExplicitProxy = Boolean(
-            cliArgs.requestProxyEnabled && validateSupportedProxyUrlFn(cliArgs.requestProxyUrl),
-        );
-        const hasValidStaticSystemProxy = Boolean(
-            !cliArgs.requestProxyEnabled && !trimmedSystemProxyFile && validateSupportedProxyUrlFn(trimmedSystemProxyUrl),
-        );
-        const hasHostSystemProxy = !cliArgs.requestProxyEnabled && (hasSystemProxyResolverFn() || Boolean(trimmedSystemProxyFile));
-        const shouldUseNativeOsProxy = !cliArgs.requestProxyEnabled && !trimmedSystemProxyUrl && !hasHostSystemProxy;
-        const osSystemProxyResolver = shouldUseNativeOsProxy ? createOsSystemProxyResolverFn() : null;
-
-        const requestFilterOptions = {
-            listen: cliArgs.listen,
-            userAccounts: !!getConfigValueFn('enableUserAccounts', false, 'boolean'),
-            mode: getConfigValueFn('privateAddressWhitelist.mode', 'auto'),
-            privateAddressWhitelist: getConfigValueFn('privateAddressWhitelist.allowedRanges', ['127.0.0.0/8', '::1/128']),
-            dockerRanges: await getDockerPrivateRangesFn(),
-            logBlocked: !!getConfigValueFn('privateAddressWhitelist.log.blockedRequests', true, 'boolean'),
-            logAllowed: !!getConfigValueFn('privateAddressWhitelist.log.allowedRequests', false, 'boolean'),
-            allowUnresolvedHosts: !!getConfigValueFn('privateAddressWhitelist.allowUnresolvedHosts', false, 'boolean'),
-            enableKeepAlive: cliArgs.enableKeepAlive,
-            requestProxyEnabled: Boolean(
-                hasValidExplicitProxy || hasValidStaticSystemProxy,
-            ),
-        };
-        const privateRequestFilterEnabled = initPrivateRequestFilterFn(requestFilterOptions);
-
-        initRequestProxyFn({
-            enabled: cliArgs.requestProxyEnabled,
-            url: cliArgs.requestProxyUrl,
-            bypass: cliArgs.requestProxyBypass,
-            systemProxyFile: cliArgs.systemProxyFile,
-            systemProxyUrl: cliArgs.systemProxyUrl,
-            systemProxyBypass: cliArgs.systemProxyBypass,
-            osSystemProxyResolver,
-            enableKeepAlive: cliArgs.enableKeepAlive,
-            privateRequestFilterEnabled,
+        await configureOutboundNetworking({
+            cliArgs,
+            getConfigValueFn,
+            getDockerPrivateRangesFn,
+            hasSystemProxyResolverFn,
+            createOsSystemProxyResolverFn,
+            validateSupportedProxyUrlFn,
+            initPrivateRequestFilterFn,
+            initRequestProxyFn,
         });
 
         if (version.gitManageable) {
@@ -530,6 +559,9 @@ export function createServerLifecycle({
                     console.warn('[trash] startup sweep failed (non-fatal):', err?.message || err);
                 }
                 stopTrashCleanupScheduler = startTrashCleanupSchedulerFn(resolvedDataRoot);
+                stopRestoreUploadSessionSweeper = startRestoreUploadSessionSweeperFn(
+                    path.join(resolvedDataRoot, UPLOADS_DIRECTORY),
+                );
             })
             // Cross-mode restore scratch sweep — best-effort, runs in the background
             // so a slow disk doesn't block server start. Removes _xrestore_<id>

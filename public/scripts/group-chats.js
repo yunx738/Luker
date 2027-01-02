@@ -834,14 +834,13 @@ async function saveGroupChatInternal(groupId, shouldSaveGroup, force = false, re
 }
 
 async function saveGroupChat(groupId, shouldSaveGroup, force = false, retryAttempt = 0, context = null) {
-    if (isChatLoadFailed()) {
-        console.warn('[ChatWrite] Group save skipped: chat load failed.');
-        return false;
-    }
-
     const group = groups.find(x => String(x.id) === String(groupId));
     let saveContext = context;
     if (!saveContext) {
+        if (isChatLoadFailed()) {
+            console.warn('[ChatWrite] Group save skipped: chat load failed.');
+            return false;
+        }
         if (isChatSavesPaused()) {
             console.warn('[ChatWrite] Group save skipped: another character is selected for a moment.');
             return false;
@@ -1156,11 +1155,13 @@ function isValidImageUrl(url) {
  */
 function getGroupAvatar(group) {
     if (!group) {
-        return $(`<div class="avatar"><img src="${default_avatar}"></div>`);
+        return $('<div class="avatar"></div>').append($('<img>').attr('src', default_avatar));
     }
     // if isDataURL or if it's a valid local file url
     if (isValidImageUrl(group.avatar_url)) {
-        return $(`<div class="avatar" title="[Group] ${group.name}"><img src="${group.avatar_url}"></div>`);
+        return $('<div class="avatar"></div>')
+            .attr('title', `[Group] ${group.name}`)
+            .append($('<img>').attr('src', group.avatar_url));
     }
 
     const memberAvatars = [];

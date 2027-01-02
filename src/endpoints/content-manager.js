@@ -3,7 +3,7 @@ import zlib from 'node:zlib';
 import { Buffer } from 'node:buffer';
 
 import express from 'express';
-import fetch from 'node-fetch';
+import fetch from '../net/fetch.js';
 import sanitize from 'sanitize-filename';
 import {
     CONTENT_SCOPE,
@@ -29,6 +29,7 @@ import {
 } from '../import-whitelist.js';
 import { write } from '../character-card-parser.js';
 import { DEFAULT_AVATAR_PATH } from '../constants.js';
+import { assertImageWithinPixelBudget, isImagePixelLimitError } from '../media/image-limits.js';
 
 export {
     CONTENT_SCOPE,
@@ -46,6 +47,14 @@ export {
 };
 
 const USER_AGENT = 'Luker';
+
+function isPayloadTooLargeError(error) {
+    return isImagePixelLimitError(error)
+        || error?.code === 'ZIP_ENTRY_TOO_LARGE'
+        || error?.code === 'ZIP_TOTAL_TOO_LARGE'
+        || error?.status === 413
+        || error?.statusCode === 413;
+}
 
 function matchesDomain(host, domain) {
     const h = String(host || '').toLowerCase();
@@ -196,6 +205,9 @@ async function downloadPygmalionCharacter(id) {
             fileType: 'image/png',
         };
     } catch (e) {
+        if (isPayloadTooLargeError(e)) {
+            throw e;
+        }
         console.error('Failed to download avatar, using JSON instead', e);
         return {
             buffer: Buffer.from(JSON.stringify(jsonData)),
@@ -512,7 +524,7 @@ async function downloadPerchanceCharacter(slug) {
 
 /**
  * Extracts Perchance character data from a gzipped response.
- * @param {import('node-fetch').Response} result Fetch response containing gzipped character data
+ * @param {Response} result Fetch response containing gzipped character data
  * @returns {Promise<Object>} Parsed Perchance character data
  * @throws {Error} If the character data is invalid or missing required fields
  */
@@ -543,7 +555,7 @@ async function extractPerchanceCharacterFromGz(result) {
  * The URL is written by whoever made the card, so only public web addresses are requested.
  * @param {string} avatarUrl URL of the avatar
  * @param {Record<string, string>} [headers] Request headers
- * @returns {Promise<import('node-fetch').Response>} Response of the image host
+ * @returns {Promise<Response>} Response of the image host
  */
 async function fetchCardAvatar(avatarUrl, headers = {}) {
     const url = new URL(avatarUrl);
@@ -577,6 +589,7 @@ async function fetchPerchanceAvatar(avatarUrl, isAvatarBase64) {
         } else {
             // use jimp to convert the base64 to PNG if it's not PNG
             console.debug('Perchance character avatar is not PNG, converting to PNG...');
+            assertImageWithinPixelBudget(buffer);
             const { Jimp, JimpMime } = await import('../jimp.js');
             return await Jimp.read(buffer).then(image => image.getBuffer(JimpMime.png));
         }
@@ -584,7 +597,7 @@ async function fetchPerchanceAvatar(avatarUrl, isAvatarBase64) {
 
     // Fetch avatar from URL
     console.log('Fetching Perchance avatar from URL:', avatarUrl);
-    /** @type {import('node-fetch').Response} */
+    /** @type {Response} */
     let avatarResponse;
     try {
         avatarResponse = await fetchCardAvatar(avatarUrl, { 'User-Agent': USER_AGENT });
@@ -603,6 +616,7 @@ async function fetchPerchanceAvatar(avatarUrl, isAvatarBase64) {
             console.debug(`Perchance character avatar is not PNG: ${avatarContentType}. Converting to PNG...`);
 
             // use jimp to convert the image to PNG if it's not PNG
+            assertImageWithinPixelBudget(avatarBuffer);
             const { Jimp, JimpMime } = await import('../jimp.js');
             return await Jimp.read(avatarBuffer)
                 .then(image => image.getBuffer(JimpMime.png));
@@ -745,6 +759,9 @@ router.post('/importURL', async (request, response) => {
                 canApprove: isAdmin,
             }));
         }
+        if (isPayloadTooLargeError(error)) {
+            return response.status(413).send(error.message);
+        }
         console.error('Importing custom content failed', error);
         return response.sendStatus(500);
     }
@@ -800,6 +817,9 @@ router.post('/importUUID', async (request, response) => {
         response.set('X-Custom-Content-Type', uuidType);
         return response.send(result.buffer);
     } catch (error) {
+        if (isPayloadTooLargeError(error)) {
+            return response.status(413).send(error.message);
+        }
         console.error('Importing custom content failed', error);
         return response.sendStatus(500);
     }

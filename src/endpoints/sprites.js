@@ -8,8 +8,10 @@ import { sync as writeFileAtomicSync } from 'write-file-atomic';
 
 import { getSpritesPath, importRisuSprites } from '../media/sprites.js';
 import { isForwardedStorageError } from '../middleware/storage-errors.js';
+import { uploadAvatarMiddleware } from '../middleware/multerMonkeyPatch.js';
 import { assertWritable } from '../storage/read-only-mode.js';
-import { clientRelativeUrl, getImageBuffers } from '../util.js';
+import { clientRelativeUrl } from '../util.js';
+import { extractImagesToDirectory } from '../util/zip.js';
 
 export { importRisuSprites };
 
@@ -87,7 +89,7 @@ router.post('/delete', async (request, response, next) => {
     }
 });
 
-router.post('/upload-zip', async (request, response, next) => {
+router.post('/upload-zip', uploadAvatarMiddleware, async (request, response, next) => {
     const file = request.file;
     const name = String(request.body.name);
     const isSubfolder = name.includes('/');
@@ -118,23 +120,9 @@ router.post('/upload-zip', async (request, response, next) => {
             return response.sendStatus(404);
         }
 
-        const sprites = await getImageBuffers(spritePackPath);
-        const files = fs.readdirSync(spritesPath);
+        const { count } = await extractImagesToDirectory(spritePackPath, spritesPath);
 
-        for (const [filename, buffer] of sprites) {
-            // Remove existing sprite with the same label
-            const existingFile = files.find(file => path.parse(file).name === path.parse(filename).name);
-
-            if (existingFile) {
-                fs.unlinkSync(path.join(spritesPath, existingFile));
-            }
-
-            // Write sprite buffer to disk
-            const pathToSprite = path.join(spritesPath, sanitize(filename));
-            writeFileAtomicSync(pathToSprite, buffer);
-        }
-
-        return response.send({ ok: true, count: sprites.length });
+        return response.send({ ok: true, count });
     } catch (error) {
         if (isForwardedStorageError(error)) {
             return next(error);
@@ -148,7 +136,7 @@ router.post('/upload-zip', async (request, response, next) => {
     }
 });
 
-router.post('/upload', async (request, response, next) => {
+router.post('/upload', uploadAvatarMiddleware, async (request, response, next) => {
     const file = request.file;
     const label = request.body.label;
     const name = String(request.body.name);

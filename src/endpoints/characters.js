@@ -7,6 +7,7 @@ import sanitize from 'sanitize-filename';
 import _ from 'lodash';
 
 import { CHARACTER_GROUP_IDS } from '../character-resource-view.js';
+import { uploadAvatarMiddleware } from '../middleware/multerMonkeyPatch.js';
 import {
     getCharacterFieldRepresentation,
     getCharacterFieldsDirectoryRepresentation,
@@ -53,6 +54,7 @@ import {
 } from '../characters/service.js';
 import { normalizeCharacterStateNamespace } from '../characters/state.js';
 import { sendJsonResource, sendPrivateRepresentation, sendResourceReadError } from '../http-resource-cache.js';
+import { isImagePixelLimitError } from '../media/image-limits.js';
 import cacheBuster from '../middleware/cacheBuster.js';
 import validateAvatarUrlMiddleware, { forbiddenRegExp, getFileNameValidationFunction } from '../middleware/validateFileName.js';
 import {
@@ -65,6 +67,7 @@ import {
     UnsupportedPatchOpError,
 } from '../storage/errors.js';
 import { TrashConflictError, TrashValidationError } from '../trash/errors.js';
+import { QuotaExceededError } from '../users/quota-middleware.js';
 import { tryParse } from '../util.js';
 
 export { getCharacterChatsFolder };
@@ -88,6 +91,14 @@ function removeUploadedFile(uploadPath) {
     } catch (err) {
         console.warn('Failed to clean up uploaded file:', uploadPath, err);
     }
+}
+
+function isPayloadTooLargeError(err) {
+    return isImagePixelLimitError(err)
+        || err?.code === 'ZIP_ENTRY_TOO_LARGE'
+        || err?.code === 'ZIP_TOTAL_TOO_LARGE'
+        || err?.status === 413
+        || err?.statusCode === 413;
 }
 
 function getQueryCharacterAvatar(request, response) {
@@ -168,7 +179,7 @@ function requireSanitizedStateTarget(request, response, { requireNamespace = tru
     return { avatarUrl, namespace };
 }
 
-router.post('/create', getFileNameValidationFunction('file_name'), async function (request, response, next) {
+router.post('/create', uploadAvatarMiddleware, getFileNameValidationFunction('file_name'), async function (request, response, next) {
     const uploadPath = getUploadPath(request);
     try {
         if (!request.body) return response.sendStatus(400);
@@ -181,6 +192,9 @@ router.post('/create', getFileNameValidationFunction('file_name'), async functio
         });
         return response.send(avatarName);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -189,6 +203,9 @@ router.post('/create', getFileNameValidationFunction('file_name'), async functio
         }
         if (err instanceof CharacterValidationError) {
             return response.status(400).send(err.message);
+        }
+        if (isPayloadTooLargeError(err)) {
+            return response.status(413).send(err.message);
         }
         console.error(err);
         return response.status(500).send(`Failed to persist character data: ${err?.message || 'unknown write error'}`);
@@ -210,6 +227,9 @@ router.post('/rename', validateAvatarUrlMiddleware, async function (request, res
         });
         return response.send(result);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -270,6 +290,9 @@ router.post('/rename-atomic', async function (request, response, next) {
         });
         return response.send(result);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -301,6 +324,9 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
         });
         return response.send(result);
     } catch (error) {
+        if (error instanceof QuotaExceededError) {
+            return response.status(413).json(error.toResponseBody());
+        }
         if (error instanceof StorageReadOnlyError) {
             return next(error);
         }
@@ -324,7 +350,7 @@ router.post('/patch', validateAvatarUrlMiddleware, async function (request, resp
     }
 });
 
-router.post('/edit', validateAvatarUrlMiddleware, async function (request, response, next) {
+router.post('/edit', uploadAvatarMiddleware, validateAvatarUrlMiddleware, async function (request, response, next) {
     const uploadPath = getUploadPath(request);
     try {
         if (!request.body) {
@@ -348,6 +374,9 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
         }
         return response.sendStatus(200);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -363,6 +392,9 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
         if (err instanceof CharacterValidationError) {
             return response.status(400).send(`Error: ${err.message}`);
         }
+        if (isPayloadTooLargeError(err)) {
+            return response.status(413).send(err.message);
+        }
         console.error('An error occurred, character edit invalidated.', err);
         return response.status(500).send(`Character edit failed: ${String(err?.message || err)}`);
     } finally {
@@ -370,7 +402,7 @@ router.post('/edit', validateAvatarUrlMiddleware, async function (request, respo
     }
 });
 
-router.post('/edit-avatar', validateAvatarUrlMiddleware, async function (request, response, next) {
+router.post('/edit-avatar', uploadAvatarMiddleware, validateAvatarUrlMiddleware, async function (request, response, next) {
     const uploadPath = getUploadPath(request);
     try {
         if (!request.file) {
@@ -390,6 +422,9 @@ router.post('/edit-avatar', validateAvatarUrlMiddleware, async function (request
         cacheBuster.bust(request, response);
         return response.sendStatus(200);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -398,6 +433,9 @@ router.post('/edit-avatar', validateAvatarUrlMiddleware, async function (request
         }
         if (err instanceof CharacterValidationError) {
             return response.status(400).send(`Error: ${err.message}`);
+        }
+        if (isPayloadTooLargeError(err)) {
+            return response.status(413).send(err.message);
         }
         console.error('An error occurred while editing avatar', err);
         return response.status(500).send(`Failed to persist character data: ${err?.message || 'unknown write error'}`);
@@ -432,6 +470,9 @@ router.post('/edit-attribute', validateAvatarUrlMiddleware, async function (requ
         });
         return response.sendStatus(200);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -466,6 +507,9 @@ router.post('/merge-attributes', getFileNameValidationFunction('avatar'), async 
         response.setHeader('X-Character-Version', result.version);
         return response.sendStatus(200);
     } catch (exception) {
+        if (exception instanceof QuotaExceededError) {
+            return response.status(413).json(exception.toResponseBody());
+        }
         if (exception instanceof StorageReadOnlyError) {
             return next(exception);
         }
@@ -500,6 +544,9 @@ router.post('/delete', validateAvatarUrlMiddleware, async function (request, res
         });
         return response.sendStatus(200);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -554,6 +601,9 @@ router.post('/delete-batch', async function (request, response, next) {
         });
         return response.send(result);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -837,7 +887,25 @@ router.post('/state/get-batch', validateAvatarUrlMiddleware, async function (req
     const target = requireSanitizedStateTarget(request, response, { requireNamespace: false });
     if (!target) return;
     try {
-        const data = await getCharacterStateBatch(ownerFromRequest(request), target.avatarUrl, request.body?.namespaces);
+        const rawNamespaces = Array.isArray(request.body?.namespaces) ? request.body.namespaces : [];
+        const seen = new Set();
+        const normalized = [];
+        for (const ns of rawNamespaces) {
+            const n = normalizeCharacterStateNamespace(ns);
+            if (!n || seen.has(n)) continue;
+            seen.add(n);
+            normalized.push(n);
+        }
+        if (normalized.length === 0) {
+            throw new CharacterValidationError('Expected namespaces to be a non-empty array of strings.');
+        }
+
+        const owner = ownerFromRequest(request);
+        const loaded = await getCharacterStateBatch(owner, target.avatarUrl, normalized);
+        const data = {};
+        for (const ns of normalized) {
+            data[ns] = Object.prototype.hasOwnProperty.call(loaded, ns) ? loaded[ns] : null;
+        }
         return response.send({ ok: true, data });
     } catch (error) {
         if (error instanceof CharacterValidationError) {
@@ -864,6 +932,9 @@ router.post('/state/set', validateAvatarUrlMiddleware, async function (request, 
         });
         return response.send({ ok: true });
     } catch (error) {
+        if (error instanceof QuotaExceededError) {
+            return response.status(413).json(error.toResponseBody());
+        }
         if (error instanceof StorageReadOnlyError) {
             return next(error);
         }
@@ -901,6 +972,9 @@ router.post('/state/patch', validateAvatarUrlMiddleware, async function (request
             created: result.created,
         });
     } catch (error) {
+        if (error instanceof QuotaExceededError) {
+            return response.status(413).json(error.toResponseBody());
+        }
         if (error instanceof StorageReadOnlyError) {
             return next(error);
         }
@@ -932,6 +1006,9 @@ router.post('/state/delete', validateAvatarUrlMiddleware, async function (reques
         });
         return response.send({ ok: true, deleted });
     } catch (error) {
+        if (error instanceof QuotaExceededError) {
+            return response.status(413).json(error.toResponseBody());
+        }
         if (error instanceof StorageReadOnlyError) {
             return next(error);
         }
@@ -960,7 +1037,7 @@ router.post('/chats', validateAvatarUrlMiddleware, async function (request, resp
     }
 });
 
-router.post('/import', async function (request, response, next) {
+router.post('/import', uploadAvatarMiddleware, async function (request, response, next) {
     const uploadPath = getUploadPath(request);
     try {
         if (!request.body || !request.file) return response.sendStatus(400);
@@ -975,6 +1052,9 @@ router.post('/import', async function (request, response, next) {
         });
         return response.send({ file_name: fileName });
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -987,6 +1067,9 @@ router.post('/import', async function (request, response, next) {
         }
         if (err instanceof CharacterValidationError) {
             return response.status(400).send({ error: true, message: err.message });
+        }
+        if (isPayloadTooLargeError(err)) {
+            return response.status(413).send({ error: true, message: err.message });
         }
         console.error(err);
         return response.status(500).send({ error: true });
@@ -1012,6 +1095,9 @@ router.post('/duplicate', validateAvatarUrlMiddleware, async function (request, 
         });
         return response.send(result);
     } catch (error) {
+        if (error instanceof QuotaExceededError) {
+            return response.status(413).json(error.toResponseBody());
+        }
         if (error instanceof StorageReadOnlyError) {
             return next(error);
         }
@@ -1067,6 +1153,9 @@ router.post('/batch-favorite', async function (request, response, next) {
             ...result,
         });
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }
@@ -1099,6 +1188,9 @@ router.post('/batch-duplicate', async function (request, response, next) {
         });
         return response.send(result);
     } catch (err) {
+        if (err instanceof QuotaExceededError) {
+            return response.status(413).json(err.toResponseBody());
+        }
         if (err instanceof StorageReadOnlyError) {
             return next(err);
         }

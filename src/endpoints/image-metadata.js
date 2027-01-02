@@ -13,6 +13,7 @@ import writeFileAtomic from 'write-file-atomic';
 import express from 'express';
 import { HAS_WASM } from '../runtime-capabilities.js';
 import { getNativeImageEngine, sniffNativeImageFormat } from '../native/image.js';
+import { inspectImagePixelBudget, isImagePixelLimitError } from '../media/image-limits.js';
 import { getConfigValue, getImages, isPathUnderParent, uuidv4 } from '../util.js';
 import { isForwardedStorageError } from '../middleware/storage-errors.js';
 import { assertWritable, isReadOnly } from '../storage/read-only-mode.js';
@@ -32,7 +33,7 @@ export const METADATA_CACHE_FILE = path.join('thumbnails', 'image-metadata-cache
  * @property {string} [hash] - SHA-256 hash of the image file.
  * @property {number} [aspectRatio] - Aspect ratio (width / height) of the image.
  * @property {boolean} [isAnimated] - Whether the image is animated.
- * @property {string} [dominantColor] - Dominant color in hex format (e.g., '#RRGGBB').
+ * @property {string|null} [dominantColor] - Dominant color in hex format (e.g., '#RRGGBB'), or null when skipped.
  * @property {string[]} folderIds - Array of virtual folder IDs the image belongs to.
  * @property {number} [addedTimestamp] - Timestamp when the image was added.
  * @property {number} [thumbnailResolution] - Thumbnail resolution (width * height) for cache invalidation.
@@ -44,7 +45,7 @@ export const METADATA_CACHE_FILE = path.join('thumbnails', 'image-metadata-cache
  * @property {string} hash
  * @property {number} aspectRatio
  * @property {boolean} isAnimated
- * @property {string} dominantColor
+ * @property {string|null} dominantColor
  * @property {number} thumbnailResolution
  * @property {number} mtime
  */
@@ -81,47 +82,120 @@ export function getThumbnailResolution(type) {
 }
 
 /**
- * Checks if a buffer contains an animated PNG (APNG) by looking for the 'acTL' chunk.
+ * Checks if a buffer contains an animated PNG (APNG) by walking PNG chunk headers
+ * prior to the first IDAT chunk for an `acTL` animation control chunk.
  * @param {Buffer} buffer The file buffer.
  * @returns {boolean}
  */
 export function isAnimatedApng(buffer) {
-    return buffer.subarray(0, 200).includes('acTL');
+    if (!buffer || buffer.length < 20) {
+        return false;
+    }
+    if (
+        buffer[0] !== 0x89 || buffer[1] !== 0x50 || buffer[2] !== 0x4E || buffer[3] !== 0x47
+        || buffer[4] !== 0x0D || buffer[5] !== 0x0A || buffer[6] !== 0x1A || buffer[7] !== 0x0A
+    ) {
+        return false;
+    }
+    let idx = 8;
+    while (idx + 12 <= buffer.length) {
+        const chunkLen = buffer.readUInt32BE(idx);
+        const c0 = buffer[idx + 4];
+        const c1 = buffer[idx + 5];
+        const c2 = buffer[idx + 6];
+        const c3 = buffer[idx + 7];
+        // 'acTL'
+        if (c0 === 0x61 && c1 === 0x63 && c2 === 0x54 && c3 === 0x4C) {
+            return true;
+        }
+        // 'IDAT' or 'IEND'
+        if (
+            (c0 === 0x49 && c1 === 0x44 && c2 === 0x41 && c3 === 0x54)
+            || (c0 === 0x49 && c1 === 0x45 && c2 === 0x4E && c3 === 0x44)
+        ) {
+            return false;
+        }
+        if (chunkLen > buffer.length - idx - 12) {
+            return false;
+        }
+        idx += chunkLen + 12;
+    }
+    return false;
 }
 
 /**
- * Checks if a WebP buffer is animated by looking for 'ANIM' or 'ANMF' chunks.
- * @param {Buffer} buffer The WebP file buffer (can be full file or header)
+ * Checks if a WebP buffer is animated by inspecting the VP8X animation flag or
+ * walking RIFF chunks for `ANIM` / `ANMF`.
+ * @param {Buffer} buffer The WebP file buffer
  * @returns {boolean} True if the WebP is animated
  */
 export function isAnimatedWebP(buffer) {
-    const headerBuffer = buffer.length > 200 ? buffer.subarray(0, 200) : buffer;
-    return headerBuffer.includes('ANIM') || headerBuffer.includes('ANMF');
+    if (!buffer || buffer.length < 21) {
+        return false;
+    }
+    if (
+        buffer[0] !== 0x52 || buffer[1] !== 0x49 || buffer[2] !== 0x46 || buffer[3] !== 0x46
+        || buffer[8] !== 0x57 || buffer[9] !== 0x45 || buffer[10] !== 0x42 || buffer[11] !== 0x50
+    ) {
+        return false;
+    }
+    // VP8X header animation flag (bit 1 at offset 20)
+    if (
+        buffer[12] === 0x56 && buffer[13] === 0x50 && buffer[14] === 0x38 && buffer[15] === 0x58
+        && (buffer[20] & 0x02) !== 0
+    ) {
+        return true;
+    }
+    let idx = 12;
+    while (idx + 8 <= buffer.length) {
+        const c0 = buffer[idx];
+        const c1 = buffer[idx + 1];
+        const c2 = buffer[idx + 2];
+        const c3 = buffer[idx + 3];
+        // 'ANIM' or 'ANMF'
+        if (
+            c0 === 0x41 && c1 === 0x4E
+            && ((c2 === 0x49 && c3 === 0x4D) || (c2 === 0x4D && c3 === 0x46))
+        ) {
+            return true;
+        }
+        const chunkLen = buffer.readUInt32LE(idx + 4);
+        const padded = chunkLen + (chunkLen & 1);
+        if (padded > buffer.length - idx - 8) {
+            break;
+        }
+        idx += 8 + padded;
+    }
+    return false;
 }
 
 /**
  * Calculate average color using Jimp.
  * Resizes the image to 1x1 to efficiently get the average color.
  * @param {Buffer} buffer The image buffer.
- * @returns {Promise<string>} The average color as a hex string (e.g., '#RRGGBB').
+ * @returns {Promise<string|null>} The average color as a hex string (e.g., '#RRGGBB'), or null when pixel budget is exceeded.
  */
 async function getAverageColorWithJimp(buffer) {
-    try {
-        const { Jimp } = await import('../jimp.js');
-        const image = await Jimp.read(buffer);
-        image.resize({ w: 1, h: 1 });
-
-        const colorInt = image.getPixelColor(0, 0);
-        const r = (colorInt >> 24) & 255;
-        const g = (colorInt >> 16) & 255;
-        const b = (colorInt >> 8) & 255;
-
-        const toHex = (c) => c.toString(16).padStart(2, '0');
-        return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
-    } catch (error) {
-        console.warn('[Jimp] Failed to calculate average color:', error.message);
-        return '#808080';
+    const pixelBudget = inspectImagePixelBudget(buffer);
+    if (pixelBudget.known && !pixelBudget.withinBudget) {
+        console.warn(
+            `[Jimp] Skipping average color calculation: ${pixelBudget.width}x${pixelBudget.height} `
+            + `(${pixelBudget.pixels} pixels) exceeds decode budget (${pixelBudget.maxPixels} pixels).`,
+        );
+        return null;
     }
+
+    const { Jimp } = await import('../jimp.js');
+    const image = await Jimp.read(buffer);
+    image.resize({ w: 1, h: 1 });
+
+    const colorInt = image.getPixelColor(0, 0);
+    const r = (colorInt >> 24) & 255;
+    const g = (colorInt >> 16) & 255;
+    const b = (colorInt >> 8) & 255;
+
+    const toHex = (c) => c.toString(16).padStart(2, '0');
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
 /**
@@ -174,17 +248,26 @@ export async function generateImageMetadata(filePath, type) {
     }
 
     const aspectRatio = width / height;
+    const pixelBudget = inspectImagePixelBudget(buffer, { dimensions: { width, height } });
 
     let dominantColor;
     if (isAnimated) {
         // Animated images have no single frame to sample.
         dominantColor = '#808080';
+    } else if (!pixelBudget.withinBudget) {
+        console.warn(
+            `[ImageMetadata] Skipping average color calculation for ${filePath}: `
+            + `${width}x${height} (${pixelBudget.pixels} pixels) exceeds decode budget (${pixelBudget.maxPixels} pixels).`,
+        );
+        dominantColor = null;
     } else if (probedWithNative) {
         try {
-            dominantColor = nativeImage.averageColorHex(buffer);
+            dominantColor = await nativeImage.averageColorHexAsync(buffer, { maxPixels: pixelBudget.maxPixels });
         } catch (error) {
-            console.warn('[NativeImage] Failed to calculate average color:', error.message);
-            dominantColor = '#808080';
+            if (!isImagePixelLimitError(error)) {
+                throw error;
+            }
+            dominantColor = null;
         }
     } else if (!HAS_WASM) {
         // On jitless runtimes without native image support, WASM image codecs

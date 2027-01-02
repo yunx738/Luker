@@ -16,6 +16,7 @@ import {
     resolveShowMoreWithPendingRender,
     stepProgressiveBatch,
 } from '../lib/chat-render-scheduler.js';
+import { wrapQuotedText } from '../lib/message-quote-wrap.js';
 import {
     characters,
     default_avatar,
@@ -213,33 +214,7 @@ export function createMessageRenderer(host) {
                 });
             }
 
-            mes = mes.replace(
-                /<style>[\s\S]*?<\/style>|```[\s\S]*?```|~~~[\s\S]*?~~~|``[\s\S]*?``|`[\s\S]*?`|(".*?")|(\u201C.*?\u201D)|(\u00AB.*?\u00BB)|(\u300C.*?\u300D)|(\u300E.*?\u300F)|(\uFF02.*?\uFF02)/gim,
-                function (match, p1, p2, p3, p4, p5, p6) {
-                    if (p1) {
-                        // English double quotes
-                        return `<q>"${p1.slice(1, -1)}"</q>`;
-                    } else if (p2) {
-                        // Curly double quotes “ ”
-                        return `<q>“${p2.slice(1, -1)}”</q>`;
-                    } else if (p3) {
-                        // Guillemets « »
-                        return `<q>«${p3.slice(1, -1)}»</q>`;
-                    } else if (p4) {
-                        // Corner brackets 「 」
-                        return `<q>「${p4.slice(1, -1)}」</q>`;
-                    } else if (p5) {
-                        // White corner brackets 『 』
-                        return `<q>『${p5.slice(1, -1)}』</q>`;
-                    } else if (p6) {
-                        // Fullwidth quotes ＂ ＂
-                        return `<q>＂${p6.slice(1, -1)}＂</q>`;
-                    } else {
-                        // Return the original match if no quotes are found
-                        return match;
-                    }
-                },
-            );
+            mes = wrapQuotedText(mes);
 
             // Restore double quotes in tags
             if (!power_user.encode_tags) {
@@ -1081,7 +1056,7 @@ export function createMessageRenderer(host) {
             task.rafId = globalThis.requestAnimationFrame(callback);
         };
 
-        const runBatch = () => {
+        const runBatch = async () => {
             task.rafId = null;
             if (!isTaskValid()) {
                 if (activeProgressiveRender === task) {
@@ -1137,6 +1112,22 @@ export function createMessageRenderer(host) {
                 task.cursorEnd = cursorEnd;
 
                 host.applyCharacterTagsToMessageDivs({ mesIds: host.lodash.range(batch.batchStart, batch.batchEnd, 1) });
+                if (batch.done) {
+                    host.refreshSwipeButtons(false, false);
+                    host.applyStylePins();
+                    host.updateEditArrowClasses();
+                }
+
+                // Notify listeners before measuring afterScrollHeight so extensions that
+                // render or collapse newly prepended blocks settle their DOM before layout
+                // and scrollTop compensation run.
+                await eventSource.emit(event_types.MORE_MESSAGES_LOADED);
+                if (!isTaskValid()) {
+                    if (activeProgressiveRender === task) {
+                        cancelProgressiveRender();
+                    }
+                    return;
+                }
 
                 const powerUser = host.getPowerUser();
                 const scrollToMessageTop = shouldAutoScrollToNewMessageTop(powerUser);
@@ -1165,9 +1156,11 @@ export function createMessageRenderer(host) {
                 if (activeProgressiveRender === task) {
                     activeProgressiveRender = null;
                 }
-                host.refreshSwipeButtons(false, false);
-                host.applyStylePins();
-                host.updateEditArrowClasses();
+                if (batch.items.length === 0) {
+                    host.refreshSwipeButtons(false, false);
+                    host.applyStylePins();
+                    host.updateEditArrowClasses();
+                }
                 console.info(`Rendered remaining ${rangeEnd - rangeStart} earlier messages in ${((performance.now() - startedAt) / 1000).toFixed(3)} seconds.`);
                 return;
             }

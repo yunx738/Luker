@@ -121,7 +121,7 @@ export function patchCharacterStateSidecar(characterFilePath, namespace, operati
 
     const existing = readCharacterStateSidecar(characterFilePath, namespace);
     const seed = existing ?? {};
-    const next = applyJsonPatch(seed, operations);
+    const next = applyJsonPatch(seed, operations, { retryStaleIndex: true });
     assertStateObject(next, 'Character state patch result must be an object.');
 
     fs.mkdirSync(path.dirname(stateFilePath), { recursive: true });

@@ -1,4 +1,5 @@
 #include "hash_zlib.hpp"
+#include "luker_native/platform_fs.hpp"
 
 #include <zlib.h>
 
@@ -127,7 +128,8 @@ std::vector<uint8_t> inflate_impl(
     std::span<const uint8_t> data,
     int window_bits,
     size_t* bytes_consumed_out,
-    bool require_full_input
+    bool require_full_input,
+    size_t max_output_bytes
 ) {
     if (data.empty()) {
         throw SyncGitError("ZLIB_ERROR", "Cannot inflate empty buffer");
@@ -140,7 +142,10 @@ std::vector<uint8_t> inflate_impl(
     guard.active = true;
 
     std::vector<uint8_t> out;
-    const size_t initial_cap = std::max<size_t>(256, std::min<size_t>(data.size() * 4, 1024 * 1024));
+    const size_t initial_cap = std::min<size_t>(
+        max_output_bytes + 1,
+        std::max<size_t>(256, std::min<size_t>(data.size() * 4, 1024 * 1024))
+    );
     out.resize(initial_cap);
 
     size_t in_offset = 0;
@@ -153,7 +158,14 @@ std::vector<uint8_t> inflate_impl(
         guard.zs.avail_in = static_cast<uInt>(std::min(in_remaining, kMaxChunk));
 
         if (out_offset == out.size()) {
-            const size_t grow = std::max<size_t>(4096, out.size());
+            if (out_offset > max_output_bytes) {
+                throw SyncGitError("ZLIB_LIMIT_EXCEEDED", "Decompressed payload exceeds maximum allowed size");
+            }
+            const size_t max_cap = max_output_bytes + 1;
+            const size_t grow = std::min<size_t>(max_cap - out.size(), std::max<size_t>(4096, out.size()));
+            if (grow == 0) {
+                throw SyncGitError("ZLIB_LIMIT_EXCEEDED", "Decompressed payload exceeds maximum allowed size");
+            }
             out.resize(out.size() + grow);
         }
         const size_t out_avail = out.size() - out_offset;
@@ -166,6 +178,9 @@ std::vector<uint8_t> inflate_impl(
 
         in_offset += static_cast<size_t>(in_before - guard.zs.avail_in);
         out_offset += static_cast<size_t>(out_before - guard.zs.avail_out);
+        if (out_offset > max_output_bytes) {
+            throw SyncGitError("ZLIB_LIMIT_EXCEEDED", "Decompressed payload exceeds maximum allowed size");
+        }
 
         if (rc == Z_STREAM_END) {
             break;
@@ -457,7 +472,7 @@ std::string sha256_hex(std::span<const uint8_t> data) {
 }
 
 std::string sha256_file(const std::string& file_path) {
-    std::FILE* fp = std::fopen(file_path.c_str(), "rb");
+    std::FILE* fp = platform::fopen_utf8(file_path, "rb");
     if (fp == nullptr) {
         const int err = errno;
         const char* code = err == ENOENT ? "ENOENT" : (err == EACCES ? "EACCES" : "EIO");
@@ -524,20 +539,20 @@ std::vector<uint8_t> zlib_deflate(std::span<const uint8_t> data, int level) {
     return deflate_impl(data, level, 15);
 }
 
-std::vector<uint8_t> zlib_inflate(std::span<const uint8_t> data) {
-    return inflate_impl(data, 15, nullptr, false);
+std::vector<uint8_t> zlib_inflate(std::span<const uint8_t> data, size_t max_output_bytes) {
+    return inflate_impl(data, 15, nullptr, false, max_output_bytes);
 }
 
-std::vector<uint8_t> zlib_inflate_exact(std::span<const uint8_t> data, size_t* bytes_consumed) {
-    return inflate_impl(data, 15, bytes_consumed, false);
+std::vector<uint8_t> zlib_inflate_exact(std::span<const uint8_t> data, size_t* bytes_consumed, size_t max_output_bytes) {
+    return inflate_impl(data, 15, bytes_consumed, false, max_output_bytes);
 }
 
 std::vector<uint8_t> gzip_deflate(std::span<const uint8_t> data, int level) {
     return deflate_impl(data, level, 15 + 16);
 }
 
-std::vector<uint8_t> gzip_inflate(std::span<const uint8_t> data) {
-    return inflate_impl(data, 15 + 32, nullptr, true);
+std::vector<uint8_t> gzip_inflate(std::span<const uint8_t> data, size_t max_output_bytes) {
+    return inflate_impl(data, 15 + 32, nullptr, true, max_output_bytes);
 }
 
 }  // namespace luker::native::sync_git

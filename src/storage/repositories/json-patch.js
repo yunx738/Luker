@@ -9,37 +9,36 @@ function isPlainObjectDoc(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseCanonicalArrayIndex(segment, length, { allowEnd = false } = {}) {
-    if (allowEnd && segment === '-') {
-        return length;
-    }
-    if (typeof segment !== 'string' || !CANONICAL_ARRAY_INDEX_RE.test(segment)) {
-        return null;
-    }
-    const index = Number(segment);
-    if (!Number.isSafeInteger(index) || index < 0) {
-        return null;
-    }
-    const maxAllowed = allowEnd ? length : length - 1;
-    return index <= maxAllowed ? index : null;
+function isObjectContainer(value) {
+    return Array.isArray(value) || _.isPlainObject(value);
 }
 
-export function applyJsonPatch(doc, ops, { mutate = false } = {}) {
+function isPrototypeKey(segment) {
+    return segment === '__proto__'
+        || segment === 'constructor'
+        || segment === 'prototype'
+        || (segment in Object.prototype);
+}
+
+function isCanonicalArrayIndex(segment) {
+    return CANONICAL_ARRAY_INDEX_RE.test(segment);
+}
+
+export function applyJsonPatch(doc, ops, { mutate = false, settings = false, retryStaleIndex = settings } = {}) {
     let result = mutate ? doc : _.cloneDeep(doc);
     for (const op of ops) {
         if (typeof op?.path !== 'string' || (op.path !== '' && !op.path.startsWith('/'))) {
             throw new UnsafePatchPathError(op?.path);
         }
         const segs = op.path === '' ? [] : op.path.split('/').slice(1).map(decode);
-        assertSafePath(result, segs, op.path);
+        assertSafePath(result, segs, op.path, op.op, settings, retryStaleIndex);
         if (op.op === 'test') {
-            const hasHash = Object.hasOwn(op, 'hash');
-            const hasValue = Object.hasOwn(op, 'value');
-            if (!hasHash && !hasValue) {
+            if (!Object.hasOwn(op, 'hash') && !Object.hasOwn(op, 'value')) {
                 throw new UnsupportedPatchOpError('test');
             }
-            const current = resolveTestTarget(result, segs, op.path);
-            if (hasHash) {
+            const current = getAt(result, segs);
+            if (current === undefined) throw new PatchTestFailedError(op.path);
+            if (Object.hasOwn(op, 'hash')) {
                 if (!isJsonFingerprint(op.hash) || fingerprintJsonValue(current) !== op.hash) {
                     throw new PatchTestFailedError(op.path);
                 }
@@ -66,7 +65,7 @@ export function applyJsonPatch(doc, ops, { mutate = false } = {}) {
                 }
                 result = _.cloneDeep(op.value);
             } else {
-                addAt(result, segs, op.value, op.path);
+                addAt(result, segs, op.value, op.path, settings);
             }
             continue;
         }
@@ -83,135 +82,197 @@ export function applyJsonPatch(doc, ops, { mutate = false } = {}) {
 }
 
 function decode(s) { return s.replace(/~1/g, '/').replace(/~0/g, '~'); }
-function assertSafePath(doc, segs, path) {
+
+function assertSafePath(doc, segs, path, opName, settings, retryStaleIndex) {
     let current = doc;
-    for (const segment of segs) {
+    let missing = false;
+    let staleIndex = false;
+    for (let i = 0; i < segs.length; i++) {
+        const segment = segs[i];
+        const isLast = i === segs.length - 1;
         if (segment === '__proto__') {
             throw new UnsafePatchPathError(path);
         }
-        if ((segment === 'constructor' || segment === 'prototype')
-            && (current === null || typeof current !== 'object'
-                || !Object.prototype.hasOwnProperty.call(current, segment))) {
+        if (missing) {
+            if (isPrototypeKey(segment)) {
+                throw new UnsafePatchPathError(path);
+            }
+            continue;
+        }
+        if (!isObjectContainer(current)) {
             throw new UnsafePatchPathError(path);
         }
-        if (current === null || typeof current !== 'object') {
-            return;
+        if (Array.isArray(current)) {
+            if (retryStaleIndex && ['add', 'replace', 'remove'].includes(opName) && isCanonicalArrayIndex(segment)) {
+                const index = Number(segment);
+                const limit = isLast && opName === 'add' ? current.length + 1 : current.length;
+                if (Number.isSafeInteger(index) && index >= limit) {
+                    // Validate the remaining pointer before reporting a retryable conflict.
+                    staleIndex = true;
+                    missing = true;
+                    continue;
+                }
+            }
+            if (!isLast) {
+                if (!isCanonicalArrayIndex(segment)) {
+                    throw new UnsafePatchPathError(path);
+                }
+                const idx = Number(segment);
+                if (idx >= current.length) {
+                    missing = true;
+                    current = undefined;
+                    continue;
+                }
+                current = current[idx];
+                continue;
+            }
+            if (opName === 'add') {
+                if (segment !== '-' && (!isCanonicalArrayIndex(segment) || Number(segment) > current.length)) {
+                    throw new UnsafePatchPathError(path);
+                }
+                continue;
+            }
+            if (opName === 'replace' || opName === 'remove') {
+                if (!isCanonicalArrayIndex(segment) || Number(segment) >= current.length) {
+                    throw new UnsafePatchPathError(path);
+                }
+                continue;
+            }
+            if (!isCanonicalArrayIndex(segment)) {
+                throw new UnsafePatchPathError(path);
+            }
+            continue;
+        }
+        const hasOwn = Object.hasOwn(current, segment);
+        if (!hasOwn) {
+            if (isPrototypeKey(segment) || (segment in current)) {
+                throw new UnsafePatchPathError(path);
+            }
+            missing = true;
+            current = undefined;
+            continue;
         }
         current = current[segment];
+        // Legacy settings can store an uninitialized object section as null.
+        if (settings && opName === 'add' && current === null && !isPrototypeKey(segment)) {
+            missing = true;
+        }
     }
+    if (staleIndex) throw new PatchMissingParentError(opName, path);
 }
 
-function resolveContainer(root, parentSegs) {
-    let current = root;
-    for (const seg of parentSegs) {
+function getAt(o, segs) {
+    let current = o;
+    for (const s of segs) {
         if (current === null || typeof current !== 'object') {
-            return null;
+            return undefined;
         }
         if (Array.isArray(current)) {
-            const idx = parseCanonicalArrayIndex(seg, current.length, { allowEnd: false });
-            if (idx === null) {
-                return null;
+            if (!isCanonicalArrayIndex(s)) {
+                return undefined;
+            }
+            const idx = Number(s);
+            if (idx >= current.length) {
+                return undefined;
             }
             current = current[idx];
             continue;
         }
-        if (!Object.hasOwn(current, seg)) {
-            return null;
+        if (!Object.hasOwn(current, s)) {
+            return undefined;
         }
-        current = current[seg];
-    }
-    if (current === null || typeof current !== 'object') {
-        return null;
+        current = current[s];
     }
     return current;
 }
 
-function resolveTestTarget(root, segs, path) {
-    if (segs.length === 0) {
-        return root;
-    }
-    const parent = resolveContainer(root, segs.slice(0, -1));
-    if (parent === null) {
-        throw new PatchTestFailedError(path);
-    }
-    const key = segs[segs.length - 1];
-    if (Array.isArray(parent)) {
-        const idx = parseCanonicalArrayIndex(key, parent.length, { allowEnd: false });
-        if (idx === null) {
-            throw new PatchTestFailedError(path);
-        }
-        return parent[idx];
-    }
-    if (!Object.hasOwn(parent, key)) {
-        throw new PatchTestFailedError(path);
-    }
-    return parent[key];
-}
-
 function setAt(o, segs, v, path) {
-    const p = resolveContainer(o, segs.slice(0, -1));
-    if (p === null) throw new PatchMissingParentError('replace', path);
+    const p = getAt(o, segs.slice(0, -1));
+    if (!isObjectContainer(p)) {
+        throw new PatchMissingParentError('replace', path);
+    }
     const k = segs[segs.length - 1];
     if (Array.isArray(p)) {
-        const idx = parseCanonicalArrayIndex(k, p.length, { allowEnd: false });
-        if (idx === null) throw new PatchMissingParentError('replace', path);
-        p[idx] = v;
-    } else {
-        p[k] = v;
+        if (!isCanonicalArrayIndex(k) || Number(k) >= p.length) {
+            throw new UnsafePatchPathError(path);
+        }
+        p[Number(k)] = v;
+        return;
     }
+    if (k === '__proto__' || (!Object.hasOwn(p, k) && (isPrototypeKey(k) || (k in p)))) {
+        throw new UnsafePatchPathError(path);
+    }
+    p[k] = v;
 }
 
-function addAt(o, segs, v, path) {
-    const p = ensureParent(o, segs, path);
+function addAt(o, segs, v, path, settings) {
+    const p = ensureParent(o, segs, path, settings);
     const k = segs[segs.length - 1];
     if (Array.isArray(p)) {
-        const idx = parseCanonicalArrayIndex(k, p.length, { allowEnd: true });
-        if (idx === null) throw new PatchMissingParentError('add', path);
-        p.splice(idx, 0, v);
-    } else {
-        p[k] = v;
+        if (k !== '-' && (!isCanonicalArrayIndex(k) || Number(k) > p.length)) {
+            throw new UnsafePatchPathError(path);
+        }
+        const i = k === '-' ? p.length : Number(k);
+        p.splice(i, 0, v);
+        return;
     }
+    if (k === '__proto__' || (!Object.hasOwn(p, k) && (isPrototypeKey(k) || (k in p)))) {
+        throw new UnsafePatchPathError(path);
+    }
+    p[k] = v;
 }
 
-function ensureParent(o, segs, path) {
-    if (o === null || typeof o !== 'object') {
-        throw new PatchMissingParentError('add', path);
-    }
+function ensureParent(o, segs, path, settings) {
     let c = o;
     for (let i = 0; i < segs.length - 1; i++) {
         const seg = segs[i];
+        if (!isObjectContainer(c) || seg === '__proto__') {
+            throw new UnsafePatchPathError(path);
+        }
         if (Array.isArray(c)) {
-            const idx = parseCanonicalArrayIndex(seg, c.length, { allowEnd: false });
-            if (idx === null) {
-                throw new PatchMissingParentError('add', path);
+            if (!isCanonicalArrayIndex(seg)) {
+                throw new UnsafePatchPathError(path);
             }
-            if (c[idx] == null) {
-                c[idx] = {};
-            } else if (typeof c[idx] !== 'object') {
-                throw new PatchMissingParentError('add', path);
+            const idx = Number(seg);
+            if (idx >= c.length || !isObjectContainer(c[idx])) {
+                throw new UnsafePatchPathError(path);
             }
             c = c[idx];
             continue;
         }
-        if (!Object.hasOwn(c, seg) || c[seg] == null) {
+        if (!Object.hasOwn(c, seg)) {
+            if (isPrototypeKey(seg) || (seg in c)) {
+                throw new UnsafePatchPathError(path);
+            }
             c[seg] = {};
-        } else if (typeof c[seg] !== 'object') {
-            throw new PatchMissingParentError('add', path);
+        } else if (settings && c[seg] === null && !isPrototypeKey(seg)) {
+            c[seg] = {};
+        } else if (!isObjectContainer(c[seg])) {
+            throw new UnsafePatchPathError(path);
         }
         c = c[seg];
+    }
+    if (!isObjectContainer(c)) {
+        throw new UnsafePatchPathError(path);
     }
     return c;
 }
 
 function removeAt(o, segs, path) {
-    const p = resolveContainer(o, segs.slice(0, -1));
-    if (p === null) throw new PatchMissingParentError('remove', path);
+    const p = getAt(o, segs.slice(0, -1));
+    if (!isObjectContainer(p)) {
+        throw new PatchMissingParentError('remove', path);
+    }
     const k = segs[segs.length - 1];
     if (Array.isArray(p)) {
-        const idx = parseCanonicalArrayIndex(k, p.length, { allowEnd: false });
-        if (idx === null) throw new PatchMissingParentError('remove', path);
-        p.splice(idx, 1);
-    } else if (Object.hasOwn(p, k)) {
-        delete p[k];
+        if (!isCanonicalArrayIndex(k) || Number(k) >= p.length) {
+            throw new UnsafePatchPathError(path);
+        }
+        p.splice(Number(k), 1);
+        return;
     }
+    if (k === '__proto__' || (!Object.hasOwn(p, k) && (isPrototypeKey(k) || (k in p)))) {
+        throw new UnsafePatchPathError(path);
+    }
+    delete p[k];
 }
