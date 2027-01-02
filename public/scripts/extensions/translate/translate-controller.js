@@ -240,13 +240,11 @@ export function createTranslateController({
                 provider = settings.provider;
             }
 
-            const chunks = text.split(/!\[.*?]\([^)]*\)/);
-            const links = [...text.matchAll(/!\[.*?]\([^)]*\)/g)];
-
+            const protectedParts = /((?:^|\r?\n)[ \t\r\n]*```[ \t]*html[ \t]*\r?\n[\s\S]*?^[ \t]*```[ \t]*(?:\r?\n|$)|!\[.*?\]\([^)]*\))/gim;
+            const chunks = text.split(protectedParts);
             let result = '';
             for (let i = 0; i < chunks.length; i++) {
-                result += await translateInner(chunks[i], lang, provider);
-                if (i < links.length) result += links[i][0];
+                result += i % 2 ? chunks[i] : await translateInner(chunks[i], lang, provider);
             }
 
             return result;
@@ -285,9 +283,11 @@ export function createTranslateController({
             return;
         }
 
-        const textToTranslate = substituteParams(message.mes, { name2Override: message.name });
+        const swipeId = message.swipe_id;
+        const original = message.mes;
+        const textToTranslate = substituteParams(original, { name2Override: message.name });
         const translation = await translate(textToTranslate, getSettings().target_language);
-        if (typeof translation !== 'string') {
+        if (getContext().chat[messageId] !== message || message.swipe_id !== swipeId || message.mes !== original || typeof translation !== 'string') {
             return;
         }
         message.extra.display_text = translation;
@@ -315,9 +315,11 @@ export function createTranslateController({
             return false;
         }
 
-        const textToTranslate = substituteParams(message.extra.reasoning, { name2Override: message.name });
+        const swipeId = message.swipe_id;
+        const original = message.extra.reasoning;
+        const textToTranslate = substituteParams(original, { name2Override: message.name });
         const translation = await translate(textToTranslate, getSettings().target_language);
-        if (typeof translation !== 'string') {
+        if (getContext().chat[messageId] !== message || message.swipe_id !== swipeId || message.extra.reasoning !== original || typeof translation !== 'string') {
             return false;
         }
         message.extra.reasoning_display_text = translation;

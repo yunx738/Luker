@@ -39,8 +39,9 @@ function isInvalidResource(error) {
     return error?.status === 422;
 }
 
-function warnInvalidResource(label, error) {
+function warnInvalidResource(label, error, notify = true) {
     console.warn(`Skipping unreadable ${label}: ${error?.message || error}`);
+    if (!notify) return;
     toastr.warning(t`Skipped unreadable ${label}.`, t`Warning`, { preventDuplicates: true });
 }
 
@@ -473,7 +474,7 @@ export async function listThemeDirectory({ signal } = {}) {
     return { names, builtin, user };
 }
 
-export async function readThemeDocument(name, { source, signal } = {}) {
+export async function readThemeDocument(name, { source, signal, notifyInvalid = true } = {}) {
     if (typeof name !== 'string' || !name) {
         return null;
     }
@@ -499,7 +500,7 @@ export async function readThemeDocument(name, { source, signal } = {}) {
             return null;
         }
         if (isInvalidResource(error)) {
-            warnInvalidResource(`themes document ${name}`, error);
+            warnInvalidResource(`themes document ${name}`, error, notifyInvalid);
             return null;
         }
         throw error;
@@ -532,7 +533,7 @@ export async function loadAllThemeDocuments(directory = null, { signal, concurre
     }
 
     const docs = await mapWithConcurrency(tasks, concurrency, async (task, _index, itemSignal) => {
-        const doc = await readThemeDocument(task.name, { source: task.source, signal: itemSignal });
+        const doc = await readThemeDocument(task.name, { source: task.source, signal: itemSignal, notifyInvalid: false });
         if (!doc) {
             return null;
         }

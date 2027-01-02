@@ -114,7 +114,7 @@ const {
     getRequestHeaders: (...args) => getRequestHeaders(...args),
     getSecretState: () => secret_state,
     substituteParams: (...args) => substituteParams(...args),
-    updateMessageBlock: (...args) => updateMessageBlock(...args),
+    updateMessageBlock: updateTranslatedMessage,
     updateReasoningUI: (...args) => updateReasoningUI(...args),
     splitRecursive: (...args) => splitRecursive(...args),
     t: (...args) => t(...args),
@@ -355,6 +355,12 @@ async function onTranslationsClearClick() {
     await reloadCurrentChat();
 }
 
+function updateTranslatedMessage(messageId, message) {
+    updateMessageBlock(messageId, message);
+    // Refresh Helper frames in both rendering modes without triggering auto-translation.
+    eventSource.emit('TH_REQUEST_RENDER_MESSAGE', messageId);
+}
+
 async function onMessageTranslateClick() {
     const context = getContext();
     const messageId = $(this).closest('.mes').attr('mesid');
@@ -364,7 +370,7 @@ async function onMessageTranslateClick() {
     let alreadyTranslated = false;
     if (message?.extra?.display_text) {
         delete message.extra.display_text;
-        updateMessageBlock(Number(messageId), message);
+        updateTranslatedMessage(Number(messageId), message);
         alreadyTranslated = true;
     }
     if (message?.extra?.reasoning_display_text) {
